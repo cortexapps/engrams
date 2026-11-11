@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ConnectorView } from "../../components/integrations/useConnectorViews";
 import { SessionProfileEditor } from "./SessionProfileEditor";
 
 const profileHolder = vi.hoisted(() => ({ value: undefined as undefined | { profile: unknown } }));
@@ -131,10 +132,36 @@ const GOOGLE_CATALOG_VIEW = {
   usedByProfiles: [],
   connectionModel: "named" as const,
 };
+const incidentIoConnected = vi.hoisted(() => ({ value: false }));
+const INCIDENT_IO_CATALOG_VIEW: ConnectorView = {
+  provider: "incident_io",
+  defaultConnectionId: "incident-io-1",
+  name: "incident.io",
+  category: "Incident management",
+  blurb: "Read and manage incidents.",
+  icon: { mono: "IN", color: "#f25533" },
+  credentialSource: "inject",
+  hosts: ["api.incident.io"],
+  capabilities: [
+    { action: "incidents:read", access: "read" },
+    { action: "incidents:create", access: "write" },
+    { action: "incidents:write", access: "write" },
+    { action: "escalations:respond", access: "write" },
+    { action: "oncall:read", access: "read" },
+    { action: "catalog:read", access: "read" },
+    { action: "incident_history:read", access: "read" },
+  ],
+  status: "connected",
+  builtin: true,
+  usedBy: 0,
+  usedByProfiles: [],
+};
 vi.mock("../../components/integrations/useConnectorViews", async (orig) => ({
   ...(await orig<object>()),
   useConnectorViews: () => ({
-    views: [GOOGLE_CATALOG_VIEW],
+    views: incidentIoConnected.value
+      ? [GOOGLE_CATALOG_VIEW, INCIDENT_IO_CATALOG_VIEW]
+      : [GOOGLE_CATALOG_VIEW],
     isLoading: false,
     error: null,
   }),
@@ -155,6 +182,7 @@ beforeEach(() => {
   profileHolder.value = undefined;
   paramsHolder.value = {};
   connectionsHolder.value = [];
+  incidentIoConnected.value = false;
   modelRoutersHolder.value = [];
   create.mockClear();
   update.mockClear();
@@ -383,6 +411,31 @@ describe("SessionProfileEditor (create)", () => {
 
     expect(openFileChooser).toHaveBeenCalledOnce();
     expect(uploadSkill).not.toHaveBeenCalled();
+  });
+});
+
+describe("SessionProfileEditor (incident.io grants)", () => {
+  it.each([
+    ["incidents:create", /create incidents with invite-only visibility/i],
+    ["incidents:write", /write can edit fields the api key permits/i],
+    ["escalations:respond", /acknowledge or snooze escalations/i],
+  ] as const)("explains and independently grants %s", async (operation, disclosure) => {
+    incidentIoConnected.value = true;
+    render(<SessionProfileEditor mode="create" />);
+    fireEvent.change(screen.getByLabelText(/profile name/i), {
+      target: { value: "Incident responder" },
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "Enable incident.io" }));
+
+    const row = screen.getByText(disclosure).closest("div")!;
+    expect(screen.getAllByRole("button", { name: "Grant write" })).toHaveLength(3);
+    fireEvent.click(within(row).getByRole("button", { name: "Grant write" }));
+    fireEvent.click(screen.getByRole("button", { name: /create profile/i }));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const grants = create.mock.calls[0][0].integrationGrants;
+    expect(
+      grants.filter((grant: { operation: string }) => !grant.operation.endsWith(":read")),
+    ).toEqual([{ connectionId: "incident-io-1", operation, resourceConstraints: [] }]);
   });
 });
 

@@ -71,8 +71,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class IncidentIoCliTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.bin = pathlib.Path(os.environ.get("ENGRAM_INC_TEST_BIN", SOURCE_BIN)).resolve()
-        self.assertTrue(os.access(self.bin, os.X_OK), f"Missing executable: {self.bin}")
+        self.assertTrue(os.access(SOURCE_BIN, os.X_OK), f"Missing executable: {SOURCE_BIN}")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.calls = []
         self.addCleanup(self.server.server_close)
@@ -89,10 +88,9 @@ class IncidentIoCliTest(unittest.TestCase):
             "PATH": os.environ["PATH"],
             "HOME": str(directory),
             "INCIDENT_API_KEY": PLACEHOLDER,
-            "INCIDENT_API_URL": f"http://{host}:{port}",
+            "FIXTURE_URL": f"http://{host}:{port}",
         }
-        if "ENGRAM_INC_TEST_BIN" not in os.environ:
-            self.install_curl_fixture(directory)
+        self.install_curl_fixture(directory)
 
     def install_curl_fixture(self, directory: pathlib.Path) -> None:
         # Route only the fixed production URL to the loopback fixture. The
@@ -109,7 +107,7 @@ while [ "$count" -gt 0 ]; do
     shift
     case "$arg" in
         https://api.incident.io/*)
-            arg="$INCIDENT_API_URL/${arg#https://api.incident.io/}"
+            arg="$FIXTURE_URL/${arg#https://api.incident.io/}"
             matched=1
             ;;
     esac
@@ -125,7 +123,7 @@ exec CURL_BIN "$@"
 
     def run_inc(self, *args: str, body: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [str(self.bin), "api", *args],
+            [str(SOURCE_BIN), "api", *args],
             env=self.env,
             input=None if body is None else json.dumps(body),
             capture_output=True,
@@ -136,15 +134,15 @@ exec CURL_BIN "$@"
     def test_incident_list_filters_are_encoded_and_keep_repeated_values(self) -> None:
         result = self.run_inc(
             "GET", "/v2/incidents",
-            "--field", "status[one_of]=triage + live",
-            "--field", "status[one_of]=resolved",
+            "--field", "status_category[one_of]=live",
+            "--field", "status_category[one_of]=triage",
             "--field", "page_size=2",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["incidents"], [])
         self.assertEqual(self.server.calls, [(
             "GET", "/v2/incidents",
-            {"status[one_of]": ["triage + live", "resolved"], "page_size": ["2"]},
+            {"status_category[one_of]": ["live", "triage"], "page_size": ["2"]},
             f"Bearer {PLACEHOLDER}",
         )])
 

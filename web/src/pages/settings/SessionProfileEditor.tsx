@@ -100,6 +100,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
+const INCIDENT_IO_GRANT_NOTES: Record<string, string | undefined> = {
+  "incidents:create": "Create incidents with invite-only visibility.",
+  incidents: "Write can edit fields the API key permits.",
+  "escalations:respond": "Acknowledge or snooze escalations.",
+};
+
 const linesOf = (text: string) =>
   text
     .split("\n")
@@ -871,6 +877,11 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                             isOn={(action) => capOn(v.defaultConnectionId, action)}
                             onToggle={(action, value) =>
                               toggleCap(v.defaultConnectionId, action, value)
+                            }
+                            noteFor={
+                              v.provider === "incident_io"
+                                ? (resource) => INCIDENT_IO_GRANT_NOTES[resource]
+                                : undefined
                             }
                           />
                         </div>

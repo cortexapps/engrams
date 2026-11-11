@@ -741,6 +741,7 @@ describe("on-disk registry", () => {
       hosts: ["api.incident.io"],
       test: { method: "GET", path: "/v1/identity" },
     });
+    expect(connector?.cli?.doc).toContain("--field 'status_category[one_of]=live'");
 
     const expectedRoutes = {
       "incidents:read": [
