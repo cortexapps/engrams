@@ -1,0 +1,70 @@
+#!/bin/sh
+# The egress proxy replaces the managed placeholder with the incident.io key.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage:
+  inc api GET PATH [--field name=value ...]
+  inc api POST PATH --input -
+
+Send a JSON mutation body on stdin. Reuse its idempotency_key when
+repeating the same incident creation or update. If an edit or escalation
+response is lost, read the current state before repeating the request.
+EOF
+}
+
+invalid() {
+    usage >&2
+    exit 2
+}
+
+case "${1:-}" in
+    ""|-h|--help|help) usage; exit 0 ;;
+    api) ;;
+    *) invalid ;;
+esac
+[ "$#" -ge 3 ] || invalid
+method="$2"
+case "$3" in
+    /*) url="https://api.incident.io$3" ;;
+    *) invalid ;;
+esac
+shift 3
+
+case "$method" in
+    GET)
+        # Move each query field to the end of the argument list as curl flags.
+        remaining="$#"
+        while [ "$remaining" -gt 0 ]; do
+            [ "$remaining" -ge 2 ] && [ "$1" = "--field" ] || invalid
+            case "$2" in
+                =*) invalid ;;
+                *=*) ;;
+                *) invalid ;;
+            esac
+            name="${2%%=*}"
+            case "$name" in
+                *[!a-zA-Z0-9_\[\]-]*) invalid ;;
+            esac
+            # curl encodes the value and expects the name to be encoded.
+            name="$(printf '%s' "$name" | sed 's/\[/%5B/g; s/\]/%5D/g')"
+            value="${2#*=}"
+            shift 2
+            set -- "$@" --data-urlencode "$name=$value"
+            remaining=$((remaining - 2))
+        done
+        set -- --get "$@"
+        ;;
+    POST)
+        [ "$#" -eq 2 ] && [ "$1" = "--input" ] && [ "$2" = "-" ] || invalid
+        set -- --header "Content-Type: application/json" --data-binary @-
+        ;;
+    *) invalid ;;
+esac
+
+# Disable curl config so a local default cannot enable retries or redirects.
+exec curl -q --silent --show-error --fail-with-body --globoff \
+    --header "Accept: application/json" \
+    --header "Authorization: Bearer ${INCIDENT_API_KEY:-x-engrams-managed}" \
+    "$@" "$url"

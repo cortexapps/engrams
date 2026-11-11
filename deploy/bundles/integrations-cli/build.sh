@@ -213,7 +213,7 @@ build_tree() {
     # The per-provider connector CLIs are committed POSIX-sh + curl wrappers (no
     # fetched binary): auth is brokered, so each just calls the provider's REST
     # API and the egress proxy injects the real credential host-side (ADR 0056/0057).
-    for bin in linear jira sentry pd cloudflare vercel netlify circle newrelic \
+    for bin in linear jira sentry pd inc cloudflare vercel netlify circle newrelic \
                notion asana twilio sendgrid hubspot airtable figma discord shopify cortex \
                vanta rippling google; do
         cp "$here/bin/$bin" "$dest/bin/$bin"

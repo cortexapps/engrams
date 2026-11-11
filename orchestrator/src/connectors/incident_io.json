@@ -1,0 +1,151 @@
+{
+  "provider": "incident_io",
+  "protocol": "http",
+  "display": {
+    "name": "incident.io",
+    "category": "Incident management",
+    "blurb": "Read and manage incidents, respond to escalations, and view on-call schedules, catalog entries, and incident history.",
+    "icon": { "mono": "IN", "color": "#f25533" }
+  },
+  "credential": {
+    "source": "inject",
+    "injects": [
+      { "header": "Authorization", "template": "Bearer {}", "secretRef": "incident_io.api_key" }
+    ]
+  },
+  "hosts": ["api.incident.io"],
+  "test": { "method": "GET", "path": "/v1/identity" },
+  "operations": [
+    {
+      "grants": ["incidents:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/incidents" }
+    },
+    {
+      "grants": ["incidents:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/incidents/*" }
+    },
+    {
+      "grants": ["incidents:read"],
+      "match": { "method": "GET", "path": "segment-path:/v1/severities" }
+    },
+    {
+      "grants": ["incidents:read"],
+      "match": { "method": "GET", "path": "segment-path:/v1/severities/*" }
+    },
+    {
+      "grants": ["incidents:read"],
+      "match": { "method": "GET", "path": "segment-path:/v1/incident_statuses" }
+    },
+    {
+      "grants": ["incidents:read"],
+      "match": { "method": "GET", "path": "segment-path:/v1/incident_statuses/*" }
+    },
+    {
+      "grants": ["incidents:create"],
+      "match": { "method": "POST", "path": "segment-path:/v2/incidents" }
+    },
+    {
+      "grants": ["incidents:write"],
+      "match": { "method": "POST", "path": "segment-path:/v2/incidents/*/actions/edit" }
+    },
+    {
+      "grants": ["incidents:write"],
+      "match": { "method": "POST", "path": "segment-path:/v2/incident_updates" }
+    },
+    {
+      "grants": ["escalations:respond"],
+      "match": { "method": "POST", "path": "segment-path:/v2/escalations/*/actions/respond" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/schedules" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/schedules/*" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/schedule_entries" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/escalations" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/escalations/*" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/escalation_paths" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/escalation_paths/*" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/users" }
+    },
+    {
+      "grants": ["oncall:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/users/*" }
+    },
+    {
+      "grants": ["catalog:read"],
+      "match": { "method": "GET", "path": "segment-path:/v3/catalog_types" }
+    },
+    {
+      "grants": ["catalog:read"],
+      "match": { "method": "GET", "path": "segment-path:/v3/catalog_types/*" }
+    },
+    {
+      "grants": ["catalog:read"],
+      "match": { "method": "GET", "path": "segment-path:/v3/catalog_entries" }
+    },
+    {
+      "grants": ["catalog:read"],
+      "match": { "method": "GET", "path": "segment-path:/v3/catalog_entries/*" }
+    },
+    {
+      "grants": ["incident_history:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/incident_alerts" }
+    },
+    {
+      "grants": ["incident_history:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/incident_timeline_items" }
+    },
+    {
+      "grants": ["incident_history:read"],
+      "match": { "method": "GET", "path": "segment-path:/v2/incident_updates" }
+    },
+    {
+      "grants": ["incident_history:read"],
+      "match": { "method": "GET", "path": "segment-path:/v3/follow_ups" }
+    },
+    {
+      "grants": ["incident_history:read"],
+      "match": { "method": "GET", "path": "segment-path:/v3/follow_ups/*" }
+    },
+    {
+      "grants": ["incident_history:read"],
+      "match": { "method": "GET", "path": "segment-path:/v1/postmortem_documents" }
+    },
+    {
+      "grants": ["incident_history:read"],
+      "match": { "method": "GET", "path": "segment-path:/v1/postmortem_documents/*" }
+    },
+    {
+      "grants": ["incident_history:read"],
+      "match": { "method": "GET", "path": "segment-path:/v1/postmortem_documents/*/content" }
+    }
+  ],
+  "cli": {
+    "bins": ["inc"],
+    "binSource": "bundled",
+    "dummyEnv": { "INCIDENT_API_KEY": "x-engrams-managed" },
+    "credentialDelivery": "inject",
+    "doc": "Use `inc` to call the incident.io API. The proxy supplies the API key. `INCIDENT_API_KEY` is a managed placeholder. Authentication requires no login. Each request requires the matching grant on your profile.\n\nList incidents with `inc api GET /v2/incidents --field 'status[one_of]=live' --field page_size=10`. For on-call windows, use `inc api GET /v2/schedule_entries --field schedule_id=ID --field entry_window_start=START --field entry_window_end=END`. Use RFC 3339 timestamps. The response includes separate scheduled and final entries.\n\nSend a JSON mutation body on stdin with `inc api POST PATH --input -`. `incidents:create` can create incidents with invite-only visibility. `incidents:write` can edit fields the API key permits and post incident updates. `escalations:respond` can respond to escalations, including snooze.\n\nUse an `idempotency_key` in the JSON body for incident creation and incident updates. Reuse the same key if you repeat the same operation. If the response to an incident edit or escalation response is lost, treat the outcome as unresolved until a read confirms the current state. The CLI makes one request and returns the provider body."
+  }
+}
