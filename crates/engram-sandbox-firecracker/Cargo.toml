@@ -21,6 +21,7 @@ unsafe_code = "allow"
 unused_dependencies = "allow"
 
 [dependencies]
+engram-host-core.workspace = true
 engram-chunk-store.workspace = true
 engram-core.workspace = true
 engram-telemetry.workspace = true

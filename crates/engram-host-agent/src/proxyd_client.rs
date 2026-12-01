@@ -91,7 +91,7 @@ pub enum ProxydProcess {
     /// Adopted from a prior generation: the pidfd's readability is the
     /// exit event (Linux; adoption never happens elsewhere because
     /// local builds carry no fingerprint).
-    Adopted(engram_sandbox_firecracker::pidfd::PidFd),
+    Adopted(engram_host_core::pidfd::PidFd),
 }
 
 /// The control-socket client. Holds one cached connection and
@@ -272,7 +272,7 @@ pub async fn ensure_proxyd(
     match plan {
         AdoptPlan::Adopt => {
             let m = manifest.expect("Adopt implies a manifest");
-            match engram_sandbox_firecracker::pidfd::open_pidfd(m.pid) {
+            match engram_host_core::pidfd::open_pidfd(m.pid) {
                 Ok(pidfd) => {
                     tracing::info!(
                         pid = m.pid,

@@ -68,45 +68,36 @@
 //!   immediately; pages stream in lazily on guest fault. This is the
 //!   load-bearing economic of the snapshot-evict mechanic.
 
-use std::collections::HashMap;
-use std::future::Future;
-use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use engram_agentd::{
-    read_msg, write_msg, WireExecEvent, WireExecRequest, WireRequest, WireResponse,
-};
+use engram_agentd::WireRequest;
 use engram_core::traits::sandbox::{AgentRefresh, HarnessByteStream, SandboxBackend};
 use engram_core::types::endpoints::GuestEndpoints;
 use engram_core::types::ids::{SandboxId, SnapshotId};
 use engram_core::types::sandbox::{
-    AuxBundleRef, AuxRoDrive, ExecEvent, ExecRequest, ExecStream, SandboxProbe, SandboxSpec,
-    SessionDisks, SessionFileMetadata, SessionFileSpec, SessionFileStream,
+    AuxBundleRef, AuxRoDrive, ExecRequest, ExecStream, SandboxProbe, SandboxSpec, SessionDisks,
+    SessionFileMetadata, SessionFileSpec, SessionFileStream,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
 use engram_core::SandboxError;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
 pub mod client;
 pub mod net;
 pub mod paths;
-pub mod pidfd;
+pub use engram_host_core::EpochSeveredStream;
+use engram_host_core::{pidfd, POST_COPY_SEALED_FILE};
 pub mod sandbox_manifest;
 
 pub use client::{
@@ -157,8 +148,15 @@ pub struct SandboxState {
     pub memory_backing: Option<PathBuf>,
 }
 
-/// Reserved vsock port `engram-agentd` listens on inside the guest.
-pub const ENGRAM_AGENTD_PORT: u32 = 1024;
+use engram_host_core::guest_client::{
+    cancel_exec_roundtrip, probe_durable_exec, ExecConnectionMode,
+};
+pub use engram_host_core::guest_client::{BoxExecIo, ExecIo, ExecRedial};
+#[cfg(test)]
+use engram_host_core::guest_client::{
+    LegacyWireRequest, DURABLE_EXEC_SKEW, MAX_DEAD_RECONNECT_CYCLES,
+};
+pub use engram_host_core::ENGRAM_AGENTD_PORT;
 
 /// Filename FC uses for the per-port host-side UDS when the guest
 /// dials out via vsock: `<base>_<port>`. Build the path for an
@@ -181,190 +179,6 @@ fn per_port_uds(base_vsock_uds: &Path, port: u32) -> PathBuf {
 /// `pub` so the reattach integration test can assert it gets re-bound.
 pub fn harness_uds_for(base_vsock_uds: &Path) -> PathBuf {
     per_port_uds(base_vsock_uds, engram_harness_proto::HARNESS_VSOCK_PORT)
-}
-
-struct EpochWaiter {
-    epoch: tokio::sync::watch::Receiver<u64>,
-    observed_epoch: u64,
-    epoch_change: Option<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
-}
-
-impl EpochWaiter {
-    fn new(mut epoch: tokio::sync::watch::Receiver<u64>) -> Self {
-        let observed_epoch = *epoch.borrow_and_update();
-        let mut waiter_epoch = epoch.clone();
-        let epoch_change = Box::pin(async move {
-            let _ = waiter_epoch.changed().await;
-        });
-        Self {
-            epoch,
-            observed_epoch,
-            epoch_change: Some(epoch_change),
-        }
-    }
-
-    fn epoch_changed(&self) -> bool {
-        match self.epoch.has_changed() {
-            Ok(changed) => changed,
-            // `has_changed` reports a closed channel before it reports
-            // an unseen value. Compare the value to keep the last bump.
-            Err(_) => *self.epoch.borrow() != self.observed_epoch,
-        }
-    }
-
-    fn poll_changed(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.epoch_changed() {
-            self.epoch_change = None;
-            return true;
-        }
-
-        let Some(epoch_change) = self.epoch_change.as_mut() else {
-            return false;
-        };
-        if epoch_change.as_mut().poll(cx).is_pending() {
-            return false;
-        }
-
-        self.epoch_change = None;
-        self.epoch_changed()
-    }
-}
-
-/// Ends a long-lived vsock stream when a snapshot changes its epoch.
-/// Firecracker queues a `TRANSPORT_RESET` during snapshot capture
-/// (ADR 0074). The guest then drops the connection without sending EOF
-/// to the host. The exec path already races its I/O against this epoch.
-/// This wrapper extends that protection to the harness data channel.
-///
-/// `run_connection` in `engram-host-agent/src/harness.rs` splits this stream.
-/// It gives the read half to `reader_loop`.
-/// It gives the write half to `writer_loop` in a new task.
-/// Each epoch change future has one waker slot.
-/// The read path and the write path therefore use separate waiters.
-/// A write poll must never replace the reader task's waker.
-///
-/// Each change future owns a cloned receiver. It stays allocated while
-/// it is pending. The watch channel can then keep each task waker registered.
-/// A ready inner read wins over an epoch change. This preserves bytes
-/// that Firecracker delivered before it severed the connection.
-///
-/// This type is public for the host-agent behavioral test. Reuse it as
-/// the single vsock severance primitive.
-pub struct EpochSeveredStream<S> {
-    inner: S,
-    read_epoch: EpochWaiter,
-    write_epoch: EpochWaiter,
-    severed: bool,
-    /// Set for a guest-dialed channel: the severance is logged once.
-    label: Option<(SandboxId, &'static str)>,
-}
-
-impl<S> EpochSeveredStream<S> {
-    /// Creates a stream that ends when the epoch changes.
-    pub fn new(inner: S, epoch: tokio::sync::watch::Receiver<u64>) -> Self {
-        Self {
-            inner,
-            read_epoch: EpochWaiter::new(epoch.clone()),
-            write_epoch: EpochWaiter::new(epoch.clone()),
-            severed: false,
-            label: None,
-        }
-    }
-
-    fn labelled(mut self, sandbox_id: SandboxId, channel: &'static str) -> Self {
-        self.label = Some((sandbox_id, channel));
-        self
-    }
-
-    fn poll_epoch_change(
-        severed: &mut bool,
-        label: Option<(SandboxId, &'static str)>,
-        epoch: &mut EpochWaiter,
-        cx: &mut Context<'_>,
-    ) -> bool {
-        if *severed {
-            return true;
-        }
-        if epoch.poll_changed(cx) {
-            *severed = true;
-            if let Some((sandbox_id, channel)) = label {
-                tracing::info!(
-                    %sandbox_id,
-                    channel,
-                    "snapshot transport reset severed the guest's vsock connection",
-                );
-            }
-            return true;
-        }
-        false
-    }
-
-    fn severed_write_error() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "snapshot capture severed the vsock connection",
-        )
-    }
-}
-
-impl<S> AsyncRead for EpochSeveredStream<S>
-where
-    S: AsyncRead + Unpin,
-{
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        match Pin::new(&mut this.inner).poll_read(cx, buf) {
-            Poll::Ready(result) => Poll::Ready(result),
-            Poll::Pending
-                if Self::poll_epoch_change(
-                    &mut this.severed,
-                    this.label,
-                    &mut this.read_epoch,
-                    cx,
-                ) =>
-            {
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl<S> AsyncWrite for EpochSeveredStream<S>
-where
-    S: AsyncWrite + Unpin,
-{
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if Self::poll_epoch_change(&mut this.severed, this.label, &mut this.write_epoch, cx) {
-            return Poll::Ready(Err(Self::severed_write_error()));
-        }
-        Pin::new(&mut this.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if Self::poll_epoch_change(&mut this.severed, this.label, &mut this.write_epoch, cx) {
-            return Poll::Ready(Err(Self::severed_write_error()));
-        }
-        Pin::new(&mut this.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if Self::poll_epoch_change(&mut this.severed, this.label, &mut this.write_epoch, cx) {
-            return Poll::Ready(Err(Self::severed_write_error()));
-        }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
-    }
 }
 
 /// ADR 0023: host-side UDS Firecracker proxies the in-guest forge
@@ -458,11 +272,6 @@ async fn read_base_shm_ack(
 /// ADR 0045 C2: the peer-mode handler's one-way control socket
 /// (Sealed/DrainProgress/DrainDone/PeerLost), bound in the jail dir.
 pub const UFFD_CONTROL_SOCK_FILE: &str = "uffd-control.sock";
-
-/// The peer-mode handler's record of the chunks the source supplied,
-/// in the jail dir beside [`UFFD_CONTROL_SOCK_FILE`]. It exists under
-/// this name only once the drain is done.
-pub const POST_COPY_SEALED_FILE: &str = "postcopy-sealed.bin";
 
 /// ADR 0045 C2: the marker the destination's prestage writes into the
 /// snapshot dir to arm a POST-COPY restore (peer-mode handler spawn,
@@ -1685,7 +1494,7 @@ impl FirecrackerBackend {
             Box::new(conn),
             cmd,
             durable_capable,
-            Some(ExecRedial::unix(agent_socket.to_path_buf())),
+            Some(unix_exec_redial(agent_socket.to_path_buf())),
         )
         .await
     }
@@ -1737,7 +1546,7 @@ impl FirecrackerBackend {
             Box::new(conn),
             cmd,
             durable_capable,
-            Some(ExecRedial::firecracker(
+            Some(firecracker_exec_redial(
                 sandboxes.clone(),
                 sandbox_id,
                 vsock_uds_path.to_path_buf(),
@@ -4260,455 +4069,59 @@ fn spawn_process_supervisor<V, F, Fut>(
     });
 }
 
-/// Object-safe exec transport used by the ADR 0103 host protocol driver.
-///
-/// Public only for `engram-dst-cosim`, which composes this real host reader
-/// with a real agentd handler across a simulated snapshot severance.
-pub trait ExecIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T> ExecIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
-
-/// Boxed exec transport for the ADR 0103 co-simulation boundary.
-pub type BoxExecIo = Box<dyn ExecIo>;
-
-type ExecRedialFuture =
-    Pin<Box<dyn Future<Output = Result<BoxExecIo, SandboxError>> + Send + 'static>>;
-
-/// Reconnection factory used after an exec connection ends.
-///
-/// Production constructs this from private Unix/Firecracker helpers.
-/// [`ExecRedial::provided`] is the narrow co-simulation seam: each call can
-/// create a fresh duplex backed by a new real agentd connection handler.
-#[derive(Clone)]
-pub struct ExecRedial {
-    connect: Arc<dyn Fn() -> ExecRedialFuture + Send + Sync>,
-}
-
-impl ExecRedial {
-    fn unix(path: PathBuf) -> Self {
-        Self::provided(move || {
-            let path = path.clone();
-            async move {
-                UnixStream::connect(&path)
-                    .await
-                    .map(|stream| Box::new(stream) as BoxExecIo)
-                    .map_err(|error| {
-                        vm_err(format!(
-                            "durable exec reattach connect to {}: {error}",
-                            path.display()
-                        ))
-                    })
-            }
-        })
-    }
-
-    fn firecracker(
-        sandboxes: Arc<DashMap<SandboxId, LiveSandbox>>,
-        sandbox_id: SandboxId,
-        vsock_uds_path: PathBuf,
-        port: u32,
-    ) -> Self {
-        Self::provided(move || {
-            let sandboxes = sandboxes.clone();
-            let vsock_uds_path = vsock_uds_path.clone();
-            async move {
-                FirecrackerBackend::connect_fc_vsock(&sandboxes, sandbox_id, &vsock_uds_path, port)
-                    .await
-                    .map(|stream| Box::new(stream) as BoxExecIo)
-            }
-        })
-    }
-
-    /// Construct a reusable redial factory for the coordinator↔host
-    /// co-simulator. Each invocation must return a fresh connection.
-    pub fn provided<F, Fut>(connect: F) -> Self
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<BoxExecIo, SandboxError>> + Send + 'static,
-    {
-        Self {
-            connect: Arc::new(move || Box::pin(connect())),
+fn unix_exec_redial(path: PathBuf) -> ExecRedial {
+    ExecRedial::provided(move || {
+        let path = path.clone();
+        async move {
+            UnixStream::connect(&path)
+                .await
+                .map(|stream| Box::new(stream) as BoxExecIo)
+                .map_err(|error| {
+                    vm_err(format!(
+                        "durable exec reattach connect to {}: {error}",
+                        path.display()
+                    ))
+                })
         }
-    }
+    })
+}
 
-    async fn connect(&self) -> Result<BoxExecIo, SandboxError> {
-        (self.connect)().await
-    }
-
-    async fn reconnect_after_eof(&self) -> Result<BoxExecIo, SandboxError> {
-        let mut last_error = None;
-        for attempt in 0..40 {
-            match self.connect().await {
-                Ok(connection) => return Ok(connection),
-                Err(error) => last_error = Some(error),
-            }
-            if attempt < 39 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+fn firecracker_exec_redial(
+    sandboxes: Arc<DashMap<SandboxId, LiveSandbox>>,
+    sandbox_id: SandboxId,
+    vsock_uds_path: PathBuf,
+    port: u32,
+) -> ExecRedial {
+    ExecRedial::provided(move || {
+        let sandboxes = sandboxes.clone();
+        let vsock_uds_path = vsock_uds_path.clone();
+        async move {
+            FirecrackerBackend::connect_fc_vsock(&sandboxes, sandbox_id, &vsock_uds_path, port)
+                .await
+                .map(|stream| Box::new(stream) as BoxExecIo)
         }
-        Err(last_error.unwrap_or_else(|| vm_err("durable exec reattach had no dial attempt")))
-    }
+    })
 }
 
-const DURABLE_EXEC_SKEW: &str = "ENGRAM_DURABLE_EXEC_VERSION_SKEW";
-
-/// How many consecutive transport EOFs with no frame in between the durable
-/// exec reader tolerates before it ends without Exit. This bounds the
-/// reconnect loop against a guest that accepts a dial and closes it before
-/// one frame arrives; past the cap, the caller's fresh RPC (same ticket)
-/// owns the retry with its own pacing.
-const MAX_DEAD_RECONNECT_CYCLES: u32 = 3;
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct LegacyWireExecRequest {
-    command: Vec<String>,
-    stdin: Option<Vec<u8>>,
-    env: HashMap<String, String>,
-    workdir: Option<String>,
-    timeout_ms: Option<u64>,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-enum LegacyWireRequest {
-    Exec(LegacyWireExecRequest),
-}
-
-async fn probe_durable_exec(mut io: BoxExecIo) -> Result<bool, SandboxError> {
-    write_msg(
-        &mut io,
-        &WireRequest::CancelExec {
-            exec_id: engram_agentd::handler::DURABLE_EXEC_CAPABILITY_PROBE.into(),
-        },
-    )
-    .await
-    .map_err(|error| {
-        SandboxError::Unavailable(format!("durable exec capability probe send: {error}"))
-    })?;
-    match read_msg::<_, WireResponse>(&mut io).await {
-        Ok(WireResponse::ExecCancelled) => Ok(true),
-        Ok(WireResponse::Error { kind, message }) => {
-            tracing::warn!(
-                %kind,
-                %message,
-                "guest agentd lacks ADR 0103 durable exec; using stage-1 protocol",
-            );
-            Ok(false)
-        }
-        Ok(other) => Err(vm_err(format!(
-            "durable exec capability probe returned unexpected response: {other:?}"
-        ))),
-        Err(error) => Err(SandboxError::Unavailable(format!(
-            "durable exec capability probe failed before command submission: {error}"
-        ))),
-    }
-}
-
-/// One `CancelExec` request/response round-trip against agentd. Split out of
-/// `SandboxBackend::cancel_exec` so the severance unit test can drive it
-/// over a duplex pair without a live sandbox (run_once pattern, ADR 0098).
-async fn cancel_exec_roundtrip(mut io: BoxExecIo, exec_id: &str) -> Result<(), SandboxError> {
-    write_msg(
-        &mut io,
-        &WireRequest::CancelExec {
-            exec_id: exec_id.to_string(),
-        },
-    )
-    .await
-    .map_err(|error| SandboxError::Unavailable(format!("send CancelExec({exec_id}): {error}")))?;
-    match read_msg::<_, WireResponse>(&mut io).await {
-        Ok(WireResponse::ExecCancelled) => Ok(()),
-        Ok(WireResponse::Error { kind, message }) => Err(vm_err(format!(
-            "agentd rejected CancelExec({exec_id}) ({kind}): {message}"
-        ))),
-        Ok(other) => Err(vm_err(format!(
-            "CancelExec({exec_id}) returned unexpected response: {other:?}"
-        ))),
-        Err(error) => Err(SandboxError::Unavailable(format!(
-            "CancelExec({exec_id}) response failed; likely host/guest version skew (old agentd without ADR 0103): {error}"
-        ))),
-    }
-}
-
-/// Drive one attach-or-start request and translate the guest's durable stream.
-/// An EOF re-dials from the exact per-stream byte cursors once the capability
-/// probe has succeeded. Every generation must begin with a matching `Started`
-/// frame.
-///
-/// Reconnects ask attach-or-start until the first `Started` proves the guest
-/// journaled the command; after that proof they ask attach-only, so a lost
-/// journal entry refuses loudly instead of running the command twice.
-/// Consecutive reconnects that deliver no frame are bounded by
-/// [`MAX_DEAD_RECONNECT_CYCLES`]; past the cap the stream ends without Exit,
-/// which the coordinator surfaces as retryable with the same ticket.
-///
-/// Production enters through `SandboxBackend::exec_stream`; this is public
-/// only so `engram-dst-cosim` can pair the real reader with real agentd and
-/// exercise checkpoint severance/re-attach at their shared boundary.
+/// Runs the guest exec protocol over a connected transport.
 pub async fn drive_exec_protocol(
     sandbox_id: SandboxId,
-    mut io: BoxExecIo,
-    cmd: ExecRequest,
+    io: BoxExecIo,
+    mut cmd: ExecRequest,
     durable_capable: bool,
     redial: Option<ExecRedial>,
 ) -> Result<ExecStream, SandboxError> {
-    let exec_id = cmd
-        .exec_id
-        .clone()
-        .unwrap_or_else(|| format!("fc-{}", uuid::Uuid::new_v4().simple()));
-    let mut stdout_offset = cmd.stdout_offset.unwrap_or(0);
-    let mut stderr_offset = cmd.stderr_offset.unwrap_or(0);
-    if durable_capable {
-        let req = agent_exec_request(&cmd, &exec_id, stdout_offset, stderr_offset, false);
-        write_msg(&mut io, &req).await.map_err(|error| {
-            SandboxError::Unavailable(format!("send durable exec request: {error}"))
-        })?;
-    } else {
-        let req = LegacyWireRequest::Exec(LegacyWireExecRequest {
-            command: cmd.command.clone(),
-            stdin: cmd.stdin.clone(),
-            env: cmd.env.clone(),
-            workdir: cmd.workdir.clone(),
-            timeout_ms: cmd.timeout.map(|duration| duration.as_millis() as u64),
-        });
-        write_msg(&mut io, &req).await.map_err(|error| {
-            SandboxError::Unavailable(format!("send stage-1 WireRequest::Exec: {error}"))
-        })?;
-    }
-
-    // 64 events of buffer is enough that a slow consumer doesn't
-    // immediately backpressure the agent; the agent has its own
-    // 64-event channel so total in-flight bound is bounded.
-    let (tx, rx) = mpsc::channel::<ExecEvent>(64);
-    let reader_exec_id = exec_id.clone();
-
-    tokio::spawn(async move {
-        let exec_id = reader_exec_id;
-        let mut durable_capable = durable_capable;
-        let mut expect_started = durable_capable;
-        // The guest proves the journal entry exists the first time it sends
-        // `Started`. Until then a reconnect must ask attach-or-start: the
-        // request may have died before agentd journaled it, and attach-only
-        // would be refused as a "second command" when zero commands ran.
-        let mut journal_proven = false;
-        // Consecutive EOFs with no frame delivered in between. Bounded by
-        // MAX_DEAD_RECONNECT_CYCLES so a connectable-but-instantly-closing
-        // guest cannot spin this loop forever.
-        let mut dead_cycles = 0u32;
-        loop {
-            let msg = match read_msg::<_, WireExecEvent>(&mut io).await {
-                Ok(msg) => {
-                    dead_cycles = 0;
-                    msg
-                }
-                Err(error) if !durable_capable => {
-                    // A legacy agent or a degraded journal has no safe retry.
-                    // A retry could run the command twice.
-                    durable_exec_fallback(
-                        &tx,
-                        sandbox_id,
-                        format!(
-                            "{DURABLE_EXEC_SKEW}: exec transport ended before a durable result: {error}"
-                        ),
-                    )
-                    .await;
-                    return;
-                }
-                Err(error) => {
-                    let Some(connector) = redial.as_ref() else {
-                        // The journal stays authoritative. End without Exit so
-                        // a fresh coordinator call can use the same ticket.
-                        tracing::warn!(
-                            %sandbox_id,
-                            %exec_id,
-                            stdout_offset,
-                            stderr_offset,
-                            %error,
-                            "durable exec transport ended; reattach is unavailable; ending without Exit",
-                        );
-                        return;
-                    };
-                    if tx.is_closed() {
-                        // The consumer dropped the stream; no frame can be
-                        // observed anymore. Do not keep dialing the guest.
-                        tracing::debug!(
-                            %sandbox_id,
-                            %exec_id,
-                            "durable exec consumer gone; ending reader without reconnect",
-                        );
-                        return;
-                    }
-                    dead_cycles += 1;
-                    if dead_cycles > MAX_DEAD_RECONNECT_CYCLES {
-                        // The journal stays authoritative. End without Exit
-                        // so the caller's fresh RPC owns the retry pacing.
-                        tracing::warn!(
-                            %sandbox_id,
-                            %exec_id,
-                            stdout_offset,
-                            stderr_offset,
-                            dead_cycles,
-                            %error,
-                            "durable exec made no progress across consecutive reconnects; ending without Exit",
-                        );
-                        return;
-                    }
-                    let mut next = match connector.reconnect_after_eof().await {
-                        Ok(next) => next,
-                        Err(reconnect_error) => {
-                            // A failed dial is not proof that the journal is
-                            // gone. Let the caller open a fresh host RPC.
-                            tracing::warn!(
-                                %sandbox_id,
-                                %exec_id,
-                                stdout_offset,
-                                stderr_offset,
-                                %error,
-                                %reconnect_error,
-                                "durable exec reconnect failed; ending without Exit",
-                            );
-                            return;
-                        }
-                    };
-                    let attach = agent_exec_request(
-                        &cmd,
-                        &exec_id,
-                        stdout_offset,
-                        stderr_offset,
-                        journal_proven,
-                    );
-                    if let Err(write_error) = write_msg(&mut next, &attach).await {
-                        // A failed write did not reach a journal verdict. A
-                        // fresh caller can safely retry the deduped attach.
-                        tracing::warn!(
-                            %sandbox_id,
-                            %exec_id,
-                            stdout_offset,
-                            stderr_offset,
-                            %write_error,
-                            "durable exec reattach request transport failed; ending without Exit",
-                        );
-                        return;
-                    }
-                    tracing::info!(
-                        %sandbox_id,
-                        %exec_id,
-                        stdout_offset,
-                        stderr_offset,
-                        "durable exec transport ended; re-attached to guest journal",
-                    );
-                    io = next;
-                    expect_started = true;
-                    continue;
-                }
-            };
-            if expect_started && !matches!(&msg, WireExecEvent::Started(_)) {
-                // A real but out-of-contract guest frame is a protocol error.
-                // A retry could reach an agent that did not honor the ticket.
-                durable_exec_fallback(
-                    &tx,
-                    sandbox_id,
-                    format!(
-                        "durable exec protocol violation: first frame for exec_id {exec_id} was not Started: {msg:?}"
-                    ),
-                )
-                .await;
-                return;
-            }
-            match msg {
-                WireExecEvent::Started(started_id) => {
-                    if !expect_started || started_id != exec_id {
-                        // The guest acknowledged a different lifecycle or
-                        // ticket. Do not retry an identity-ambiguous exec.
-                        durable_exec_fallback(
-                            &tx,
-                            sandbox_id,
-                            format!(
-                                "durable exec protocol violation: expected Started({exec_id}), got Started({started_id})"
-                            ),
-                        )
-                        .await;
-                        return;
-                    }
-                    durable_capable = true;
-                    expect_started = false;
-                    journal_proven = true;
-                }
-                WireExecEvent::Degraded(reason) => {
-                    durable_capable = false;
-                    expect_started = false;
-                    tracing::warn!(
-                        %sandbox_id,
-                        %exec_id,
-                        %reason,
-                        "guest journal degraded; keeping stage-1 live stream",
-                    );
-                }
-                WireExecEvent::Stdout(b) => {
-                    // An old agentd emits output/exit without Started. Keep
-                    // serving its stage-1 stream, but never re-attach it: a
-                    // retry would execute the command twice.
-                    expect_started = false;
-                    stdout_offset = stdout_offset.saturating_add(b.len() as u64);
-                    if tx.send(ExecEvent::Stdout(Bytes::from(b))).await.is_err() {
-                        return;
-                    }
-                }
-                WireExecEvent::Stderr(b) => {
-                    expect_started = false;
-                    stderr_offset = stderr_offset.saturating_add(b.len() as u64);
-                    if tx.send(ExecEvent::Stderr(Bytes::from(b))).await.is_err() {
-                        return;
-                    }
-                }
-                WireExecEvent::Exit(code) => {
-                    let _ = tx.send(ExecEvent::Exit(code)).await;
-                    return;
-                }
-                WireExecEvent::Refused { reason } => {
-                    let _ = tx.send(ExecEvent::Refused(reason)).await;
-                    return;
-                }
-            }
-        }
-    });
-
-    Ok(ExecStream {
+    cmd.exec_id
+        .get_or_insert_with(|| format!("fc-{}", uuid::Uuid::new_v4().simple()));
+    engram_host_core::guest_client::drive_exec_protocol(
         sandbox_id,
-        exec_id,
-        events: Box::pin(ReceiverStream::new(rx)),
-    })
-}
-
-fn agent_exec_request(
-    cmd: &ExecRequest,
-    exec_id: &str,
-    stdout_offset: u64,
-    stderr_offset: u64,
-    attach_only: bool,
-) -> WireRequest {
-    WireRequest::Exec(WireExecRequest {
-        command: cmd.command.clone(),
-        stdin: cmd.stdin.clone(),
-        env: cmd.env.clone(),
-        workdir: cmd.workdir.clone(),
-        timeout_ms: cmd.timeout.map(|duration| duration.as_millis() as u64),
-        exec_id: Some(exec_id.to_string()),
-        stdout_offset: Some(stdout_offset),
-        stderr_offset: Some(stderr_offset),
-        wake: cmd.wake,
-        attach_only,
-    })
-}
-
-async fn durable_exec_fallback(
-    tx: &mpsc::Sender<ExecEvent>,
-    sandbox_id: SandboxId,
-    reason: String,
-) {
-    tracing::warn!(%sandbox_id, %reason, "durable exec fell back to synthetic Exit(None)");
-    let _ = tx
-        .send(ExecEvent::Stderr(Bytes::from(format!("{reason}\n"))))
-        .await;
-    let _ = tx.send(ExecEvent::Exit(None)).await;
+        io,
+        cmd,
+        durable_capable,
+        redial,
+        ExecConnectionMode::Reattach,
+    )
+    .await
 }
 
 /// How [`wait_for_socket`] decides the spawned process's socket is ready.
@@ -6053,38 +5466,7 @@ impl SandboxBackend for FirecrackerBackend {
             });
         }
 
-        // ADR 0021 P1.4: no harness drive — argv points at a path
-        // inside the rootfs (the image manifest's `[harness] exec`).
-        // The `harness_substrate` / `harness_pack_uri` plumbing on
-        // SandboxSpec stays (always-None on the new coord path)
-        // until P1.5 retires it together with option-D.
-        //
-        // 2026-07 core-ops fold: this single frame also carries the
-        // per-host egress-proxy CA (ADR 0021 P1). agentd installs it
-        // (if present) before spawning, so there is exactly ONE
-        // host→guest first-contact RPC per `start_agent` instead of
-        // two — the CA-specific retry ladder that used to precede
-        // this call is gone; its bounded first-contact retry moves
-        // to wrap this round trip instead (below). Idempotent —
-        // agentd's `last_pem` cache makes a resume-with-same-cert a
-        // zero-I/O hot path, and an empty/`None` PEM is a no-op.
-        // ADR 0067: stamp the attach token into the harness child env —
-        // the backend is the only party that knows the sandbox id
-        // pre-boot; the epoch was minted coordinator-side into the spec.
-        let token_env = engram_harness_proto::attach_token::AttachToken {
-            sandbox_id: id,
-            binding_epoch: agent.binding_epoch,
-        }
-        .env();
-        let mut agent = agent;
-        agent.env.extend(token_env);
-
-        let req = engram_agentd::WireRequest::SpawnHarness(engram_agentd::SpawnHarnessRequest {
-            argv: agent.argv,
-            env: agent.env.into_iter().collect(),
-            session_env: agent.session_env.into_iter().collect(),
-            host_ca_pem: agent.host_ca_pem,
-        });
+        let req = engram_host_core::guest_client::spawn_harness_request(id, agent);
 
         // Harness spawn: connect to agentd-1024 and round-trip SpawnHarness.
         //
@@ -6188,19 +5570,7 @@ impl SandboxBackend for FirecrackerBackend {
                 // must not fail the spawn.
                 let mut clock_done = clock_done_rx.clone();
                 let _ = clock_done.wait_for(|done| *done).await;
-                engram_agentd::write_msg(&mut conn, &req)
-                    .await
-                    .map_err(|e| SandboxError::Vm(format!("write SpawnHarness: {e}").into()))?;
-                let resp = engram_agentd::read_msg(&mut conn).await.map_err(|e| {
-                    SandboxError::Vm(format!("read SpawnHarness response: {e}").into())
-                })?;
-                // Pin the block's error type to SandboxError. Without this the
-                // inference is ambiguous (connect/write yield SandboxError, the
-                // raw read_msg yields io::Error) and resolves differently under
-                // `-p coord -p host-agent` unification vs `--workspace` — which
-                // is why single-crate check + workspace clippy passed but the
-                // integration `-p` build failed.
-                Ok::<_, SandboxError>(resp)
+                engram_host_core::guest_client::spawn_harness(&mut conn, &req).await
             };
             let outcome = match tokio::time::timeout(
                 attempt_timeout,
@@ -6573,7 +5943,6 @@ impl FirecrackerBackend {
             // Pre-1970 host clock: nothing useful to push.
             Err(_) => return,
         };
-        let req = engram_agentd::WireRequest::StepClock { unix_nanos };
 
         let deadline = tokio::time::Instant::now() + CLOCK_PUSH_BUDGET;
         let mut last_err: Option<String> = None;
@@ -6587,12 +5956,7 @@ impl FirecrackerBackend {
                     Self::connect_fc_vsock(sandboxes, id, vsock_uds_path, ENGRAM_AGENTD_PORT)
                         .await
                         .map_err(|e| format!("connect: {e}"))?;
-                engram_agentd::write_msg(&mut conn, &req)
-                    .await
-                    .map_err(|e| format!("write StepClock: {e}"))?;
-                engram_agentd::read_msg(&mut conn)
-                    .await
-                    .map_err(|e| format!("read StepClock response: {e}"))
+                engram_host_core::guest_client::step_guest_clock(&mut conn, unix_nanos).await
             };
             match tokio::time::timeout(remaining, inner).await {
                 Ok(Ok(engram_agentd::WireResponse::ClockStepped {
@@ -7026,7 +6390,12 @@ impl FirecrackerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use engram_agentd::{read_msg, write_msg, WireResponse};
+    use engram_agentd::{WireExecEvent, WireExecRequest};
+    use engram_core::types::sandbox::ExecEvent;
     use std::collections::HashMap;
+    use std::io;
 
     #[tokio::test]
     async fn epoch_severed_stream_idle_read_returns_eof_after_epoch_bump() {

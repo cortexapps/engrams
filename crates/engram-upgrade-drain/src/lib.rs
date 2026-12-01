@@ -10,6 +10,7 @@
 
 mod client;
 
+use engram_core::SessionState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
@@ -110,10 +111,25 @@ pub fn plan(target: u32, hosts: &[UpgradeHost], sessions: &[UpgradeSession]) -> 
             continue;
         }
         match s.state.as_str() {
-            "active" => actions.push(DrainAction::Evict(s.id.clone())),
-            "parked" => actions.push(DrainAction::Resume(s.id.clone())),
-            "pending" | "created" | "evacuating" | "evicting" => waiting.push(s.id.clone()),
-            "unreachable" => unreachable.push(s.id.clone()),
+            state if state == SessionState::Active.as_str() => {
+                actions.push(DrainAction::Evict(s.id.clone()))
+            }
+            state if state == SessionState::Parked.as_str() => {
+                actions.push(DrainAction::Resume(s.id.clone()))
+            }
+            state
+                if [
+                    SessionState::Pending,
+                    SessionState::Created,
+                    SessionState::Evacuating,
+                    SessionState::Evicting,
+                ]
+                .iter()
+                .any(|s| s.as_str() == state) =>
+            {
+                waiting.push(s.id.clone())
+            }
+            state if state == SessionState::Unreachable.as_str() => unreachable.push(s.id.clone()),
             _ => {}
         }
     }

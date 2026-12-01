@@ -20,13 +20,14 @@
 //! A store error that can pass stalls the read until it does: an I/O
 //! error on a guest's root disk outlives the outage that caused it.
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -170,7 +171,7 @@ impl BlkSource {
                             {
                                 let ready = ready.clone();
                                 move |_| {
-                                    if let Some(ready) = ready.lock().unwrap().take() {
+                                    if let Some(ready) = ready.lock().take() {
                                         let _ = ready.send(Ok(()));
                                     }
                                 }
@@ -178,7 +179,7 @@ impl BlkSource {
                         )
                     });
                     if let Err(e) = run {
-                        match ready.lock().unwrap().take() {
+                        match ready.lock().take() {
                             Some(ready) => {
                                 let _ = ready.send(Err(e));
                             }
@@ -214,7 +215,7 @@ impl BlkSource {
     /// Chunks the guest read before the copy reached them, in first-read
     /// order.
     pub fn touched(&self) -> Vec<u32> {
-        self.shared.touched.lock().unwrap().order.clone()
+        self.shared.touched.lock().order.clone()
     }
 
     /// Stop serving and delete the device. Refused while a device still
@@ -370,7 +371,7 @@ impl Shared {
         // A new device's copy starts at the first delta chunk; fetch it
         // and the chunks after it before the kernel asks.
         if fresh && !shared.delta.is_empty() {
-            let mut window = shared.window.lock().unwrap();
+            let mut window = shared.window.lock();
             shared.advance(&mut window, 0);
         }
         Ok(shared)
@@ -481,7 +482,7 @@ impl Shared {
     /// it still serves, since the copy's reads of one chunk and the next
     /// overlap in flight.
     fn classify(&self, chunk: u64, at: u64, len: u64) -> Serve {
-        let mut window = self.window.lock().unwrap();
+        let mut window = self.window.lock();
         let near = window.cursor.and_then(|pos| {
             let before = pos.checked_sub(1).map(|p| self.delta[p]);
             if chunk == self.delta[pos] || Some(chunk) == before {
@@ -558,7 +559,7 @@ impl Shared {
     }
 
     fn touch(&self, chunk: u64) {
-        let mut touched = self.touched.lock().unwrap();
+        let mut touched = self.touched.lock();
         if !std::mem::replace(&mut touched.seen[chunk as usize], true) {
             touched.order.push(chunk as u32);
         }
@@ -623,14 +624,14 @@ impl Completions {
     }
 
     fn push(&self, tag: u16, result: io::Result<Bytes>) {
-        self.done.lock().unwrap().push_back((tag, result));
+        self.done.lock().push_back((tag, result));
         if let Err(e) = (&self.event).write_all(&1u64.to_ne_bytes()) {
             tracing::error!(error = %e, "ublk source: eventfd write failed; a read stays unanswered");
         }
     }
 
     fn drain(&self) -> Vec<(u16, io::Result<Bytes>)> {
-        self.done.lock().unwrap().drain(..).collect()
+        self.done.lock().drain(..).collect()
     }
 }
 

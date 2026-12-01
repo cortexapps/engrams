@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Portable host-agent core: the side-effect seams (CoordControlPlane, HostFs, SessionDisk) and the session-volume owner — the macOS-runnable surface the boundary simulator drives."
 
 # The workspace `forbid` cannot be relaxed per function; `deny` can.
-# Only `disk::punch_hole` and `disk::filesystem_space` carry an allow.
+# Disk operations and Linux pidfd construction carry scoped allowances.
 [lints.rust]
 unsafe_code = "deny"
 
@@ -22,6 +22,10 @@ unused_dependencies = "allow"
 disallowed_methods = "deny"
 
 [dependencies]
+bytes.workspace = true
+engram-agentd.workspace = true
+engram-harness-proto.workspace = true
+tokio-stream.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 engram-chunk-store.workspace = true
@@ -35,7 +39,6 @@ uuid.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
-bytes.workspace = true
 engram-storage-local.workspace = true
 serde_json.workspace = true
 tempfile = "3"

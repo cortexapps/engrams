@@ -84,7 +84,7 @@ use crate::vm::Sendable;
 /// Vsock ports — same well-known values as `engram-sandbox-firecracker`
 /// since the in-guest agentd / harness / share binaries listen on the
 /// same numbers regardless of which VMM is hosting the VM.
-const VSOCK_PORT_AGENTD: u32 = 1024;
+use engram_host_core::ENGRAM_AGENTD_PORT;
 const VSOCK_PORT_HARNESS: u32 = 1026;
 /// Readiness handshake port (guest→host). agentd on the vsock transport
 /// dials this once at startup (`engram_agentd::ENGRAM_AGENTD_READY_PORT`).
@@ -202,13 +202,16 @@ impl VsockConnector {
                 }
             },
         );
-        let block = Sendable(block);
+        // SAFETY: the block captures only a thread-safe sender and is invoked on the VM queue.
+        let block = unsafe { Sendable::new(block) };
         self.queue.exec_async(move || {
             // SAFETY: dispatched onto the VM's serial queue, so the
             // device call is on a VZ-safe thread; `block` outlives the
             // call (owned by the queue until the handler fires).
             unsafe {
-                device.connectToPort_completionHandler(port, &block);
+                device
+                    .as_ref_on_queue()
+                    .connectToPort_completionHandler(port, block.as_ref_on_queue());
             }
         });
         rx.await
@@ -302,10 +305,9 @@ impl VsockBridge {
         forge_sink: Option<ForgeSink>,
         upload_sink: Option<UploadSink>,
     ) -> Result<(Self, VsockConnector), BridgeError> {
-        let socket_device = lookup_socket_device(&queue, &vm)
+        let device = lookup_socket_device(&queue, &vm)
             .await
             .ok_or(BridgeError::NoSocketDevice)?;
-        let device = Sendable(socket_device);
         let connector = VsockConnector {
             device: device.clone(),
             queue: queue.clone(),
@@ -322,15 +324,15 @@ impl VsockBridge {
         // start_agent / exec_stream dial doesn't race a not-yet-bound
         // window between create() returning and the bridge going live.
         {
-            let uds_path = port_uds_path(&base_path, VSOCK_PORT_AGENTD);
+            let uds_path = port_uds_path(&base_path, ENGRAM_AGENTD_PORT);
             let _ = tokio::fs::remove_file(&uds_path).await; // tolerate stale
             let listener = UnixListener::bind(&uds_path)
                 .map_err(|e| BridgeError::Bind(uds_path.clone(), e))?;
-            tracing::debug!(port = VSOCK_PORT_AGENTD, path = %uds_path.display(), "vz vsock host-initiated bound");
+            tracing::debug!(port = ENGRAM_AGENTD_PORT, path = %uds_path.display(), "vz vsock host-initiated bound");
             tasks.push(tokio::spawn(agentd_uds_pump(
                 listener,
                 connector.clone(),
-                VSOCK_PORT_AGENTD,
+                ENGRAM_AGENTD_PORT,
             )));
         }
 
@@ -355,8 +357,7 @@ impl VsockBridge {
                 );
                 continue;
             };
-            let (conn_tx, conn_rx) =
-                mpsc::unbounded_channel::<Sendable<Retained<VZVirtioSocketConnection>>>();
+            let (conn_tx, conn_rx) = mpsc::unbounded_channel::<OwnedFd>();
             let delegate = VsockListenerDelegate::new(conn_tx);
             // SAFETY: VZVirtioSocketListener::new returns a freshly
             // retained, non-nil instance; we attach our delegate before
@@ -373,14 +374,18 @@ impl VsockBridge {
             };
             // Wrap in `Sendable` before the `.await` below so no raw ObjC
             // `Retained` (non-Send) crosses the await boundary.
-            let listener = Sendable(listener);
-            let delegate = Sendable(delegate);
+            // SAFETY: access stays on the VM queue; ARC retain/release is thread-safe.
+            let listener = unsafe { Sendable::new(listener) };
+            // SAFETY: the delegate contains a thread-safe channel; VZ invokes it on its queue.
+            let delegate = unsafe { Sendable::new(delegate) };
             // setSocketListener:forPort: must run on the VM's queue.
             run_on_queue(&queue, {
                 let device = device.clone();
                 let listener = listener.clone();
                 move || unsafe {
-                    device.setSocketListener_forPort(&listener, port);
+                    device
+                        .as_ref_on_queue()
+                        .setSocketListener_forPort(listener.as_ref_on_queue(), port);
                 }
             })
             .await;
@@ -413,11 +418,11 @@ impl VsockBridge {
         for &port in &std::mem::take(&mut self.registered_listener_ports) {
             let device = self.device.clone();
             run_on_queue(&self.queue, move || unsafe {
-                device.removeSocketListenerForPort(port);
+                device.as_ref_on_queue().removeSocketListenerForPort(port);
             })
             .await;
         }
-        let _ = tokio::fs::remove_file(port_uds_path(&self.base_path, VSOCK_PORT_AGENTD)).await;
+        let _ = tokio::fs::remove_file(port_uds_path(&self.base_path, ENGRAM_AGENTD_PORT)).await;
     }
 }
 
@@ -444,7 +449,7 @@ pub(crate) fn port_uds_path(base: &Path, port: u32) -> PathBuf {
 async fn lookup_socket_device(
     queue: &DispatchQueue,
     vm: &Sendable<Retained<VZVirtualMachine>>,
-) -> Option<Retained<VZVirtioSocketDevice>> {
+) -> Option<Sendable<Retained<VZVirtioSocketDevice>>> {
     let (tx, rx) = oneshot::channel::<Option<Sendable<Retained<VZVirtioSocketDevice>>>>();
     let vm = vm.clone();
     let tx = Mutex::new(Some(tx));
@@ -453,20 +458,21 @@ async fn lookup_socket_device(
         // socketDevices array is sound. The retained NSArray + elements
         // live for the closure.
         let result = unsafe {
-            let array = vm.socketDevices();
+            let array = vm.as_ref_on_queue().socketDevices();
             if array.count() == 0 {
                 None
             } else {
                 let any: Retained<VZSocketDevice> = array.objectAtIndex(0);
-                any.downcast::<VZVirtioSocketDevice>().ok().map(Sendable)
+                any.downcast::<VZVirtioSocketDevice>()
+                    .ok()
+                    .map(|device| Sendable::new(device))
             }
         };
         if let Some(tx) = tx.lock().expect("oneshot mutex poisoned").take() {
             let _ = tx.send(result);
         }
     });
-    let device = rx.await.ok()??;
-    Some(device.0)
+    rx.await.ok()?
 }
 
 // ---- Host-initiated agentd pump --------------------------------------
@@ -598,33 +604,13 @@ fn ready_drain_delivery() -> ConnDelivery {
     })
 }
 
-/// Consume each connection the delegate accepts on a guest-initiated
-/// port: `dup` its fd and hand it to the port's [`ConnDelivery`].
+/// Deliver file descriptors copied on the VM queue by the listener callback.
 async fn guest_listener_consumer(
-    mut conn_rx: mpsc::UnboundedReceiver<Sendable<Retained<VZVirtioSocketConnection>>>,
+    mut conn_rx: mpsc::UnboundedReceiver<OwnedFd>,
     delivery: ConnDelivery,
 ) {
-    while let Some(conn) = conn_rx.recv().await {
-        // SAFETY: `conn` is a valid retained connection; `fileDescriptor`
-        // is its socket fd, valid while retained.
-        let raw = unsafe { conn.fileDescriptor() };
-        if raw < 0 {
-            tracing::warn!("vz guest conn returned -1 fd; dropping");
-            continue;
-        }
-        // SAFETY: dup'ing a valid fd is sound; we own the dup and the
-        // connection closes its own copy when `conn` drops below.
-        let dup = unsafe { libc::dup(raw) };
-        if dup < 0 {
-            tracing::warn!(error = %std::io::Error::last_os_error(), "dup guest conn fd failed");
-            continue;
-        }
-        // SAFETY: `dup` returned a fresh valid fd we now own.
-        let owned_fd = unsafe { OwnedFd::from_raw_fd(dup) };
-        delivery(owned_fd);
-        // `conn` drops here — VZ's ObjC-level fd closes, but our dup keeps
-        // the kernel-side connection open for the delivered stream.
-        drop(conn);
+    while let Some(fd) = conn_rx.recv().await {
+        delivery(fd);
     }
 }
 
@@ -784,8 +770,7 @@ mod listener_delegate {
     /// State held inside the delegate instance — the channel accepted
     /// connections are pushed through.
     pub(crate) struct DelegateIvars {
-        pub(crate) tx:
-            Mutex<Option<mpsc::UnboundedSender<Sendable<Retained<VZVirtioSocketConnection>>>>>,
+        pub(crate) tx: Mutex<Option<mpsc::UnboundedSender<OwnedFd>>>,
     }
 
     use objc2::runtime::NSObjectProtocol;
@@ -811,9 +796,18 @@ mod listener_delegate {
                 let ivars = self.ivars();
                 let tx = ivars.tx.lock().expect("delegate tx mutex poisoned");
                 if let Some(tx) = tx.as_ref() {
-                    let conn = Sendable(super::retain_connection(connection));
-                    // YES = accept: the consumer takes ownership of the fd.
-                    tx.send(conn).is_ok()
+                    // SAFETY: VZ invokes this callback on the VM queue and keeps
+                    // the connection alive through the callback.
+                    let raw = unsafe { connection.fileDescriptor() };
+                    // SAFETY: the connection owns this descriptor until the callback returns.
+                    let fd = unsafe { libc::dup(raw) };
+                    if fd < 0 {
+                        tracing::warn!(error = %std::io::Error::last_os_error(), "dup guest conn fd failed");
+                        false
+                    } else {
+                        // SAFETY: dup returned a fresh descriptor owned by the consumer.
+                        tx.send(unsafe { OwnedFd::from_raw_fd(fd) }).is_ok()
+                    }
                 } else {
                     false
                 }
@@ -822,9 +816,7 @@ mod listener_delegate {
     );
 
     impl VsockListenerDelegate {
-        pub(crate) fn new(
-            tx: mpsc::UnboundedSender<Sendable<Retained<VZVirtioSocketConnection>>>,
-        ) -> Retained<Self> {
+        pub(crate) fn new(tx: mpsc::UnboundedSender<OwnedFd>) -> Retained<Self> {
             let this = Self::alloc().set_ivars(DelegateIvars {
                 tx: Mutex::new(Some(tx)),
             });
@@ -832,15 +824,6 @@ mod listener_delegate {
             unsafe { objc2::msg_send![super(this), init] }
         }
     }
-}
-
-/// Re-retain a borrowed `VZVirtioSocketConnection` (objc2 doesn't expose
-/// a public `retain()` on the generated binding).
-fn retain_connection(conn: &VZVirtioSocketConnection) -> Retained<VZVirtioSocketConnection> {
-    // SAFETY: `conn` is a valid pointer; `retain` returns a +1 reference
-    // per ObjC ARC convention.
-    unsafe { Retained::retain(conn as *const _ as *mut _) }
-        .expect("VZVirtioSocketConnection retain returned nil")
 }
 
 #[cfg(test)]
