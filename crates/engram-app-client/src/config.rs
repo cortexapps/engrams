@@ -12,8 +12,9 @@
 //! credentials for prod and a local dev stack side by side.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -71,86 +72,271 @@ pub fn resolve_host(flag_url: Option<&str>) -> String {
     )
 }
 
-/// Unreadable or malformed files read as empty, as in the Bun CLI.
-fn read_hosts() -> HostsFile {
-    std::fs::read(hosts_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn read_hosts(path: &Path) -> io::Result<HostsFile> {
+    let body = match std::fs::read(path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HostsFile::default()),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("cannot read credentials from {}: {e}", path.display()),
+            ));
+        }
+    };
+    serde_json::from_slice(&body).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid credentials JSON in {}: {e}", path.display()),
+        )
+    })
 }
 
-fn write_hosts(hosts: &HostsFile) -> io::Result<()> {
-    let path = hosts_path();
+fn write_hosts(path: &Path, hosts: &HostsFile) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credentials path has no parent",
+        )
+    })?;
+    create_private_dir(dir)?;
     let mut body = serde_json::to_vec_pretty(hosts)?;
     body.push(b'\n');
-    std::fs::write(&path, body)?;
-    restrict(&path)
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (temp_path, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp_path = dir.join(format!(".hosts.{}.{id}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => break (temp_path, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        file.write_all(&body)?;
+        file.sync_all()?;
+        std::fs::rename(&temp_path, path)
+    })();
+    drop(file);
+    if result.is_err() {
+        std::fs::remove_file(&temp_path)?;
+    }
+    result
 }
 
-#[cfg(unix)]
-fn restrict(path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict(_path: &std::path::Path) -> io::Result<()> {
-    Ok(())
-}
-
-pub fn stored_credential(host: &str) -> Option<HostCredential> {
-    read_hosts().remove(&normalize_host(host))
+pub fn stored_credential(host: &str) -> io::Result<Option<HostCredential>> {
+    Ok(read_hosts(&hosts_path())?.remove(&normalize_host(host)))
 }
 
 pub fn store_credential(host: &str, cred: HostCredential) -> io::Result<()> {
     let path = hosts_path();
-    if let Some(dir) = path.parent() {
-        create_private_dir(dir)?;
-    }
-    let mut hosts = read_hosts();
+    let mut hosts = read_hosts(&path)?;
     hosts.insert(normalize_host(host), cred);
-    write_hosts(&hosts)
+    write_hosts(&path, &hosts)
 }
 
-#[cfg(unix)]
-fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    match std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
     {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Forget the stored login for `host`. A missing entry is not an error.
 pub fn delete_credential(host: &str) -> io::Result<()> {
-    let mut hosts = read_hosts();
+    let path = hosts_path();
+    let mut hosts = read_hosts(&path)?;
     if hosts.remove(&normalize_host(host)).is_none() {
         return Ok(());
     }
-    write_hosts(&hosts)
+    write_hosts(&path, &hosts)
 }
 
 /// The key for a request against `host`, or `None` when logged out.
-pub fn resolve_api_key(host: &str) -> Option<String> {
-    std::env::var("ENGRAMS_API_KEY")
+pub fn resolve_api_key(host: &str) -> io::Result<Option<String>> {
+    if let Some(key) = std::env::var("ENGRAMS_API_KEY")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| stored_credential(host).map(|c| c.api_key))
+    {
+        return Ok(Some(key));
+    }
+    Ok(stored_credential(host)?.map(|c| c.api_key))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("engram-config-test-{}-{id}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create test directory: {e}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn credential() -> HostCredential {
+        HostCredential {
+            api_key: "engk_test".into(),
+            key_id: "key-1".into(),
+            user: None,
+        }
+    }
+
+    #[test]
+    fn missing_hosts_is_empty_but_read_errors_are_reported() {
+        let dir = TestDir::new();
+        let path = dir.0.join("hosts.json");
+        assert!(read_hosts(&path).unwrap().is_empty());
+        std::fs::create_dir(&path).unwrap();
+        let error = read_hosts(&path).unwrap_err();
+        assert!(error.to_string().contains("cannot read credentials"));
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn corrupt_hosts_are_not_overwritten() {
+        // The child has its own environment, so parallel tests cannot change its path.
+        const CHILD: &str = "ENGRAM_CONFIG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = TestDir::new();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::corrupt_hosts_are_not_overwritten",
+                ])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", &dir.0)
+                .env_remove("ENGRAMS_API_KEY")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let host = "https://test.example";
+        store_credential(host, credential()).unwrap();
+        assert_eq!(stored_credential(host).unwrap(), Some(credential()));
+        let path = hosts_path();
+        for body in [
+            "",
+            "{broken",
+            r#"{"https://test.example":{"apiKey":"engk_test"}}"#,
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let error = read_hosts(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("invalid credentials JSON"));
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert!(stored_credential(host).is_err());
+            assert!(resolve_api_key(host).is_err());
+            assert!(store_credential(host, credential()).is_err());
+            assert!(delete_credential(host).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+    }
+
+    #[test]
+    fn failed_rename_removes_temporary_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("hosts.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"unchanged").unwrap();
+        assert!(write_hosts(&path, &HostsFile::new()).is_err());
+        assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn private_dir_rejects_existing_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("engrams");
+        std::fs::write(&path, b"unchanged").unwrap();
+        assert!(create_private_dir(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"unchanged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_replace_the_file_with_private_permissions() {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TestDir::new();
+        let path = dir.0.join("engrams/hosts.json");
+        let hosts = HostsFile::from([("https://test.example".into(), credential())]);
+        write_hosts(&path, &hosts).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(read_hosts(&path).unwrap(), hosts);
+        let mut old_file = std::fs::File::open(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_hosts(&path, &HostsFile::new()).unwrap();
+        assert!(read_hosts(&path).unwrap().is_empty());
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_ne!(
+            old_file.metadata().unwrap().ino(),
+            std::fs::metadata(&path).unwrap().ino()
+        );
+        let mut old_body = Vec::new();
+        old_file.read_to_end(&mut old_body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<HostsFile>(&old_body).unwrap(),
+            hosts
+        );
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_tightens_existing_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TestDir::new();
+        let path = dir.0.join("engrams");
+        create_private_dir(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_hosts(&path.join("hosts.json"), &HostsFile::new()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+    }
 
     #[test]
     fn normalize_strips_trailing_slashes() {
