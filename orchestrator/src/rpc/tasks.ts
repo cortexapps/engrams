@@ -47,6 +47,7 @@
  *   used by default. getSession (better-auth) is also injectable.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -135,10 +136,7 @@ export interface SessionsClient {
   deleteSession(req: { sessionId: string }): Promise<unknown>;
 }
 
-/** Injectable better-auth getSession function. */
-export type GetSession = (headers: Headers) => Promise<{
-  user: { id: string; role?: string | null; email?: string | null };
-} | null>;
+export type { GetSession } from "../auth/types.ts";
 
 /** Dependency bag for registerTasks — all optional, real singletons used by default. */
 export interface TaskDeps {
@@ -771,7 +769,7 @@ export function registerTasks(router: ConnectRouter, deps?: TaskDeps): void {
   const getSession: GetSession = deps?.getSession ?? getSessionFromHeaders;
 
   const sessionsClient: SessionsClient =
-    deps?.sessions ?? (defaultSessions as unknown as SessionsClient);
+    deps?.sessions ?? defaultSessions;
   const getDbFn = (): Db => deps?.db ?? getDb();
   // The secret store defaults to a Drizzle store over the same DB. Resolved
   // lazily so importing this module does not require a DB at import time.
@@ -784,7 +782,7 @@ export function registerTasks(router: ConnectRouter, deps?: TaskDeps): void {
   // Lazy like the other DB-backed stores: registration itself must not require
   // a configured database.
   const resolveUsers = (): UserIdentityStore => deps?.users ?? makeUserIdentityStore(getDbFn());
-  const imagesClient: ImagesClient = deps?.images ?? (defaultImages as unknown as ImagesClient);
+  const imagesClient: ImagesClient = deps?.images ?? defaultImages;
   // Lazy like the other DB-backed stores (ADR 0107 attention derivation).
   let pendingCallsStoreMemo: PendingToolCallStore | undefined;
   const pendingCallsStore = {
@@ -794,7 +792,7 @@ export function registerTasks(router: ConnectRouter, deps?: TaskDeps): void {
     },
   } as PendingToolCallStore;
   const harnessCatalogClient: HarnessCatalogClient =
-    deps?.harnessCatalog ?? (defaultHarnessCatalog as unknown as HarnessCatalogClient);
+    deps?.harnessCatalog ?? defaultHarnessCatalog;
   // Lazy default (see profiles.ts): touch getDb() only when a handler reads
   // connectors, so registering without a DB doesn't throw.
   const connectors: CustomConnectorSource = deps?.connectors ?? {

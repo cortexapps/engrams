@@ -72,7 +72,7 @@ function errorResponse(error: unknown): Response {
 
 export function makeSessionFilesRoute(deps: SessionFileRouteDeps = {}): Hono {
   const app = new Hono();
-  const client = deps.sessions ?? (defaultSessions as unknown as SessionFileClient);
+  const client = deps.sessions ?? defaultSessions;
   const guard = makeGuard(deps.getSession, deps.resolveOwner);
 
   app.post("/api/v1/sessions/:id/files", async (c) => {
@@ -92,6 +92,8 @@ export function makeSessionFilesRoute(deps: SessionFileRouteDeps = {}): Hono {
     if (body == null && sizeBytes !== 0n) {
       return c.json({ error: "request body is required" }, 400);
     }
+    // Keep the limit error if the transport wraps the generator failure.
+    let uploadError: ConnectError | undefined;
     async function* frames() {
       yield {
         frame: {
@@ -106,27 +108,41 @@ export function makeSessionFilesRoute(deps: SessionFileRouteDeps = {}): Hono {
       };
       if (body == null) return;
       const reader = body.getReader();
+      let totalBytes = 0;
       try {
         while (true) {
           const result = await reader.read();
           if (result.done) return;
+          totalBytes += result.value.byteLength;
+          if (totalBytes > MAX_FILE_BYTES) {
+            uploadError = new ConnectError(
+              `file exceeds ${MAX_FILE_BYTES} bytes`,
+              Code.ResourceExhausted,
+            );
+            throw uploadError;
+          }
           yield {
             frame: { case: "chunk" as const, value: result.value },
           };
         }
       } finally {
-        reader.releaseLock();
+        try {
+          await reader.cancel(uploadError);
+        } finally {
+          reader.releaseLock();
+        }
       }
     }
     try {
       const result = await client.writeFile(frames());
+      if (uploadError) return errorResponse(uploadError);
       return c.json({
         path: result.path,
         size_bytes: Number(result.sizeBytes),
         sha256: result.sha256,
       });
     } catch (error) {
-      return errorResponse(error);
+      return errorResponse(uploadError ?? error);
     }
   });
 

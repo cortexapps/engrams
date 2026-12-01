@@ -11,6 +11,7 @@
  * Injectable deps (getSession, connectors) for tests.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
 
@@ -81,9 +82,7 @@ function sniffLogoMediaType(data: Uint8Array): string | null {
   return null;
 }
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string; role?: string | null } } | null>;
+export type { GetSession } from "../auth/types.ts";
 
 /** The slice of the coordinator OrgSecretService this service reads/writes. */
 export interface OrgSecretAccess {
@@ -355,8 +354,8 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     getSessionFromHeaders;
   const connectors: ConnectorStore = deps?.connectors ?? makeConnectorStore(getDb());
   const connectorLogos: ConnectorLogoStore = deps?.connectorLogos ?? makeConnectorLogoStore(getDb());
-  const orgSecret: OrgSecretAccess = deps?.orgSecret ?? (defaultOrgSecret as unknown as OrgSecretAccess);
-  const mint: MintAccess = deps?.mint ?? (defaultMint as unknown as MintAccess);
+  const orgSecret: OrgSecretAccess = deps?.orgSecret ?? defaultOrgSecret;
+  const mint: MintAccess = deps?.mint ?? defaultMint;
   const integrationOp: IntegrationOpAccess = deps?.integrationOp ?? defaultIntegrationOp;
   const oauthCredential: OauthCredentialAccess = deps?.oauthCredential ?? defaultOauthCredential;
   const connections = deps?.connections ?? makeIntegrationConnectionStore(getDb());

@@ -155,9 +155,7 @@ async function streamCoordinatorArtifact(
 
 export function makeArtifactsRoute(deps?: ArtifactsDeps): Hono {
   const app = new Hono();
-  const sessionsClient: SessionsClient =
-    (deps?.sessions as SessionsClient | undefined) ??
-    (defaultSessions as unknown as SessionsClient);
+  const sessionsClient: SessionsClient = deps?.sessions ?? defaultSessions;
   const guardFn = makeGuard(deps?.getSession, deps?.resolveOwner);
   const resolveSession = deps?.getSession ?? getSessionFromHeaders;
   let store = deps?.store;

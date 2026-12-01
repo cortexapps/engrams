@@ -6,6 +6,7 @@
  * the operator knows exactly what to set before the process can boot.
  */
 
+import { log } from "./log.ts";
 import { parseAdminEmails } from "./auth/admin-allowlist.ts";
 import {
   allowlistIsEmpty,
@@ -37,12 +38,10 @@ export interface Config {
   /** CONTROL_PLANE_BEARER — required: the coordinator app-gRPC bearer token */
   controlPlaneBearer: string;
   /**
-   * CONNECTION_BROKER_BEARER — the bearer the internal connection credential
-   * broker accepts (ADR 0109). The coordinator sends it from its own
-   * ENGRAM_CONNECTION_BROKER_BEARER env. Set a value DISTINCT from
-   * CONTROL_PLANE_BEARER so the mint surface has its own credential; when
-   * unset it falls back to CONTROL_PLANE_BEARER so existing deployments keep
-   * working until they set the dedicated secret.
+   * CONNECTION_BROKER_BEARER — bearer accepted by the credential broker.
+   * Must match the coordinator's ENGRAM_CONNECTION_BROKER_BEARER. Falls back
+   * to CONTROL_PLANE_BEARER when unset. Set both broker variables to the same
+   * dedicated secret to separate broker access from control-plane access.
    */
   connectionBrokerBearer: string;
   /**
@@ -390,9 +389,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const port = parseInt(portStr, 10);
   const baseUrl = optional("ORCHESTRATOR_PUBLIC_URL", `http://127.0.0.1:${port}`);
   const controlPlaneBearer = require("CONTROL_PLANE_BEARER");
-  // The broker keeps working on the shared bearer until the deployment sets
-  // the dedicated secret (see the Config doc for the rollout note).
   const connectionBrokerBearer = optional("CONNECTION_BROKER_BEARER", controlPlaneBearer);
+  if (env["NODE_ENV"] === "production" && !env["CONNECTION_BROKER_BEARER"]) {
+    log.warn(
+      "CONNECTION_BROKER_BEARER is unset; the credential broker uses CONTROL_PLANE_BEARER. Set CONNECTION_BROKER_BEARER and the coordinator's ENGRAM_CONNECTION_BROKER_BEARER to the same dedicated secret.",
+    );
+  }
   const githubAppLogin = optional("GITHUB_APP_LOGIN", "");
   const controlPlaneGrpcUrl = optional("CONTROL_PLANE_GRPC_URL", "http://127.0.0.1:50061");
   const controlPlaneHttpUrl = optional("CONTROL_PLANE_HTTP_URL", "http://127.0.0.1:8090");

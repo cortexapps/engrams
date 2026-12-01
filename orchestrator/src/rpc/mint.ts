@@ -10,6 +10,7 @@
  * Injectable deps (getSession, mint) for tests.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import type { ConnectRouter } from "@connectrpc/connect";
 
 import { MintService, type MintKind } from "../gen/engram/app/v1/mint_pb.ts";
@@ -17,9 +18,7 @@ import { getSessionFromHeaders } from "../auth/session.ts";
 import { requireAdmin } from "./require.ts";
 import { mint as defaultMint } from "../control-plane/client.ts";
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string; role?: string | null } } | null>;
+export type { GetSession } from "../auth/types.ts";
 
 /** The slice of the coordinator MintService client this proxy uses. */
 export interface MintClient {
@@ -36,7 +35,7 @@ export function registerMint(router: ConnectRouter, deps?: MintDeps): void {
   const getSession: GetSession =
     deps?.getSession ??
     getSessionFromHeaders;
-  const client: MintClient = deps?.mint ?? (defaultMint as unknown as MintClient);
+  const client: MintClient = deps?.mint ?? defaultMint;
 
   router.service(MintService, {
     // Admin-only: the mint-kind registry describes how to wire a Plane-A

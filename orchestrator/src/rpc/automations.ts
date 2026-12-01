@@ -6,6 +6,7 @@
  * the per-org edit surface (the ADR 0119 built-in editing model).
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { create } from "@bufbuild/protobuf";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -108,9 +109,7 @@ import { getSlackClient } from "../integrations/slack.ts";
 import { makeLinearIssueClient } from "../integrations/linear-issues.ts";
 import type { WebhookAliasMapping } from "../automations/template.ts";
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string; role?: string | null } } | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export interface OrgSecretClient {
   putSecret(req: { name: string; value: string }): Promise<unknown>;
@@ -600,7 +599,7 @@ export function registerAutomations(router: ConnectRouter, deps?: AutomationDeps
   const store = deps?.store ?? makeAutomationStore(getDb());
   const profiles = () => deps?.profiles ?? makeProfileStore(getDb());
   const harnessCatalog = (): HarnessCatalogClient =>
-    deps?.harnessCatalog ?? (defaultHarnessCatalog as unknown as HarnessCatalogClient);
+    deps?.harnessCatalog ?? defaultHarnessCatalog;
   const modelRouters = (): ModelRouterStore => deps?.modelRouters ?? makeModelRouterStore(getDb());
   const connectors = deps?.connectors ?? { list: () => makeConnectorStore(getDb()).list() };
   const integrationEvents = () => deps?.integrationEvents ?? makeIntegrationEventStore(getDb());

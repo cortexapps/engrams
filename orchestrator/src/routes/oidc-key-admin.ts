@@ -10,11 +10,11 @@
  * Admin-only (browser session + CASL manage-all), mirroring routes/admin.ts.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { Hono } from "hono";
-import { HTTPException } from "hono/http-exception";
 
 import { getSessionFromHeaders } from "../auth/session.ts";
-import { abilityFor } from "../authz/ability.ts";
+import { requireAdmin } from "./guard.ts";
 import {
   makeIntegrationOidcKeyStore,
   type IntegrationOidcKeyStore,
@@ -24,10 +24,7 @@ import { log as rootLog } from "../log.ts";
 
 const log = rootLog.child({ component: "oidc-key-admin" });
 
-/** Narrow session lookup so tests inject a plain fake. */
-export type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string; role?: string | null } } | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export function makeOidcKeyAdminRoute(deps: {
   keys?: IntegrationOidcKeyStore;
@@ -38,26 +35,13 @@ export function makeOidcKeyAdminRoute(deps: {
   const now = deps.now ?? (() => new Date());
   const getSession = deps.getSession ?? getSessionFromHeaders;
 
-  async function requireAdmin(headers: Headers): Promise<string> {
-    const session = await getSession(headers);
-    if (!session) throw new HTTPException(401, { message: "unauthenticated" });
-    const ability = abilityFor({
-      id: session.user.id,
-      role: session.user.role ?? "user",
-    });
-    if (!ability.can("manage", "all")) {
-      throw new HTTPException(403, { message: "admin required" });
-    }
-    return session.user.id;
-  }
-
   app.post("/api/v1/admin/integrations/oidc/rotate", async (c) => {
-    const adminUserId = await requireAdmin(c.req.raw.headers);
+    const admin = await requireAdmin(c.req.raw.headers, getSession);
     const keys = deps.keys ?? makeIntegrationOidcKeyStore();
     const rotatedAt = now();
     const rotated = await keys.rotate(rotatedAt, OIDC_KEY_PUBLISH_OVERLAP_MS);
     log.info(
-      { adminUserId, kid: rotated.kid },
+      { adminUserId: admin.id, kid: rotated.kid },
       "oidc signing key rotated by admin request",
     );
     return c.json({

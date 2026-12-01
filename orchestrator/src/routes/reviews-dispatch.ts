@@ -1,6 +1,7 @@
 /** Bearer-authenticated CI dispatch edge for PR reviews (ADR 0100): an
  * enrolled repo gets a built-in run under the `review.dispatch` event. */
 
+import type { GetSession } from "../auth/types.ts";
 import { Hono } from "hono";
 
 import { getSessionFromHeaders } from "../auth/session.ts";
@@ -8,10 +9,6 @@ import { makeAutomationStore } from "../db/automations.ts";
 import { getDb } from "../db/client.ts";
 import { dispatchAutomationReview, type ReviewCoordinate } from "../reviews/automation-review.ts";
 import { makeEnrolledRepos, type EnrolledRepos } from "../reviews/enrolled-repos.ts";
-
-type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string } } | null>;
 
 export interface ReviewsDispatchDeps {
   getSession?: GetSession;

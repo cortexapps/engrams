@@ -74,7 +74,7 @@ export interface MountCatalogClient {
 
 /** The real singleton client (typed down to the subset used here). */
 export function defaultCatalog(): MountCatalogClient {
-  return defaultMountCatalog as unknown as MountCatalogClient;
+  return defaultMountCatalog;
 }
 
 /**
