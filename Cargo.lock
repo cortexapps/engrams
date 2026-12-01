@@ -2392,7 +2392,10 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
+ "uuid",
+ "wiremock",
  "workspace-hack",
 ]
 
@@ -2540,6 +2543,7 @@ dependencies = [
  "tokio",
  "tracing",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]
@@ -3285,6 +3289,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "engram-cloud-gcp",
  "engram-core",
  "engram-egress-proxy",
  "engram-tls",

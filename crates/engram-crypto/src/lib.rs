@@ -28,11 +28,12 @@
 //! Postgres schema stores them as four columns rather than one packed
 //! BYTEA so they're individually queryable / auditable.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key};
 use async_trait::async_trait;
 use rand::rngs::SysRng;
 use rand::TryRng;
+use zeroize::Zeroizing;
 
 pub mod providers;
 
@@ -42,8 +43,7 @@ pub use providers::{EnvVarKeyProvider, GcpKmsProvider};
 ///
 /// Implementations are responsible for the master key's lifecycle:
 /// `EnvVarKeyProvider` reads from process env (key never persists past
-/// the process); `GcpKmsProvider` calls KMS so the master key never
-/// leaves the KMS at all.
+/// the process). KMS providers keep the master key in the KMS.
 #[async_trait]
 pub trait MasterKeyProvider: Send + Sync {
     /// Wrap a 32-byte DEK. The returned bytes are opaque — the
@@ -51,10 +51,8 @@ pub trait MasterKeyProvider: Send + Sync {
     async fn wrap(&self, dek: &[u8]) -> Result<Vec<u8>, CryptoError>;
 
     /// Unwrap a previously-wrapped DEK. Errors if the wrapped value
-    /// was produced by a different KEK or a different provider, or if
-    /// `key_id()` no longer matches what produced it (the caller can
-    /// detect rotation by comparing the row's `key_id` against this
-    /// method).
+    /// was produced by an incompatible KEK or provider. The caller checks
+    /// the stored `key_id` to detect rotation.
     async fn unwrap(&self, wrapped: &[u8]) -> Result<Vec<u8>, CryptoError>;
 
     /// Stable identifier for the active KEK. Stored alongside each
@@ -91,32 +89,42 @@ impl<'a> CredCipher<'a> {
     /// AES-256-GCM, wrap the DEK with the KEK, and tag the result
     /// with the active KEK's `key_id`.
     pub async fn seal(&self, plaintext: &[u8]) -> Result<SealedCred, CryptoError> {
-        // SysRng is `Send` (unit struct around the OS RNG). We avoid
-        // `rand::rng()` here because it returns a `!Send` handle,
-        // which would poison the future with `!Send` and break axum
-        // handlers that hold a `CredCipher` across an await point.
-        //
-        // rand 0.10 makes the OS RNG explicitly fallible: SysRng
-        // implements only `TryRng`, where 0.9's `OsRng` implemented
-        // the infallible `RngCore` and panicked internally on a failed
-        // syscall. Propagate instead — a DEK or nonce must never come
-        // from a degraded source, and both callers already handle
-        // `CryptoError`.
+        self.seal_payload(plaintext, &[]).await
+    }
+
+    /// Seal with authenticated key identity and caller context. Use only after
+    /// all readers support `open_with_aad`; legacy `open` cannot read this format.
+    pub async fn seal_with_aad(
+        &self,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<SealedCred, CryptoError> {
+        self.seal_payload(plaintext, &envelope_aad(self.kek.key_id(), aad))
+            .await
+    }
+
+    async fn seal_payload(&self, plaintext: &[u8], aad: &[u8]) -> Result<SealedCred, CryptoError> {
         let mut rng = SysRng;
 
-        let mut dek = [0u8; 32];
-        rng.try_fill_bytes(&mut dek)
+        let mut dek = Zeroizing::new([0u8; 32]);
+        rng.try_fill_bytes(&mut *dek)
             .map_err(|e| CryptoError::Provider(format!("OS RNG failed for DEK: {e}")))?;
         let mut nonce = [0u8; 12];
         rng.try_fill_bytes(&mut nonce)
             .map_err(|e| CryptoError::Provider(format!("OS RNG failed for nonce: {e}")))?;
 
-        let cipher = Aes256Gcm::new((&dek).into());
+        let cipher = Aes256Gcm::new((&*dek).into());
         let ciphertext = cipher
-            .encrypt((&nonce).into(), plaintext)
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
             .map_err(|_| CryptoError::Aead("encrypt"))?;
 
-        let wrapped_dek = self.kek.wrap(&dek).await?;
+        let wrapped_dek = self.kek.wrap(&*dek).await?;
 
         Ok(SealedCred {
             wrapped_dek,
@@ -130,17 +138,43 @@ impl<'a> CredCipher<'a> {
     /// can't be unwrapped (wrong KEK, corrupted bytes) or the GCM tag
     /// doesn't authenticate (tampered ciphertext / nonce).
     pub async fn open(&self, sealed: &SealedCred) -> Result<Vec<u8>, CryptoError> {
-        let dek = self.kek.unwrap(&sealed.wrapped_dek).await?;
-        // A DEK that is not exactly 32 bytes means the wrong KEK or a wrap
-        // format mismatch. `TryFrom` is the length check — it is the same
-        // condition the explicit comparison used to test.
+        self.open_payload(sealed, &[]).await
+    }
+
+    /// Open an AAD-bound envelope. There is no fallback to legacy empty AAD.
+    pub async fn open_with_aad(
+        &self,
+        sealed: &SealedCred,
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.open_payload(sealed, &envelope_aad(&sealed.key_id, aad))
+            .await
+    }
+
+    async fn open_payload(&self, sealed: &SealedCred, aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let dek = Zeroizing::new(self.kek.unwrap(&sealed.wrapped_dek).await?);
         let key =
             <&Key<Aes256Gcm>>::try_from(&dek[..]).map_err(|_| CryptoError::DekLength(dek.len()))?;
         let cipher = Aes256Gcm::new(key);
         cipher
-            .decrypt((&sealed.nonce).into(), sealed.ciphertext.as_slice())
+            .decrypt(
+                (&sealed.nonce).into(),
+                Payload {
+                    msg: &sealed.ciphertext,
+                    aad,
+                },
+            )
             .map_err(|_| CryptoError::Aead("decrypt"))
     }
+}
+
+// Length-prefix the key identity so adjacent fields cannot alias.
+fn envelope_aad(key_id: &str, context: &[u8]) -> Vec<u8> {
+    let mut aad = b"engram-credential-aad-v1".to_vec();
+    aad.extend_from_slice(&(key_id.len() as u64).to_be_bytes());
+    aad.extend_from_slice(key_id.as_bytes());
+    aad.extend_from_slice(context);
+    aad
 }
 
 #[derive(Debug)]
@@ -169,6 +203,24 @@ impl std::error::Error for CryptoError {}
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn aad_binds_context_and_key_identity_without_legacy_fallback() {
+        let kek = EnvVarKeyProvider::from_bytes([7; 32], "key:v1");
+        let cipher = CredCipher::new(&kek);
+        let mut sealed = cipher.seal_with_aad(b"secret", b"row:1").await.unwrap();
+        assert_eq!(
+            cipher.open_with_aad(&sealed, b"row:1").await.unwrap(),
+            b"secret"
+        );
+        assert!(cipher.open_with_aad(&sealed, b"row:2").await.is_err());
+        assert!(cipher.open(&sealed).await.is_err());
+        sealed.key_id = "key:v2".into();
+        assert!(cipher.open_with_aad(&sealed, b"row:1").await.is_err());
+        let legacy = cipher.seal(b"legacy").await.unwrap();
+        assert_eq!(cipher.open(&legacy).await.unwrap(), b"legacy");
+        assert!(cipher.open_with_aad(&legacy, b"").await.is_err());
+    }
+
     /// Decode a compile-time hex literal into a byte vector.
     fn unhex(s: &str) -> Vec<u8> {
         assert!(
@@ -181,20 +233,8 @@ mod tests {
             .collect()
     }
 
-    /// A `SealedCred` produced by aes-gcm **0.10.3** — the version this
-    /// repo shipped before the 0.11 bump — must still open.
-    ///
-    /// Every other test in this module seals and opens with the same code,
-    /// so all of them would keep passing if an upgrade silently changed the
-    /// envelope's wire format. Rows already sealed in Postgres would then be
-    /// permanently unreadable, and nothing would say so. This test is the
-    /// only thing standing between that failure and a green build.
-    ///
-    /// The bytes below were generated by running the 0.10.3 encrypt path
-    /// against fixed inputs (KEK `00..1f`, DEK `42*32`, wrap nonce `11*12`,
-    /// DEK nonce `22*12`). Treat a failure here the way you would treat a
-    /// content-addressing digest failure: it is a data-migration problem,
-    /// never a new expected value to paste in.
+    /// Fixed ciphertext from aes-gcm 0.10.3 pins the persisted envelope format.
+    /// KEK is 00..1f, DEK is 42*32, and wrap/data nonces are 11*12 and 22*12.
     #[tokio::test]
     async fn opens_an_envelope_sealed_by_aes_gcm_0_10_3() {
         let kek = EnvVarKeyProvider::from_bytes(

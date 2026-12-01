@@ -84,18 +84,28 @@ impl BlobStorage for LocalBlobStorage {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let mut file = fs::File::create(&tmp).await?;
-        let mut total: u64 = 0;
-        while let Some(chunk) = body.next().await {
-            let bytes = chunk?;
-            file.write_all(&bytes).await?;
-            total += bytes.len() as u64;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await?;
+        let result = async {
+            let mut total = 0u64;
+            while let Some(chunk) = body.next().await {
+                let bytes = chunk?;
+                file.write_all(&bytes).await?;
+                total += bytes.len() as u64;
+            }
+            file.flush().await?;
+            drop(file);
+            fs::rename(&tmp, &dst).await?;
+            Ok::<_, BlobError>(total)
         }
-        file.flush().await?;
-        // Drop the file handle before rename so windows-y filesystems
-        // don't choke; a no-op on POSIX but defensible.
-        drop(file);
-        fs::rename(&tmp, &dst).await?;
+        .await;
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp).await;
+        }
+        let total = result?;
         tracing::debug!(key = %key, bytes = total, "local blob put");
         Ok(total)
     }
@@ -192,7 +202,9 @@ impl BlobStorage for LocalBlobStorage {
         };
         let mut out = Vec::new();
         if metadata.is_file() {
-            out.push(prefix.to_string());
+            if !is_upload_temp(&start) {
+                out.push(prefix.to_string());
+            }
             return Ok(out);
         }
         let mut stack: Vec<PathBuf> = vec![start];
@@ -200,6 +212,9 @@ impl BlobStorage for LocalBlobStorage {
             let mut rd = fs::read_dir(&dir).await?;
             while let Some(entry) = rd.next_entry().await? {
                 let path = entry.path();
+                if is_upload_temp(&path) {
+                    continue;
+                }
                 let ft = entry.file_type().await?;
                 if ft.is_dir() {
                     stack.push(path);
@@ -227,6 +242,27 @@ impl BlobStorage for LocalBlobStorage {
     }
 }
 
+// Upload staging files are not blob keys, including files left by a crash.
+fn is_upload_temp(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    if name.starts_with(".tmp.") {
+        return true;
+    }
+    let Some((_, suffix)) = name.rsplit_once(".tmp.") else {
+        return false;
+    };
+    let Some((pid, nanos)) = suffix.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !nanos.is_empty()
+        && pid.bytes().all(|c| c.is_ascii_digit())
+        && nanos.bytes().all(|c| c.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +277,48 @@ mod tests {
     // backend. Tests below the conformance block are local-specific:
     // key validation and the lexicographic-ordering guarantee this
     // backend adds on top of the contract.
+
+    #[tokio::test]
+    async fn failed_upload_removes_staging_file() {
+        let dir = tempdir().unwrap();
+        let store = LocalBlobStorage::new(dir.path());
+        let body = ByteStream::new(futures::stream::iter([
+            Ok(Bytes::from_static(b"partial")),
+            Err(BlobError::Io(std::io::Error::other("stream failed"))),
+        ]));
+        assert!(store.put_streaming("blob", body).await.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn list_ignores_crash_staging_files() {
+        let dir = tempdir().unwrap();
+        let store = LocalBlobStorage::new(dir.path());
+        std::fs::write(dir.path().join("blob.tmp.1.2"), b"partial").unwrap();
+        std::fs::write(dir.path().join(".tmp.orphan"), b"partial").unwrap();
+        store
+            .put("blob", Bytes::from_static(b"complete"))
+            .await
+            .unwrap();
+        assert_eq!(store.list_prefix("").await.unwrap(), ["blob"]);
+        assert!(store.list_prefix("blob.tmp.1.2").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_rename_removes_staging_file() {
+        let dir = tempdir().unwrap();
+        let store = LocalBlobStorage::new(dir.path());
+        std::fs::create_dir(dir.path().join("blob")).unwrap();
+        assert!(store
+            .put("blob", Bytes::from_static(b"data"))
+            .await
+            .is_err());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["blob"]);
+    }
 
     #[tokio::test]
     async fn conformance_round_trip() {

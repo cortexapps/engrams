@@ -408,6 +408,7 @@ if not bin_dir:
 otel_endpoint = env_or('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://localhost:4317')
 
 coord_env = {
+    'ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK': '1',
     'DATABASE_URL': 'postgres://engram:engram@localhost:5435/engram',
     'ENGRAM_BIND_ADDR': '127.0.0.1:8090',
     # ADR 0051: the app-gRPC surface is how the orchestrator (and the
@@ -562,6 +563,7 @@ if two_hosts and fc_colima_profile:
 
 def host_agent_resource(name, grpc_port, metrics_port, work_dir, egress_proxy_port, egress_dns_port, guest_gateway_port, thin_pool):
     env = {
+        'ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK': '1',
         # `kernel_key` is only non-None for vz/firecracker, both of
         # which force `dev_split`, so this always lands on the
         # host-agent (there's no coord-side mode=all + real-virt path
