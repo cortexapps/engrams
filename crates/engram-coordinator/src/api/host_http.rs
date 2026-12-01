@@ -1670,24 +1670,28 @@ pub struct RefreshInjectResponse {
     pub expires_at: DateTime<Utc>,
 }
 
-/// WS4: the egress proxy's minted inject credential (a GitHub App installation
-/// token, ~1h TTL) is nearing expiry on a long-lived session. Re-mint it against
-/// the session's bound capabilities — the same scope `resolve_inject_entries`
-/// used at boot — and hand back the fresh header + TTL. This closes the
-/// campaign's reads-401/writes-succeed asymmetry: the boot-time inject token was
-/// minted ONCE and went stale ~1h later while the askpass write path re-minted
-/// per call. Fail-loud (4xx/5xx) so the proxy keeps the stale secret rather than
-/// injecting an empty header; the mint itself is cached + single-flighted
-/// server-side (`GitHubApp::mint_basic`), so a refresh burst re-mints once.
+/// Refresh a credential for a non-terminal session bound to the requesting host.
 pub async fn refresh_inject(
     State(state): State<SharedState>,
     Path((host_id, session_id)): Path<(HostId, SessionId)>,
     Json(req): Json<RefreshInjectRequest>,
 ) -> Result<Json<RefreshInjectResponse>, ApiError> {
+    let session = state.services.meta.get_session(session_id).await?;
+    if session.status.is_terminal() {
+        return Err(ApiError::Conflict(format!(
+            "session {session_id} is terminal ({})",
+            session.status.as_str()
+        )));
+    }
+    if session.host_id != Some(host_id) {
+        return Err(ApiError::Forbidden(format!(
+            "session {session_id} is not assigned to host {host_id}"
+        )));
+    }
     let (header_name, secret, expires_at) = if req.purpose.as_str() == "api" {
         let (header, expires_at) =
             crate::session_boot::refresh_inject_header(&state, session_id, &req.mint_source)
-                .await
+                .await?
                 .ok_or_else(|| {
                     ApiError::Internal(format!(
                         "inject refresh for {:?} on session {session_id} could not be minted",
@@ -1872,30 +1876,117 @@ mod tests {
     use crate::Services;
     use engram_core::traits::SandboxBackend;
 
-    fn sim_state(
-        meta: Arc<engram_sim::SimMetadataStore>,
-        clock: Arc<engram_sim::ManualClock>,
-    ) -> SharedState {
-        let blob = Arc::new(engram_sim::MemBlobStorage::new());
-        let services = Services {
-            meta: meta.clone(),
-            host: Arc::new(HostRegistry::new(meta)),
-            host_pool: Arc::new(engram_protocol::grpc_pool::GrpcHostPool::new()),
-            secrets: Arc::new(engram_secrets_dev::InMemorySecretStore::new()),
-            kek: Arc::new(engram_crypto::EnvVarKeyProvider::from_bytes(
-                [0u8; 32], "test:v1",
-            )),
-            oci: Arc::new(engram_oci::OciClient::new(Arc::new(
-                engram_oci::AnonymousResolver,
-            ))),
-            auth_resolver: Arc::new(engram_oci::AnonymousResolver),
-            blob: blob.clone(),
-            chunk_store: engram_chunk_store::ChunkStore::new(blob),
-            materialize_dir: None,
-            clock,
-            entropy: Arc::new(engram_sim::SimEntropy::seeded(0xF1EE7)),
+    use crate::test_support::sim_state;
+
+    #[tokio::test]
+    async fn refresh_requires_a_bound_nonterminal_session() {
+        use engram_core::traits::MetadataStore;
+        use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let mut state = sim_state(meta.clone(), clock);
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
+            "test-token",
+        ));
+        Arc::get_mut(&mut state).unwrap().integrations =
+            crate::integrations::IntegrationBroker::with(forge.clone());
+        let session = meta
+            .create_session(engram_core::types::session::SessionSpec {
+                image: "test/image:v1".into(),
+                mode: Default::default(),
+            })
+            .await
+            .unwrap();
+        let host = HostId::from(uuid::Uuid::from_u128(1));
+        let other = HostId::from(uuid::Uuid::from_u128(2));
+        let missing = SessionId::from(uuid::Uuid::from_u128(3));
+        let request = || {
+            Json(RefreshInjectRequest {
+                mint_source: CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "github".into(),
+                },
+                purpose: CredentialPurpose::default(),
+            })
         };
-        Arc::new(AppState::new(CoordinatorConfig::default(), services))
+        let call =
+            |host, session| refresh_inject(State(state.clone()), Path((host, session)), request());
+        assert!(matches!(
+            call(host, missing).await,
+            Err(ApiError::NotFound(_))
+        ));
+        assert!(matches!(
+            call(host, session).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        meta.assign_session_host(session, Some(host)).await.unwrap();
+        assert!(matches!(
+            call(other, session).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        for status in [
+            SessionState::Completed,
+            SessionState::Failed,
+            SessionState::Dead,
+        ] {
+            meta.with_db_mut(|db| db.sessions.get_mut(&session).unwrap().session.status = status);
+            assert!(matches!(
+                call(host, session).await,
+                Err(ApiError::Conflict(_))
+            ));
+        }
+        let remote_request = || {
+            Json(RefreshInjectRequest {
+                mint_source: CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "gcp".into(),
+                },
+                purpose: CredentialPurpose::new("tunnel"),
+            })
+        };
+        assert!(matches!(
+            refresh_inject(
+                State(state.clone()),
+                Path((host, session)),
+                remote_request()
+            )
+            .await,
+            Err(ApiError::Conflict(_))
+        ));
+        meta.with_db_mut(|db| {
+            db.sessions.get_mut(&session).unwrap().session.status = SessionState::Active
+        });
+        assert!(matches!(
+            refresh_inject(
+                State(state.clone()),
+                Path((other, session)),
+                remote_request()
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            refresh_inject(
+                State(state.clone()),
+                Path((host, missing)),
+                remote_request()
+            )
+            .await,
+            Err(ApiError::NotFound(_))
+        ));
+        assert!(forge.recorded_mint_caps().is_empty());
+        let response = call(host, session).await.unwrap();
+        assert!(!response.secret.is_empty());
+        assert_eq!(forge.recorded_mint_caps().len(), 1);
+        meta.set_outage(true);
+        assert!(matches!(
+            call(host, session).await,
+            Err(ApiError::Internal(_))
+        ));
+        assert_eq!(forge.recorded_mint_caps().len(), 1);
     }
 
     /// Heartbeats within one window share a read; the next window reads

@@ -54,7 +54,10 @@ pub fn router(state: SharedState) -> Router {
     // pending their gRPC promotion) are authenticated. The orchestrator sends
     // CONTROL_PLANE_BEARER on those requests; ensure both tokens agree at
     // deploy time.
-    let auth_state = auth::AuthState::new(state.cfg.auth_tokens.clone());
+    let auth_state = auth::AuthState::new(
+        state.cfg.auth_tokens.clone(),
+        state.cfg.allow_insecure_internal_auth,
+    );
 
     // ADR 0031 internal control-plane: host → coord ingestion. Machine
     // traffic authenticated by the deployment bearer (`require_bearer`).

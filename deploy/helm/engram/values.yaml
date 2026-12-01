@@ -82,8 +82,8 @@ database:
 # `existingSecret`/`secretKey` carry the deployment bearer token(s) for the
 # MACHINE path — the host-agent's coord→internal-router calls and the app-gRPC
 # surface (see `appGrpc.tokensSecret`, which defaults to this Secret). This
-# stays set in every real deploy. An empty value disables the bearer entirely
-# (dev only).
+# must be set in every deployment. Without tokens, internal HTTP requests fail
+# authentication. Local development can set ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1.
 #
 # HUMAN authentication is NOT handled here anymore: post-ADR-0051 the coord
 # dropped its human-auth verifiers (oidc / forward-auth / synthetic / cookie),

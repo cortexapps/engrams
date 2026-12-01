@@ -11,15 +11,11 @@ pub struct CoordinatorConfig {
     pub local_path: PathBuf,
     pub sandbox_backend: SandboxBackendChoice,
     pub default_image_version: String,
-    /// Bearer tokens accepted on protected endpoints. Empty = auth
-    /// disabled (dev mode). When non-empty, every request to anything
-    /// other than `/healthz` must carry `Authorization: Bearer <t>`
-    /// where `<t>` is in this list.
-    ///
-    /// Stored as plaintext in memory — the production deployment is
-    /// expected to source tokens from a secret manager and rotate
-    /// the process; for v1 we don't hot-reload.
+    /// Bearer tokens accepted on internal HTTP routes. Empty rejects all requests
+    /// unless `allow_insecure_internal_auth` is explicitly enabled.
     pub auth_tokens: Vec<String>,
+    /// Permit unauthenticated internal HTTP requests when no tokens are configured.
+    pub allow_insecure_internal_auth: bool,
     // ADR 0051: the ADR 0031 human-authentication config (the former
     // `engram-auth` AuthConfig) is removed along with the whole `engram-auth`
     // crate. The coordinator no longer resolves human identity — `auth_tokens`
@@ -43,7 +39,7 @@ pub struct CoordinatorConfig {
     /// (different caller, different blast radius, independently
     /// rotatable). More than one entry only during rotation overlap.
     ///
-    /// Unlike `auth_tokens`, empty does NOT mean "auth disabled":
+    /// An empty list rejects all requests:
     /// this surface fails closed — no configured tokens, every call
     /// answers `unauthenticated` (boot is unaffected).
     pub app_grpc_tokens: Vec<String>,
@@ -70,10 +66,8 @@ impl Default for CoordinatorConfig {
             local_path: PathBuf::from("./var/engram"),
             sandbox_backend: SandboxBackendChoice::Firecracker,
             default_image_version: "warm-bootstrap".into(),
-            // Empty = auth disabled. Production deployments populate
-            // this from `ENGRAM_AUTH_TOKENS` (or a future secret-store
-            // hookup) at startup.
             auth_tokens: Vec::new(),
+            allow_insecure_internal_auth: false,
             harness_listen_addr: "127.0.0.1:0"
                 .parse()
                 .expect("default harness_listen_addr must parse"),
