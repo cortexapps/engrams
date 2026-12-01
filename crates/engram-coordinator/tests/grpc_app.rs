@@ -1340,3 +1340,156 @@ async fn session_stream_events_replays_past_one_page() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn admin_pause_resume_preserves_state_and_error_mapping() {
+    let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
+    let service = grpc_app::AppSessionService {
+        state: state.clone(),
+        auth: Arc::new(grpc_app::auth::BearerAuth::new(vec![TEST_TOKEN.into()])),
+    };
+    let sid = meta
+        .create_session(SessionSpec {
+            image: "test-image".into(),
+            mode: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    async fn invoke(
+        service: &grpc_app::AppSessionService,
+        pause: bool,
+        id: &str,
+        token: Option<&str>,
+    ) -> Result<(String, String), tonic::Status> {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        if let Some(token) = token {
+            metadata.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        if pause {
+            let mut req = tonic::Request::new(app::PauseSessionRequest {
+                session_id: id.into(),
+            });
+            *req.metadata_mut() = metadata;
+            let result = service.pause_session(req).await?.into_inner();
+            Ok((result.session_id, result.note))
+        } else {
+            let mut req = tonic::Request::new(app::ResumeSessionRequest {
+                session_id: id.into(),
+            });
+            *req.metadata_mut() = metadata;
+            let result = service.resume_session(req).await?.into_inner();
+            Ok((result.session_id, result.note))
+        }
+    }
+
+    for pause in [true, false] {
+        for token in [None, Some("wrong")] {
+            assert_eq!(
+                invoke(&service, pause, "invalid", token)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::Unauthenticated
+            );
+        }
+        assert_eq!(
+            invoke(&service, pause, "bad/id?query", Some(TEST_TOKEN))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        for id in [sid, SessionId::new()] {
+            let error = invoke(&service, pause, &id.to_string(), Some(TEST_TOKEN))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                error.metadata().get("engram-error-slug").unwrap(),
+                "conflict"
+            );
+        }
+    }
+
+    use engram_core::types::sandbox::{CpuLimit, DiskLimit, MemoryLimit, SandboxSpec};
+    let sandbox = state
+        .services
+        .host
+        .create(SandboxSpec {
+            image: "test-image".into(),
+            rootfs_source: None,
+            image_uri: None,
+            rootfs_manifest: None,
+            cpu: CpuLimit { vcpus: 1 },
+            memory: MemoryLimit { max_mib: 256 },
+            disk: DiskLimit { max_gib: 1 },
+            ttl: None,
+            env: HashMap::new(),
+            workdir: None,
+            network: Default::default(),
+            aux_ro_drives: Vec::new(),
+            swap_mib: None,
+            swap_source: None,
+            swap_manifest: None,
+        })
+        .await
+        .unwrap();
+    meta.rebind_session(sid, engram_core::HostId::new(), sandbox)
+        .await
+        .unwrap();
+    for target in [SessionState::Created, SessionState::Active] {
+        meta.transition_session(sid, target, BindingDisposition::Retain)
+            .await
+            .unwrap();
+    }
+    let before = meta.get_session(sid).await.unwrap();
+    for (pause, note) in [(true, "paused"), (false, "resumed")] {
+        let response = invoke(&service, pause, &sid.to_string(), Some(TEST_TOKEN))
+            .await
+            .unwrap();
+        assert_eq!(response, (sid.to_string(), note.into()));
+        use tower::ServiceExt as _;
+        let operation = if pause { "pause" } else { "resume" };
+        let http = engram_coordinator::api::router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/admin/sessions/{sid}/{operation}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(http.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(http.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"session_id": sid.to_string(), "note": note})
+        );
+        let after = meta.get_session(sid).await.unwrap();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.sandbox_id, before.sandbox_id);
+        assert_eq!(after.last_active_at, before.last_active_at);
+        assert_eq!(after.park_rung, before.park_rung);
+    }
+
+    // A stale binding reaches the host and retains the HTTP core's Internal error.
+    meta.rebind_session(
+        sid,
+        engram_core::HostId::new(),
+        engram_core::SandboxId::new(),
+    )
+    .await
+    .unwrap();
+    for pause in [true, false] {
+        let error = invoke(&service, pause, &sid.to_string(), Some(TEST_TOKEN))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(
+            error.metadata().get("engram-error-slug").unwrap(),
+            "internal"
+        );
+    }
+}

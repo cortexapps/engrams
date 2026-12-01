@@ -27,6 +27,7 @@ chrono.workspace = true
 engram-chunk-store.workspace = true
 engram-fill.workspace = true
 engram-core.workspace = true
+engram-protocol.workspace = true
 libc = "0.2"
 serde.workspace = true
 tokio.workspace = true

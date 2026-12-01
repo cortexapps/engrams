@@ -139,6 +139,8 @@ export const POLICY: Record<string, PolicyEntry> = {
     sessionIdField: "sessionId",
   },
   // Admin-only SessionService methods
+  "SessionService.PauseSession": { action: "manage", subject: "all" },
+  "SessionService.ResumeSession": { action: "manage", subject: "all" },
   "SessionService.Snapshot": { action: "manage", subject: "all" },
   "SessionService.EvictLocal": { action: "manage", subject: "all" },
   "SessionService.EvictIdle": { action: "manage", subject: "all" }, // explicit idle-evict trigger (ADR 0051)

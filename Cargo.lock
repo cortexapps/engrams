@@ -2908,6 +2908,7 @@ dependencies = [
  "engram-chunk-store",
  "engram-core",
  "engram-fill",
+ "engram-protocol",
  "engram-storage-local",
  "libc",
  "serde",

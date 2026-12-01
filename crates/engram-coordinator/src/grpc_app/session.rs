@@ -680,6 +680,36 @@ impl app::session_service_server::SessionService for AppSessionService {
         }))
     }
 
+    async fn pause_session(
+        &self,
+        req: Request<app::PauseSessionRequest>,
+    ) -> Result<Response<app::PauseSessionResponse>, Status> {
+        self.auth.check(&req)?;
+        let id = parse_session_id(&req.get_ref().session_id)?;
+        let result = crate::api::admin::pause_session_core(&self.state, id)
+            .await
+            .map_err(into_status)?;
+        Ok(Response::new(app::PauseSessionResponse {
+            session_id: result.session_id.to_string(),
+            note: result.note.to_string(),
+        }))
+    }
+
+    async fn resume_session(
+        &self,
+        req: Request<app::ResumeSessionRequest>,
+    ) -> Result<Response<app::ResumeSessionResponse>, Status> {
+        self.auth.check(&req)?;
+        let id = parse_session_id(&req.get_ref().session_id)?;
+        let result = crate::api::admin::resume_session_core(&self.state, id)
+            .await
+            .map_err(into_status)?;
+        Ok(Response::new(app::ResumeSessionResponse {
+            session_id: result.session_id.to_string(),
+            note: result.note.to_string(),
+        }))
+    }
+
     async fn evict_local(
         &self,
         req: Request<app::EvictLocalRequest>,

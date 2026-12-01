@@ -1,54 +1,30 @@
-/**
- * Admin REST proxy routes — thin forwarding of admin-only session operations
- * that have no gRPC equivalent in the current proto.
- *
- * ADR 0051 Task 28: When the Vite proxy flips all /api browser traffic to
- * the orchestrator, these coordinator-only admin REST routes would 404. This
- * module adds orchestrator-side stubs that:
- *   1. Authenticate via the browser session cookie (better-auth).
- *   2. Assert admin role (CASL 'manage all').
- *   3. Forward the request to the coordinator REST API with the service
- *      bearer token (CONTROL_PLANE_BEARER).
- *
- * Routes:
- *   POST /api/v1/admin/sessions/:id/pause    → coordinator pause (VM freeze)
- *   POST /api/v1/admin/sessions/:id/resume   → coordinator resume (VM unfreeze)
- *
- * These are kept as REST proxies rather than gRPC calls because PauseSession /
- * ResumeSession (in-place VM freeze/unfreeze — distinct from the
- * SessionService.Resume idle-rehydrate) have no proto methods yet. When they
- * are promoted to gRPC in a future task, delete these routes and migrate the
- * hooks to connect-query.
- *
- * Note: teleportSession uses FleetService.TeleportSession (gRPC, already
- * passing through the CASL gate) — no proxy route needed for it.
- *
- * Production auth note (ADR 0051 Task 32): The forwarded bearer is
- * CONTROL_PLANE_BEARER. In production, ENGRAM_AUTH_TOKENS on the coordinator
- * must include this bearer so the coordinator's REST chain accepts the
- * orchestrator's forwarded requests for /pause and /resume. Ensure both
- * tokens agree at deploy time.
- *
- * TODO: promote pause/resume to gRPC (PauseSession/ResumeSession RPCs) and
- * delete this file. Until then, these two routes remain as REST proxies.
- */
+/** Admin HTTP routes backed by the app-gRPC in-place pause/resume methods. */
 
+import { Code, ConnectError } from "@connectrpc/connect";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { getSessionFromHeaders } from "../auth/session.ts";
 import { abilityFor } from "../authz/ability.ts";
-import { config } from "../config.ts";
+import { sessions } from "../control-plane/client.ts";
+import type { GetSession } from "./guard.ts";
+
+type PauseResume = (request: { sessionId: string }) => Promise<{
+  sessionId: string;
+  note: string;
+}>;
 
 export function makeAdminRoute(
-  deps: { httpUrl?: string; bearer?: string } = {},
+  deps: {
+    sessions?: { pauseSession: PauseResume; resumeSession: PauseResume };
+    getSession?: GetSession;
+  } = {},
 ): Hono {
   const app = new Hono();
-  const httpBase = (deps.httpUrl ?? config.controlPlaneHttpUrl).replace(/\/$/, "");
-  const bearer = deps.bearer ?? config.controlPlaneBearer;
+  const client = deps.sessions ?? sessions;
+  const getSession = deps.getSession ?? getSessionFromHeaders;
 
-  /** Require admin; throws HTTPException(401/403) otherwise. */
   async function requireAdmin(headers: Headers): Promise<void> {
-    const session = await getSessionFromHeaders(headers);
+    const session = await getSession(headers);
     if (!session) {
       throw new HTTPException(401, { message: "unauthenticated" });
     }
@@ -61,47 +37,41 @@ export function makeAdminRoute(
     }
   }
 
-  /** Forward a POST to the coordinator REST API. */
-  async function forwardPost(
-    path: string,
-    body: unknown,
-  ): Promise<Response> {
-    const res = await fetch(`${httpBase}${path}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify(body),
-    });
-    return res;
+  // Preserve the browser's HTTP response shape while using app-gRPC upstream.
+  async function invoke(call: () => ReturnType<PauseResume>): Promise<Response> {
+    try {
+      const result = await call();
+      return Response.json({ session_id: result.sessionId, note: result.note });
+    } catch (error) {
+      if (!(error instanceof ConnectError)) throw error;
+      const [status, slug] = (() => {
+        switch (error.code) {
+          case Code.InvalidArgument: return [400, "bad_request"] as const;
+          case Code.Unauthenticated: return [401, "unauthorized"] as const;
+          case Code.PermissionDenied: return [403, "forbidden"] as const;
+          case Code.NotFound: return [404, "not_found"] as const;
+          case Code.FailedPrecondition: return [409, "conflict"] as const;
+          case Code.Unimplemented: return [501, "unsupported"] as const;
+          case Code.Unavailable: return [503, "unavailable"] as const;
+          default: return [500, "internal"] as const;
+        }
+      })();
+      return Response.json({
+        error: error.metadata.get("engram-error-slug") ?? slug,
+        message: error.rawMessage,
+      }, { status });
+    }
   }
 
-  // POST /api/v1/admin/sessions/:id/pause — freeze the session's microVM in place.
-  // Admin-only. The session stays `active`; the guest vCPUs stop until resumed.
   app.post("/api/v1/admin/sessions/:id/pause", async (c) => {
     await requireAdmin(c.req.raw.headers);
-    const id = c.req.param("id");
-    const upstream = await forwardPost(`/api/v1/admin/sessions/${encodeURIComponent(id)}/pause`, {});
-    const body = upstream.status === 204 ? null : await upstream.text();
-    return new Response(body, {
-      status: upstream.status,
-      headers: { "Content-Type": "application/json" },
-    });
+    return invoke(() => client.pauseSession({ sessionId: c.req.param("id") }));
   });
 
-  // POST /api/v1/admin/sessions/:id/resume — unfreeze the session's microVM.
-  // Admin-only. Counterpart to /pause; the in-place unfreeze, NOT the
-  // idle-rehydrate at /sessions/:id/resume (which is SessionService.Resume).
+  // ResumeSession unfreezes in place; Resume rehydrates an idle session.
   app.post("/api/v1/admin/sessions/:id/resume", async (c) => {
     await requireAdmin(c.req.raw.headers);
-    const id = c.req.param("id");
-    const upstream = await forwardPost(`/api/v1/admin/sessions/${encodeURIComponent(id)}/resume`, {});
-    const body = upstream.status === 204 ? null : await upstream.text();
-    return new Response(body, {
-      status: upstream.status,
-      headers: { "Content-Type": "application/json" },
-    });
+    return invoke(() => client.resumeSession({ sessionId: c.req.param("id") }));
   });
 
   return app;
