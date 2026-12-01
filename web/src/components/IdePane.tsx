@@ -1,3 +1,4 @@
+import { apiFetch } from "@/lib/api-fetch";
 import { useEffect, useRef, useState } from "react";
 
 import { API_BASE } from "../lib/base";
@@ -65,7 +66,7 @@ export function IdePane({ sessionId }: IdePaneProps) {
     async function probe(attempt: number) {
       if (disposed) return;
       try {
-        const res = await fetch(healthUrl(sessionId), { credentials: "include" });
+        const res = await apiFetch(healthUrl(sessionId));
         if (disposed) return;
         if (res.ok) {
           setIdeReady(true);

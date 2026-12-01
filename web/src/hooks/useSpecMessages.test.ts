@@ -1,3 +1,4 @@
+import { API_CREDENTIALS } from "@/lib/base";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
@@ -40,7 +41,7 @@ describe("spec message clients", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
       "/api/v1/specs/spec%2F1/messages?after=",
-      expect.objectContaining({ credentials: "include" }),
+      expect.objectContaining({ credentials: API_CREDENTIALS }),
     );
     expect(result.messages[0]).toEqual({
       promptId: "prompt-1",
@@ -55,7 +56,7 @@ describe("spec message clients", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
       "/api/v1/specs/spec%2F1/messages?after=opaque%3Anext%2Fwith%20spaces%3Fand%3Dpunctuation",
-      expect.objectContaining({ credentials: "include" }),
+      expect.objectContaining({ credentials: API_CREDENTIALS }),
     );
   });
 

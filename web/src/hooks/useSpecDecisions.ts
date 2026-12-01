@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 
-import { specRequest } from "@/lib/spec-api";
+import { apiRequest } from "@/lib/api-fetch";
 
 export interface SpecDecisionActor {
   id: string | null;
@@ -29,7 +29,7 @@ export function useSpecDecisions(specId: string, enabled = true) {
     queryKey: ["spec", specId, "decisions"],
     queryFn: async () =>
       (
-        await specRequest<{ decisions: SpecDecision[] }>(
+        await apiRequest<{ decisions: SpecDecision[] }>(
           `/specs/${encodeURIComponent(specId)}/decisions`,
         )
       ).decisions,

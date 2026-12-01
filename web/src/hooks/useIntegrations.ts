@@ -7,6 +7,8 @@
  * coordinator's static registry, proxied. Both admin-only.
  */
 
+import { apiFetch } from "@/lib/api-fetch";
+
 import { useMutation, useQuery, createConnectQueryKey } from "@connectrpc/connect-query";
 import { useMutation as useReactMutation, useQueryClient } from "@tanstack/react-query";
 import { API_BASE } from "../lib/base";
@@ -117,9 +119,6 @@ export function useTestConnector() {
   return useMutation(testConnector);
 }
 
-/** The client-credentials grant (Vanta): the server posts the sealed client
- * id and secret to the provider and seals the token. No redirect, so the
- * connector lists refresh here. Repeating it is the reconnect. */
 /** Run a connector's server-side grant (client credentials, or a service
  * account acting as `subject`; omitted on a re-grant, the server keeps the
  * sealed principal). */
@@ -128,11 +127,10 @@ export function useGrantClientCredentials() {
   const invalidateCatalog = useInvalidateCatalog();
   return useReactMutation({
     mutationFn: async ({ provider, subject }: { provider: string; subject?: string }) => {
-      const res = await fetch(
+      const res = await apiFetch(
         `${API_BASE}/integrations/${encodeURIComponent(provider)}/oauth/grant`,
         {
           method: "POST",
-          credentials: "include",
           ...(subject !== undefined
             ? {
                 headers: { "content-type": "application/json" },

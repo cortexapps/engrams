@@ -1,3 +1,4 @@
+import { RouteError, RouteNotFound } from "./components/RouteFallbacks";
 // Code-based TanStack Router tree for engrams-web. The shell is RootLayout (the
 // spine + inset). `/sessions`, `/reviews`, `/artifacts`, `/automations`, and
 // `/settings` are nested LAYOUT routes that each render their own section rail +
@@ -22,64 +23,144 @@ import {
   createRootRouteWithContext,
   createRoute,
   createRouter,
+  lazyRouteComponent,
   redirect,
 } from "@tanstack/react-router";
 import type { AuthState } from "./auth/AuthProvider";
 import { hasNextParam } from "./lib/next-url";
 import { RootLayout } from "./pages/RootLayout";
 import { Login } from "./pages/Login";
-import { DeviceAuth } from "./pages/DeviceAuth";
 import { SessionsLayout } from "./pages/sessions/SessionsLayout";
 import { StartScreen } from "./pages/sessions/StartScreen";
-import { MySessions } from "./pages/sessions/MySessions";
-import { AllSessions } from "./pages/sessions/AllSessions";
-import { SessionDetail } from "./pages/SessionDetail";
-import { Reviews } from "./pages/reviews/Reviews";
 import { ReviewsLayout } from "./pages/reviews/ReviewsLayout";
-import { ReviewDossier } from "./pages/reviews/ReviewDossier";
-import { ReviewRepositories } from "./pages/reviews/ReviewRepositories";
-import { SlackThreads } from "./pages/slack/SlackThreads";
 import { SlackLayout } from "./pages/slack/SlackLayout";
 import { ArtifactsLayout } from "./pages/artifacts/ArtifactsLayout";
-import { ArtifactsLibrary } from "./pages/artifacts/ArtifactsLibrary";
-import { ArtifactDetail } from "./pages/artifacts/ArtifactDetail";
-import { ArtifactViewPage } from "./pages/artifacts/ArtifactViewPage";
 import { SpecsLayout } from "./pages/specs/SpecsLayout";
-import { SpecsList } from "./pages/specs/SpecsList";
-import { SpecTemplates } from "./pages/specs/SpecTemplates";
-import { NewSpecPage } from "./pages/specmode/NewSpecPage";
-import { SpecShellPage } from "./pages/specmode/SpecShellPage";
-import { Papercuts } from "./pages/settings/Papercuts";
-import { Retention } from "./pages/settings/Retention";
-import { Fleet } from "./pages/Fleet";
-import { Storage } from "./pages/Storage";
 import { SettingsLayout } from "./pages/settings/SettingsLayout";
-import { Members } from "./pages/Members";
-import { ImagesPanel } from "./components/settings/ImagesPanel";
-import { ProfilePanel } from "./components/settings/ProfilePanel";
-import { RegistriesPanel } from "./components/settings/RegistriesPanel";
-import { SecretsPanel } from "./components/settings/SecretsPanel";
-import { ApiKeysPanel } from "./components/settings/ApiKeysPanel";
-import { HarnessesPanel } from "./components/settings/HarnessesPanel";
-import { ModelRoutersPanel } from "./components/settings/ModelRoutersPanel";
-import { IntegrationsPanel } from "./components/settings/IntegrationsPanel";
-import { IntegrationDetail } from "./components/integrations/IntegrationDetail";
-import { GoogleCloudSetupPage } from "./components/integrations/GoogleCloudSetupPage";
-import { TokensPanel } from "./components/settings/TokensPanel";
-import { SessionProfiles } from "./pages/settings/SessionProfiles";
-import { SessionProfileEditor } from "./pages/settings/SessionProfileEditor";
 import { AutomationsLayout } from "./pages/automations/AutomationsLayout";
-import { AutomationsList } from "./pages/automations/AutomationsList";
-import { ComposePage } from "./pages/automations/ComposePage";
-import {
-  AutomationEditor,
-  isEditorTab,
-  type EditorTab,
-} from "./pages/automations/AutomationEditor";
-import { ActivityTab } from "./pages/automations/activity/ActivityTab";
-import { ActivityPage } from "./pages/automations/activity/ActivityPage";
-import { AgentPage } from "./pages/automations/agents/AgentPage";
-import { SettingsTab } from "./pages/automations/settings/SettingsTab";
+import { isEditorTab, type EditorTab } from "./lib/automation-editor-tabs";
+
+const DeviceAuth = lazyRouteComponent(() => import("./pages/DeviceAuth"), "DeviceAuth");
+const MySessions = lazyRouteComponent(() => import("./pages/sessions/MySessions"), "MySessions");
+const AllSessions = lazyRouteComponent(() => import("./pages/sessions/AllSessions"), "AllSessions");
+const SessionDetail = lazyRouteComponent(() => import("./pages/SessionDetail"), "SessionDetail");
+const Reviews = lazyRouteComponent(() => import("./pages/reviews/Reviews"), "Reviews");
+const ReviewDossier = lazyRouteComponent(
+  () => import("./pages/reviews/ReviewDossier"),
+  "ReviewDossier",
+);
+const ReviewRepositories = lazyRouteComponent(
+  () => import("./pages/reviews/ReviewRepositories"),
+  "ReviewRepositories",
+);
+const SlackThreads = lazyRouteComponent(() => import("./pages/slack/SlackThreads"), "SlackThreads");
+const ArtifactsLibrary = lazyRouteComponent(
+  () => import("./pages/artifacts/ArtifactsLibrary"),
+  "ArtifactsLibrary",
+);
+const ArtifactDetail = lazyRouteComponent(
+  () => import("./pages/artifacts/ArtifactDetail"),
+  "ArtifactDetail",
+);
+const ArtifactViewPage = lazyRouteComponent(
+  () => import("./pages/artifacts/ArtifactViewPage"),
+  "ArtifactViewPage",
+);
+const SpecsList = lazyRouteComponent(() => import("./pages/specs/SpecsList"), "SpecsList");
+const SpecTemplates = lazyRouteComponent(
+  () => import("./pages/specs/SpecTemplates"),
+  "SpecTemplates",
+);
+const NewSpecPage = lazyRouteComponent(() => import("./pages/specmode/NewSpecPage"), "NewSpecPage");
+const SpecShellPage = lazyRouteComponent(
+  () => import("./pages/specmode/SpecShellPage"),
+  "SpecShellPage",
+);
+const Papercuts = lazyRouteComponent(() => import("./pages/settings/Papercuts"), "Papercuts");
+const Retention = lazyRouteComponent(() => import("./pages/settings/Retention"), "Retention");
+const Fleet = lazyRouteComponent(() => import("./pages/Fleet"), "Fleet");
+const Storage = lazyRouteComponent(() => import("./pages/Storage"), "Storage");
+const Members = lazyRouteComponent(() => import("./pages/Members"), "Members");
+const ImagesPanel = lazyRouteComponent(
+  () => import("./components/settings/ImagesPanel"),
+  "ImagesPanel",
+);
+const ProfilePanel = lazyRouteComponent(
+  () => import("./components/settings/ProfilePanel"),
+  "ProfilePanel",
+);
+const RegistriesPanel = lazyRouteComponent(
+  () => import("./components/settings/RegistriesPanel"),
+  "RegistriesPanel",
+);
+const SecretsPanel = lazyRouteComponent(
+  () => import("./components/settings/SecretsPanel"),
+  "SecretsPanel",
+);
+const ApiKeysPanel = lazyRouteComponent(
+  () => import("./components/settings/ApiKeysPanel"),
+  "ApiKeysPanel",
+);
+const HarnessesPanel = lazyRouteComponent(
+  () => import("./components/settings/HarnessesPanel"),
+  "HarnessesPanel",
+);
+const ModelRoutersPanel = lazyRouteComponent(
+  () => import("./components/settings/ModelRoutersPanel"),
+  "ModelRoutersPanel",
+);
+const IntegrationsPanel = lazyRouteComponent(
+  () => import("./components/settings/IntegrationsPanel"),
+  "IntegrationsPanel",
+);
+const IntegrationDetail = lazyRouteComponent(
+  () => import("./components/integrations/IntegrationDetail"),
+  "IntegrationDetail",
+);
+const GoogleCloudSetupPage = lazyRouteComponent(
+  () => import("./components/integrations/GoogleCloudSetupPage"),
+  "GoogleCloudSetupPage",
+);
+const TokensPanel = lazyRouteComponent(
+  () => import("./components/settings/TokensPanel"),
+  "TokensPanel",
+);
+const SessionProfiles = lazyRouteComponent(
+  () => import("./pages/settings/SessionProfiles"),
+  "SessionProfiles",
+);
+const SessionProfileEditor = lazyRouteComponent(
+  () => import("./pages/settings/SessionProfileEditor"),
+  "SessionProfileEditor",
+);
+const AutomationsList = lazyRouteComponent(
+  () => import("./pages/automations/AutomationsList"),
+  "AutomationsList",
+);
+const ComposePage = lazyRouteComponent(
+  () => import("./pages/automations/ComposePage"),
+  "ComposePage",
+);
+const AutomationEditor = lazyRouteComponent(
+  () => import("./pages/automations/AutomationEditor"),
+  "AutomationEditor",
+);
+const ActivityTab = lazyRouteComponent(
+  () => import("./pages/automations/activity/ActivityTab"),
+  "ActivityTab",
+);
+const ActivityPage = lazyRouteComponent(
+  () => import("./pages/automations/activity/ActivityPage"),
+  "ActivityPage",
+);
+const AgentPage = lazyRouteComponent(
+  () => import("./pages/automations/agents/AgentPage"),
+  "AgentPage",
+);
+const SettingsTab = lazyRouteComponent(
+  () => import("./pages/automations/settings/SettingsTab"),
+  "SettingsTab",
+);
 
 export interface RouterContext {
   /** Null when the session has resolved but no user is signed in.
@@ -531,9 +612,6 @@ const papercutsRoute = createRoute({
 // /automations layout route (second sidebar) — a spine product with its own
 // switcher rail. The whole section is admin-gated here, so the children don't
 // each re-guard.
-/** The editor shell owns the tab vocabulary (`isEditorTab`); these names are
- * kept as aliases so either spelling resolves to the one definition. */
-export type AutomationEditorTab = EditorTab;
 export interface AutomationEditorSearch {
   tab?: EditorTab;
   run?: string;
@@ -756,6 +834,8 @@ export const routeTree = rootRoute.addChildren([
 
 export const router = createRouter({
   routeTree,
+  defaultErrorComponent: RouteError,
+  defaultNotFoundComponent: RouteNotFound,
   // Populated per-render at <RouterProvider context={{ auth }} /> in App.tsx.
   // auth is null when signed out; appLayoutRoute.beforeLoad redirects to /login.
   context: { auth: null },

@@ -1,3 +1,4 @@
+import { apiFetch } from "@/lib/api-fetch";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { API_BASE } from "../lib/base";
 
@@ -23,9 +24,8 @@ export interface HarnessEnvVar {
 const QUERY_KEY = ["me", "harness-env"];
 
 async function fetchHarnessEnv(): Promise<HarnessEnvVar[]> {
-  const res = await fetch(`${API_BASE}/me/harness-env`, {
+  const res = await apiFetch(`${API_BASE}/me/harness-env`, {
     headers: { Accept: "application/json" },
-    credentials: "include",
   });
   if (!res.ok) {
     // 401 → session lapsed; treat as "no vars" rather than throwing.
@@ -52,10 +52,9 @@ export function useSetHarnessEnv() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ envVar, value }: { envVar: string; value: string }) => {
-      const res = await fetch(`${API_BASE}/me/harness-env/${encodeURIComponent(envVar)}`, {
+      const res = await apiFetch(`${API_BASE}/me/harness-env/${encodeURIComponent(envVar)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        credentials: "include",
         body: JSON.stringify({ value }),
       });
       if (!res.ok) throw new Error(`/me/harness-env PUT → ${res.status}`);
@@ -69,9 +68,8 @@ export function useDeleteHarnessEnv() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (envVar: string) => {
-      const res = await fetch(`${API_BASE}/me/harness-env/${encodeURIComponent(envVar)}`, {
+      const res = await apiFetch(`${API_BASE}/me/harness-env/${encodeURIComponent(envVar)}`, {
         method: "DELETE",
-        credentials: "include",
       });
       if (!res.ok) throw new Error(`/me/harness-env DELETE → ${res.status}`);
     },

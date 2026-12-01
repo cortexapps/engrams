@@ -1,14 +1,8 @@
-/**
- * The REST client for the spec surface.
- *
- * Spec reads, history, and creation are Hono routes rather than Connect rpcs,
- * so they share one request helper. The error carries both the status (which
- * the pages branch on) and the server's own message (which they show).
- */
+/** Shared REST requests and HTTP errors. */
 
-import { API_BASE } from "@/lib/base";
+import { API_BASE, API_CREDENTIALS } from "./base";
 
-export class SpecRequestError extends Error {
+export class ApiRequestError extends Error {
   constructor(
     readonly path: string,
     readonly status: number,
@@ -18,20 +12,28 @@ export class SpecRequestError extends Error {
     readonly body?: unknown,
   ) {
     super(detail && detail.length > 0 ? detail : `${path} → ${status}`);
-    this.name = "SpecRequestError";
+    this.name = "ApiRequestError";
   }
 }
 
-export async function specRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    credentials: "include",
-    headers: { Accept: "application/json", ...init?.headers },
+/** Preserve every HeadersInit shape and allow explicit credential overrides. */
+export function apiFetch(input: string | URL, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("Accept")) headers.set("Accept", "application/json");
+  return fetch(input, {
     ...init,
+    credentials: init?.credentials ?? API_CREDENTIALS,
+    headers,
   });
+}
+
+export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await apiFetch(`${API_BASE}${path}`, init);
   if (!response.ok) {
     const failure = await errorDetail(response);
-    throw new SpecRequestError(path, response.status, failure.detail, failure.body);
+    throw new ApiRequestError(path, response.status, failure.detail, failure.body);
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 

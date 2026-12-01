@@ -1,3 +1,5 @@
+import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { apiFetch } from "@/lib/api-fetch";
 import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type UIEvent } from "react";
 import { toast } from "sonner";
@@ -28,6 +30,14 @@ export function SpecShellPage({ specId: explicitSpecId }: { specId?: string }) {
   const params = useParams({ strict: false });
   const routeSpecId = "specId" in params && typeof params.specId === "string" ? params.specId : "";
   const specId = explicitSpecId ?? routeSpecId;
+  return (
+    <ErrorBoundary key={specId}>
+      <SpecShellContent specId={specId} />
+    </ErrorBoundary>
+  );
+}
+
+function SpecShellContent({ specId }: { specId: string }) {
   const read = useSpecRead(specId);
   const rail = useSpecRail(specId);
   const publish = useSpecPublish(specId);
@@ -316,8 +326,7 @@ const keepRefusal =
  */
 async function classifyLinkFailure(specId: string): Promise<SpecLinkState | null> {
   try {
-    const response = await fetch(`${API_BASE}/specs/${encodeURIComponent(specId)}`, {
-      credentials: "include",
+    const response = await apiFetch(`${API_BASE}/specs/${encodeURIComponent(specId)}`, {
       headers: { Accept: "application/json" },
       cache: "no-store",
     });

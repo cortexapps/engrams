@@ -1,3 +1,4 @@
+import type { ApiRequestError } from "@/lib/api-fetch";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type PropsWithChildren } from "react";
@@ -7,7 +8,6 @@ import {
   restoreSpecSection,
   startSpecDrafting,
   setSpecSectionState,
-  type SpecRequestError,
   useSetSpecSectionState,
   useSpecRail,
   useSpecRead,
@@ -67,7 +67,7 @@ describe("restoreSpecSection", () => {
 
     await expect(restoreSpecSection("spec-1", "checkpoint-1", "context")).rejects.toMatchObject({
       status: 409,
-    } satisfies Partial<SpecRequestError>);
+    } satisfies Partial<ApiRequestError>);
   });
 });
 

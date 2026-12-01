@@ -4,6 +4,8 @@
  * the rest of the session-scoped REST surface (artifacts, shell, …).
  */
 
+import { apiFetch } from "@/lib/api-fetch";
+
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { API_BASE } from "../lib/base";
 
@@ -27,19 +29,16 @@ export interface ReserveAppInput {
 }
 
 async function listApps(sessionId: string): Promise<SessionApp[]> {
-  const res = await fetch(`${API_BASE}/sessions/${sessionId}/apps`, {
-    credentials: "include",
-  });
+  const res = await apiFetch(`${API_BASE}/sessions/${sessionId}/apps`);
   if (!res.ok) throw new Error(`apps list → ${res.status}`);
   const body = (await res.json()) as { apps: SessionApp[] };
   return body.apps;
 }
 
 async function reserveApp(sessionId: string, input: ReserveAppInput): Promise<SessionApp> {
-  const res = await fetch(`${API_BASE}/sessions/${sessionId}/apps`, {
+  const res = await apiFetch(`${API_BASE}/sessions/${sessionId}/apps`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify(input),
   });
   if (!res.ok) throw new Error(`apps create → ${res.status}`);
@@ -47,9 +46,8 @@ async function reserveApp(sessionId: string, input: ReserveAppInput): Promise<Se
 }
 
 async function revokeApp(sessionId: string, hostLabel: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/sessions/${sessionId}/apps/${hostLabel}`, {
+  const res = await apiFetch(`${API_BASE}/sessions/${sessionId}/apps/${hostLabel}`, {
     method: "DELETE",
-    credentials: "include",
   });
   // 404 is fine — already gone (idempotent revoke).
   if (!res.ok && res.status !== 404) throw new Error(`apps delete → ${res.status}`);
@@ -86,9 +84,7 @@ export function useRevokeApp(sessionId: string) {
 export type AppHealth = "up" | "down" | "unknown";
 
 async function fetchAppHealth(sessionId: string, hostLabel: string): Promise<AppHealth> {
-  const res = await fetch(`${API_BASE}/sessions/${sessionId}/apps/${hostLabel}/health`, {
-    credentials: "include",
-  });
+  const res = await apiFetch(`${API_BASE}/sessions/${sessionId}/apps/${hostLabel}/health`);
   if (!res.ok) return "unknown";
   const body = (await res.json()) as { status?: AppHealth };
   return body.status ?? "unknown";

@@ -1,3 +1,4 @@
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { TransportProvider } from "@connectrpc/connect-query";
@@ -15,10 +16,7 @@ const queryClient = new QueryClient({
   },
 });
 
-// ADR 0051 Task 23: Connect transport targeting /rpc (Vite proxy → orchestrator :8787;
-// split-host deployments point RPC_BASE at the api host and ride the session cookie
-// cross-origin — see lib/base.ts). TransportProvider makes it available to all
-// useQuery/useMutation connect-query hooks without threading a transport prop everywhere.
+// Connect requests use the same deployment credentials as REST requests.
 const transport = createConnectTransport({
   baseUrl: RPC_BASE,
   fetch: (input, init) => fetch(input, { ...init, credentials: API_CREDENTIALS }),
@@ -31,12 +29,14 @@ function InnerApp() {
 
 export function App() {
   return (
-    <TransportProvider transport={transport}>
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <InnerApp />
-        </AuthProvider>
-      </QueryClientProvider>
-    </TransportProvider>
+    <ErrorBoundary>
+      <TransportProvider transport={transport}>
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <InnerApp />
+          </AuthProvider>
+        </QueryClientProvider>
+      </TransportProvider>
+    </ErrorBoundary>
   );
 }

@@ -5,11 +5,9 @@ import type {
   SectionStateTranscriptChip,
 } from "@engrams/spec-document";
 
-import { specRequest } from "@/lib/spec-api";
+import { apiRequest } from "@/lib/api-fetch";
 
 const ACTIVE_SPEC_REFETCH_INTERVAL_MS = 5_000;
-
-export { SpecRequestError } from "@/lib/spec-api";
 
 export interface SpecCheckpointSummary {
   id: string;
@@ -69,7 +67,7 @@ export interface SpecReadResponse {
 export function useSpecRead(specId: string) {
   return useQuery({
     queryKey: ["spec", specId],
-    queryFn: () => specRequest<SpecReadResponse>(`/specs/${encodeURIComponent(specId)}`),
+    queryFn: () => apiRequest<SpecReadResponse>(`/specs/${encodeURIComponent(specId)}`),
     enabled: specId.length > 0,
     refetchInterval: (query) =>
       query.state.data?.spec.phase !== "published" ? ACTIVE_SPEC_REFETCH_INTERVAL_MS : false,
@@ -81,7 +79,7 @@ export function useRenameSpec(specId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (title: string) =>
-      specRequest<{ title: string }>(`/specs/${encodeURIComponent(specId)}/title`, {
+      apiRequest<{ title: string }>(`/specs/${encodeURIComponent(specId)}/title`, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ title }),
@@ -102,7 +100,7 @@ export interface StartSpecDraftingResult {
 }
 
 export async function startSpecDrafting(specId: string): Promise<StartSpecDraftingResult> {
-  const response = await specRequest<{
+  const response = await apiRequest<{
     phase: "drafting";
     started: boolean;
     prompt_id?: string;
@@ -148,7 +146,7 @@ export function useSpecRail(specId: string) {
   return useQuery({
     queryKey: ["spec", specId, "rail"],
     queryFn: async () =>
-      (await specRequest<{ rail: SpecRail }>(`/specs/${encodeURIComponent(specId)}/rail`)).rail,
+      (await apiRequest<{ rail: SpecRail }>(`/specs/${encodeURIComponent(specId)}/rail`)).rail,
     enabled: specId.length > 0,
     refetchInterval: () =>
       queryClient.getQueryData<SpecReadResponse>(["spec", specId])?.spec.phase === "published"
@@ -167,7 +165,7 @@ export function useSpecCheckpoint(
     queryKey: ["spec", specId, "checkpoint", checkpointId],
     queryFn: async () =>
       (
-        await specRequest<{ checkpoint: SpecCheckpoint }>(
+        await apiRequest<{ checkpoint: SpecCheckpoint }>(
           `/specs/${encodeURIComponent(specId)}/checkpoints/${encodeURIComponent(checkpointId!)}`,
         )
       ).checkpoint,
@@ -184,7 +182,7 @@ export async function restoreSpecSection(
   | { applied: true; checkpoint: SpecCheckpoint; newRev: string }
   | { applied: false; checkpoint: null; newRev: string }
 > {
-  return specRequest(`/specs/${encodeURIComponent(specId)}/restore`, {
+  return apiRequest(`/specs/${encodeURIComponent(specId)}/restore`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ checkpointId, sectionId }),
@@ -214,7 +212,7 @@ export async function setSpecSectionState(
   reason: string | undefined,
   actionId: string,
 ): Promise<SpecSectionStateResult> {
-  return specRequest(
+  return apiRequest(
     `/specs/${encodeURIComponent(specId)}/sections/${encodeURIComponent(sectionId)}/state`,
     {
       method: "POST",
@@ -230,7 +228,7 @@ export async function undoSpecSectionState(
   undo: RestoreSectionStateUndo,
   actionId: string,
 ): Promise<SpecSectionStateResult> {
-  return specRequest(
+  return apiRequest(
     `/specs/${encodeURIComponent(specId)}/sections/${encodeURIComponent(sectionId)}/undo`,
     {
       method: "POST",

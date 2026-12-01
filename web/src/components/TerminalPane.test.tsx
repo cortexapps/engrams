@@ -1,29 +1,7 @@
-// Regression tests for the SHELL-tab "hangs on remount" bug.
-//
-// Symptom: open SHELL on an active session, navigate away via SPA,
-// navigate back, click SHELL, type a command — the keystrokes flow
-// over the websocket but no output renders. The underlying error is
-// `RuntimeError: memory access out of bounds` thrown from inside
-// term.write() the first time the new mount tries to render a chunk
-// of any real size (e.g. the colorized output of `ls /`).
-//
-// Cause: ghostty-web 0.4 Terminal.dispose() already frees the WASM
-// terminal via cleanupComponents(). An earlier version of this
-// component called wasmTerm.free() ourselves first, which made
-// dispose()'s subsequent free a *double-free* — that corrupted the
-// allocator's free list and the next Terminal's grid landed on top
-// of poisoned memory. Small writes survived; a multi-line write hit
-// the corrupted region and threw.
-//
-// The mount-side workaround (clear-after-fit) addresses a separate,
-// older "stale glyphs on remount" bug and is preserved.
-//
-// Both bugs have come back from "fixed" before because nothing pinned
-// the cleanup contract. These tests assert it via mock invocation
-// counters so a future refactor fails loudly.
+// Terminal lifecycle and transport recovery tests use a mocked renderer and socket.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalPane } from "./TerminalPane";
 
 // vi.hoisted runs before the vi.mock factory, so the classes are
@@ -38,8 +16,8 @@ const { MockTerminal, MockFitAddon } = vi.hoisted(() => {
     write = vi.fn();
     loadAddon = vi.fn();
     dispose = vi.fn();
-    onData = vi.fn();
-    onResize = vi.fn();
+    onData = vi.fn<(callback: (data: string) => void) => void>();
+    onResize = vi.fn<(callback: (size: { cols: number; rows: number }) => void) => void>();
     wasmTerm = { free: vi.fn() };
     constructor() {
       MockTerminal.instances.push(this);
@@ -65,6 +43,7 @@ vi.mock("ghostty-web", () => ({
 
 class MockWebSocket {
   static instances: MockWebSocket[] = [];
+  static OPEN = 1;
   readyState = 0;
   onopen: ((ev: Event) => void) | null = null;
   onmessage: ((ev: MessageEvent) => void) | null = null;
@@ -85,12 +64,13 @@ beforeEach(() => {
   MockTerminal.instances = [];
   MockFitAddon.instances = [];
   MockWebSocket.instances = [];
-  vi.stubGlobal("WebSocket", MockWebSocket as unknown as typeof WebSocket);
+  vi.stubGlobal("WebSocket", MockWebSocket);
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 async function flush() {
@@ -215,5 +195,118 @@ describe("TerminalPane remount cycle", () => {
     unmount2();
     expect(secondTerm.dispose).toHaveBeenCalledTimes(1);
     expect(secondTerm.wasmTerm.free).not.toHaveBeenCalled();
+  });
+});
+
+describe("TerminalPane reconnect", () => {
+  function closeSocket(code = 1006) {
+    const ws = MockWebSocket.instances.at(-1)!;
+    ws.readyState = 3;
+    act(() => ws.onclose?.(new CloseEvent("close", { code })));
+  }
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  test("retries with bounded backoff and keeps the terminal alive", async () => {
+    vi.useFakeTimers();
+    render(<TerminalPane sessionId="s1" />);
+    await flush();
+    for (const [index, delay] of [500, 1000, 2000, 4000, 8000].entries()) {
+      closeSocket();
+      await advance(delay - 1);
+      expect(MockWebSocket.instances).toHaveLength(index + 1);
+      await advance(1);
+      expect(MockWebSocket.instances).toHaveLength(index + 2);
+    }
+    closeSocket();
+    await advance(60_000);
+    expect(MockWebSocket.instances).toHaveLength(6);
+    expect(MockTerminal.instances).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await flush();
+    expect(MockWebSocket.instances).toHaveLength(7);
+    expect(MockTerminal.instances).toHaveLength(2);
+    closeSocket();
+    await advance(500);
+    expect(MockWebSocket.instances).toHaveLength(8);
+  });
+
+  test.each([1000, 1008, 4001])(
+    "does not retry an explicit close or refusal (%s)",
+    async (code) => {
+      vi.useFakeTimers();
+      render(<TerminalPane sessionId="s1" />);
+      await flush();
+      closeSocket(code);
+      await advance(60_000);
+      expect(MockWebSocket.instances).toHaveLength(1);
+    },
+  );
+
+  test("cancels pending retries on unmount and ignores late close events", async () => {
+    vi.useFakeTimers();
+    const { unmount } = render(<TerminalPane sessionId="s1" />);
+    await flush();
+    closeSocket();
+    unmount();
+    closeSocket();
+    await advance(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("sends input and resize to the replacement socket", async () => {
+    vi.useFakeTimers();
+    render(<TerminalPane sessionId="s1" />);
+    await flush();
+    const first = MockWebSocket.instances[0]!;
+    closeSocket();
+    await advance(500);
+    const second = MockWebSocket.instances[1]!;
+    second.readyState = MockWebSocket.OPEN;
+    act(() => second.onopen?.(new Event("open")));
+    const term = MockTerminal.instances[0]!;
+    term.onData.mock.calls[0]![0]("hello");
+    term.onResize.mock.calls[0]![0]({ cols: 100, rows: 40 });
+    expect(second.send).toHaveBeenCalledWith("0hello");
+    expect(second.send).toHaveBeenCalledWith('1{"columns":100,"rows":40}');
+    expect(first.send).not.toHaveBeenCalled();
+    expect(second.send).toHaveBeenCalledWith('{"AuthToken":"","columns":80,"rows":24}');
+  });
+
+  test("resets the retry budget only after a stable connection", async () => {
+    vi.useFakeTimers();
+    render(<TerminalPane sessionId="s1" />);
+    await flush();
+    closeSocket();
+    await advance(500);
+    act(() => MockWebSocket.instances.at(-1)!.onopen?.(new Event("open")));
+    closeSocket();
+    await advance(500);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    await advance(500);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    act(() => MockWebSocket.instances.at(-1)!.onopen?.(new Event("open")));
+    await advance(30_000);
+    closeSocket();
+    await advance(500);
+    expect(MockWebSocket.instances).toHaveLength(4);
+  });
+
+  test("changing sessions cancels the old retry and creates a fresh terminal", async () => {
+    vi.useFakeTimers();
+    const view = render(<TerminalPane sessionId="s1" />);
+    await flush();
+    closeSocket();
+    view.rerender(<TerminalPane sessionId="s2" />);
+    await flush();
+    await advance(60_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(MockWebSocket.instances[1]!.url).toContain("/sessions/s2/shell");
+    expect(MockTerminal.instances[0]!.dispose).toHaveBeenCalledTimes(1);
   });
 });
