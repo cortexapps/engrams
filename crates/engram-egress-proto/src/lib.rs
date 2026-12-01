@@ -40,7 +40,7 @@ pub mod manifest;
 use engram_core::types::egress::SessionEgressPolicy;
 use engram_core::{SandboxId, SessionId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 /// Bump on any wire-incompatible change. A mismatch in `Hello`
 /// position is never adopted — the caller kills and respawns.
@@ -184,14 +184,7 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_MSG_BYTES {
-        return Err(oversize(len));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
+    let buf = engram_transport::framing::read(r, MAX_MSG_BYTES, oversize).await?;
     serde_json::from_slice(&buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
@@ -203,11 +196,7 @@ where
     T: Serialize,
 {
     let body = serde_json::to_vec(msg)?;
-    if body.len() > MAX_MSG_BYTES {
-        return Err(oversize(body.len()));
-    }
-    w.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    w.write_all(&body).await?;
+    engram_transport::framing::write(w, &body, MAX_MSG_BYTES, oversize).await?;
     w.flush().await
 }
 

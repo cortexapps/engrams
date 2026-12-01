@@ -13,6 +13,11 @@ use engram_harness_sdk::browser_view;
 use engram_harness_sdk::parked::{ParkedCall, ParkedCallKind, ParkedCallStore};
 use engram_harness_sdk::questions::{Answers, Question, QuestionOption};
 use engram_harness_sdk::state::StateDir;
+use engram_harness_sdk::tool_manifest::{
+    manifest_from_env, ToolExecution, ToolManifest, ToolProvider,
+};
+#[cfg(test)]
+use engram_harness_sdk::tool_manifest::{parse_tool_manifest, with_browser_view};
 use engram_harness_sdk::{emit, Channels, ConnectionConfig, QueuedPrompt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -23,107 +28,11 @@ const MAX_SUMMARY: usize = 4096;
 const MAX_OAUTH_BUNDLE_BYTES: usize = 256 * 1024;
 const OPENAI_CODEX_PROVIDER: &str = "openai-codex";
 
-type ToolManifest = Vec<ManifestTool>;
-
-#[derive(Clone, Debug)]
-struct ManifestTool {
-    name: String,
-    description: String,
-    input_schema: Value,
-    execution: ToolExecution,
-    codex_native_binding: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolExecution {
-    Sync,
-    Deferred,
-}
-
-fn parse_tool_manifest(raw: &str) -> Result<ToolManifest, String> {
-    let value: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    let entries = value
-        .as_array()
-        .ok_or("ENGRAM_TOOLS must be a JSON array")?;
-    entries
-        .iter()
-        .map(|entry| {
-            let object = entry
-                .as_object()
-                .ok_or("ENGRAM_TOOLS entries must be objects")?;
-            let required_string = |field: &str| {
-                object
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("ENGRAM_TOOLS entry missing string {field}"))
-            };
-            let execution = match required_string("execution")?.as_str() {
-                "sync" => ToolExecution::Sync,
-                "deferred" => ToolExecution::Deferred,
-                other => return Err(format!("invalid ENGRAM_TOOLS execution {other}")),
-            };
-            let codex_native_binding = match object.get("nativeBindings") {
-                None => None,
-                Some(Value::Object(bindings)) => match bindings.get("codex") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(binding)) => Some(binding.clone()),
-                    Some(_) => {
-                        return Err("ENGRAM_TOOLS nativeBindings.codex must be a string".to_string())
-                    }
-                },
-                Some(_) => return Err("ENGRAM_TOOLS nativeBindings must be an object".to_string()),
-            };
-            Ok(ManifestTool {
-                name: required_string("name")?,
-                description: required_string("description")?,
-                input_schema: object
-                    .get("inputSchema")
-                    .cloned()
-                    .ok_or("ENGRAM_TOOLS entry missing inputSchema")?,
-                execution,
-                codex_native_binding,
-            })
-        })
-        .collect()
-}
-
-fn manifest_from_env() -> ToolManifest {
-    let manifest = match std::env::var("ENGRAM_TOOLS") {
-        Ok(raw) if !raw.trim().is_empty() => match parse_tool_manifest(&raw) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                tracing::error!(%error, "invalid ENGRAM_TOOLS manifest; exposing no dynamic tools");
-                Vec::new()
-            }
-        },
-        _ => Vec::new(),
-    };
-    with_browser_view(manifest, browser_view::enabled())
-}
-
-fn with_browser_view(mut manifest: ToolManifest, enabled: bool) -> ToolManifest {
-    if enabled
-        && !manifest
-            .iter()
-            .any(|tool| tool.name == browser_view::TOOL_NAME)
-    {
-        manifest.push(ManifestTool {
-            name: browser_view::TOOL_NAME.into(),
-            description: browser_view::TOOL_DESCRIPTION.into(),
-            input_schema: browser_view::input_schema(),
-            execution: ToolExecution::Sync,
-            codex_native_binding: None,
-        });
-    }
-    manifest
-}
-
 fn dynamic_tools(manifest: &ToolManifest) -> Value {
     Value::Array(
         manifest
             .iter()
-            .filter(|tool| tool.codex_native_binding.is_none())
+            .filter(|tool| tool.native_bindings.codex.is_none())
             .map(|tool| {
                 json!({
                     "name": tool.name,
@@ -215,7 +124,7 @@ async fn main() -> ExitCode {
         )
         .init();
     let mut cli = Cli::parse();
-    cli.tool_manifest = manifest_from_env();
+    cli.tool_manifest = manifest_from_env(ToolProvider::Codex);
     if !((cli.connect.is_some()) ^ (cli.port.is_some())) {
         tracing::error!("provide exactly one of --connect or --port");
         return ExitCode::from(2);
@@ -1329,7 +1238,7 @@ async fn handle_dynamic_tool_call(
     };
     let Some(tool) = manifest
         .iter()
-        .find(|tool| tool.name == tool_name && tool.codex_native_binding.is_none())
+        .find(|tool| tool.name == tool_name && tool.native_bindings.codex.is_none())
     else {
         tracing::error!(%call_id, %tool_name, "Codex requested an undeclared dynamic tool");
         let _ = server
@@ -1870,7 +1779,7 @@ async fn handle_message(
         let native_tool = tools
             .manifest
             .iter()
-            .find(|tool| tool.codex_native_binding.as_deref() == Some("requestUserInput"))
+            .find(|tool| tool.native_bindings.codex.as_deref() == Some("requestUserInput"))
             .map(|tool| tool.name.clone());
         let tool_name = native_tool.unwrap_or_else(|| {
             tracing::warn!(
@@ -2774,14 +2683,14 @@ done
             codex_bin: Some(codex_bin),
             state_dir,
             codex_home: None,
-            tool_manifest: manifest_from_env(),
+            tool_manifest: manifest_from_env(ToolProvider::Codex),
             test_api_key: Some("test-api-key".into()),
             test_credential_control: None,
         }
     }
 
     fn native_question_manifest() -> ToolManifest {
-        parse_tool_manifest(
+        parse_tool_manifest(ToolProvider::Codex,
             r#"[{"name":"ask_user_question","description":"Ask the user one or more structured questions.","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{"codex":"requestUserInput"}}]"#,
         )
         .unwrap()
@@ -3118,7 +3027,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-1","tool":"save_memory","arguments":{"text":"remember this"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, _) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(
+        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
             r#"[{"name":"save_memory","description":"Save a memory","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
         )
         .unwrap();
@@ -3228,7 +3137,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-plan","tool":"exit_plan_mode","arguments":{"plan":"draft plan"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, record) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(
+        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
             r#"[{"name":"exit_plan_mode","description":"Present the plan","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
         )
         .unwrap();
@@ -3319,7 +3228,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-plan","tool":"exit_plan_mode","arguments":{"plan":"draft"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, record) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(
+        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
             r#"[{"name":"exit_plan_mode","description":"Present the plan","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
         )
         .unwrap();
@@ -3432,7 +3341,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-1","tool":"save_memory","arguments":{"text":"remember this"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, record) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(
+        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
             r#"[{"name":"save_memory","description":"Save a memory","inputSchema":{"type":"object"},"execution":"sync","nativeBindings":{}}]"#,
         )
         .unwrap();
@@ -3727,7 +3636,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-1","tool":"save_memory","arguments":{"text":"remember this"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, _) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(
+        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
             r#"[{"name":"save_memory","description":"Save a memory","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
         )
         .unwrap();

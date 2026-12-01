@@ -875,25 +875,19 @@ pub struct RelayAck {
 
 // ---- Framing -----------------------------------------------------------
 
-/// Read one length-prefixed bincode frame. Mirrors
-/// `engram-agentd::proto::read_msg` so adapters can share a single
-/// codec.
+/// Read one length-prefixed bincode frame.
 pub async fn read_msg<R, T>(r: &mut R) -> std::io::Result<T>
 where
     R: AsyncReadExt + Unpin,
     T: DeserializeOwned,
 {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_MSG_BYTES {
-        return Err(std::io::Error::new(
+    let body = engram_transport::framing::read(r, MAX_MSG_BYTES, |len| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("harness frame length {len} exceeds MAX_MSG_BYTES ({MAX_MSG_BYTES})"),
-        ));
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
+        )
+    })
+    .await?;
     bincode::deserialize(&body)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bincode: {e}")))
 }
@@ -907,19 +901,13 @@ where
     let body = bincode::serialize(msg).map_err(|e| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bincode: {e}"))
     })?;
-    if body.len() > MAX_MSG_BYTES {
-        return Err(std::io::Error::new(
+    engram_transport::framing::write(w, &body, MAX_MSG_BYTES, |len| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "encoded harness frame {} exceeds MAX_MSG_BYTES ({MAX_MSG_BYTES})",
-                body.len()
-            ),
-        ));
-    }
-    let len = (body.len() as u32).to_be_bytes();
-    w.write_all(&len).await?;
-    w.write_all(&body).await?;
-    Ok(())
+            format!("encoded harness frame {len} exceeds MAX_MSG_BYTES ({MAX_MSG_BYTES})"),
+        )
+    })
+    .await
 }
 
 #[cfg(test)]

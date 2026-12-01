@@ -16,8 +16,6 @@ tokio.workspace = true
 tracing.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
-# vsock is a Linux-only kernel feature. The transport compiles only on
-# Linux; on macOS / other hosts the crate is an empty shell so the
-# workspace cargo check stays green everywhere.
+# Vsock requires Linux. Framing and transport traits are cross-platform.
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-vsock = "0.7"
