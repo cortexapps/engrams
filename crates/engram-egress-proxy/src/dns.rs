@@ -1,43 +1,13 @@
-//! Filtering DNS proxy for guest microVMs.
-//!
-//! The TCP/443 proxy enforces `manifest.network.allow_hosts` at SNI
-//! peek time — but DNS itself was an unconditional ACCEPT to 1.1.1.1
-//! at the iptables layer, which is a classic exfil channel: a
-//! compromised harness can encode data into subdomains of an
-//! attacker-controlled name and queries leave the host even when
-//! every TCP connection downstream is blocked. This module closes
-//! that channel by REDIRECTing both `udp/53` and `tcp/53` to a
-//! filtering DNS proxy that resolves only names already in
-//! `allow_hosts` (the same `HostList` the TCP/443 path uses).
-//!
-//! Wire shape:
-//! - **UDP** (the common case): receive a query, parse it via
-//!   `hickory-proto`, pull the first QNAME, check it against the
-//!   `SessionState` looked up by source-IP. Allowed → forward
-//!   verbatim to an upstream resolver and ship the response back
-//!   over the same socket. Denied → synthesize an `NXDOMAIN`
-//!   response (preserving the query's EDNS OPT if any) and send it
-//!   back. Queries from unknown source IPs (no `SessionState`) are
-//!   denied — we silently NXDOMAIN them so the guest's resolver
-//!   bails fast instead of timing out.
-//! - **TCP** (the >512-byte fallback): same logic, with the 2-byte
-//!   length prefix DNS-over-TCP adds.
-//!
-//! Why this matters even though the FORWARD chain default-DROPs
-//! everything: without this, the only thing protecting against
-//! exfil was the *explicit* `ACCEPT VM→1.1.1.1:53` iptables rules,
-//! which had to exist for any DNS to work. Removing those rules
-//! and routing all DNS through this proxy means a guest can only
-//! resolve names that the manifest's `allow_hosts` already permits
-//! a TCP connection to. Resolution and connection are filtered
-//! against the same list.
+//! DNS proxy that applies each guest's hostname policy to one question per query.
+//! UDP queries use unique upstream IDs; replies restore the guest's original ID.
+//! TCP queries use a separate upstream connection for each exchange.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::serialize::binary::BinDecodable;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,9 +23,7 @@ pub const DEFAULT_UPSTREAM: &str = "1.1.1.1:53";
 /// what glibc's resolver does before retrying.
 const UDP_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long we'll wait on an upstream TCP exchange. TCP DNS is the
-/// fallback for truncated UDP, so it should be at least as
-/// patient as a fresh UDP retry.
+/// Deadline for establishing an upstream TCP connection.
 const TCP_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Max DNS message size we'll buffer. EDNS bumps the typical 512
@@ -71,19 +39,14 @@ pub async fn serve_udp(
     registry: Arc<Registry>,
     upstream_addr: SocketAddr,
 ) -> std::io::Result<()> {
-    // One bound upstream socket per process. Responses come back
-    // here keyed by the DNS message ID; the demux loop dispatches
-    // them to the per-query reply targets. Production recursive
-    // resolvers randomize source ports for spoofing resistance; we
-    // sit host-side and only talk to a trusted upstream, so a
-    // single bound socket is fine.
+    // A shared socket carries queries with distinct upstream transaction IDs.
     let upstream = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     tracing::info!(
         listen = %socket.local_addr()?,
         upstream = %upstream_addr,
         "engram-egress-proxy DNS/udp serving",
     );
-    let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+    let pending = Arc::new(Mutex::new(PendingQueries::default()));
 
     // Demux loop: read upstream responses, look up the original
     // peer by message ID, send the bytes back. One task for the
@@ -94,20 +57,17 @@ pub async fn serve_udp(
     tokio::spawn(async move {
         let mut buf = vec![0u8; MAX_DGRAM];
         loop {
-            let (n, _) = match demux_upstream.recv_from(&mut buf).await {
+            let (n, src) = match demux_upstream.recv_from(&mut buf).await {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::warn!(error = %e, "upstream DNS recv failed; demux halting");
                     return;
                 }
             };
-            // DNS message ID is the first two bytes of the header.
-            if n < 12 {
-                continue;
-            }
-            let id = u16::from_be_bytes([buf[0], buf[1]]);
-            let entry = demux_pending.lock().remove(&id);
-            if let Some(peer) = entry {
+            let peer = demux_pending
+                .lock()
+                .accept_response(&mut buf[..n], src, upstream_addr);
+            if let Some(peer) = peer {
                 let _ = demux_socket.send_to(&buf[..n], peer).await;
             }
         }
@@ -136,11 +96,77 @@ pub async fn serve_udp(
     }
 }
 
-type PendingMap = Arc<Mutex<HashMap<u16, SocketAddr>>>;
+type PendingMap = Arc<Mutex<PendingQueries>>;
+
+struct PendingQuery {
+    peer: SocketAddr,
+    guest_id: u16,
+    question: Query,
+}
+
+#[derive(Default)]
+struct PendingQueries {
+    entries: HashMap<u16, Arc<PendingQuery>>,
+    next_id: u16,
+}
+
+impl PendingQueries {
+    fn insert(&mut self, peer: SocketAddr, query: &Message) -> Option<(u16, Arc<PendingQuery>)> {
+        if self.entries.len() == usize::from(u16::MAX) + 1 {
+            return None;
+        }
+        for _ in 0..=u16::MAX {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(id) {
+                let entry = Arc::new(PendingQuery {
+                    peer,
+                    guest_id: query.id(),
+                    question: query.queries().first()?.clone(),
+                });
+                slot.insert(entry.clone());
+                return Some((id, entry));
+            }
+        }
+        None
+    }
+
+    fn remove_if_current(&mut self, id: u16, token: &Arc<PendingQuery>) {
+        // The token remains alive until its timeout, even after an ID is reused.
+        if self
+            .entries
+            .get(&id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, token))
+        {
+            self.entries.remove(&id);
+        }
+    }
+
+    fn accept_response(
+        &mut self,
+        packet: &mut [u8],
+        source: SocketAddr,
+        upstream: SocketAddr,
+    ) -> Option<SocketAddr> {
+        if source != upstream {
+            return None;
+        }
+        let response = Message::from_bytes(packet).ok()?;
+        let entry = self.entries.get(&response.id())?;
+        if response.message_type() != MessageType::Response
+            || response.queries() != std::slice::from_ref(&entry.question)
+        {
+            return None;
+        }
+        let entry = self.entries.remove(&response.id())?;
+        packet[..2].copy_from_slice(&entry.guest_id.to_be_bytes());
+        Some(entry.peer)
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_udp(
-    pkt: Vec<u8>,
+    mut pkt: Vec<u8>,
     peer: SocketAddr,
     registry: Arc<Registry>,
     socket: Arc<UdpSocket>,
@@ -161,17 +187,21 @@ async fn handle_udp(
     };
     match decide(&registry, guest_ip, &query) {
         Decision::Allow => {
-            // Hold a slot for the upstream response before send to
-            // avoid racing the demux loop. Reaped by the timeout
-            // sweep below if no reply lands within UDP_UPSTREAM_TIMEOUT.
-            let id = query.id();
-            pending.lock().insert(id, peer);
+            let allocation = pending.lock().insert(peer, &query);
+            let Some((id, token)) = allocation else {
+                let response = build_response(&query, ResponseCode::ServFail);
+                if let Ok(bytes) = response.to_vec() {
+                    let _ = socket.send_to(&bytes, peer).await;
+                }
+                return;
+            };
+            pkt[..2].copy_from_slice(&id.to_be_bytes());
             if let Err(e) = upstream.send_to(&pkt, upstream_addr).await {
                 tracing::debug!(
                     peer = %peer, error = %e,
                     "upstream DNS send failed",
                 );
-                pending.lock().remove(&id);
+                pending.lock().remove_if_current(id, &token);
                 return;
             }
             // Reaper: if upstream never replies, drop the pending
@@ -180,7 +210,7 @@ async fn handle_udp(
             let pending_for_reap = pending.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(UDP_UPSTREAM_TIMEOUT).await;
-                pending_for_reap.lock().remove(&id);
+                pending_for_reap.lock().remove_if_current(id, &token);
             });
         }
         Decision::Deny(reason) => {
@@ -188,13 +218,13 @@ async fn handle_udp(
                 peer = %peer,
                 qname = ?query.queries().first().map(|q| q.name().to_utf8()),
                 reason = ?reason,
-                "DNS denied; responding NXDOMAIN",
+                "DNS query denied",
             );
-            let resp = build_nxdomain(&query);
+            let resp = build_response(&query, reason.response_code());
             let bytes = match resp.to_vec() {
                 Ok(b) => b,
                 Err(e) => {
-                    tracing::warn!(peer = %peer, error = %e, "encode NXDOMAIN failed");
+                    tracing::warn!(peer = %peer, error = %e, "encode DNS denial failed");
                     return;
                 }
             };
@@ -266,11 +296,11 @@ async fn handle_tcp(
                 stream.write_all(&resp).await?;
                 stream.flush().await?;
             }
-            Decision::Deny(_) => {
-                let resp = build_nxdomain(&query);
+            Decision::Deny(reason) => {
+                let resp = build_response(&query, reason.response_code());
                 let bytes = resp
                     .to_vec()
-                    .map_err(|e| std::io::Error::other(format!("encode NXDOMAIN: {e}")))?;
+                    .map_err(|e| std::io::Error::other(format!("encode DNS denial: {e}")))?;
                 let len = u16::try_from(bytes.len()).map_err(std::io::Error::other)?;
                 stream.write_all(&len.to_be_bytes()).await?;
                 stream.write_all(&bytes).await?;
@@ -310,16 +340,25 @@ enum Decision {
 #[derive(Debug)]
 enum DenyReason {
     UnknownGuest,
-    NoQuery,
+    InvalidQuestionCount,
     NotInAllowList,
 }
 
+impl DenyReason {
+    fn response_code(&self) -> ResponseCode {
+        match self {
+            Self::InvalidQuestionCount => ResponseCode::FormErr,
+            Self::UnknownGuest | Self::NotInAllowList => ResponseCode::NXDomain,
+        }
+    }
+}
+
 fn decide(registry: &Registry, guest_ip: Ipv4Addr, query: &Message) -> Decision {
+    let [q] = query.queries() else {
+        return Decision::Deny(DenyReason::InvalidQuestionCount);
+    };
     let Some(state) = registry.lookup(guest_ip) else {
         return Decision::Deny(DenyReason::UnknownGuest);
-    };
-    let Some(q) = query.queries().first() else {
-        return Decision::Deny(DenyReason::NoQuery);
     };
     let qname = q
         .name()
@@ -333,21 +372,7 @@ fn decide(registry: &Registry, guest_ip: Ipv4Addr, query: &Message) -> Decision 
     }
 }
 
-/// May the guest resolve this name?
-///
-/// This must answer the same question [`SessionState::decide`] answers for TCP,
-/// or a host the proxy is willing to intercept is one the guest cannot look up.
-/// A resolvable-but-refused name is fine (the connection is dropped); a
-/// reachable-but-unresolvable one is a broken integration.
-///
-/// So every source of reachability counts: the network allow-list, and any
-/// secret, injection or observe spec that names the host. Injections used to be
-/// missing, which only worked because a Google or Datadog host was ALSO in the
-/// network allow-list. ADR 0109 stopped adding a Google host there — a failed
-/// mint must leave nothing reachable — and that immediately made the inject
-/// hosts unresolvable.
-///
-/// A credential-exchange host is refused outright, matching `decide()`.
+/// Apply the same host reachability rules as the TCP proxy.
 fn name_allowed(state: &SessionState, qname: &str) -> bool {
     // ADR 0118: the session's OWN apps resolve unconditionally — before the
     // deny-list and before the allow-list. A sibling app is not an egress
@@ -369,14 +394,14 @@ fn name_allowed(state: &SessionState, qname: &str) -> bool {
         || state.observes.iter().any(|o| o.allow.matches(qname))
 }
 
-fn build_nxdomain(query: &Message) -> Message {
+fn build_response(query: &Message, code: ResponseCode) -> Message {
     let mut resp = Message::new();
     resp.set_id(query.id());
     resp.set_message_type(MessageType::Response);
     resp.set_op_code(query.op_code());
     resp.set_recursion_desired(query.recursion_desired());
     resp.set_recursion_available(true);
-    resp.set_response_code(ResponseCode::NXDomain);
+    resp.set_response_code(code);
     for q in query.queries() {
         resp.add_query(q.clone());
     }
@@ -412,6 +437,250 @@ mod tests {
         let r = Arc::new(Registry::new());
         r.register(state);
         r
+    }
+
+    fn local_registry() -> Arc<Registry> {
+        registry_with(SessionState {
+            session_id: SessionId::new(),
+            sandbox_id: engram_core::SandboxId::new(),
+            guest_ip: Ipv4Addr::LOCALHOST,
+            allow_all: false,
+            network_allow: HostList::from_manifest(&[], &["*.allowed.example".into()]).unwrap(),
+            secrets: Vec::new(),
+            injects: Vec::new(),
+            observes: Vec::new(),
+            guest_services: Vec::new(),
+            tunnels: Vec::new(),
+            apps: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn same_guest_id_maps_to_distinct_pending_replies() {
+        let mut pending = PendingQueries::default();
+        let first = make_query("a.allowed.example.", RecordType::A);
+        let second = make_query("b.allowed.example.", RecordType::AAAA);
+        let first_peer = "10.200.0.2:1234".parse().unwrap();
+        let second_peer = "10.200.0.6:1234".parse().unwrap();
+        let upstream = "1.1.1.1:53".parse().unwrap();
+        let (first_id, _) = pending.insert(first_peer, &first).unwrap();
+        let (second_id, _) = pending.insert(second_peer, &second).unwrap();
+        assert_ne!(first_id, second_id);
+        for (id, peer, query) in [
+            (second_id, second_peer, second),
+            (first_id, first_peer, first),
+        ] {
+            let mut response = build_response(&query, ResponseCode::NoError);
+            response.set_id(id);
+            let mut bytes = response.to_vec().unwrap();
+            assert_eq!(
+                pending.accept_response(&mut bytes, upstream, upstream),
+                Some(peer)
+            );
+            let response = Message::from_bytes(&bytes).unwrap();
+            assert_eq!(response.id(), query.id());
+            assert_eq!(response.queries(), query.queries());
+        }
+        assert!(pending.entries.is_empty());
+    }
+
+    #[test]
+    fn question_count_is_checked_before_the_allow_list() {
+        let registry = local_registry();
+        let mut query = make_query("a.allowed.example.", RecordType::A);
+        assert!(matches!(
+            decide(&registry, Ipv4Addr::LOCALHOST, &query),
+            Decision::Allow
+        ));
+        query.add_query(Query::query(
+            Name::from_str("denied.example.").unwrap(),
+            RecordType::A,
+        ));
+        for query in [Message::new(), query] {
+            let parsed = Message::from_bytes(&query.to_vec().unwrap()).unwrap();
+            let Decision::Deny(reason) = decide(&registry, Ipv4Addr::LOCALHOST, &parsed) else {
+                panic!("invalid question count must be denied");
+            };
+            assert!(matches!(reason, DenyReason::InvalidQuestionCount));
+            assert_eq!(
+                build_response(&parsed, reason.response_code()).response_code(),
+                ResponseCode::FormErr
+            );
+        }
+    }
+
+    #[test]
+    fn reaper_cannot_remove_a_reused_transaction_id() {
+        let mut pending = PendingQueries::default();
+        let query = make_query("a.allowed.example.", RecordType::A);
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        let (id, old) = pending.insert(peer, &query).unwrap();
+        pending.remove_if_current(id, &old);
+        pending.next_id = id;
+        let (new_id, new) = pending.insert(peer, &query).unwrap();
+        assert_eq!(id, new_id);
+        pending.remove_if_current(id, &old);
+        assert!(Arc::ptr_eq(pending.entries.get(&id).unwrap(), &new));
+        pending.remove_if_current(id, &new);
+        assert!(pending.entries.is_empty());
+    }
+
+    #[test]
+    fn id_exhaustion_never_overwrites_a_pending_query() {
+        let mut pending = PendingQueries::default();
+        let query = make_query("a.allowed.example.", RecordType::A);
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        let (first_id, first) = pending.insert(peer, &query).unwrap();
+        for _ in 0..u16::MAX {
+            assert!(pending.insert(peer, &query).is_some());
+        }
+        assert!(pending.insert(peer, &query).is_none());
+        assert!(Arc::ptr_eq(pending.entries.get(&first_id).unwrap(), &first));
+        pending.remove_if_current(first_id, &first);
+        assert_eq!(pending.insert(peer, &query).unwrap().0, first_id);
+    }
+
+    #[test]
+    fn unexpected_dns_replies_do_not_consume_pending_queries() {
+        let mut pending = PendingQueries::default();
+        let query = make_query("a.allowed.example.", RecordType::A);
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        let upstream = "127.0.0.1:53".parse().unwrap();
+        let (id, _) = pending.insert(peer, &query).unwrap();
+        let mut response = build_response(&query, ResponseCode::NoError);
+        response.set_id(id);
+        let bytes = response.to_vec().unwrap();
+        for source in ["127.0.0.2:53", "127.0.0.1:54"] {
+            assert!(pending
+                .accept_response(&mut bytes.clone(), source.parse().unwrap(), upstream)
+                .is_none());
+        }
+        assert!(pending
+            .accept_response(&mut [0; 2], upstream, upstream)
+            .is_none());
+        let mut wrong_question = build_response(
+            &make_query("b.allowed.example.", RecordType::A),
+            ResponseCode::NoError,
+        );
+        wrong_question.set_id(id);
+        assert!(pending
+            .accept_response(&mut wrong_question.to_vec().unwrap(), upstream, upstream)
+            .is_none());
+        let mut not_a_response = query.clone();
+        not_a_response.set_id(id);
+        assert!(pending
+            .accept_response(&mut not_a_response.to_vec().unwrap(), upstream, upstream)
+            .is_none());
+        let mut bytes = bytes;
+        assert_eq!(
+            pending.accept_response(&mut bytes, upstream, upstream),
+            Some(peer)
+        );
+        assert_eq!(Message::from_bytes(&bytes).unwrap().id(), query.id());
+        assert!(pending.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_guests_with_same_id_receive_their_own_answers() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let proxy_addr = proxy.local_addr().unwrap();
+            let task = tokio::spawn(serve_udp(
+                proxy,
+                local_registry(),
+                upstream.local_addr().unwrap(),
+            ));
+            let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let queries = [
+                make_query("a.allowed.example.", RecordType::A),
+                make_query("b.allowed.example.", RecordType::AAAA),
+            ];
+            first
+                .send_to(&queries[0].to_vec().unwrap(), proxy_addr)
+                .await
+                .unwrap();
+            second
+                .send_to(&queries[1].to_vec().unwrap(), proxy_addr)
+                .await
+                .unwrap();
+            let mut buf = [0; MAX_DGRAM];
+            let mut forwarded = Vec::new();
+            for _ in 0..2 {
+                let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+                forwarded.push((Message::from_bytes(&buf[..n]).unwrap(), peer));
+            }
+            assert_ne!(forwarded[0].0.id(), forwarded[1].0.id());
+            for (query, peer) in forwarded.into_iter().rev() {
+                let response = build_response(&query, ResponseCode::NoError);
+                upstream
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+            for (socket, query) in [first, second].iter().zip(&queries) {
+                let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+                let response = Message::from_bytes(&buf[..n]).unwrap();
+                assert_eq!(response.id(), query.id());
+                assert_eq!(response.queries(), query.queries());
+            }
+            task.abort();
+        })
+        .await
+        .expect("both guests receive their own replies");
+    }
+
+    #[tokio::test]
+    async fn udp_and_tcp_reject_zero_or_multiple_questions() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let registry = local_registry();
+            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let upstream_addr = upstream.local_addr().unwrap();
+            let udp_proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let udp_addr = udp_proxy.local_addr().unwrap();
+            let udp_task = tokio::spawn(serve_udp(udp_proxy, registry.clone(), upstream_addr));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tcp_addr = listener.local_addr().unwrap();
+            let tcp_task = tokio::spawn(serve_tcp(listener, registry.clone(), upstream_addr));
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut tcp = TcpStream::connect(tcp_addr).await.unwrap();
+            let mut multiple = make_query("a.allowed.example.", RecordType::A);
+            multiple.add_query(Query::query(
+                Name::from_str("denied.example.").unwrap(),
+                RecordType::A,
+            ));
+            for query in [Message::new(), multiple] {
+                assert!(matches!(
+                    decide(&registry, Ipv4Addr::LOCALHOST, &query),
+                    Decision::Deny(DenyReason::InvalidQuestionCount)
+                ));
+                let bytes = query.to_vec().unwrap();
+                client.send_to(&bytes, udp_addr).await.unwrap();
+                let mut buf = [0; MAX_DGRAM];
+                let (n, _) = client.recv_from(&mut buf).await.unwrap();
+                let response = Message::from_bytes(&buf[..n]).unwrap();
+                assert_eq!(response.response_code(), ResponseCode::FormErr);
+                assert_eq!(response.id(), query.id());
+                tcp.write_all(&u16::try_from(bytes.len()).unwrap().to_be_bytes())
+                    .await
+                    .unwrap();
+                tcp.write_all(&bytes).await.unwrap();
+                let len = tcp.read_u16().await.unwrap() as usize;
+                tcp.read_exact(&mut buf[..len]).await.unwrap();
+                let response = Message::from_bytes(&buf[..len]).unwrap();
+                assert_eq!(response.response_code(), ResponseCode::FormErr);
+                assert_eq!(response.id(), query.id());
+                assert_eq!(
+                    upstream.try_recv_from(&mut buf).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+            udp_task.abort();
+            tcp_task.abort();
+        })
+        .await
+        .expect("invalid question counts receive immediate errors");
     }
 
     #[test]
@@ -559,7 +828,7 @@ mod tests {
     #[test]
     fn nxdomain_response_preserves_id_and_question() {
         let q = make_query("evil.example.com.", RecordType::AAAA);
-        let resp = build_nxdomain(&q);
+        let resp = build_response(&q, ResponseCode::NXDomain);
         assert_eq!(resp.id(), q.id());
         assert_eq!(resp.message_type(), MessageType::Response);
         assert_eq!(resp.response_code(), ResponseCode::NXDomain);
@@ -602,13 +871,9 @@ mod tests {
 
     #[tokio::test]
     async fn udp_end_to_end_allowed_query_round_trips() {
-        // Wire a real socket-pair: a fake upstream UDP echoes a
-        // fixed A response; the proxy forwards an allowed query;
-        // the client receives the response.
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
-        // Upstream behaviour: turn the inbound query into a NOERROR
-        // answer with one A record pointing at 192.0.2.1 (TEST-NET-1).
+        // The fake upstream returns an empty successful response.
         let upstream_task = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DGRAM];
             let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();

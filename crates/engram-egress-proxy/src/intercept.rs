@@ -24,7 +24,6 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 
 use engram_core::SessionId;
@@ -34,9 +33,11 @@ use crate::google_denylist;
 use crate::graphql::{self, ParsedGraphql};
 use crate::inject;
 use crate::observe::{self, ObserveSink};
-use crate::registry::{InjectEntry, InjectRefresher, ObserveEntry, SecretEntry};
+use crate::registry::{
+    request_target_is_safe, InjectEntry, InjectRefresher, ObserveEntry, SecretEntry,
+};
 use crate::replayed::Replayed;
-use crate::resolver::{ResolveError, UpstreamResolver};
+use crate::resolver::{connect_upstream, ResolveError, UpstreamResolver};
 use crate::substitute::substitute;
 
 /// Cap on the HTTP/1 request header block. The block MUST terminate inside this
@@ -97,8 +98,7 @@ pub enum InterceptError {
     MalformedHeaderBlock {
         reason: &'static str,
     },
-    /// The request target can carry an authority only in proxy form. This proxy
-    /// authenticates the authority through SNI, so it accepts only origin form.
+    /// The request target must use origin form and have an unambiguous path.
     InvalidRequestTarget,
     /// ADR 0059: a GraphQL request to a gated endpoint was rejected — the body was
     /// unparseable / over-cap / unsupported framing, or its operation+field isn't
@@ -142,7 +142,10 @@ impl std::fmt::Display for InterceptError {
                 write!(f, "malformed HTTP/1.1 header block: {reason}")
             }
             Self::InvalidRequestTarget => {
-                write!(f, "request target is not in origin form")
+                write!(
+                    f,
+                    "request target has an unsupported form or ambiguous path"
+                )
             }
             Self::GraphqlRejected { reason } => {
                 write!(
@@ -329,7 +332,7 @@ where
     // doubles as the ServerName for the upstream TLS handshake —
     // that's the host the cert chain should authenticate.
     let upstream_addr = resolver.resolve(sni, port).await?;
-    let upstream_tcp = TcpStream::connect(upstream_addr).await?;
+    let upstream_tcp = connect_upstream(upstream_addr).await?;
     let mut connection_client_cfg = (*client_cfg).clone();
     connection_client_cfg
         .alpn_protocols
@@ -397,7 +400,7 @@ where
     prefix = bound;
 
     let (method, path) = inject::request_line(&prefix).ok_or(InterceptError::MalformedRequest)?;
-    if !request_target_is_origin_form(&path) {
+    if !request_target_is_safe(&path) {
         return Err(InterceptError::InvalidRequestTarget);
     }
     let head_request = method.eq_ignore_ascii_case("HEAD");
@@ -905,6 +908,9 @@ async fn evaluate_stream<'a>(
     path: &str,
     parsed_graphql: Option<&ParsedGraphql>,
 ) -> Result<StreamPlan<'a>, InterceptError> {
+    if !request_target_is_safe(path) {
+        return Err(InterceptError::InvalidRequestTarget);
+    }
     let matched: Vec<&'a InjectEntry> = if context.injects.is_empty() {
         Vec::new()
     } else if let Some(document) = parsed_graphql {
@@ -1356,10 +1362,6 @@ fn upstream_authority(sni: &str, port: u16) -> String {
     } else {
         format!("{sni}:{port}")
     }
-}
-
-fn request_target_is_origin_form(target: &str) -> bool {
-    target == "*" || target.starts_with('/')
 }
 
 /// Offset just past the CRLFCRLF that ends the HTTP/1 header block.
@@ -2701,6 +2703,50 @@ mod hardening_tests {
         assert!(text.contains("accept: */*"), "{text}");
     }
 
+    #[tokio::test]
+    async fn shared_stream_gate_rejects_traversal_before_injection() {
+        let entry = InjectEntry {
+            header_name: "authorization".into(),
+            header_template: "Bearer {}".into(),
+            allow: HostList::from_manifest(&["api.example".into()], &[]).unwrap(),
+            policy: RequestPolicy {
+                path_globs: vec!["/allowed/*".into()],
+                ..RequestPolicy::default()
+            },
+            mint_source: None,
+            cred: RefreshableCred::new("test-token".into(), None),
+        };
+        let context = StreamContext {
+            sni: "api.example",
+            port: 443,
+            secrets: &[],
+            injects: &[&entry],
+            observes: &[],
+            foreign_placeholders: &[],
+            session_id: SessionId::new(),
+            sink: None,
+            refresher: None,
+        };
+        for path in [
+            "/allowed/../forbidden",
+            "/allowed/%2e%2e/forbidden",
+            "/allowed/%2f../forbidden",
+            "/allowed//forbidden",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_stream(&context, "GET", path, None).await,
+                    Err(InterceptError::InvalidRequestTarget)
+                ),
+                "{path}"
+            );
+        }
+        let plan = evaluate_stream(&context, "GET", "/allowed/item?query=%2f", None)
+            .await
+            .unwrap();
+        assert_eq!(plan.matched.len(), 1);
+    }
+
     #[test]
     fn rejects_absolute_form_request_targets() {
         let target = inject::request_line(
@@ -2708,9 +2754,9 @@ mod hardening_tests {
         )
         .unwrap()
         .1;
-        assert!(!request_target_is_origin_form(&target));
-        assert!(request_target_is_origin_form("/v1?value=ok"));
-        assert!(request_target_is_origin_form("*"));
+        assert!(!request_target_is_safe(&target));
+        assert!(request_target_is_safe("/v1?value=ok"));
+        assert!(request_target_is_safe("*"));
     }
 
     #[tokio::test]

@@ -6,9 +6,8 @@
 //! registry maps `guest_ip → SessionState` for fast accept-time
 //! lookup.
 //!
-//! `register` / `unregister` are called by the coordinator at session
-//! create / destroy. We keep both maps (`by_guest_ip`,
-//! `by_session`) so unregister-by-session-id is O(1).
+//! Host policy updates register and unregister sessions. The guest-IP and
+//! session-ID maps stay in sync so cleanup cannot remove another session.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -303,22 +302,11 @@ impl GraphqlMatch {
     }
 }
 
-/// ADR 0056: the request shapes a Plane-B injection gates + applies to.
-/// Layered on top of the SNI host match. `methods` empty = any method;
-/// `path_globs` empty = any path.
-///
-/// `path_globs` are **glob patterns** — a `*` matches any run of characters
-/// (including `/`) — matched against the whole request path (the connector op's
-/// full `match.path`). So `POST /repos/o/r/pulls` matches `/repos/*/pulls` while
-/// `POST /repos/o/r/git/refs` does not. (These were once truncated at the first
-/// `*` and prefix-matched — a coarse over-match where `/repos/*/pulls` collapsed
-/// to `/repos/` and the gate fired on *any* `/repos/…` request; fixed in #413,
-/// renamed from `path_prefixes` to match.)
-///
-/// ADR 0059: when `graphql` is `Some`, this entry gates a GraphQL operation — the
-/// request must still satisfy `methods`/`path_globs` (the `POST /graphql`
-/// endpoint), AND the body-parsed top-level operation must match. REST entries
-/// leave `graphql` `None`; their `allows(method, path)` semantics are unchanged.
+/// Request shapes permitted for a host-matched injection.
+/// Empty method and path lists allow any method and any unambiguous path.
+/// Path globs match the whole target; `*` includes `/` unless the pattern has
+/// a `segment:` or `segment-path:` prefix. GraphQL entries also require a
+/// matching body-parsed operation and field.
 #[derive(Clone, Debug, Default)]
 pub struct RequestPolicy {
     pub methods: Vec<String>,
@@ -341,12 +329,15 @@ impl RequestPolicy {
         self.methods.is_empty() || self.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
     }
 
-    /// Glob path match over the whole path; empty `path_globs` = any path.
+    /// Glob path match over an unambiguous path; empty `path_globs` = any safe path.
     /// A `segment:` prefix makes each `*` stop at `/`. `segment-path:` also
     /// excludes the query string from matching; Google Cloud policies and
     /// connector operations that gate one resource path use it, because
     /// clients add query parameters such as `alt=json` or `per_page`.
     pub fn path_matches(&self, path: &str) -> bool {
+        if !request_target_is_safe(path) {
+            return false;
+        }
         self.path_globs.is_empty()
             || self.path_globs.iter().any(|pattern| {
                 if let Some(pattern) = pattern.strip_prefix("segment-path:") {
@@ -358,6 +349,41 @@ impl RequestPolicy {
                 }
             })
     }
+}
+
+/// Reject paths whose interpretation can change before upstream routing.
+/// Query values do not participate in path normalization.
+pub(crate) fn request_target_is_safe(target: &str) -> bool {
+    if target == "*" {
+        return true;
+    }
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    if !path.starts_with('/')
+        || target.contains('#')
+        || path.contains('\\')
+        || path.contains("//")
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return false;
+    }
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let Some(high) = bytes.next().and_then(|b| char::from(b).to_digit(16)) else {
+                return false;
+            };
+            let Some(low) = bytes.next().and_then(|b| char::from(b).to_digit(16)) else {
+                return false;
+            };
+            // Encoded '%' permits another decoding pass to hide a separator.
+            if matches!(high * 16 + low, 0..=31 | 127 | 0x25 | 0x2e | 0x2f | 0x5c) {
+                return false;
+            }
+        } else if byte.is_ascii_control() || byte == b' ' {
+            return false;
+        }
+    }
+    true
 }
 
 /// Glob match: `*` matches any run of characters (including `/`); the pattern
@@ -480,20 +506,23 @@ impl Registry {
         Self::default()
     }
 
-    /// Replaces any prior registration for this `session_id`.
+    /// Replace prior registrations for this session or guest IP.
     pub fn register(&self, state: SessionState) {
         let guest_ip = state.guest_ip;
         let session_id = state.session_id;
         let arc = Arc::new(state);
         let mut g = self.inner.write();
-        // Remove any stale guest_ip mapping if the session moved
-        // (shouldn't happen — sandbox ids are stable — but defensive).
+        // A session can move to a different guest IP.
         if let Some(old_ip) = g.by_session.insert(session_id, guest_ip) {
             if old_ip != guest_ip {
                 g.by_guest_ip.remove(&old_ip);
             }
         }
-        g.by_guest_ip.insert(guest_ip, arc);
+        if let Some(displaced) = g.by_guest_ip.insert(guest_ip, arc) {
+            if displaced.session_id != session_id {
+                g.by_session.remove(&displaced.session_id);
+            }
+        }
     }
 
     pub fn unregister(&self, session_id: SessionId) {
@@ -829,6 +858,46 @@ mod tests {
     }
 
     #[test]
+    fn reused_guest_ip_keeps_the_new_sessions_policy() {
+        let registry = Registry::new();
+        let old = state();
+        let old_id = old.session_id;
+        let new = state();
+        let new_id = new.session_id;
+        let ip = new.guest_ip;
+        registry.register(old);
+        registry.register(new);
+        registry.unregister(old_id);
+        assert_eq!(registry.lookup(ip).unwrap().session_id, new_id);
+        assert_eq!(registry.session_ids(), vec![new_id]);
+        assert_eq!(registry.live_count(), 1);
+        registry.unregister(new_id);
+        assert!(registry.lookup(ip).is_none());
+        assert_eq!(registry.live_count(), 0);
+    }
+
+    #[test]
+    fn displaced_session_can_register_at_a_new_ip() {
+        let registry = Registry::new();
+        let mut moved = state();
+        let original_ip = moved.guest_ip;
+        let replacement = state();
+        let replacement_id = replacement.session_id;
+        registry.register(moved.clone());
+        registry.register(replacement);
+        moved.guest_ip = Ipv4Addr::new(10, 200, 0, 6);
+        let moved_ip = moved.guest_ip;
+        let moved_id = moved.session_id;
+        registry.register(moved);
+        assert_eq!(
+            registry.lookup(original_ip).unwrap().session_id,
+            replacement_id
+        );
+        assert_eq!(registry.lookup(moved_ip).unwrap().session_id, moved_id);
+        assert_eq!(registry.live_count(), 2);
+    }
+
+    #[test]
     fn unregister_unknown_session_is_noop() {
         let r = Registry::new();
         r.unregister(SessionId::new());
@@ -1088,6 +1157,57 @@ mod tests {
         e.refresh_if_stale(SessionId::new(), &r).await;
         assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(e.secret(), "stale");
+    }
+
+    #[test]
+    fn path_policies_reject_traversal_before_glob_matching() {
+        for patterns in [
+            vec![],
+            vec!["/allowed/*"],
+            vec!["segment:/allowed/*/forbidden"],
+            vec!["segment-path:/allowed/*/forbidden"],
+        ] {
+            let policy = RequestPolicy {
+                path_globs: patterns.iter().map(|p| (*p).into()).collect(),
+                ..RequestPolicy::default()
+            };
+            assert!(policy.path_matches("/allowed/item/forbidden"));
+            for path in [
+                "/allowed/../forbidden",
+                "/allowed/./forbidden",
+                "/allowed/%2e%2e/forbidden",
+                "/allowed/%2E./forbidden",
+                "/allowed/%2f../forbidden",
+                "/allowed/%2F../forbidden",
+                "/allowed/%5c../forbidden",
+                "/allowed/%5C../forbidden",
+                "/allowed/\\../forbidden",
+                "/allowed//forbidden",
+                "/allowed/%252e%252e/forbidden",
+                "/allowed/%/forbidden",
+                "/allowed/%00/forbidden",
+                "/allowed/../forbidden?alt=json",
+                "//allowed/item/forbidden",
+                "/allowed/item/forbidden#fragment",
+            ] {
+                assert!(!policy.path_matches(path), "{patterns:?}: {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn safe_paths_keep_query_values_and_ordinary_escapes() {
+        for path in [
+            "/",
+            "*",
+            "/allowed/",
+            "/allowed/file.json",
+            "/allowed/a%20b",
+            "/allowed/%E2%82%AC",
+            "/allowed/item?next=../%2f//%5c",
+        ] {
+            assert!(RequestPolicy::default().path_matches(path), "{path}");
+        }
     }
 
     #[test]
