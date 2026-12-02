@@ -32,6 +32,9 @@ import { PaneStatus } from "./PaneStatus";
 
 export interface TerminalPaneProps {
   sessionId: string;
+  /** False while the pane is mounted but not shown. Opening the shell resumes
+   *  an idle session, so a hidden pane waits to reconnect until it is shown. */
+  visible?: boolean;
 }
 
 const ttyClient = {
@@ -127,8 +130,11 @@ export function TerminalPane(props: TerminalPaneProps) {
   );
 }
 
-function TerminalContent({ sessionId }: TerminalPaneProps) {
+function TerminalContent({ sessionId, visible = true }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const visibleRef = useRef(visible);
+  // Set by the mount effect while a dropped connection waits for the pane to show.
+  const resumeRef = useRef<(() => void) | null>(null);
   const [status, setStatus] = useState<"loading" | "connecting" | "connected" | "closed" | "error">(
     "loading",
   );
@@ -279,7 +285,18 @@ function TerminalContent({ sessionId }: TerminalPaneProps) {
             retries += 1;
             setStatus("connecting");
             setErrorMessage(null);
-            retryTimer = setTimeout(connect, delay);
+            const retryWhenVisible = () => {
+              if (visibleRef.current) {
+                connect();
+              } else {
+                resumeRef.current = () => {
+                  resumeRef.current = null;
+                  connect();
+                };
+              }
+            };
+            if (visibleRef.current) retryTimer = setTimeout(retryWhenVisible, delay);
+            else retryWhenVisible();
             return;
           }
           const reason =
@@ -310,6 +327,7 @@ function TerminalContent({ sessionId }: TerminalPaneProps) {
 
     return () => {
       disposed = true;
+      resumeRef.current = null;
       clearTimeout(retryTimer);
       clearTimeout(stableTimer);
       try {
@@ -338,6 +356,11 @@ function TerminalContent({ sessionId }: TerminalPaneProps) {
       }
     };
   }, [sessionId, reconnectKey]);
+
+  useEffect(() => {
+    visibleRef.current = visible;
+    if (visible) resumeRef.current?.();
+  }, [visible]);
 
   const caption = status === "loading" ? "loading terminal renderer…" : "opening shell…";
   const message =

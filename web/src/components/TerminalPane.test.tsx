@@ -278,6 +278,43 @@ describe("TerminalPane reconnect", () => {
     expect(second.send).toHaveBeenCalledWith('{"AuthToken":"","columns":80,"rows":24}');
   });
 
+  test("a drop while hidden waits, then reconnects when the pane is shown", async () => {
+    vi.useFakeTimers();
+    const view = render(<TerminalPane sessionId="s1" visible={false} />);
+    await flush();
+    closeSocket();
+    await advance(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    view.rerender(<TerminalPane sessionId="s1" visible />);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    view.rerender(<TerminalPane sessionId="s1" visible={false} />);
+    view.rerender(<TerminalPane sessionId="s1" visible />);
+    expect(MockWebSocket.instances).toHaveLength(2);
+  });
+
+  test("a pending retry does not connect if the pane is hidden first", async () => {
+    vi.useFakeTimers();
+    const view = render(<TerminalPane sessionId="s1" visible />);
+    await flush();
+    closeSocket();
+    view.rerender(<TerminalPane sessionId="s1" visible={false} />);
+    await advance(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    view.rerender(<TerminalPane sessionId="s1" visible />);
+    expect(MockWebSocket.instances).toHaveLength(2);
+  });
+
+  test("a drop while visible reconnects after the backoff", async () => {
+    vi.useFakeTimers();
+    render(<TerminalPane sessionId="s1" visible />);
+    await flush();
+    closeSocket();
+    await advance(499);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    await advance(1);
+    expect(MockWebSocket.instances).toHaveLength(2);
+  });
+
   test("marks where the new shell starts after an automatic reconnect", async () => {
     vi.useFakeTimers();
     render(<TerminalPane sessionId="s1" />);

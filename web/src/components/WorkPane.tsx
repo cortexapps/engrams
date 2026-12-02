@@ -416,7 +416,7 @@ export function WorkPane({
             className="absolute inset-0"
             style={{ display: effectiveTab === "shell" ? "block" : "none" }}
           >
-            <TerminalPane sessionId={sessionId} />
+            <TerminalPane sessionId={sessionId} visible={open && effectiveTab === "shell"} />
           </div>
         )}
         {browserEnabled && browserEverActive && (
