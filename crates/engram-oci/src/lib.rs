@@ -14,16 +14,17 @@
 //! its encrypted Postgres registry-credential store; tests / the host
 //! agent's anonymous-only path use [`AnonymousResolver`].
 //!
-//! ## HTTP fallback for local registries
+//! ## Registry address policy
 //!
 //! HTTPS and public registry addresses are the defaults. Local development
 //! must set `ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1` for loopback HTTP.
 //! Private HTTPS registries require `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1`.
-//! Address checks cover the initial registry and the HEAD token endpoint;
-//! oci-client owns its redirects and token requests, so network egress policy
-//! must also restrict those destinations and DNS rebinding.
+//! A registry's addresses are checked once per client, and the HEAD token
+//! endpoint on each mint. oci-client owns its redirects, token requests, and
+//! DNS, so network egress policy must also restrict those destinations and
+//! DNS rebinding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,6 +99,9 @@ pub struct OciClient {
     ranged_pull: RangedPullConfig,
     allow_insecure_loopback: bool,
     allow_private_registries: bool,
+    /// Registries that passed [`Self::validate_registry`] under this
+    /// client's policy, so each pull part does not repeat a DNS lookup.
+    validated_registries: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Transient-retry policy for streaming ONE (potentially multi-GB) blob
@@ -194,10 +198,7 @@ impl OciClient {
         Self {
             inner,
             inner_http,
-            http: engram_tls::client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("OCI HTTP client"),
+            http: head_client(false),
             head_tokens: Arc::new(Mutex::new(HashMap::new())),
             auth,
             blob_retry: BlobRetryConfig::default(),
@@ -207,7 +208,17 @@ impl OciClient {
             allow_private_registries: std::env::var("ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES")
                 .as_deref()
                 == Ok("1"),
+            validated_registries: Arc::default(),
         }
+        .with_policy_reset()
+    }
+
+    /// Rebuild the policy-dependent state after a policy change. A clone
+    /// with a different policy must not share the validation cache.
+    fn with_policy_reset(mut self) -> Self {
+        self.http = head_client(self.allow_private_registries);
+        self.validated_registries = Arc::default();
+        self
     }
 
     /// Override the per-blob transient-retry policy (default: 5 attempts,
@@ -234,13 +245,13 @@ impl OciClient {
     /// Permit plaintext HTTP to loopback registries for local development.
     pub fn with_insecure_loopback(mut self, allow: bool) -> Self {
         self.allow_insecure_loopback = allow;
-        self
+        self.with_policy_reset()
     }
 
     /// Permit private registry addresses. HTTPS remains required off loopback.
     pub fn with_private_registries(mut self, allow: bool) -> Self {
         self.allow_private_registries = allow;
-        self
+        self.with_policy_reset()
     }
 
     fn uses_http(&self, registry: &str) -> bool {
@@ -248,9 +259,16 @@ impl OciClient {
     }
 
     async fn validate_registry(&self, registry: &str) -> Result<(), OciError> {
+        if self.validated_registries.lock().contains(registry) {
+            return Ok(());
+        }
         let url = reqwest::Url::parse(&format!("https://{registry}"))
             .map_err(|e| OciError::InvalidUri(format!("invalid registry: {e}")))?;
-        self.validate_destination(&url).await
+        self.validate_destination(&url).await?;
+        self.validated_registries
+            .lock()
+            .insert(registry.to_string());
+        Ok(())
     }
 
     async fn validate_destination(&self, url: &reqwest::Url) -> Result<(), OciError> {
@@ -1031,6 +1049,37 @@ fn is_loopback_host(host: &str) -> bool {
             })
 }
 
+/// The client for blob HEAD probes. A registry may redirect a HEAD to its
+/// storage backend; a redirect to plaintext, loopback, or a private address
+/// literal stops unless private registries are allowed.
+fn head_client(allow_private: bool) -> reqwest::Client {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        let host = url
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let host_allowed = !host.is_empty()
+            && !is_loopback_host(host)
+            && host
+                .parse::<std::net::IpAddr>()
+                .map_or(true, |ip| !forbidden_ip(ip));
+        if url.scheme() == "https" && (allow_private || host_allowed) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    engram_tls::client_builder()
+        .redirect(policy)
+        .build()
+        .expect("OCI HTTP client")
+}
+
 fn forbidden_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(ip) => {
@@ -1196,6 +1245,8 @@ mod tests {
         let private = safe.with_private_registries(true);
         private.validate_registry("10.0.0.1").await.unwrap();
         assert!(!private.uses_http("localhost"));
+        let strict = private.with_private_registries(false);
+        assert!(strict.validate_registry("10.0.0.1").await.is_err());
     }
 
     #[test]
