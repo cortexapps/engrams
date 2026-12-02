@@ -102,7 +102,7 @@ fn write_hosts(path: &Path, hosts: &HostsFile) -> io::Result<()> {
     let mut body = serde_json::to_vec_pretty(hosts)?;
     body.push(b'\n');
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let (temp_path, mut file) = loop {
+    let (temp_path, file) = loop {
         let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let temp_path = dir.join(format!(".hosts.{}.{id}.tmp", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
@@ -118,16 +118,29 @@ fn write_hosts(path: &Path, hosts: &HostsFile) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let result = (|| {
-        file.write_all(&body)?;
-        file.sync_all()?;
-        std::fs::rename(&temp_path, path)
-    })();
-    drop(file);
-    if result.is_err() {
-        std::fs::remove_file(&temp_path)?;
+    // The file closes before the rename: Windows cannot rename an open file.
+    if let Err(e) = write_synced(file, &body).and_then(|()| std::fs::rename(&temp_path, path)) {
+        // The write or rename error is the one to report.
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e);
     }
-    result
+    sync_dir(dir)
+}
+
+fn write_synced(mut file: std::fs::File, body: &[u8]) -> io::Result<()> {
+    file.write_all(body)?;
+    file.sync_all()
+}
+
+/// Makes a rename in `dir` durable.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 pub fn stored_credential(host: &str) -> io::Result<Option<HostCredential>> {
@@ -203,7 +216,7 @@ mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
