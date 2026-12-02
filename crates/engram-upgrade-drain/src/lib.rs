@@ -110,26 +110,23 @@ pub fn plan(target: u32, hosts: &[UpgradeHost], sessions: &[UpgradeSession]) -> 
         if !s.host_id.is_some_and(|h| old.contains(&h)) {
             continue;
         }
-        match s.state.as_str() {
-            state if state == SessionState::Active.as_str() => {
-                actions.push(DrainAction::Evict(s.id.clone()))
-            }
-            state if state == SessionState::Parked.as_str() => {
-                actions.push(DrainAction::Resume(s.id.clone()))
-            }
-            state
-                if [
-                    SessionState::Pending,
-                    SessionState::Created,
-                    SessionState::Evacuating,
-                    SessionState::Evicting,
-                ]
-                .iter()
-                .any(|s| s.as_str() == state) =>
-            {
-                waiting.push(s.id.clone())
-            }
-            state if state == SessionState::Unreachable.as_str() => unreachable.push(s.id.clone()),
+        use SessionState::*;
+        let state = [
+            Active,
+            Parked,
+            Pending,
+            Created,
+            Evacuating,
+            Evicting,
+            Unreachable,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == s.state);
+        match state {
+            Some(Active) => actions.push(DrainAction::Evict(s.id.clone())),
+            Some(Parked) => actions.push(DrainAction::Resume(s.id.clone())),
+            Some(Pending | Created | Evacuating | Evicting) => waiting.push(s.id.clone()),
+            Some(Unreachable) => unreachable.push(s.id.clone()),
             _ => {}
         }
     }
