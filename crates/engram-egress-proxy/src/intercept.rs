@@ -33,9 +33,7 @@ use crate::google_denylist;
 use crate::graphql::{self, ParsedGraphql};
 use crate::inject;
 use crate::observe::{self, ObserveSink};
-use crate::registry::{
-    request_target_is_safe, InjectEntry, InjectRefresher, ObserveEntry, SecretEntry,
-};
+use crate::registry::{InjectEntry, InjectRefresher, ObserveEntry, SecretEntry};
 use crate::replayed::Replayed;
 use crate::resolver::{connect_upstream, ResolveError, UpstreamResolver};
 use crate::substitute::substitute;
@@ -98,7 +96,8 @@ pub enum InterceptError {
     MalformedHeaderBlock {
         reason: &'static str,
     },
-    /// The request target must use origin form and have an unambiguous path.
+    /// The request target can carry an authority only in proxy form. This proxy
+    /// authenticates the authority through SNI, so it accepts only origin form.
     InvalidRequestTarget,
     /// ADR 0059: a GraphQL request to a gated endpoint was rejected — the body was
     /// unparseable / over-cap / unsupported framing, or its operation+field isn't
@@ -142,10 +141,7 @@ impl std::fmt::Display for InterceptError {
                 write!(f, "malformed HTTP/1.1 header block: {reason}")
             }
             Self::InvalidRequestTarget => {
-                write!(
-                    f,
-                    "request target has an unsupported form or ambiguous path"
-                )
+                write!(f, "request target is not in origin form")
             }
             Self::GraphqlRejected { reason } => {
                 write!(
@@ -400,7 +396,7 @@ where
     prefix = bound;
 
     let (method, path) = inject::request_line(&prefix).ok_or(InterceptError::MalformedRequest)?;
-    if !request_target_is_safe(&path) {
+    if !request_target_is_origin_form(&path) {
         return Err(InterceptError::InvalidRequestTarget);
     }
     let head_request = method.eq_ignore_ascii_case("HEAD");
@@ -908,9 +904,6 @@ async fn evaluate_stream<'a>(
     path: &str,
     parsed_graphql: Option<&ParsedGraphql>,
 ) -> Result<StreamPlan<'a>, InterceptError> {
-    if !request_target_is_safe(path) {
-        return Err(InterceptError::InvalidRequestTarget);
-    }
     let matched: Vec<&'a InjectEntry> = if context.injects.is_empty() {
         Vec::new()
     } else if let Some(document) = parsed_graphql {
@@ -1362,6 +1355,10 @@ fn upstream_authority(sni: &str, port: u16) -> String {
     } else {
         format!("{sni}:{port}")
     }
+}
+
+fn request_target_is_origin_form(target: &str) -> bool {
+    target == "*" || target.starts_with('/')
 }
 
 /// Offset just past the CRLFCRLF that ends the HTTP/1 header block.
@@ -2716,7 +2713,7 @@ mod hardening_tests {
             mint_source: None,
             cred: RefreshableCred::new("test-token".into(), None),
         };
-        let context = StreamContext {
+        let gated = StreamContext {
             sni: "api.example",
             port: 443,
             secrets: &[],
@@ -2735,16 +2732,25 @@ mod hardening_tests {
         ] {
             assert!(
                 matches!(
-                    evaluate_stream(&context, "GET", path, None).await,
-                    Err(InterceptError::InvalidRequestTarget)
+                    evaluate_stream(&gated, "GET", path, None).await,
+                    Err(InterceptError::RequestRejected { .. })
                 ),
                 "{path}"
             );
         }
-        let plan = evaluate_stream(&context, "GET", "/allowed/item?query=%2f", None)
+        for path in ["/allowed/item?query=%2f", "/allowed/group%2Fproject"] {
+            let plan = evaluate_stream(&gated, "GET", path, None).await.unwrap();
+            assert_eq!(plan.matched.len(), 1, "{path}");
+        }
+        // A host without injections has no path policy to bypass.
+        let ungated = StreamContext {
+            injects: &[],
+            ..gated
+        };
+        let plan = evaluate_stream(&ungated, "GET", "/a//b/../c", None)
             .await
             .unwrap();
-        assert_eq!(plan.matched.len(), 1);
+        assert!(plan.matched.is_empty());
     }
 
     #[test]
@@ -2754,9 +2760,9 @@ mod hardening_tests {
         )
         .unwrap()
         .1;
-        assert!(!request_target_is_safe(&target));
-        assert!(request_target_is_safe("/v1?value=ok"));
-        assert!(request_target_is_safe("*"));
+        assert!(!request_target_is_origin_form(&target));
+        assert!(request_target_is_origin_form("/v1?value=ok"));
+        assert!(request_target_is_origin_form("*"));
     }
 
     #[tokio::test]
