@@ -21,6 +21,7 @@
  *   - TaskService.*             → native impl (Task 19)
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter, Transport, HandlerContext } from "@connectrpc/connect";
 import type { DescService } from "@bufbuild/protobuf";
@@ -50,11 +51,7 @@ export interface PassthroughSpec {
  * Injected getSession implementation. The default is getSessionFromHeaders
  * (auth/session.ts); tests inject a stub.
  */
-export type GetSession = (
-  headers: Headers,
-) => Promise<{
-  user: { id: string; role?: string | null; email?: string | null };
-} | null>;
+export type { GetSession } from "../auth/types.ts";
 
 /**
  * Injected session-owner resolver. The default is the DB-backed

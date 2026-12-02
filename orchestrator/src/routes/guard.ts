@@ -16,6 +16,7 @@
  *   const user = await guard(c, 'read');  // throws HTTPException on failure
  */
 
+import type { GetSession } from "../auth/types.ts";
 import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { subject } from "@casl/ability";
@@ -28,10 +29,7 @@ import type { Actions } from "../authz/ability.ts";
 // Types
 // ---------------------------------------------------------------------------
 
-/** Injected getSession implementation (same shape as passthrough.ts). */
-export type GetSession = (headers: Headers) => Promise<{
-  user: { id: string; role?: string | null; email?: string | null; name?: string | null };
-} | null>;
+export type { GetSession } from "../auth/types.ts";
 
 /** Injected session-owner resolver. */
 export type ResolveOwner = (sessionId: string) => Promise<string | null>;
@@ -56,6 +54,20 @@ export type GuardResult = { ok: true; user: GuardUser } | { ok: false; status: 4
 // ---------------------------------------------------------------------------
 // Pure authorization check
 // ---------------------------------------------------------------------------
+
+/** Require an admin for an HTTP request. */
+export async function requireAdmin(
+  headers: Headers,
+  getSession: GetSession = getSessionFromHeaders,
+): Promise<GuardUser> {
+  const session = await getSession(headers);
+  if (!session) throw new HTTPException(401, { message: "unauthenticated" });
+  const user = { id: session.user.id, role: session.user.role ?? "user" };
+  if (!abilityFor(user).can("manage", "all")) {
+    throw new HTTPException(403, { message: "admin required" });
+  }
+  return user;
+}
 
 /**
  * Resolve + authorize a session-scoped request from raw `Headers` — the

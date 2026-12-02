@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { GoogleAccessToken, WifIdentity } from "../integrations/google-wif.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
 import {
+  bearerMatches,
   makeConnectionCredentialBrokerRoute,
   type CredentialBrokerSessionStore,
 } from "../routes/connection-credential-broker.ts";
@@ -227,5 +228,18 @@ describe("named-connection credential broker", () => {
     // 502 (retryable), never a mint on unverified session state.
     expect((await app.request(path, post(body))).status).toBe(502);
     expect(exchanges).toBe(0);
+  });
+});
+
+describe("broker bearer comparison", () => {
+  test.each([undefined, "", "Bearer "])("rejects an empty secret with header %p", (header) => {
+    expect(bearerMatches(header, "")).toBe(false);
+  });
+
+  test("requires the exact bearer", () => {
+    expect(bearerMatches("Bearer secret", "secret")).toBe(true);
+    for (const header of [undefined, "", "secret", "Basic secret", "Bearer secreT", "Bearer secret "]) {
+      expect(bearerMatches(header, "secret")).toBe(false);
+    }
   });
 });

@@ -25,7 +25,7 @@ export function makeDisableImageGuard(deps?: {
   images?: ImagesClient;
 }): (req: unknown, ctx: HandlerContext) => Promise<void> {
   const store: ProfileStore = deps?.store ?? makeProfileStore(getDb());
-  const images: ImagesClient = deps?.images ?? (defaultImages as unknown as ImagesClient);
+  const images: ImagesClient = deps?.images ?? defaultImages;
 
   return async (req: unknown) => {
     const imageUri = (req as { imageUri?: string }).imageUri;

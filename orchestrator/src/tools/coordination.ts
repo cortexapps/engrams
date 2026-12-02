@@ -33,7 +33,6 @@ import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
 import {
   compileSessionCreateInput,
-  type HarnessCatalogClient,
   type SessionCreateInput,
 } from "../rpc/task-create.ts";
 import type { ImagesClient } from "../rpc/profiles.ts";
@@ -284,7 +283,7 @@ async function compileChildInput(
     {
       images: imagesClient,
       connectors: { list: () => makeConnectorStore(db).list() },
-      harnessCatalog: harnessCatalog as unknown as HarnessCatalogClient,
+      harnessCatalog,
       toolRegistry: productionTools,
       resolveUserToken: (envVar) => (ownerId ? secrets.get(ownerId, envVar) : Promise.resolve(null)),
       resolveAllUserTokens: () => (ownerId ? secrets.getAll(ownerId) : Promise.resolve({})),

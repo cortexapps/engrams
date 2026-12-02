@@ -152,7 +152,7 @@ export function makeMeRoute(deps?: MeDeps): Hono {
   // time (tests inject fakes).
   const resolveStore = (): UserSecretStore => deps?.secrets ?? makeUserSecretStore();
   const resolveCatalog = (): HarnessCatalogReader =>
-    deps?.harnessCatalog ?? (defaultHarnessCatalog as unknown as HarnessCatalogReader);
+    deps?.harnessCatalog ?? defaultHarnessCatalog;
   const resolveOAuth = (): OAuthCredentialClient =>
     deps?.oauth ?? defaultOAuthCredential;
 
