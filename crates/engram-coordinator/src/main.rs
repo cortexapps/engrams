@@ -364,8 +364,7 @@ async fn main() -> Result<(), CoordinatorError> {
         harness_listen_addr: cli.harness_listen_addr,
         app_grpc_addr: cli.app_grpc_addr,
         app_grpc_tokens: cli.app_grpc_tokens.clone(),
-        // Treat a set-but-empty env var as unset (same reasoning as the
-        // token lists above) — an empty committer email must not stamp.
+        // An empty committer email must not stamp.
         git_committer_email: cli.git_committer_email.clone().filter(|e| !e.is_empty()),
         git_committer_name: cli.git_committer_name.clone(),
     };
