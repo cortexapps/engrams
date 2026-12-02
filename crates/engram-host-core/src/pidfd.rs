@@ -1,4 +1,6 @@
 //! Process handles whose identity is stable after the descriptor is opened.
+//! A pidfd stays bound to its process when the kernel reuses the pid, and
+//! it becomes poll-readable when the process exits.
 
 use std::io;
 #[cfg(target_os = "linux")]
