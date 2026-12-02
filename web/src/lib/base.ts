@@ -1,4 +1,16 @@
-/** API URLs support same-origin and split-host deployments. */
+/**
+ * Base URLs for the API (`/api/v1`) and Connect (`/rpc`) routes.
+ *
+ * By default the SPA calls the API on its own origin. A split-host
+ * deployment puts an authenticating proxy in front of the SPA and serves the
+ * API from a second hostname, because such proxies break WebSocket upgrades
+ * and limit SSE lifetimes. It injects that origin through
+ * `/engram-config.js` (the web chart's `web.apiBaseUrl`). Then every URL
+ * here is absolute and requests carry credentials cross-origin: the
+ * orchestrator must list the SPA origin in TRUSTED_ORIGINS, and the session
+ * cookie must be scoped to the shared parent domain
+ * (ORCHESTRATOR_SESSION_COOKIE_DOMAIN).
+ */
 
 declare global {
   interface Window {

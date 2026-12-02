@@ -7,10 +7,9 @@
  * coordinator's static registry, proxied. Both admin-only.
  */
 
-import { apiFetch } from "@/lib/api-fetch";
-
 import { useMutation, useQuery, createConnectQueryKey } from "@connectrpc/connect-query";
 import { useMutation as useReactMutation, useQueryClient } from "@tanstack/react-query";
+import { apiFetch } from "../lib/api-fetch";
 import { API_BASE } from "../lib/base";
 import {
   listConnectors,

@@ -9,8 +9,6 @@
  * version (SaveVersion); a built-in saves only the changed tunable fields
  * as overrides (SetBlockOverrides) — its structure is never sent. */
 
-import { ErrorBoundary } from "@/components/ErrorBoundary";
-
 import { ConnectError } from "@connectrpc/connect";
 import { Link, useBlocker, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { Beaker, Copy, Lock, Play, Sparkles } from "lucide-react";
@@ -73,7 +71,7 @@ import { parseInputsJson, parseInputsSchema, stableJson } from "@/lib/automation
 import { InputsTab } from "./inputs/InputsTab";
 import { AgentsTab } from "./agents/AgentsTab";
 import { DryRunButton } from "./build/DryRunButton";
-
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { isEditorTab, type EditorTab } from "@/lib/automation-editor-tabs";
 
 interface Props {

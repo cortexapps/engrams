@@ -327,7 +327,6 @@ const keepRefusal =
 async function classifyLinkFailure(specId: string): Promise<SpecLinkState | null> {
   try {
     const response = await apiFetch(`${API_BASE}/specs/${encodeURIComponent(specId)}`, {
-      headers: { Accept: "application/json" },
       cache: "no-store",
     });
     if (response.status === 401) return { kind: "refused", code: 401 };

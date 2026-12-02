@@ -24,9 +24,7 @@ export interface HarnessEnvVar {
 const QUERY_KEY = ["me", "harness-env"];
 
 async function fetchHarnessEnv(): Promise<HarnessEnvVar[]> {
-  const res = await apiFetch(`${API_BASE}/me/harness-env`, {
-    headers: { Accept: "application/json" },
-  });
+  const res = await apiFetch(`${API_BASE}/me/harness-env`);
   if (!res.ok) {
     // 401 → session lapsed; treat as "no vars" rather than throwing.
     if (res.status === 401) return [];

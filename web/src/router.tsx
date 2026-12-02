@@ -1,4 +1,3 @@
-import { RouteError, RouteNotFound } from "./components/RouteFallbacks";
 // Code-based TanStack Router tree for engrams-web. The shell is RootLayout (the
 // spine + inset). `/sessions`, `/reviews`, `/artifacts`, `/automations`, and
 // `/settings` are nested LAYOUT routes that each render their own section rail +
@@ -27,6 +26,7 @@ import {
   redirect,
 } from "@tanstack/react-router";
 import type { AuthState } from "./auth/AuthProvider";
+import { RouteError, RouteNotFound } from "./components/RouteFallbacks";
 import { hasNextParam } from "./lib/next-url";
 import { RootLayout } from "./pages/RootLayout";
 import { Login } from "./pages/Login";
