@@ -17,6 +17,15 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package
   registry or other service that resolves only to such an address in your network is no
   longer reachable from sessions, and no setting turns this off. ([#1849])
+- **The coordinator and hosts refuse private image registries.** A registry whose name
+  resolves to a loopback, private (RFC 1918, CGNAT), link-local or metadata address is now
+  refused, so image enables and pulls from it fail. This includes a registry in the cluster
+  and a registry behind a private endpoint (an ECR VPC endpoint with private DNS, or
+  Artifact Registry through Private Service Connect). Public registries, such as `ghcr.io`
+  and `pkg.dev`, are not affected. To keep a private registry, set
+  `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on the coordinator and the host agents (the
+  charts' `extraEnv`) before you upgrade. Plain HTTP to a loopback registry also needs
+  `ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1`; use it for local development only. ([#1852])
 - **The GitHub `metadata:read` power covers less.** It gave every `GET` under
   `/repos/<owner>/<repo>/`. It now gives the repository itself and the metadata endpoints
   (events, forks, license, stargazers, subscribers, stats, rules, rulesets, topics,
@@ -450,3 +459,4 @@ The first tagged release. See the
 [#1825]: https://github.com/cortexapps/engrams/pull/1825
 [#1826]: https://github.com/cortexapps/engrams/pull/1826
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
+[#1852]: https://github.com/cortexapps/engrams/pull/1852
