@@ -17,6 +17,15 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package
   registry or other service that resolves only to such an address in your network is no
   longer reachable from sessions, and no setting turns this off. ([#1849])
+- **The host-fleet operator's DaemonSet and pod access is namespaced.** The chart moves
+  these rules from the operator's ClusterRole to a new Role and RoleBinding in the release
+  namespace. A deployer with cluster-admin rights needs no change. If you install the chart
+  with an identity that has limited RBAC rights, that identity must hold the new Role's
+  rules before you upgrade, because Kubernetes refuses to create a Role with rules its
+  creator does not hold: `get`, `list`, `watch` and `patch` on `daemonsets`, and `get`,
+  `list`, `watch` and `delete` on `pods`, in the release namespace. It also needs `create`
+  on `roles` and `rolebindings` there, and `bind` on the Role. A HostFleet whose
+  `daemonSet.namespace` is a different namespace now gets Forbidden. ([#1853])
 - **The GitHub `metadata:read` power covers less.** It gave every `GET` under
   `/repos/<owner>/<repo>/`. It now gives the repository itself and the metadata endpoints
   (events, forks, license, stargazers, subscribers, stats, rules, rulesets, topics,
@@ -450,3 +459,4 @@ The first tagged release. See the
 [#1825]: https://github.com/cortexapps/engrams/pull/1825
 [#1826]: https://github.com/cortexapps/engrams/pull/1826
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
+[#1853]: https://github.com/cortexapps/engrams/pull/1853
