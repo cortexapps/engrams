@@ -865,7 +865,9 @@ pub struct FirecrackerBackend {
     /// `(sandbox, fc_pid)`. Only `guest_memory_stats` reads or writes it,
     /// and it drops the entries of sandboxes that are gone.
     #[cfg(target_os = "linux")]
-    pss_samples: parking_lot::Mutex<HashMap<(SandboxId, u32), (tokio::time::Instant, u64)>>,
+    pss_samples: parking_lot::Mutex<
+        std::collections::HashMap<(SandboxId, u32), (tokio::time::Instant, u64)>,
+    >,
 }
 
 /// Restore-time inputs that the capture-time sidecar cannot carry.
