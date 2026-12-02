@@ -1677,15 +1677,17 @@ pub async fn refresh_inject(
     Json(req): Json<RefreshInjectRequest>,
 ) -> Result<Json<RefreshInjectResponse>, ApiError> {
     let session = state.services.meta.get_session(session_id).await?;
+    // Check ownership first, so that a host cannot read the state of a
+    // session that it does not run.
+    if session.host_id != Some(host_id) {
+        return Err(ApiError::Forbidden(format!(
+            "session {session_id} is not assigned to host {host_id}"
+        )));
+    }
     if session.status.is_terminal() {
         return Err(ApiError::Conflict(format!(
             "session {session_id} is terminal ({})",
             session.status.as_str()
-        )));
-    }
-    if session.host_id != Some(host_id) {
-        return Err(ApiError::Forbidden(format!(
-            "session {session_id} is not assigned to host {host_id}"
         )));
     }
     let (header_name, secret, expires_at) = if req.purpose.as_str() == "api" {
@@ -1936,6 +1938,10 @@ mod tests {
             assert!(matches!(
                 call(host, session).await,
                 Err(ApiError::Conflict(_))
+            ));
+            assert!(matches!(
+                call(other, session).await,
+                Err(ApiError::Forbidden(_))
             ));
         }
         let remote_request = || {
