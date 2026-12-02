@@ -2630,6 +2630,7 @@ name = "engram-egress-proto"
 version = "0.1.0"
 dependencies = [
  "engram-core",
+ "engram-transport",
  "nix 0.32.0",
  "serde",
  "serde_json",
@@ -2814,6 +2815,7 @@ dependencies = [
  "bincode",
  "chrono",
  "engram-ids",
+ "engram-transport",
  "proptest",
  "serde",
  "serde_json",
@@ -2877,6 +2879,7 @@ dependencies = [
  "engram-telemetry",
  "engram-testkit",
  "engram-tls",
+ "engram-transport",
  "engram-uffd-handler",
  "futures",
  "futures-util",

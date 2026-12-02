@@ -23,6 +23,7 @@ unused_dependencies = "allow"
 disallowed_methods = "deny"
 
 [dependencies]
+engram-transport.workspace = true
 engram-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

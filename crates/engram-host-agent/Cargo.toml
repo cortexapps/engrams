@@ -42,6 +42,7 @@ engram-chunk-store.workspace = true
 engram-fill.workspace = true
 engram-substrate-proto.workspace = true
 engram-migrate-proto.workspace = true
+engram-transport.workspace = true
 engram-storage-local.workspace = true
 engram-blob-client.workspace = true
 engram-cloud-sql.workspace = true

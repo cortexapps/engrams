@@ -53,6 +53,13 @@ mod adapter {
     use engram_harness_sdk::browser_view;
     use engram_harness_sdk::questions::{Answers, Question};
     use engram_harness_sdk::state::StateDir;
+    use engram_harness_sdk::tool_manifest::manifest_from_env;
+    #[cfg(test)]
+    use engram_harness_sdk::tool_manifest::{
+        parse_tool_manifest, with_browser_view, NativeBindings,
+    };
+    pub use engram_harness_sdk::tool_manifest::{ManifestTool, ToolExecution, ToolManifest};
+    use engram_harness_sdk::{emit, QueuedPrompt};
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use serde_json::Value;
@@ -73,71 +80,6 @@ mod adapter {
     /// failure a single root prevents.
     fn state_dir(cli: &Cli) -> StateDir {
         StateDir::new(&cli.state_dir)
-    }
-
-    /// ADR 0089 P2: the orchestrator's model-facing tool manifest. The main
-    /// harness parses `ENGRAM_TOOLS` once at startup and carries this typed
-    /// value across every claude respawn. The transient MCP bridge parses its
-    /// own inherited copy because it is a self-invoked process with no shared
-    /// address space.
-    pub type ToolManifest = Vec<ManifestTool>;
-
-    #[derive(Clone, Debug, serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct ManifestTool {
-        pub name: String,
-        pub description: String,
-        pub input_schema: Value,
-        pub execution: ToolExecution,
-        #[serde(default)]
-        pub native_bindings: NativeBindings,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum ToolExecution {
-        Sync,
-        Deferred,
-    }
-
-    #[derive(Clone, Debug, Default, serde::Deserialize)]
-    pub struct NativeBindings {
-        pub claude: Option<String>,
-    }
-
-    fn parse_tool_manifest(raw: &str) -> serde_json::Result<ToolManifest> {
-        serde_json::from_str(raw)
-    }
-
-    fn manifest_from_env() -> ToolManifest {
-        let manifest = match std::env::var("ENGRAM_TOOLS") {
-            Ok(raw) if !raw.trim().is_empty() => match parse_tool_manifest(&raw) {
-                Ok(manifest) => manifest,
-                Err(e) => {
-                    tracing::error!(error = %e, "invalid ENGRAM_TOOLS manifest; exposing no injected tools");
-                    Vec::new()
-                }
-            },
-            _ => Vec::new(),
-        };
-        with_browser_view(manifest, browser_view::enabled())
-    }
-
-    fn with_browser_view(mut manifest: ToolManifest, enabled: bool) -> ToolManifest {
-        if enabled
-            && !manifest
-                .iter()
-                .any(|tool| tool.name == browser_view::TOOL_NAME)
-        {
-            manifest.push(ManifestTool {
-                name: browser_view::TOOL_NAME.into(),
-                description: browser_view::TOOL_DESCRIPTION.into(),
-                input_schema: browser_view::input_schema(),
-                execution: ToolExecution::Sync,
-                native_bindings: NativeBindings::default(),
-            });
-        }
-        manifest
     }
 
     fn injected_tools(manifest: &ToolManifest) -> impl Iterator<Item = &ManifestTool> {
@@ -486,16 +428,6 @@ mod adapter {
             reattach,
         )
         .await
-    }
-
-    /// Push an event to the connection pump. Bounded send: while
-    /// disconnected the pump can't drain, so this backpressures —
-    /// pausing the engine (and, transitively, claude via its stdout
-    /// pipe) rather than losing events. The run resumes when a
-    /// connection reattaches. Errors only if the receiver is gone,
-    /// i.e. the process is tearing down; treat as a debug no-op.
-    async fn emit(evt_tx: &mpsc::Sender<HarnessEvent>, ev: HarnessEvent) {
-        engram_harness_sdk::emit(evt_tx, ev).await;
     }
 
     /// ADR 0054 Flavor B: the hook↔harness socket server and its shared
@@ -1920,7 +1852,7 @@ mod adapter {
                 apply_prompt_mode(&cli, mode.as_deref());
                 seen_prompt_ids.insert(prompt_id.clone());
                 pending.push_back(QueuedPrompt {
-                    prompt_id: Some(prompt_id),
+                    prompt_id,
                     text,
                     mode,
                 });
@@ -2251,31 +2183,6 @@ mod adapter {
         generations: GenerationLedger,
     }
 
-    /// A prompt waiting in the harness-owned queue (Phase 1b — type-ahead
-    /// / steering). The harness is the single-writer owner: it buffers
-    /// these in memory and writes one to claude's stdin only at the
-    /// consumption boundary (the running turn's `result`). `prompt_id`
-    /// carries the client/coord-minted id used to correlate the queue
-    /// events and the eventual `RunStarted{prompt_id}` — issue #535 (d):
-    /// every prompt, first or follow-up, now arrives via `HarnessCommand::
-    /// Prompt`, so this is always `Some` in practice (the historical `None`
-    /// case was the env-seeded initial prompt, deleted). Kept `Option`
-    /// rather than force-unwrapping at each read site — a defensive `None`
-    /// costs nothing here and this isn't a wire type.
-    struct QueuedPrompt {
-        prompt_id: Option<String>,
-        text: String,
-        /// ADR 0107: the mode directive THIS prompt carried, applied when its
-        /// turn starts. It has to ride the prompt rather than a process-global
-        /// latch: with type-ahead the queue holds several prompts, so latching
-        /// on arrival let a later prompt's mode decide an earlier prompt's turn
-        /// — including the unsafe direction, where a prompt sent during a
-        /// read-only pass ran with full write access because a later prompt had
-        /// switched back to build (PR #927 review). `None` = "no directive",
-        /// which inherits the session's current mode rather than resetting it.
-        mode: Option<String>,
-    }
-
     /// Latch a prompt's mode directive at the moment its turn begins. Returns
     /// the mode the next turn must run under (the stamp, post-write).
     fn apply_prompt_mode(cli: &Cli, mode: Option<&str>) -> String {
@@ -2562,8 +2469,15 @@ mod adapter {
                 Some(qp) => {
                     if let Some(s) = stdin.as_mut() {
                         turn = Some(
-                            start_turn(evt_tx, s, cli, qp.prompt_id, &qp.text, current_run_id)
-                                .await,
+                            start_turn(
+                                evt_tx,
+                                s,
+                                cli,
+                                Some(qp.prompt_id),
+                                &qp.text,
+                                current_run_id,
+                            )
+                            .await,
                         );
                     }
                     // A respawn-surviving queue can hold more than one
@@ -2897,7 +2811,7 @@ mod adapter {
                                             {
                                                 tracing::info!(
                                                     prompt_id =
-                                                        qp.prompt_id.as_deref().unwrap_or(""),
+                                                        qp.prompt_id.as_str(),
                                                     current = %process_mode,
                                                     "mode change at consumption boundary: clean respawn"
                                                 );
@@ -2912,7 +2826,7 @@ mod adapter {
                                                             evt_tx,
                                                             s,
                                                             cli,
-                                                            qp.prompt_id,
+                                                            Some(qp.prompt_id),
                                                             &qp.text,
                                                             current_run_id,
                                                         )
@@ -3077,7 +2991,7 @@ mod adapter {
                                     // process picks its argv off the stamp.
                                     apply_prompt_mode(cli, mode.as_deref());
                                     pending.push_front(QueuedPrompt {
-                                        prompt_id: Some(prompt_id),
+                                        prompt_id,
                                         text,
                                         mode,
                                     });
@@ -3181,7 +3095,7 @@ mod adapter {
                                     )
                                     .await;
                                     pending.push_back(QueuedPrompt {
-                                        prompt_id: Some(prompt_id),
+                                        prompt_id,
                                         text,
                                         mode,
                                     });
@@ -3266,7 +3180,7 @@ mod adapter {
                             let summary = Some(truncate_str(&text, MAX_ARGS_SUMMARY_BYTES));
                             let found = match pending
                                 .iter_mut()
-                                .find(|q| q.prompt_id.as_deref() == Some(prompt_id.as_str()))
+                                .find(|q| q.prompt_id == prompt_id)
                             {
                                 Some(qp) => {
                                     qp.text = text;
@@ -3287,7 +3201,7 @@ mod adapter {
                         Some(HarnessCommand::DequeueQueued { prompt_id }) => {
                             let before = pending.len();
                             pending
-                                .retain(|q| q.prompt_id.as_deref() != Some(prompt_id.as_str()));
+                                .retain(|q| q.prompt_id != prompt_id);
                             if pending.len() != before {
                                 emit(evt_tx, HarnessEvent::PromptDequeued { prompt_id }).await;
                             } else {
@@ -7284,6 +7198,7 @@ mod adapter {
                 execution: ToolExecution::Deferred,
                 native_bindings: NativeBindings {
                     claude: Some("AskUserQuestion".into()),
+                    ..Default::default()
                 },
             }
         }
@@ -8854,6 +8769,7 @@ async fn main() -> std::process::ExitCode {
 mod tests {
     use super::adapter::*;
     use engram_harness_proto::{FileChange, HarnessEvent};
+    use engram_harness_sdk::tool_manifest::NativeBindings;
     use std::collections::HashMap;
 
     #[test]
@@ -9709,6 +9625,7 @@ mod tests {
             execution: ToolExecution::Deferred,
             native_bindings: NativeBindings {
                 claude: Some("ExitPlanMode".into()),
+                ..Default::default()
             },
         }];
         let deferred_names = deferred_tool_names(&manifest);

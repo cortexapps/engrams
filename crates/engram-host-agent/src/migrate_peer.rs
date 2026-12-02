@@ -41,7 +41,7 @@ use engram_migrate_proto::{
     read_frame, write_frame, FromSource, SealBitmap, ToSource, PROTO_VERSION,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::dirty_map::GuestVma;
@@ -724,21 +724,16 @@ pub(crate) async fn read_body_async<R>(r: &mut R) -> std::io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > engram_migrate_proto::MAX_FRAME_BYTES {
-        return Err(std::io::Error::new(
+    engram_transport::framing::read(r, engram_migrate_proto::MAX_FRAME_BYTES, |len| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "frame length {len} exceeds MAX_FRAME_BYTES ({})",
                 engram_migrate_proto::MAX_FRAME_BYTES
             ),
-        ));
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
-    Ok(body)
+        )
+    })
+    .await
 }
 
 /// Write one length-prefixed frame asynchronously (mirror of
@@ -753,18 +748,16 @@ where
     let body = bincode::serialize(msg).map_err(|e| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bincode: {e}"))
     })?;
-    if body.len() > engram_migrate_proto::MAX_FRAME_BYTES {
-        return Err(std::io::Error::new(
+    engram_transport::framing::write(w, &body, engram_migrate_proto::MAX_FRAME_BYTES, |len| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "encoded frame {} exceeds MAX_FRAME_BYTES ({})",
-                body.len(),
+                "encoded frame {len} exceeds MAX_FRAME_BYTES ({})",
                 engram_migrate_proto::MAX_FRAME_BYTES
             ),
-        ));
-    }
-    w.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    w.write_all(&body).await?;
+        )
+    })
+    .await?;
     w.flush().await?;
     Ok(())
 }
