@@ -242,15 +242,13 @@ impl BlobStorage for LocalBlobStorage {
     }
 }
 
-// Upload staging files are not blob keys, including files left by a crash.
+/// Matches the `<stem>.tmp.<pid>.<nanos>` staging name of `put_streaming`,
+/// including files that a crash left behind.
 fn is_upload_temp(path: &Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;
     };
     let name = name.to_string_lossy();
-    if name.starts_with(".tmp.") {
-        return true;
-    }
     let Some((_, suffix)) = name.rsplit_once(".tmp.") else {
         return false;
     };
@@ -295,12 +293,17 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = LocalBlobStorage::new(dir.path());
         std::fs::write(dir.path().join("blob.tmp.1.2"), b"partial").unwrap();
-        std::fs::write(dir.path().join(".tmp.orphan"), b"partial").unwrap();
         store
             .put("blob", Bytes::from_static(b"complete"))
             .await
             .unwrap();
-        assert_eq!(store.list_prefix("").await.unwrap(), ["blob"]);
+        store
+            .put(".tmp.key", Bytes::from_static(b"key"))
+            .await
+            .unwrap();
+        let mut listed = store.list_prefix("").await.unwrap();
+        listed.sort();
+        assert_eq!(listed, [".tmp.key", "blob"]);
         assert!(store.list_prefix("blob.tmp.1.2").await.unwrap().is_empty());
     }
 
