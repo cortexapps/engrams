@@ -85,14 +85,21 @@ export function makeSessionFilesRoute(deps: SessionFileRouteDeps = {}): Hono {
       return c.json({ error: "x-upload-size must be a non-negative integer" }, 400);
     }
     const sizeBytes = BigInt(rawSize);
-    if (sizeBytes > BigInt(MAX_FILE_BYTES)) {
+    const contentLength = c.req.header("content-length");
+    if (
+      sizeBytes > BigInt(MAX_FILE_BYTES) ||
+      (contentLength !== undefined && /^\d+$/.test(contentLength) &&
+        BigInt(contentLength) > BigInt(MAX_FILE_BYTES))
+    ) {
       return c.json({ error: `file exceeds ${MAX_FILE_BYTES} bytes` }, 413);
     }
     const body = c.req.raw.body;
     if (body == null && sizeBytes !== 0n) {
       return c.json({ error: "request body is required" }, 400);
     }
-    // Keep the limit error if the transport wraps the generator failure.
+    // The declared size is the stream bound. Keep this error if the
+    // transport wraps the generator failure.
+    const maxBytes = Number(sizeBytes);
     let uploadError: ConnectError | undefined;
     async function* frames() {
       yield {
@@ -114,9 +121,9 @@ export function makeSessionFilesRoute(deps: SessionFileRouteDeps = {}): Hono {
           const result = await reader.read();
           if (result.done) return;
           totalBytes += result.value.byteLength;
-          if (totalBytes > MAX_FILE_BYTES) {
+          if (totalBytes > maxBytes) {
             uploadError = new ConnectError(
-              `file exceeds ${MAX_FILE_BYTES} bytes`,
+              `request body exceeds the declared ${maxBytes} bytes`,
               Code.ResourceExhausted,
             );
             throw uploadError;
