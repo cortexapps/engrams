@@ -1,9 +1,11 @@
 //! Four-byte big-endian length prefixes with caller-owned limits and errors.
+//! The prefix counts the body only, not itself.
 
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Read a frame. Reject the length before allocating or reading the body.
+/// Not cancel safe: dropping the future mid-frame loses the stream position.
 pub async fn read<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -11,11 +13,7 @@ pub async fn read<R: AsyncRead + Unpin>(
 ) -> io::Result<Vec<u8>> {
     let mut prefix = [0; 4];
     reader.read_exact(&mut prefix).await?;
-    let len = u32::from_be_bytes(prefix) as usize;
-    if len > max_bytes {
-        return Err(oversize(len));
-    }
-    let mut body = vec![0; len];
+    let mut body = vec![0; body_len(prefix, max_bytes, oversize)?];
     reader.read_exact(&mut body).await?;
     Ok(body)
 }
@@ -27,12 +25,58 @@ pub async fn write<W: AsyncWrite + Unpin>(
     max_bytes: usize,
     oversize: impl FnOnce(usize) -> io::Error,
 ) -> io::Result<()> {
-    let len = body.len();
-    if len > max_bytes || len > u32::MAX as usize {
+    writer
+        .write_all(&prefix(body, max_bytes, oversize)?)
+        .await?;
+    writer.write_all(body).await
+}
+
+/// Blocking [`read`].
+pub fn read_sync<R: io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+    oversize: impl FnOnce(usize) -> io::Error,
+) -> io::Result<Vec<u8>> {
+    let mut prefix = [0; 4];
+    reader.read_exact(&mut prefix)?;
+    let mut body = vec![0; body_len(prefix, max_bytes, oversize)?];
+    reader.read_exact(&mut body)?;
+    Ok(body)
+}
+
+/// Blocking [`write`].
+pub fn write_sync<W: io::Write>(
+    writer: &mut W,
+    body: &[u8],
+    max_bytes: usize,
+    oversize: impl FnOnce(usize) -> io::Error,
+) -> io::Result<()> {
+    writer.write_all(&prefix(body, max_bytes, oversize)?)?;
+    writer.write_all(body)
+}
+
+fn body_len(
+    prefix: [u8; 4],
+    max_bytes: usize,
+    oversize: impl FnOnce(usize) -> io::Error,
+) -> io::Result<usize> {
+    let len = u32::from_be_bytes(prefix) as usize;
+    if len > max_bytes {
         return Err(oversize(len));
     }
-    writer.write_all(&(len as u32).to_be_bytes()).await?;
-    writer.write_all(body).await
+    Ok(len)
+}
+
+fn prefix(
+    body: &[u8],
+    max_bytes: usize,
+    oversize: impl FnOnce(usize) -> io::Error,
+) -> io::Result<[u8; 4]> {
+    let len = body.len();
+    match u32::try_from(len) {
+        Ok(wire) if len <= max_bytes => Ok(wire.to_be_bytes()),
+        _ => Err(oversize(len)),
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +118,27 @@ mod tests {
         let wire = b"\0\0\0\x03abc";
         for end in 0..wire.len() {
             let error = read(&mut &wire[..end], 3, oversize).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn sync_and_async_frames_share_the_wire_format() {
+        let mut wire = Vec::new();
+        write_sync(&mut wire, b"abc", 3, oversize).unwrap();
+        assert_eq!(wire, b"\0\0\0\x03abc");
+        assert_eq!(
+            read_sync(&mut wire.as_slice(), 3, oversize).unwrap(),
+            b"abc"
+        );
+        let error = write_sync(&mut Vec::new(), b"body", 3, oversize).unwrap_err();
+        assert_eq!(error.to_string(), "too large: 4");
+        let mut reader = &b"\0\0\0\x04body"[..];
+        let error = read_sync(&mut reader, 3, oversize).unwrap_err();
+        assert_eq!(error.to_string(), "too large: 4");
+        assert_eq!(reader, b"body");
+        for end in 0..wire.len() {
+            let error = read_sync(&mut &wire[..end], 3, oversize).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         }
     }

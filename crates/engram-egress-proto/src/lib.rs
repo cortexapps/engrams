@@ -207,14 +207,7 @@ where
     R: std::io::Read,
     T: DeserializeOwned,
 {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_MSG_BYTES {
-        return Err(oversize(len));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
+    let buf = engram_transport::framing::read_sync(r, MAX_MSG_BYTES, oversize)?;
     serde_json::from_slice(&buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
@@ -226,11 +219,7 @@ where
     T: Serialize,
 {
     let body = serde_json::to_vec(msg)?;
-    if body.len() > MAX_MSG_BYTES {
-        return Err(oversize(body.len()));
-    }
-    w.write_all(&(body.len() as u32).to_be_bytes())?;
-    w.write_all(&body)?;
+    engram_transport::framing::write_sync(w, &body, MAX_MSG_BYTES, oversize)?;
     w.flush()
 }
 

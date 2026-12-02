@@ -2868,6 +2868,7 @@ dependencies = [
  "engram-telemetry",
  "engram-testkit",
  "engram-tls",
+ "engram-transport",
  "engram-uffd-handler",
  "futures",
  "futures-util",
