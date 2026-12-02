@@ -33,6 +33,8 @@ subjects:
     name: {{ include "hostfleet.operator.fullname" . }}
     namespace: {{ .Release.Namespace }}
 ---
+# The host-agent DaemonSet and its pods. A HostFleet whose daemonSet is in
+# another namespace gets Forbidden.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
