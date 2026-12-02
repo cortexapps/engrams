@@ -1,28 +1,6 @@
-//! ADR 0009 Phase 6: pidfd wrapper for live-VM reattach.
-//!
-//! `pidfd_open(2)` returns a file descriptor that references a
-//! process by its PID. The fd is immune to PID recycling — once
-//! opened, it always refers to the same process, even if the kernel
-//! later reuses the integer pid for an unrelated process. That's
-//! the property the Phase 6 reattach pass relies on: after a
-//! host-agent restart we re-open `pidfd_open(recorded_pid)` and
-//! the fd's identity ties us to the *original* FC process, not a
-//! lookalike.
-//!
-//! The fd is `poll`-readable when the process exits (since Linux
-//! 5.3). We wrap it in `tokio::io::unix::AsyncFd` so the
-//! supervisor task can `.readable().await` and detect exit without
-//! a polling loop.
-//!
-//! `waitid(P_PIDFD, fd, WNOHANG)` reaps the zombie (since 5.4). On
-//! kernels older than 5.4 we'd need a different reaper; the FC
-//! production target is engram's own guest kernel (ADR 0025, Linux
-//! 6.1.x), well above the 5.4 floor.
-//!
-//! Linux-only by construction. On macOS this module compiles
-//! (cfg(target_os = "linux")-gated) but every function is a stub
-//! returning `Err(PidFdError::Unsupported)` so the FC backend's
-//! tests can still build on macOS-only contributors' laptops.
+//! Process handles whose identity is stable after the descriptor is opened.
+//! A pidfd stays bound to its process when the kernel reuses the pid, and
+//! it becomes poll-readable when the process exits.
 
 use std::io;
 #[cfg(target_os = "linux")]
@@ -36,9 +14,6 @@ pub enum PidFdError {
     /// Kernel rejected the pidfd_open: ESRCH (no such process),
     /// EINVAL (bad pid), ENOSYS (Linux < 5.3), etc.
     Open(io::Error),
-    /// `waitid(P_PIDFD)` failed for some reason other than "process
-    /// still running" (the latter returns `Ok(None)` from `try_wait`).
-    Wait(io::Error),
     /// pidfd isn't supported on this platform. macOS, Windows, FreeBSD
     /// all fall here. Caller falls back to clean-slate.
     Unsupported,
@@ -48,7 +23,6 @@ impl std::fmt::Display for PidFdError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Open(e) => write!(f, "pidfd_open: {e}"),
-            Self::Wait(e) => write!(f, "waitid(P_PIDFD): {e}"),
             Self::Unsupported => write!(f, "pidfd not supported on this platform"),
         }
     }
@@ -77,15 +51,10 @@ impl AsRawFd for PidFd {
     }
 }
 
-/// Open a pidfd for `pid`. Linux 5.3+; returns
-/// `Err(PidFdError::Unsupported)` on other platforms or kernels
-/// that don't implement the syscall.
-///
-/// Returns `Err(PidFdError::Open(e))` where `e.kind() ==
-/// io::ErrorKind::NotFound` when the pid doesn't exist (ESRCH). The
-/// caller (live-attach) treats that as "FC process is already gone;
-/// fall through to NVMe-restore or orphan-reap."
+/// Open a pidfd for `pid` on Linux 5.3 or later. Other platforms return
+/// `Unsupported`; syscall failures return `Open` with the kernel error.
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // The syscall returns a fresh descriptor owned by this function.
 pub fn open_pidfd(pid: u32) -> Result<PidFd, PidFdError> {
     // SAFETY: SYS_pidfd_open takes a pid and flags. Passing
     // pid (the integer we recorded at FC spawn time, a u32 cast to

@@ -27,6 +27,7 @@ unsafe_code = "allow"
 unused_dependencies = "allow"
 
 [dependencies]
+engram-host-core.workspace = true
 engram-core.workspace = true
 engram-agentd.workspace = true
 engram-harness-proto.workspace = true
