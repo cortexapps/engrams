@@ -15,6 +15,7 @@ where, for anyone reading a manifest or running a component outside the charts.
 | `DATABASE_URL` | Postgres connection string, from the coordinator's Secret. |
 | `ENGRAM_AUTH_TOKENS` | Comma-separated bearer tokens that hosts and the orchestrator present. |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer for the coordinator's private RPC port. Empty means every call is refused. |
+| `ENGRAM_CONNECTION_BROKER_BEARER` | The bearer the coordinator sends to the orchestrator's connection credential broker. It must match the orchestrator's `CONNECTION_BROKER_BEARER`. When the orchestrator has no `CONNECTION_BROKER_BEARER`, it accepts its control-plane bearer here. |
 | `ENGRAM_BLOB_BACKEND` | `gcs`, `s3`, or `local` for development. |
 | `ENGRAM_GCS_BUCKET` | With `gcs`: the chunks bucket. |
 | `ENGRAM_S3_BUCKET`, `ENGRAM_S3_REGION`, `ENGRAM_S3_ENDPOINT_URL` | With `s3`: the bucket, the signing region, and an optional endpoint for S3-compatible stores such as MinIO or R2, which switches the client to path-style addressing. |

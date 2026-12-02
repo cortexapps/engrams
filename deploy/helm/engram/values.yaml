@@ -508,6 +508,20 @@ orchestrator:
     bearerKey: CONTROL_PLANE_BEARER
     authSecretKey: BETTER_AUTH_SECRET
 
+  # The bearer the coordinator presents to the orchestrator's connection
+  # credential broker. The chart gives the same Secret key to the coordinator
+  # (ENGRAM_CONNECTION_BROKER_BEARER) and the orchestrator
+  # (CONNECTION_BROKER_BEARER), so the two always match.
+  #   - Default (existingSecret: ""): the broker uses CONTROL_PLANE_BEARER
+  #     (databaseSecret.bearerKey above), and the orchestrator env omits
+  #     CONNECTION_BROKER_BEARER.
+  #   - Set existingSecret to a Secret that holds a DEDICATED random value
+  #     under `key`, so a holder of the control-plane bearer cannot mint
+  #     connection credentials. A later release requires this secret.
+  connectionBrokerSecret:
+    existingSecret: ""
+    key: CONNECTION_BROKER_BEARER
+
   # ADR 0051: the orchestrator KEK-envelope-seals `user_session_secrets` at rest
   # (the user's harness tokens, e.g. CLAUDE_CODE_OAUTH_TOKEN) using the SAME
   # 32-byte key + envelope format as the coordinator's `kek.provider: env-var`
