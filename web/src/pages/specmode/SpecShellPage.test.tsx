@@ -1,3 +1,4 @@
+import { API_CREDENTIALS } from "@/lib/base";
 import { act, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WebsocketProvider } from "y-websocket";
@@ -315,7 +316,7 @@ describe("SpecShellPage", () => {
     expect(await screen.findByText("Your session expired")).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/specs/spec-1"),
-      expect.objectContaining({ credentials: "include" }),
+      expect.objectContaining({ credentials: API_CREDENTIALS }),
     );
     fetchMock.mockRestore();
   });

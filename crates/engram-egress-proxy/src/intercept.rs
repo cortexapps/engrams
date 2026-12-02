@@ -24,7 +24,6 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 
 use engram_core::SessionId;
@@ -36,7 +35,7 @@ use crate::inject;
 use crate::observe::{self, ObserveSink};
 use crate::registry::{InjectEntry, InjectRefresher, ObserveEntry, SecretEntry};
 use crate::replayed::Replayed;
-use crate::resolver::{ResolveError, UpstreamResolver};
+use crate::resolver::{connect_upstream, ResolveError, UpstreamResolver};
 use crate::substitute::substitute;
 
 /// Cap on the HTTP/1 request header block. The block MUST terminate inside this
@@ -329,7 +328,7 @@ where
     // doubles as the ServerName for the upstream TLS handshake —
     // that's the host the cert chain should authenticate.
     let upstream_addr = resolver.resolve(sni, port).await?;
-    let upstream_tcp = TcpStream::connect(upstream_addr).await?;
+    let upstream_tcp = connect_upstream(upstream_addr).await?;
     let mut connection_client_cfg = (*client_cfg).clone();
     connection_client_cfg
         .alpn_protocols
@@ -2699,6 +2698,59 @@ mod hardening_tests {
         assert!(!text.contains("method-override"), "{text}");
         assert!(!text.contains("x-http-method:"), "{text}");
         assert!(text.contains("accept: */*"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn shared_stream_gate_rejects_traversal_before_injection() {
+        let entry = InjectEntry {
+            header_name: "authorization".into(),
+            header_template: "Bearer {}".into(),
+            allow: HostList::from_manifest(&["api.example".into()], &[]).unwrap(),
+            policy: RequestPolicy {
+                path_globs: vec!["/allowed/*".into()],
+                ..RequestPolicy::default()
+            },
+            mint_source: None,
+            cred: RefreshableCred::new("test-token".into(), None),
+        };
+        let gated = StreamContext {
+            sni: "api.example",
+            port: 443,
+            secrets: &[],
+            injects: &[&entry],
+            observes: &[],
+            foreign_placeholders: &[],
+            session_id: SessionId::new(),
+            sink: None,
+            refresher: None,
+        };
+        for path in [
+            "/allowed/../forbidden",
+            "/allowed/%2e%2e/forbidden",
+            "/allowed/%2f../forbidden",
+            "/allowed//forbidden",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_stream(&gated, "GET", path, None).await,
+                    Err(InterceptError::RequestRejected { .. })
+                ),
+                "{path}"
+            );
+        }
+        for path in ["/allowed/item?query=%2f", "/allowed/group%2Fproject"] {
+            let plan = evaluate_stream(&gated, "GET", path, None).await.unwrap();
+            assert_eq!(plan.matched.len(), 1, "{path}");
+        }
+        // A host without injections has no path policy to bypass.
+        let ungated = StreamContext {
+            injects: &[],
+            ..gated
+        };
+        let plan = evaluate_stream(&ungated, "GET", "/a//b/../c", None)
+            .await
+            .unwrap();
+        assert!(plan.matched.is_empty());
     }
 
     #[test]

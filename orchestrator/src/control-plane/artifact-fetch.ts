@@ -104,7 +104,7 @@ export function fetchArtifactBytes(
   maxBytes: number,
 ): Promise<FetchedArtifact> {
   return collectArtifactBytes(
-    defaultSessions as unknown as ArtifactStreamClient,
+    defaultSessions,
     sessionId,
     artifactId,
     { maxBytes },

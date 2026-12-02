@@ -1,3 +1,4 @@
+import { apiRequest } from "@/lib/api-fetch";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { API_BASE } from "../lib/base";
 
@@ -63,27 +64,11 @@ function invalidateCredentialList(queryClient: ReturnType<typeof useQueryClient>
   return queryClient.invalidateQueries({ queryKey: QUERY_KEY, exact: true });
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    credentials: "include",
-    headers: { Accept: "application/json", ...init?.headers },
-    ...init,
-  });
-  if (!response.ok) {
-    // The server's message says what went wrong in words (e.g. a token the
-    // provider did not confirm); the status line is the fallback.
-    const message = (await response.text().catch(() => "")).trim();
-    throw new Error(message && message.length <= 300 ? message : `${path} → ${response.status}`);
-  }
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
-}
-
 export function useCredentials(enabled = true) {
   return useQuery({
     queryKey: QUERY_KEY,
     queryFn: async () =>
-      (await request<{ credentials?: CredentialEntry[] }>("/me/credentials")).credentials ?? [],
+      (await apiRequest<{ credentials?: CredentialEntry[] }>("/me/credentials")).credentials ?? [],
     enabled,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -93,7 +78,7 @@ export function useCredentials(enabled = true) {
 export function useConnectOAuth() {
   return useMutation({
     mutationFn: (provider: string) =>
-      request<{ flow: OAuthFlow; verificationUrl: string; userCode: string }>(
+      apiRequest<{ flow: OAuthFlow; verificationUrl: string; userCode: string }>(
         `/me/credentials/${encodeURIComponent(provider)}/connect`,
         { method: "POST" },
       ),
@@ -105,7 +90,7 @@ export function useOAuthFlow(flowId: string | null) {
   return useQuery({
     queryKey: ["me", "credentials", "flow", flowId],
     queryFn: async () => {
-      const result = await request<{ flow: OAuthFlow }>(
+      const result = await apiRequest<{ flow: OAuthFlow }>(
         `/me/credentials/flows/${encodeURIComponent(flowId!)}`,
       );
       if (result.flow.status !== "pending") {
@@ -126,9 +111,12 @@ export function useCancelOAuth() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (flowId: string) =>
-      request<{ flow: OAuthFlow }>(`/me/credentials/flows/${encodeURIComponent(flowId)}/cancel`, {
-        method: "POST",
-      }),
+      apiRequest<{ flow: OAuthFlow }>(
+        `/me/credentials/flows/${encodeURIComponent(flowId)}/cancel`,
+        {
+          method: "POST",
+        },
+      ),
     onSuccess: () => void invalidateCredentialList(queryClient),
   });
 }
@@ -137,7 +125,7 @@ export function useDisconnectOAuth() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (provider: string) =>
-      request<void>(`/me/credentials/${encodeURIComponent(provider)}`, { method: "DELETE" }),
+      apiRequest<void>(`/me/credentials/${encodeURIComponent(provider)}`, { method: "DELETE" }),
     onSuccess: () => void invalidateCredentialList(queryClient),
   });
 }
@@ -149,7 +137,7 @@ export function useSetConnectorCredential() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ provider, value }: { provider: string; value: string }) =>
-      request<void>(`/me/connector-credentials/${encodeURIComponent(provider)}`, {
+      apiRequest<void>(`/me/connector-credentials/${encodeURIComponent(provider)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ value }),
@@ -163,7 +151,7 @@ export function useDeleteConnectorCredential() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (provider: string) =>
-      request<void>(`/me/connector-credentials/${encodeURIComponent(provider)}`, {
+      apiRequest<void>(`/me/connector-credentials/${encodeURIComponent(provider)}`, {
         method: "DELETE",
       }),
     onSuccess: () => void invalidateCredentialList(queryClient),

@@ -87,10 +87,11 @@ function mount() {
 }
 
 /** The share of the group the inspector opened at. The library writes the
- * resolved layout as the panel's own flex-grow. */
+ * resolved layout as the panel's own flex-grow — since v4.26 a fraction of the
+ * group (55% is ~0.55), so scale it back to a whole percent for readability. */
 function inspectorShare(): number {
   const panel = document.querySelector('[data-panel][id="build-inspector"]') as HTMLElement;
-  return Number(panel.style.flexGrow);
+  return Number(panel.style.flexGrow) * 100;
 }
 
 describe("BuildTab inspector seam", () => {

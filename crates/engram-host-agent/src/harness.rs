@@ -1595,7 +1595,7 @@ mod tests {
         hub.accept_connection(
             sandbox_id,
             Some(session_id),
-            engram_sandbox_firecracker::EpochSeveredStream::new(host_side, epoch_rx),
+            engram_host_core::EpochSeveredStream::new(host_side, epoch_rx),
         );
 
         let hub_for_harness = hub.clone();

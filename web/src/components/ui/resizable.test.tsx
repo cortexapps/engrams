@@ -78,19 +78,22 @@ describe("ResizablePanel size units", () => {
     );
 
     // The panel's own element carries the flex basis the library computed.
-    // 30 must mean 30% — under a pixel reading it would be 30px of 1000.
+    // v4.26 writes it as a fraction of the group: 30% is ~0.3, 70% is ~0.7.
+    // Under a pixel reading each would be a tenth as much (30px of 1000 ≈ 0.03).
     const left = document.querySelector('[data-panel][id="left"]') as HTMLElement;
     const right = document.querySelector('[data-panel][id="right"]') as HTMLElement;
     expect(left).not.toBeNull();
     expect(right).not.toBeNull();
-    expect(left.style.flexGrow).toBe("30");
-    expect(right.style.flexGrow).toBe("70");
+    expect(Number(left.style.flexGrow)).toBeCloseTo(0.3, 2);
+    expect(Number(right.style.flexGrow)).toBeCloseTo(0.7, 2);
   });
 
   // The unit contract in one assertion, without hard-coding whatever width the
   // stub makes the library measure: a bare number and the same number as a
   // unit-less string must agree (both percent), and the px spelling must NOT
   // agree with either (it is a different unit, so a different flex basis).
+  // v4.26 writes each basis as a fraction of the group, so compare them to
+  // each other rather than to a hard-coded figure.
   test("treats a number and a unit-less string alike, and px differently", () => {
     const basisOf = (defaultSize: number | string) => {
       const { unmount } = render(
@@ -110,11 +113,13 @@ describe("ResizablePanel size units", () => {
       return basis;
     };
 
-    expect(basisOf(30)).toBe("30");
-    expect(basisOf("30")).toBe("30");
-    // If the wrapper stringified "30px" into a percentage, this would be 30.
-    expect(basisOf("30px")).not.toBe("30");
-    expect(Number(basisOf("30px"))).toBeLessThan(30);
+    // 30 and "30" both mean 30% of the group, so they resolve to the same basis.
+    expect(Number(basisOf(30))).toBeCloseTo(Number(basisOf("30")), 5);
+    // "30px" is a different unit, so a different basis: pixels of a 1000px group
+    // are a few percent at most, an order of magnitude below the 30% reading. If
+    // the wrapper stringified "30px" into a percentage, this would land near 0.3.
+    expect(Number(basisOf("30px"))).toBeGreaterThan(0);
+    expect(Number(basisOf("30px"))).toBeLessThan(Number(basisOf("30")) / 5);
   });
 });
 

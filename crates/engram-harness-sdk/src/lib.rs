@@ -12,6 +12,7 @@ pub mod parked;
 pub mod plan;
 pub mod questions;
 pub mod state;
+pub mod tool_manifest;
 pub mod turn_context;
 
 use std::collections::{HashSet, VecDeque};
@@ -674,13 +675,7 @@ async fn pump_events<W: AsyncWrite + Unpin>(
 pub struct QueuedPrompt {
     pub prompt_id: String,
     pub text: String,
-    /// ADR 0107: the mode directive THIS prompt carried, applied when its turn
-    /// starts. It rides the prompt rather than a process-global latch because
-    /// the queue holds several prompts under type-ahead: latching on arrival
-    /// let a later prompt's mode decide an earlier prompt's turn, including
-    /// the unsafe direction where a prompt sent during a read-only pass ran
-    /// with full write access (PR #927 review). `None` inherits the session's
-    /// current mode rather than resetting it.
+    /// Applied when this prompt starts. `None` inherits the session mode.
     pub mode: Option<String>,
 }
 

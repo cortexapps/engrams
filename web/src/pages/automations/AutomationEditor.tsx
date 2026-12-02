@@ -71,26 +71,30 @@ import { parseInputsJson, parseInputsSchema, stableJson } from "@/lib/automation
 import { InputsTab } from "./inputs/InputsTab";
 import { AgentsTab } from "./agents/AgentsTab";
 import { DryRunButton } from "./build/DryRunButton";
-
-export const EDITOR_TABS = ["build", "inputs", "agents", "activity", "settings"] as const;
-export type EditorTab = (typeof EDITOR_TABS)[number];
-
-export function isEditorTab(value: unknown): value is EditorTab {
-  return typeof value === "string" && (EDITOR_TABS as readonly string[]).includes(value);
-}
+import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { isEditorTab, type EditorTab } from "@/lib/automation-editor-tabs";
 
 interface Props {
   mode: "create" | "edit";
-  /** Slots for the sibling PRs (3.6 / 3.7 / 3.8). */
+  /** Optional tab content. */
   inputsTab?: ReactNode;
   activityTab?: ReactNode;
   settingsTab?: ReactNode;
-  /** 3.4 mounts TestPanel by default; these override it (tests, siblings). */
+  /** Optional test panel and variable values. */
   testPanel?: ReactNode;
   variableValues?: Readonly<Record<string, string>>;
 }
 
-export function AutomationEditor({
+export function AutomationEditor(props: Props) {
+  const params = useParams({ strict: false });
+  return (
+    <ErrorBoundary key={props.mode === "edit" ? params.id : "create"}>
+      <AutomationEditorContent {...props} />
+    </ErrorBoundary>
+  );
+}
+
+function AutomationEditorContent({
   mode,
   inputsTab,
   activityTab,
@@ -403,7 +407,6 @@ export function AutomationEditor({
       },
     };
   }, [replayRun, automation, needsOldVersion, versions.data, effective, navigate]);
-  // Try it: render the draft, saved or not, against the latest delivery, and
   const runNowClick = async () => {
     if (!automation) return;
     try {
@@ -414,7 +417,7 @@ export function AutomationEditor({
       fail(error);
     }
   };
-  // open the drawer that shows what each block would do.
+  // Try it renders the draft against the latest delivery and shows the result.
   const [testOpen, setTestOpen] = useState(false);
   const tryIt = () => {
     setTestOpen(true);

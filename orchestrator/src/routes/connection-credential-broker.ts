@@ -81,7 +81,8 @@ const log = rootLog.child({ component: "connection-credential-broker" });
 /** Amortized expiry sweep period for the token cache. */
 const CACHE_SWEEP_INTERVAL_MS = 60_000;
 
-function bearerMatches(header: string | undefined, expected: string): boolean {
+export function bearerMatches(header: string | undefined, expected: string): boolean {
+  if (expected.length === 0) return false;
   const actual = header?.startsWith("Bearer ") ? header.slice(7) : "";
   const actualBytes = Buffer.from(actual);
   const expectedBytes = Buffer.from(expected);
@@ -115,8 +116,7 @@ export function makeConnectionCredentialBrokerRoute(deps: {
 } = {}): Hono {
   const app = new Hono();
   const db = deps.db ?? getDb();
-  // The broker's OWN bearer (CONNECTION_BROKER_BEARER) — the coordinator sends
-  // it from ENGRAM_CONNECTION_BROKER_BEARER. Not the shared control-plane one.
+  // This must match the coordinator's ENGRAM_CONNECTION_BROKER_BEARER.
   const bearer = deps.bearer ?? config.connectionBrokerBearer;
   const now = deps.now ?? (() => new Date());
   const issuer = deps.issuer ?? googleOidcIssuer();

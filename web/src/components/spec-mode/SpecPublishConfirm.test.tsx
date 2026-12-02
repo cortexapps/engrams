@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import type { PublishSpecInput, SpecPublishStatus } from "@/hooks/useSpecPublish";
-import { SpecRequestError } from "@/lib/spec-api";
+import { ApiRequestError } from "@/lib/api-fetch";
 
 const state: { status: SpecPublishStatus; error: unknown } = {
   status: {
@@ -143,7 +143,7 @@ describe("SpecPublishConfirm", () => {
       openQuestions: [],
       publish: null,
     };
-    state.error = new SpecRequestError("/specs/spec-1/publish", 409, "internal phase mismatch", {
+    state.error = new ApiRequestError("/specs/spec-1/publish", 409, "internal phase mismatch", {
       reason: "ideation",
       message: "internal phase mismatch",
       status: state.status,

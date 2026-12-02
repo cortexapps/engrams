@@ -3,17 +3,13 @@
 //! drives its guests. The non-macOS shell in `lib.rs` shadows these
 //! types so the workspace compiles everywhere.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use dashmap::DashMap;
-use engram_agentd::{
-    read_msg, write_msg, WireExecEvent, WireExecRequest, WireRequest, WireResponse,
-};
+use engram_agentd::{read_msg, write_msg, WireRequest, WireResponse};
 use engram_core::traits::sandbox::{
     ForgeSink, HarnessByteStream, HarnessSink, SandboxBackend, UploadSink,
 };
@@ -21,16 +17,15 @@ use engram_core::types::endpoints::GuestEndpoints;
 use engram_core::types::ids::{SandboxId, SnapshotId};
 use engram_core::types::sandbox::SandboxProbe;
 use engram_core::types::sandbox::{
-    AgentSpec, AuxRoDrive, ExecEvent, ExecRequest, ExecStream, SandboxSpec, SessionDisks,
-    SessionFileMetadata, SessionFileSpec, SessionFileStream,
+    AgentSpec, AuxRoDrive, ExecRequest, ExecStream, SandboxSpec, SessionDisks, SessionFileMetadata,
+    SessionFileSpec, SessionFileStream,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
 use engram_core::SandboxError;
+use engram_host_core::{guest_client, ENGRAM_AGENTD_PORT};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::vm::{VmConfig, VzVm};
 use crate::vsock_bridge::{port_uds_path, VsockBridge, VsockConnector};
@@ -38,24 +33,6 @@ use crate::vsock_bridge::{port_uds_path, VsockBridge, VsockConnector};
 /// The bound on a best-effort guest RPC: a wedged guest must not stall
 /// a snapshot or a restore.
 const GUEST_RPC_BOUND: Duration = Duration::from_secs(5);
-
-/// Vsock port engram-agentd binds inside the rootfs. Same number FC
-/// uses; the in-VM binary doesn't know which VMM is hosting it.
-const ENGRAM_AGENTD_PORT: u32 = 1024;
-
-#[derive(serde::Serialize)]
-struct LegacyWireExecRequest {
-    command: Vec<String>,
-    stdin: Option<Vec<u8>>,
-    env: HashMap<String, String>,
-    workdir: Option<String>,
-    timeout_ms: Option<u64>,
-}
-
-#[derive(serde::Serialize)]
-enum LegacyWireRequest {
-    Exec(LegacyWireExecRequest),
-}
 
 /// Static config for the VZ backend — values that are the same for
 /// every sandbox the backend creates. Per-sandbox overrides ride on
@@ -305,10 +282,8 @@ impl VzBackend {
     ) -> Option<WireResponse> {
         let agent_uds = port_uds_path(vsock_uds_path, ENGRAM_AGENTD_PORT);
         let fut = async {
-            let conn = UnixStream::connect(&agent_uds).await.ok()?;
-            let (mut reader, mut writer) = tokio::io::split(conn);
-            write_msg(&mut writer, &req).await.ok()?;
-            read_msg::<_, WireResponse>(&mut reader).await.ok()
+            let mut conn = UnixStream::connect(&agent_uds).await.ok()?;
+            guest_client::request(&mut conn, &req).await.ok()
         };
         tokio::time::timeout(within, fut).await.ok().flatten()
     }
@@ -572,151 +547,29 @@ impl VzBackend {
     }
 }
 
-/// Run the agentd exec protocol over a connected byte stream. The
-/// Firecracker backend carries the same function; only the connection
-/// setup differs.
+/// Run a single guest exec connection; later attaches belong to the caller.
 async fn drive_exec_protocol<R, W>(
     sandbox_id: SandboxId,
-    mut reader: R,
-    mut writer: W,
-    cmd: ExecRequest,
+    reader: R,
+    writer: W,
+    mut cmd: ExecRequest,
     durable_capable: bool,
 ) -> Result<ExecStream, SandboxError>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let exec_id = cmd
-        .exec_id
-        .clone()
-        .unwrap_or_else(|| format!("vz-{}", uuid::Uuid::new_v4().simple()));
-    if durable_capable {
-        let req = WireRequest::Exec(WireExecRequest {
-            command: cmd.command.clone(),
-            stdin: cmd.stdin.clone(),
-            env: cmd.env.clone(),
-            workdir: cmd.workdir.clone(),
-            timeout_ms: cmd.timeout.map(|d| d.as_millis() as u64),
-            exec_id: Some(exec_id.clone()),
-            stdout_offset: cmd.stdout_offset,
-            stderr_offset: cmd.stderr_offset,
-            wake: cmd.wake,
-            attach_only: false,
-        });
-        write_msg(&mut writer, &req)
-            .await
-            .map_err(|e| SandboxError::Vm(format!("send durable WireRequest::Exec: {e}").into()))?;
-    } else {
-        write_msg(
-            &mut writer,
-            &LegacyWireRequest::Exec(LegacyWireExecRequest {
-                command: cmd.command.clone(),
-                stdin: cmd.stdin.clone(),
-                env: cmd.env.clone(),
-                workdir: cmd.workdir.clone(),
-                timeout_ms: cmd.timeout.map(|duration| duration.as_millis() as u64),
-            }),
-        )
-        .await
-        .map_err(|e| SandboxError::Vm(format!("send stage-1 WireRequest::Exec: {e}").into()))?;
-    }
-
-    let (tx, rx) = mpsc::channel::<ExecEvent>(64);
-    let reader_exec_id = exec_id.clone();
-    tokio::spawn(async move {
-        let exec_id = reader_exec_id;
-        loop {
-            match read_msg::<_, WireExecEvent>(&mut reader).await {
-                Ok(WireExecEvent::Started(started_id)) => {
-                    if started_id != exec_id {
-                        let _ = tx
-                            .send(ExecEvent::Stderr(Bytes::from(format!(
-                                "durable exec protocol violation: expected Started({exec_id}), got Started({started_id})\n"
-                            ))))
-                            .await;
-                        let _ = tx.send(ExecEvent::Exit(None)).await;
-                        return;
-                    }
-                }
-                Ok(WireExecEvent::Degraded(reason)) => {
-                    tracing::warn!(%reason, "guest durable exec journal degraded");
-                }
-                Ok(WireExecEvent::Stdout(b)) => {
-                    if tx.send(ExecEvent::Stdout(Bytes::from(b))).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(WireExecEvent::Stderr(b)) => {
-                    if tx.send(ExecEvent::Stderr(Bytes::from(b))).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(WireExecEvent::Exit(code)) => {
-                    let _ = tx.send(ExecEvent::Exit(code)).await;
-                    return;
-                }
-                Ok(WireExecEvent::Refused { reason }) => {
-                    let _ = tx.send(ExecEvent::Refused(reason)).await;
-                    return;
-                }
-                Err(e) => {
-                    if durable_capable {
-                        // EOF/read failure is transport state, not a guest
-                        // journal verdict. End without Exit so the coordinator
-                        // exposes a retryable Unavailable and the caller can
-                        // attach again with its delivered offsets.
-                        tracing::warn!(
-                            %sandbox_id,
-                            %exec_id,
-                            error = %e,
-                            "durable vz exec connection ended without explicit Exit; ending event stream",
-                        );
-                        return;
-                    }
-                    // An old agent has no spawn-dedupe journal. Retrying may
-                    // double-run the command, so keep the stage-1 terminal
-                    // floor for the legacy path.
-                    tracing::warn!(
-                        %sandbox_id,
-                        %exec_id,
-                        error = %e,
-                        "legacy vz exec connection ended without explicit Exit; emitting Exit(None)",
-                    );
-                    let _ = tx.send(ExecEvent::Exit(None)).await;
-                    return;
-                }
-            }
-        }
-    });
-    Ok(ExecStream {
+    cmd.exec_id
+        .get_or_insert_with(|| format!("vz-{}", uuid::Uuid::new_v4().simple()));
+    guest_client::drive_exec_protocol(
         sandbox_id,
-        exec_id,
-        events: Box::pin(ReceiverStream::new(rx)),
-    })
-}
-
-async fn probe_durable_exec(mut stream: UnixStream) -> Result<bool, SandboxError> {
-    write_msg(
-        &mut stream,
-        &WireRequest::CancelExec {
-            exec_id: engram_agentd::handler::DURABLE_EXEC_CAPABILITY_PROBE.into(),
-        },
+        Box::new(tokio::io::join(reader, writer)),
+        cmd,
+        durable_capable,
+        None,
+        guest_client::ExecConnectionMode::Single,
     )
     .await
-    .map_err(|error| SandboxError::Vm(format!("durable exec capability send: {error}").into()))?;
-    match read_msg::<_, WireResponse>(&mut stream).await {
-        Ok(WireResponse::ExecCancelled) => Ok(true),
-        Ok(WireResponse::Error { kind, message }) => {
-            tracing::warn!(%kind, %message, "guest agentd has no durable exec; using stage-1 exec");
-            Ok(false)
-        }
-        Ok(other) => Err(SandboxError::Vm(
-            format!("durable exec capability returned {other:?}").into(),
-        )),
-        Err(error) => Err(SandboxError::Vm(
-            format!("durable exec capability failed before submission: {error}").into(),
-        )),
-    }
 }
 
 /// A fresh per-VM identity: a platform machine identifier plus a random
@@ -847,28 +700,8 @@ impl SandboxBackend for VzBackend {
             SandboxError::Vm(format!("connect agentd UDS {}: {e}", agent_uds.display()).into())
         })?;
 
-        // The backend is the only party that knows the sandbox id before
-        // boot, so it stamps the attach token into the harness env.
-        let token_env = engram_harness_proto::attach_token::AttachToken {
-            sandbox_id: id,
-            binding_epoch: agent.binding_epoch,
-        }
-        .env();
-        let mut agent = agent;
-        agent.env.extend(token_env);
-
-        let req = engram_agentd::WireRequest::SpawnHarness(engram_agentd::SpawnHarnessRequest {
-            argv: agent.argv,
-            env: agent.env.into_iter().collect(),
-            session_env: agent.session_env.into_iter().collect(),
-            host_ca_pem: agent.host_ca_pem,
-        });
-        engram_agentd::write_msg(&mut conn, &req)
-            .await
-            .map_err(|e| SandboxError::Vm(format!("write SpawnHarness: {e}").into()))?;
-        let resp: engram_agentd::WireResponse = engram_agentd::read_msg(&mut conn)
-            .await
-            .map_err(|e| SandboxError::Vm(format!("read SpawnHarness response: {e}").into()))?;
+        let req = guest_client::spawn_harness_request(id, agent);
+        let resp = guest_client::spawn_harness(&mut conn, &req).await?;
         match resp {
             engram_agentd::WireResponse::HarnessSpawned { pid, ca_changed } => {
                 tracing::debug!(
@@ -915,7 +748,7 @@ impl SandboxBackend for VzBackend {
                 format!("connect engram-agentd UDS {}: {e}", agent_uds.display()).into(),
             )
         })?;
-        let durable_capable = probe_durable_exec(probe).await?;
+        let durable_capable = guest_client::probe_durable_exec(Box::new(probe)).await?;
         let conn = UnixStream::connect(&agent_uds).await.map_err(|e| {
             SandboxError::Vm(
                 format!(
@@ -935,31 +768,12 @@ impl SandboxBackend for VzBackend {
             live.vsock_uds_path.clone()
         };
         let agent_uds = port_uds_path(&vsock_uds_path, ENGRAM_AGENTD_PORT);
-        let mut stream = UnixStream::connect(&agent_uds).await.map_err(|error| {
+        let stream = UnixStream::connect(&agent_uds).await.map_err(|error| {
             SandboxError::Vm(
                 format!("connect engram-agentd UDS {}: {error}", agent_uds.display()).into(),
             )
         })?;
-        write_msg(
-            &mut stream,
-            &WireRequest::CancelExec {
-                exec_id: exec_id.clone(),
-            },
-        )
-        .await
-        .map_err(|error| SandboxError::Vm(format!("send CancelExec: {error}").into()))?;
-        match read_msg::<_, WireResponse>(&mut stream).await {
-            Ok(WireResponse::ExecCancelled) => Ok(()),
-            Ok(WireResponse::Error { kind, message }) => Err(SandboxError::Vm(
-                format!("CancelExec({exec_id}) rejected ({kind}): {message}").into(),
-            )),
-            Ok(other) => Err(SandboxError::Vm(
-                format!("CancelExec({exec_id}) returned {other:?}").into(),
-            )),
-            Err(error) => Err(SandboxError::Vm(
-                format!("CancelExec({exec_id}) failed (old agentd protocol skew): {error}").into(),
-            )),
-        }
+        guest_client::cancel_exec_roundtrip(Box::new(stream), &exec_id).await
     }
 
     async fn write_file(
@@ -1452,7 +1266,10 @@ impl SandboxBackend for VzBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engram_agentd::WireExecEvent;
+    use engram_core::types::sandbox::ExecEvent;
     use futures::StreamExt;
+    use std::collections::HashMap;
 
     fn protocol_exec(exec_id: &str) -> ExecRequest {
         ExecRequest {

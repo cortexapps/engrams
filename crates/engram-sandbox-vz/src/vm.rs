@@ -32,6 +32,8 @@ use objc2_virtualization::{
 use engram_core::types::sandbox::AuxRoDrive;
 use tokio::sync::oneshot;
 
+use crate::queue_bound::Sendable;
+
 /// Per-VM declarative inputs. Built once at create time.
 #[derive(Clone, Debug)]
 pub(crate) struct VmConfig {
@@ -233,38 +235,6 @@ impl From<VzError> for engram_core::SandboxError {
     }
 }
 
-/// Send-wrapper to ferry an ObjC reference (Retained<T>, RcBlock,
-/// etc.) into a closure dispatched onto the queue. ObjC objects
-/// are `!Send` in objc2 0.6, but ARC retain/release is thread-safe
-/// and our access pattern serializes through the queue, so the
-/// move itself is sound.
-///
-/// SAFETY: the inner value is dereferenced only inside a closure
-/// dispatched onto the per-VM serial `DispatchQueue`. The queue
-/// runs that closure on one of its worker threads, never two
-/// simultaneously, so there's no concurrent access. Non-mutating
-/// retain/release across threads is safe because Apple's ARC
-/// counters are atomic.
-pub(crate) struct Sendable<T>(pub(crate) T);
-unsafe impl<T> Send for Sendable<T> {}
-unsafe impl<T> Sync for Sendable<T> {}
-
-impl<T> std::ops::Deref for Sendable<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T: Clone> Clone for Sendable<T> {
-    /// Cloning a `Sendable<Retained<_>>` bumps the ObjC refcount, which
-    /// is atomic — sound to do off the dispatch queue. Consumers still
-    /// dereference the clone only on the queue.
-    fn clone(&self) -> Self {
-        Sendable(self.0.clone())
-    }
-}
-
 // ---- VZVirtualMachineDelegate (crash detection, ADR 0096) ------------
 
 use vm_delegate::VmStopDelegate;
@@ -341,10 +311,8 @@ pub(crate) struct VzVm {
     _delegate: Retained<VmStopDelegate>,
 }
 
-// SAFETY: see `SendableVm` for the full argument. The `VzVm` itself
-// is treated the same way — the `vm` field is only ever cloned into
-// `SendableVm` for dispatch onto the queue; nothing reads or mutates
-// it directly across threads.
+// SAFETY: VM access runs on its serial queue. Retain and release are
+// thread-safe; the delegate only shares an atomic flag.
 unsafe impl Send for VzVm {}
 unsafe impl Sync for VzVm {}
 
@@ -355,7 +323,8 @@ impl VzVm {
     /// long as every consumer dereferences only on the dispatch queue
     /// (the bridge does).
     pub(crate) fn raw_clone(&self) -> Sendable<Retained<VZVirtualMachine>> {
-        Sendable(self.vm.clone())
+        // SAFETY: only queue-bound access is exposed; ARC retain/release is thread-safe.
+        unsafe { Sendable::new(self.vm.clone()) }
     }
 
     /// Clone the queue handle. The vsock bridge / connector hold onto
@@ -421,16 +390,17 @@ impl VzVm {
         let dead = Arc::new(AtomicBool::new(false));
         let delegate = VmStopDelegate::new(dead.clone());
         {
-            let vm = Sendable(vm.clone());
-            let delegate = Sendable(delegate.clone());
+            // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+            let vm = unsafe { Sendable::new(vm.clone()) };
+            // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+            let delegate = unsafe { Sendable::new(delegate.clone()) };
             queue.exec_async(move || {
-                // Move the WHOLE wrappers in (edition-2021 disjoint
-                // capture would otherwise grab the bare Retained fields).
-                let (vm, delegate) = (vm, delegate);
                 // SAFETY: on the VM's queue; delegate outlives the VM
                 // (kept retained in `_delegate` — the property is weak).
                 unsafe {
-                    vm.0.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*delegate.0)));
+                    vm.as_ref_on_queue().setDelegate(Some(
+                        objc2::runtime::ProtocolObject::from_ref(&**delegate.as_ref_on_queue()),
+                    ));
                 }
             });
         }
@@ -490,16 +460,13 @@ impl VzVm {
     /// liveness check both key off this.
     pub async fn state(&self) -> VZVirtualMachineState {
         let (tx, rx) = oneshot::channel();
-        let vm = Sendable(self.vm.clone());
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let vm = unsafe { Sendable::new(self.vm.clone()) };
         let tx = std::sync::Mutex::new(Some(tx));
         self.queue.exec_async(move || {
-            // Move the WHOLE `Sendable` in — edition-2021 disjoint
-            // capture would otherwise capture only the `.0` field (a
-            // bare non-Send `Retained`), defeating the wrapper.
-            let vm = vm;
             // SAFETY: vm is retained for the closure's lifetime and we
             // are on the VM's dispatch queue.
-            let st = unsafe { vm.0.state() };
+            let st = unsafe { vm.as_ref_on_queue().state() };
             if let Some(tx) = tx.lock().expect("state oneshot mutex").take() {
                 let _ = tx.send(st);
             }
@@ -544,12 +511,13 @@ impl VzVm {
     /// Save the paused VM's full state (memory + device state) to
     /// `dest`. VM must be in `.paused`. Used by snapshot in task 29.
     pub async fn save(&self, dest: &Path) -> Result<(), VzError> {
-        let url = Sendable(nsurl_for_path(dest));
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let url = unsafe { Sendable::new(nsurl_for_path(dest)) };
         self.dispatch_op_save_restore("save", move |vm, completion| {
             // SAFETY: see `start`. url lives until the handler fires
             // because it's captured by the FnOnce that we passed to
             // dispatch_op_save_restore.
-            unsafe { vm.saveMachineStateToURL_completionHandler(&url, completion) }
+            unsafe { vm.saveMachineStateToURL_completionHandler(url.as_ref_on_queue(), completion) }
         })
         .await
     }
@@ -558,10 +526,13 @@ impl VzVm {
     /// VM with a configuration that matches the source. Used by
     /// snapshot in task 29.
     pub async fn restore(&self, src: &Path) -> Result<(), VzError> {
-        let url = Sendable(nsurl_for_path(src));
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let url = unsafe { Sendable::new(nsurl_for_path(src)) };
         self.dispatch_op_save_restore("restore", move |vm, completion| {
             // SAFETY: see `start`.
-            unsafe { vm.restoreMachineStateFromURL_completionHandler(&url, completion) }
+            unsafe {
+                vm.restoreMachineStateFromURL_completionHandler(url.as_ref_on_queue(), completion)
+            }
         })
         .await
     }
@@ -607,7 +578,8 @@ impl VzVm {
         F: FnOnce(&VZVirtualMachine, &block2::DynBlock<dyn Fn(*mut NSError)>) + Send + 'static,
     {
         let (tx, rx) = oneshot::channel::<Result<(), VzError>>();
-        let vm = Sendable(self.vm.clone());
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let vm = unsafe { Sendable::new(self.vm.clone()) };
         let tx = Mutex::new(Some(tx));
         let block = RcBlock::new(move |err: *mut NSError| {
             let result: Result<(), VzError> = if err.is_null() {
@@ -629,9 +601,13 @@ impl VzVm {
                 let _ = tx.send(result);
             }
         });
-        let block = Sendable(block);
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let block = unsafe { Sendable::new(block) };
         self.queue.exec_async(move || {
-            schedule(&vm, &block);
+            // SAFETY: both values are retained and this closure runs on the VM queue.
+            unsafe {
+                schedule(vm.as_ref_on_queue(), block.as_ref_on_queue());
+            }
         });
         rx.await
             .map_err(|_| VzError::Internal(format!("{op}: completion channel dropped")))?

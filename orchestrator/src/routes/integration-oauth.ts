@@ -25,12 +25,13 @@
  * Generic over any oauth-facet connector — Slack and Linear are the first.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { ConnectError } from "@connectrpc/connect";
 import { getSessionFromHeaders } from "../auth/session.ts";
-import { abilityFor } from "../authz/ability.ts";
+import { requireAdmin } from "./guard.ts";
 import { config } from "../config.ts";
 import { loadRegistry } from "../connectors/registry.ts";
 import type { Connector } from "../connectors/registry.ts";
@@ -54,10 +55,6 @@ type OauthCredentialClient = Pick<
   | "grantClientCredentials"
   | "grantServiceAccount"
 >;
-
-type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string; role?: string | null } } | null>;
 
 export interface IntegrationOauthDeps {
   connectors?: { list(): Promise<ReadonlyArray<{ provider: string; config: unknown }>> };
@@ -87,14 +84,6 @@ export function makeIntegrationOauthRoute(deps?: IntegrationOauthDeps): Hono {
 
   function redirectUri(provider: string): string {
     return `${config.baseUrl.replace(/\/$/, "")}/api/v1/integrations/${encodeURIComponent(provider)}/oauth/callback`;
-  }
-
-  async function requireAdmin(headers: Headers): Promise<{ id: string }> {
-    const session = await getSession(headers);
-    if (!session) throw new HTTPException(401, { message: "unauthenticated" });
-    const ability = abilityFor({ id: session.user.id, role: session.user.role ?? "user" });
-    if (!ability.can("manage", "all")) throw new HTTPException(403, { message: "admin required" });
-    return { id: session.user.id };
   }
 
   async function requireUser(headers: Headers): Promise<{ id: string }> {
@@ -136,7 +125,7 @@ export function makeIntegrationOauthRoute(deps?: IntegrationOauthDeps): Hono {
   }
 
   app.get("/api/v1/integrations/:provider/oauth/authorize", async (c) => {
-    await requireAdmin(c.req.raw.headers);
+    await requireAdmin(c.req.raw.headers, getSession);
     const provider = c.req.param("provider");
     const connector = await oauthConnector(provider);
     if (connector.oauth?.grant !== "authorization_code") {
@@ -191,7 +180,7 @@ export function makeIntegrationOauthRoute(deps?: IntegrationOauthDeps): Hono {
   // JSON body (`{ subject }`); omitted, the coordinator keeps the sealed one.
   // The response is JSON: the sheet stays on the page.
   app.post("/api/v1/integrations/:provider/oauth/grant", async (c) => {
-    await requireAdmin(c.req.raw.headers);
+    await requireAdmin(c.req.raw.headers, getSession);
     const provider = c.req.param("provider");
     const connector = await oauthConnector(provider);
     const grant = connector.oauth?.grant;
@@ -264,7 +253,7 @@ export function makeIntegrationOauthRoute(deps?: IntegrationOauthDeps): Hono {
       }
     } else {
       // The callback carries the admin's session cookie.
-      await requireAdmin(c.req.raw.headers);
+      await requireAdmin(c.req.raw.headers, getSession);
     }
 
     const connector = await oauthConnector(provider);

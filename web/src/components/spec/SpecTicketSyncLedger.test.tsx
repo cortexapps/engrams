@@ -1,12 +1,9 @@
+import type { SpecTicket } from "@/hooks/useSpecTickets";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
 
-import type {
-  SpecTicket,
-  SpecTicketLinearIssue,
-  SpecTicketSyncLedger,
-} from "@/hooks/useSpecTicketSync";
+import type { SpecTicketLinearIssue, SpecTicketSyncLedger } from "@/hooks/useSpecTicketSync";
 import { renderWithProviders } from "@/test-utils";
 
 import { SpecTicketRows } from "./SpecTicketRows";
