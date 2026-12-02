@@ -2,6 +2,9 @@
 
 import { API_BASE, API_CREDENTIALS } from "./base";
 
+/** A longer detail is a proxy's error page, not a message for a person. */
+const MAX_DETAIL_LENGTH = 300;
+
 export class ApiRequestError extends Error {
   constructor(
     readonly path: string,
@@ -11,7 +14,8 @@ export class ApiRequestError extends Error {
      *  that carries its own state (the publish gate) is read from here. */
     readonly body?: unknown,
   ) {
-    super(detail && detail.length > 0 ? detail : `${path} → ${status}`);
+    const shown = detail?.trim();
+    super(shown && shown.length <= MAX_DETAIL_LENGTH ? shown : `${path} → ${status}`);
     this.name = "ApiRequestError";
   }
 }

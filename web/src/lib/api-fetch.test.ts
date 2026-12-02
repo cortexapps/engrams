@@ -74,4 +74,15 @@ describe("API requests", () => {
       status: 403,
     });
   });
+
+  it("shows the status line instead of an empty or page-sized error body", async () => {
+    vi.stubGlobal(
+      "fetch",
+      fetchMock
+        .mockResolvedValueOnce(new Response("  \n", { status: 500 }))
+        .mockResolvedValueOnce(new Response(`<html>${"x".repeat(400)}</html>`, { status: 502 })),
+    );
+    await expect(apiRequest("/example")).rejects.toMatchObject({ message: "/example → 500" });
+    await expect(apiRequest("/example")).rejects.toMatchObject({ message: "/example → 502" });
+  });
 });
