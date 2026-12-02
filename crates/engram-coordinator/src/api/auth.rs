@@ -29,6 +29,24 @@ impl AuthState {
         }
     }
 
+    /// Log when no token is configured: the routes are open or reject all requests.
+    pub fn log_unauthenticated_posture(&self) {
+        if !self.tokens.is_empty() {
+            return;
+        }
+        if self.allow_insecure {
+            tracing::warn!(
+                "ENGRAM_AUTH_TOKENS is empty and ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1: \
+                 internal HTTP routes accept requests without authentication"
+            );
+        } else {
+            tracing::error!(
+                "ENGRAM_AUTH_TOKENS is empty: internal HTTP routes reject every request \
+                 until a token is configured"
+            );
+        }
+    }
+
     fn accepts_anything(&self) -> bool {
         self.allow_insecure && self.tokens.is_empty()
     }

@@ -58,6 +58,7 @@ pub fn router(state: SharedState) -> Router {
         state.cfg.auth_tokens.clone(),
         state.cfg.allow_insecure_internal_auth,
     );
+    auth_state.log_unauthenticated_posture();
 
     // ADR 0031 internal control-plane: host → coord ingestion. Machine
     // traffic authenticated by the deployment bearer (`require_bearer`).
