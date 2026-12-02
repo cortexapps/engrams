@@ -53,7 +53,7 @@ mod adapter {
     use engram_harness_sdk::browser_view;
     use engram_harness_sdk::questions::{Answers, Question};
     use engram_harness_sdk::state::StateDir;
-    use engram_harness_sdk::tool_manifest::{manifest_from_env, ToolProvider};
+    use engram_harness_sdk::tool_manifest::manifest_from_env;
     #[cfg(test)]
     use engram_harness_sdk::tool_manifest::{
         parse_tool_manifest, with_browser_view, NativeBindings,
@@ -355,7 +355,7 @@ mod adapter {
             .init();
 
         let mut cli = Cli::parse();
-        cli.tool_manifest = manifest_from_env(ToolProvider::Claude);
+        cli.tool_manifest = manifest_from_env();
         // Materialise the resolved claude binary path so the rest of
         // the code can treat `cli.claude_bin` as a known value.
         cli.claude_bin = Some(resolve_claude_bin(cli.claude_bin.as_deref()));
@@ -1027,11 +1027,10 @@ mod adapter {
         }
 
         pub(super) fn native_roundtrip_names() -> std::collections::HashSet<String> {
-            let mut names: std::collections::HashSet<String> =
-                super::manifest_from_env(super::ToolProvider::Claude)
-                    .iter()
-                    .filter_map(|tool| tool.native_bindings.claude.clone())
-                    .collect();
+            let mut names: std::collections::HashSet<String> = super::manifest_from_env()
+                .iter()
+                .filter_map(|tool| tool.native_bindings.claude.clone())
+                .collect();
             names.insert("AskUserQuestion".to_string());
             names
         }
@@ -1208,7 +1207,6 @@ mod adapter {
     pub mod mcp_bridge {
         use super::{
             browser_view, injected_tools, manifest_from_env, BufReader, StateDir, ToolManifest,
-            ToolProvider,
         };
         use serde::{Deserialize, Serialize};
         use serde_json::Value;
@@ -1230,7 +1228,7 @@ mod adapter {
         }
 
         pub async fn run() -> std::process::ExitCode {
-            let manifest = manifest_from_env(ToolProvider::Claude);
+            let manifest = manifest_from_env();
             let socket_path = std::env::var_os("ENGRAM_MCP_SOCK")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
@@ -4840,7 +4838,7 @@ mod adapter {
                 .join(format!("engram-mcp-config-test-{}", uuid::Uuid::new_v4()));
             tokio::fs::create_dir_all(&dir).await.unwrap();
             let path = dir.join("mcp-config.json");
-            let manifest = parse_tool_manifest(ToolProvider::Claude,
+            let manifest = parse_tool_manifest(
                 r#"[
                     {"name":"save_memory","description":"Save it","inputSchema":{"type":"object"},"execution":"sync","nativeBindings":{}},
                     {"name":"ask_user_question","description":"Ask","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{"claude":"AskUserQuestion"}}
@@ -4872,7 +4870,7 @@ mod adapter {
                 })
             );
 
-            let native_only = parse_tool_manifest(ToolProvider::Claude,
+            let native_only = parse_tool_manifest(
                 r#"[{"name":"ask_user_question","description":"Ask","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{"claude":"AskUserQuestion"}}]"#,
             )
             .unwrap();
@@ -4887,7 +4885,7 @@ mod adapter {
         }
 
         fn mcp_fixture_manifest() -> ToolManifest {
-            parse_tool_manifest(ToolProvider::Claude,
+            parse_tool_manifest(
                 r#"[
                     {"name":"save_memory","description":"Save a memory","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}},"execution":"sync","nativeBindings":{}},
                     {"name":"ask_user_question","description":"Ask","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{"claude":"AskUserQuestion"}}

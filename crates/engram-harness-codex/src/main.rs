@@ -13,9 +13,7 @@ use engram_harness_sdk::browser_view;
 use engram_harness_sdk::parked::{ParkedCall, ParkedCallKind, ParkedCallStore};
 use engram_harness_sdk::questions::{Answers, Question, QuestionOption};
 use engram_harness_sdk::state::StateDir;
-use engram_harness_sdk::tool_manifest::{
-    manifest_from_env, ToolExecution, ToolManifest, ToolProvider,
-};
+use engram_harness_sdk::tool_manifest::{manifest_from_env, ToolExecution, ToolManifest};
 #[cfg(test)]
 use engram_harness_sdk::tool_manifest::{parse_tool_manifest, with_browser_view};
 use engram_harness_sdk::{emit, Channels, ConnectionConfig, QueuedPrompt};
@@ -124,7 +122,7 @@ async fn main() -> ExitCode {
         )
         .init();
     let mut cli = Cli::parse();
-    cli.tool_manifest = manifest_from_env(ToolProvider::Codex);
+    cli.tool_manifest = manifest_from_env();
     if !((cli.connect.is_some()) ^ (cli.port.is_some())) {
         tracing::error!("provide exactly one of --connect or --port");
         return ExitCode::from(2);
@@ -2683,14 +2681,14 @@ done
             codex_bin: Some(codex_bin),
             state_dir,
             codex_home: None,
-            tool_manifest: manifest_from_env(ToolProvider::Codex),
+            tool_manifest: manifest_from_env(),
             test_api_key: Some("test-api-key".into()),
             test_credential_control: None,
         }
     }
 
     fn native_question_manifest() -> ToolManifest {
-        parse_tool_manifest(ToolProvider::Codex,
+        parse_tool_manifest(
             r#"[{"name":"ask_user_question","description":"Ask the user one or more structured questions.","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{"codex":"requestUserInput"}}]"#,
         )
         .unwrap()
@@ -3027,7 +3025,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-1","tool":"save_memory","arguments":{"text":"remember this"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, _) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
+        cli.tool_manifest = parse_tool_manifest(
             r#"[{"name":"save_memory","description":"Save a memory","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
         )
         .unwrap();
@@ -3137,7 +3135,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-plan","tool":"exit_plan_mode","arguments":{"plan":"draft plan"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, record) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
+        cli.tool_manifest = parse_tool_manifest(
             r#"[{"name":"exit_plan_mode","description":"Present the plan","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
         )
         .unwrap();
@@ -3228,7 +3226,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-plan","tool":"exit_plan_mode","arguments":{"plan":"draft"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, record) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
+        cli.tool_manifest = parse_tool_manifest(
             r#"[{"name":"exit_plan_mode","description":"Present the plan","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
         )
         .unwrap();
@@ -3341,7 +3339,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-1","tool":"save_memory","arguments":{"text":"remember this"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, record) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
+        cli.tool_manifest = parse_tool_manifest(
             r#"[{"name":"save_memory","description":"Save a memory","inputSchema":{"type":"object"},"execution":"sync","nativeBindings":{}}]"#,
         )
         .unwrap();
@@ -3636,7 +3634,7 @@ done
         let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-1","tool":"save_memory","arguments":{"text":"remember this"},"threadId":"t1","turnId":"turn-1"}}"#;
         let (script, _) = write_fake_codex(&[tool_call]).await;
         let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(ToolProvider::Codex,
+        cli.tool_manifest = parse_tool_manifest(
             r#"[{"name":"save_memory","description":"Save a memory","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
         )
         .unwrap();
