@@ -30,6 +30,10 @@ export interface Config {
   databaseUrl: string;
   /** CONTROL_PLANE_GRPC_URL — default http://127.0.0.1:50061 */
   controlPlaneGrpcUrl: string;
+  /** CONTROL_PLANE_HTTP_URL — coordinator REST base URL. Used by admin REST
+   * proxy routes (pause/resume session) that have no gRPC equivalent yet.
+   * Default: http://127.0.0.1:8090 (coordinator HTTP port in dev). */
+  controlPlaneHttpUrl: string;
   /** CONTROL_PLANE_BEARER — required: the coordinator app-gRPC bearer token */
   controlPlaneBearer: string;
   /**
@@ -391,6 +395,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const connectionBrokerBearer = optional("CONNECTION_BROKER_BEARER", controlPlaneBearer);
   const githubAppLogin = optional("GITHUB_APP_LOGIN", "");
   const controlPlaneGrpcUrl = optional("CONTROL_PLANE_GRPC_URL", "http://127.0.0.1:50061");
+  const controlPlaneHttpUrl = optional("CONTROL_PLANE_HTTP_URL", "http://127.0.0.1:8090");
   const databaseUrl = require("ORCHESTRATOR_DATABASE_URL");
   const trustedOriginsRaw = optional("TRUSTED_ORIGINS", "http://localhost:5173");
   const trustedOrigins = trustedOriginsRaw
@@ -592,6 +597,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     baseUrl,
     databaseUrl,
     controlPlaneGrpcUrl,
+    controlPlaneHttpUrl,
     controlPlaneBearer,
     connectionBrokerBearer,
     deploymentId,

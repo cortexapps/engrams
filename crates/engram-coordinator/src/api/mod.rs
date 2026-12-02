@@ -42,16 +42,16 @@ pub(crate) mod upload;
 
 pub fn router(state: SharedState) -> Router {
     // The orchestrator uses app-gRPC. HTTP serves host ingestion, in-guest
-    // forge requests, health probes, and the pause/resume compatibility routes.
-    // Keep the old orchestrator bearer in ENGRAM_AUTH_TOKENS through the
-    // rollback window. Remove the two admin routes in the contract follow-up.
+    // forge requests, health probes, and the admin pause/resume routes for
+    // orchestrators that do not call the app-gRPC methods. While those routes
+    // exist, ENGRAM_AUTH_TOKENS must include the orchestrator's bearer.
     let auth_state = auth::AuthState::new(state.cfg.auth_tokens.clone());
 
     // ADR 0031 internal control-plane: host → coord ingestion. Machine
     // traffic authenticated by the deployment bearer (`require_bearer`).
     // pause/resume live here (not a human surface) behind the same bearer.
     let internal = Router::new()
-        // Compatibility for older orchestrators: in-place freeze / unfreeze.
+        // In-place freeze / unfreeze for orchestrators that do not use app-gRPC.
         .route("/admin/sessions/{id}/pause", post(admin::pause_session))
         .route("/admin/sessions/{id}/resume", post(admin::resume_session))
         .route("/hosts/register", post(host_http::register))

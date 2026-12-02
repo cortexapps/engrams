@@ -64,9 +64,8 @@ pub(crate) async fn evict_idle_core(
 }
 
 // Pause and resume freeze or unfreeze the guest in place. Session state does not change.
-// Keep the HTTP adapters until all orchestrators use app-gRPC. Remove them in the
-// contract follow-up after the rollback window. Deploy coordinators first; roll
-// back orchestrators before coordinators.
+// The HTTP adapters serve orchestrators that do not call the app-gRPC methods.
+// Remove them only after no deployed or rollback-target orchestrator calls them.
 
 #[derive(Serialize)]
 pub struct PauseResumeResponse {
