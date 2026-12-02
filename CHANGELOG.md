@@ -12,6 +12,11 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Upgrade notes
 
+- **Sessions cannot reach private addresses through the egress proxy.** The proxy now
+  refuses to connect to an allow-listed host whose name resolves to a loopback, private
+  (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package
+  registry or other service that resolves only to such an address in your network is no
+  longer reachable from sessions, and no setting turns this off. ([#1849])
 - **The GitHub `metadata:read` power covers less.** It gave every `GET` under
   `/repos/<owner>/<repo>/`. It now gives the repository itself and the metadata endpoints
   (events, forks, license, stargazers, subscribers, stats, rules, rulesets, topics,
@@ -444,3 +449,4 @@ The first tagged release. See the
 [#1822]: https://github.com/cortexapps/engrams/pull/1822
 [#1825]: https://github.com/cortexapps/engrams/pull/1825
 [#1826]: https://github.com/cortexapps/engrams/pull/1826
+[#1849]: https://github.com/cortexapps/engrams/pull/1849

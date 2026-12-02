@@ -13,9 +13,8 @@
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
-use crate::resolver::{ResolveError, UpstreamResolver};
+use crate::resolver::{connect_upstream, ResolveError, UpstreamResolver};
 
 /// Splice `client` ↔ `upstream`. The proxy dials upstream by SNI
 /// (resolved via `resolver`) — *not* by `SO_ORIGINAL_DST`. This
@@ -35,7 +34,7 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
 {
     let upstream_addr = resolver.resolve(sni, port).await?;
-    let mut upstream = TcpStream::connect(upstream_addr).await?;
+    let mut upstream = connect_upstream(upstream_addr).await?;
     upstream.write_all(&peeked).await?;
     upstream.flush().await?;
     tokio::io::copy_bidirectional(&mut client, &mut upstream)
