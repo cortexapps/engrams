@@ -6,7 +6,6 @@
  * the operator knows exactly what to set before the process can boot.
  */
 
-import { log } from "./log.ts";
 import { parseAdminEmails } from "./auth/admin-allowlist.ts";
 import {
   allowlistIsEmpty,
@@ -390,11 +389,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const baseUrl = optional("ORCHESTRATOR_PUBLIC_URL", `http://127.0.0.1:${port}`);
   const controlPlaneBearer = require("CONTROL_PLANE_BEARER");
   const connectionBrokerBearer = optional("CONNECTION_BROKER_BEARER", controlPlaneBearer);
-  if (env["NODE_ENV"] === "production" && !env["CONNECTION_BROKER_BEARER"]) {
-    log.warn(
-      "CONNECTION_BROKER_BEARER is unset; the credential broker uses CONTROL_PLANE_BEARER. Set CONNECTION_BROKER_BEARER and the coordinator's ENGRAM_CONNECTION_BROKER_BEARER to the same dedicated secret.",
-    );
-  }
   const githubAppLogin = optional("GITHUB_APP_LOGIN", "");
   const controlPlaneGrpcUrl = optional("CONTROL_PLANE_GRPC_URL", "http://127.0.0.1:50061");
   const controlPlaneHttpUrl = optional("CONTROL_PLANE_HTTP_URL", "http://127.0.0.1:8090");
