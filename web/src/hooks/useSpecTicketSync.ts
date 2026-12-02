@@ -1,35 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { specRequest } from "@/lib/spec-api";
+import { apiRequest } from "@/lib/api-fetch";
 
-export type SpecTicketSyncState = "draft" | "queued" | "syncing" | "synced" | "failed";
-
-/** One ticket, as the tree route returns it. */
-export interface SpecTicket {
-  id: string;
-  parentId: string | null;
-  ordinal: number;
-  depth: number;
-  title: string;
-  body: string;
-  description: string;
-  backlink: { sectionId: string; sectionTitle: string; href: string };
-  dependsOn: string[];
-  syncState: SpecTicketSyncState;
-  linearId: string | null;
-  syncError: string | null;
-  openQuestions: Array<{ id: string; sectionId: string; text: string }>;
-}
-
-export interface SpecTicketTree {
-  specId: string;
-  checkpointId: string;
-  docSeq: string;
-  publishedAt: string | null;
-  sections: Array<{ id: string; title: string }>;
-  tickets: SpecTicket[];
-  unattachedQuestions: Array<{ id: string; sectionId: string; text: string }>;
-}
+import { specTicketsKey } from "./useSpecTickets";
+import type { SpecTicketSyncState } from "@engrams/spec-document";
 
 /** The Linear identity of a synced ticket (R43). */
 export interface SpecTicketLinearIssue {
@@ -63,19 +37,8 @@ export interface SpecTicketSyncLedger {
   }>;
 }
 
-export function specTicketsKey(specId: string) {
-  return ["spec", specId, "tickets"] as const;
-}
-
 export function specTicketSyncKey(specId: string) {
   return ["spec", specId, "tickets", "sync"] as const;
-}
-
-export function useSpecTickets(specId: string) {
-  return useQuery({
-    queryKey: specTicketsKey(specId),
-    queryFn: () => specRequest<SpecTicketTree>(`/specs/${specId}/tickets`),
-  });
 }
 
 /**
@@ -88,7 +51,7 @@ export function useSpecTickets(specId: string) {
 export function useSpecTicketSyncLedger(specId: string) {
   return useQuery({
     queryKey: specTicketSyncKey(specId),
-    queryFn: () => specRequest<SpecTicketSyncLedger>(`/specs/${specId}/tickets/sync`),
+    queryFn: () => apiRequest<SpecTicketSyncLedger>(`/specs/${specId}/tickets/sync`),
     refetchInterval: (query) => (query.state.data?.inFlight ? 1_500 : false),
   });
 }
@@ -112,7 +75,7 @@ export function useSyncSpecTickets(specId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: { ticketIds?: string[]; target?: SpecTicketSyncTargetInput }) =>
-      specRequest<SpecTicketSyncLedger>(`/specs/${specId}/tickets/sync`, {
+      apiRequest<SpecTicketSyncLedger>(`/specs/${specId}/tickets/sync`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({

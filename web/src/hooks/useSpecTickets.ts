@@ -11,7 +11,7 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 
 import type { SpecTicketSyncState } from "@engrams/spec-document";
 
-import { specRequest } from "@/lib/spec-api";
+import { apiRequest } from "@/lib/api-fetch";
 
 export interface SpecTicketBacklink {
   sectionId: string;
@@ -63,7 +63,7 @@ export function useSpecTickets(specId: string, enabled = true) {
   return useQuery({
     queryKey: specTicketsKey(specId),
     enabled: enabled && specId.length > 0,
-    queryFn: () => specRequest<SpecTicketTree>(`/specs/${specId}/tickets`),
+    queryFn: () => apiRequest<SpecTicketTree>(`/specs/${specId}/tickets`),
   });
 }
 
@@ -96,11 +96,11 @@ export function writeTree(queryClient: QueryClient, specId: string, tree: SpecTi
 }
 
 function runCommand(specId: string, command: SpecTicketCommand): Promise<SpecTicketTree> {
-  // `specRequest` adds the `/api/v1` prefix, so paths here start at the spec.
+  // `apiRequest` adds the `/api/v1` prefix, so paths here start at the spec.
   const base = `/specs/${specId}/tickets`;
   switch (command.kind) {
     case "add":
-      return specRequest<SpecTicketTree>(base, {
+      return apiRequest<SpecTicketTree>(base, {
         method: "POST",
         headers: JSON_HEADERS,
         body: JSON.stringify({
@@ -112,7 +112,7 @@ function runCommand(specId: string, command: SpecTicketCommand): Promise<SpecTic
         }),
       });
     case "update":
-      return specRequest<SpecTicketTree>(`${base}/${command.id}`, {
+      return apiRequest<SpecTicketTree>(`${base}/${command.id}`, {
         method: "PATCH",
         headers: JSON_HEADERS,
         body: JSON.stringify({
@@ -122,21 +122,21 @@ function runCommand(specId: string, command: SpecTicketCommand): Promise<SpecTic
         }),
       });
     case "delete":
-      return specRequest<SpecTicketTree>(`${base}/${command.id}`, { method: "DELETE" });
+      return apiRequest<SpecTicketTree>(`${base}/${command.id}`, { method: "DELETE" });
     case "move":
-      return specRequest<SpecTicketTree>(`${base}/${command.id}/move`, {
+      return apiRequest<SpecTicketTree>(`${base}/${command.id}/move`, {
         method: "POST",
         headers: JSON_HEADERS,
         body: JSON.stringify({ parentId: command.parentId, index: command.index }),
       });
     case "split":
-      return specRequest<SpecTicketTree>(`${base}/${command.id}/split`, {
+      return apiRequest<SpecTicketTree>(`${base}/${command.id}/split`, {
         method: "POST",
         headers: JSON_HEADERS,
         body: JSON.stringify({ parts: command.parts }),
       });
     case "merge":
-      return specRequest<SpecTicketTree>(`${base}/${command.targetId}/merge`, {
+      return apiRequest<SpecTicketTree>(`${base}/${command.targetId}/merge`, {
         method: "POST",
         headers: JSON_HEADERS,
         body: JSON.stringify({ sourceIds: command.sourceIds }),

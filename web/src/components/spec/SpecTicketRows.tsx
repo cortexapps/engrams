@@ -1,4 +1,5 @@
-import type { SpecTicket, SpecTicketLinearIssue } from "@/hooks/useSpecTicketSync";
+import type { SpecTicket } from "@/hooks/useSpecTickets";
+import type { SpecTicketLinearIssue } from "@/hooks/useSpecTicketSync";
 import { StatusDot, type StatusTone } from "@/components/status-dot";
 
 export interface SpecTicketRowsProps {

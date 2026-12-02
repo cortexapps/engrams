@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { API_BASE } from "@/lib/base";
+import { apiRequest } from "@/lib/api-fetch";
 
 export interface SpecTemplateLayer {
   key: string;
@@ -33,39 +33,8 @@ export interface SpecTemplate extends SpecTemplateDefinition {
   updatedAt: string;
 }
 
-export class SpecTemplateRequestError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-    this.name = "SpecTemplateRequestError";
-  }
-}
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    credentials: "include",
-    headers: { Accept: "application/json", ...init?.headers },
-    ...init,
-  });
-  if (!response.ok) {
-    const raw = await response.text();
-    let message = raw;
-    try {
-      const body = JSON.parse(raw) as { message?: unknown };
-      if (typeof body.message === "string") message = body.message;
-    } catch {
-      // Hono HTTPException responses use plain text by default.
-    }
-    if (!message) message = `Request failed: ${response.status}`;
-    throw new SpecTemplateRequestError(response.status, message);
-  }
-  return response.json() as Promise<T>;
-}
-
 export async function listSpecTemplates(): Promise<SpecTemplate[]> {
-  return (await request<{ templates: SpecTemplate[] }>("/spec-templates")).templates;
+  return (await apiRequest<{ templates: SpecTemplate[] }>("/spec-templates")).templates;
 }
 
 export async function saveSpecTemplate(
@@ -74,7 +43,7 @@ export async function saveSpecTemplate(
 ): Promise<SpecTemplate> {
   const path = id ? `/spec-templates/${encodeURIComponent(id)}` : "/spec-templates";
   return (
-    await request<{ template: SpecTemplate }>(path, {
+    await apiRequest<{ template: SpecTemplate }>(path, {
       method: id ? "PUT" : "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(definition),
@@ -84,17 +53,23 @@ export async function saveSpecTemplate(
 
 export async function cloneSpecTemplate(id: string): Promise<SpecTemplate> {
   return (
-    await request<{ template: SpecTemplate }>(`/spec-templates/${encodeURIComponent(id)}/clone`, {
-      method: "POST",
-    })
+    await apiRequest<{ template: SpecTemplate }>(
+      `/spec-templates/${encodeURIComponent(id)}/clone`,
+      {
+        method: "POST",
+      },
+    )
   ).template;
 }
 
 export async function restoreSpecTemplate(id: string): Promise<SpecTemplate> {
   return (
-    await request<{ template: SpecTemplate }>(`/spec-templates/${encodeURIComponent(id)}/restore`, {
-      method: "POST",
-    })
+    await apiRequest<{ template: SpecTemplate }>(
+      `/spec-templates/${encodeURIComponent(id)}/restore`,
+      {
+        method: "POST",
+      },
+    )
   ).template;
 }
 

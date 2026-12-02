@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createConnectQueryKey } from "@connectrpc/connect-query";
 
 import { listSpecs } from "@/gen/engram/app/v1/spec-SpecService_connectquery";
-import { specRequest } from "@/lib/spec-api";
+import { apiRequest } from "@/lib/api-fetch";
 
 export interface CreateSpecInput {
   templateId: string;
@@ -29,7 +29,7 @@ export interface CreatedSpec {
 
 export async function createSpec(input: CreateSpecInput): Promise<CreatedSpec> {
   return (
-    await specRequest<{ spec: CreatedSpec }>("/specs", {
+    await apiRequest<{ spec: CreatedSpec }>("/specs", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(input),
