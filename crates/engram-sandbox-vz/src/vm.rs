@@ -32,6 +32,8 @@ use objc2_virtualization::{
 use engram_core::types::sandbox::AuxRoDrive;
 use tokio::sync::oneshot;
 
+use crate::queue_bound::Sendable;
+
 /// Per-VM declarative inputs. Built once at create time.
 #[derive(Clone, Debug)]
 pub(crate) struct VmConfig {
@@ -232,8 +234,6 @@ impl From<VzError> for engram_core::SandboxError {
         }
     }
 }
-
-pub(crate) use crate::queue_bound::Sendable;
 
 // ---- VZVirtualMachineDelegate (crash detection, ADR 0096) ------------
 

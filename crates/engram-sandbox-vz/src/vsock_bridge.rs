@@ -79,12 +79,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::vm::Sendable;
+use engram_host_core::ENGRAM_AGENTD_PORT;
+
+use crate::queue_bound::Sendable;
 
 /// Vsock ports — same well-known values as `engram-sandbox-firecracker`
 /// since the in-guest agentd / harness / share binaries listen on the
 /// same numbers regardless of which VMM is hosting the VM.
-use engram_host_core::ENGRAM_AGENTD_PORT;
 const VSOCK_PORT_HARNESS: u32 = 1026;
 /// Readiness handshake port (guest→host). agentd on the vsock transport
 /// dials this once at startup (`engram_agentd::ENGRAM_AGENTD_READY_PORT`).
@@ -456,7 +457,8 @@ async fn lookup_socket_device(
     queue.exec_async(move || {
         // SAFETY: dispatched onto the VM's queue, so reaching into the
         // socketDevices array is sound. The retained NSArray + elements
-        // live for the closure.
+        // live for the closure. The device wrapper is only read again on
+        // this queue, and its retain/release is thread-safe.
         let result = unsafe {
             let array = vm.as_ref_on_queue().socketDevices();
             if array.count() == 0 {

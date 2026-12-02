@@ -283,14 +283,7 @@ impl VzBackend {
         let agent_uds = port_uds_path(vsock_uds_path, ENGRAM_AGENTD_PORT);
         let fut = async {
             let mut conn = UnixStream::connect(&agent_uds).await.ok()?;
-            match req {
-                WireRequest::StepClock { unix_nanos } => {
-                    guest_client::step_guest_clock(&mut conn, unix_nanos)
-                        .await
-                        .ok()
-                }
-                _ => guest_client::request(&mut conn, &req).await.ok(),
-            }
+            guest_client::request(&mut conn, &req).await.ok()
         };
         tokio::time::timeout(within, fut).await.ok().flatten()
     }

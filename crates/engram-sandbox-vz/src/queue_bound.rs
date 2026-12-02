@@ -8,7 +8,8 @@ pub(crate) struct Sendable<T>(T);
 // SAFETY: construction requires safe transfer and destruction on any thread.
 // Access to the value requires the caller to prove queue ownership.
 unsafe impl<T> Send for Sendable<T> {}
-// SAFETY: no safe method exposes the value; shared access also requires its queue.
+// SAFETY: no safe method exposes the value. `Clone` only retains, which is
+// thread-safe; all other shared access also requires the owning queue.
 unsafe impl<T> Sync for Sendable<T> {}
 
 impl<T> Sendable<T> {
