@@ -408,7 +408,6 @@ if not bin_dir:
 otel_endpoint = env_or('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://localhost:4317')
 
 coord_env = {
-    'ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK': '1',
     'DATABASE_URL': 'postgres://engram:engram@localhost:5435/engram',
     'ENGRAM_BIND_ADDR': '127.0.0.1:8090',
     # ADR 0051: the app-gRPC surface is how the orchestrator (and the
@@ -437,6 +436,8 @@ coord_env = {
     'ENGRAM_BLOB_BACKEND': 'gcs' if dev_split else env_or('ENGRAM_BLOB_BACKEND', 'local'),
     'ENGRAM_GCS_BUCKET': env_or('ENGRAM_GCS_BUCKET', 'engram-snapshots-test'),
     'STORAGE_EMULATOR_HOST': env_or('STORAGE_EMULATOR_HOST', 'http://localhost:4443'),
+    # The docker-compose registry serves plaintext HTTP on localhost:5001.
+    'ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK': '1',
     'OTEL_EXPORTER_OTLP_ENDPOINT': otel_endpoint,
     'RUST_LOG': 'info,engram=debug',
 }
@@ -563,7 +564,6 @@ if two_hosts and fc_colima_profile:
 
 def host_agent_resource(name, grpc_port, metrics_port, work_dir, egress_proxy_port, egress_dns_port, guest_gateway_port, thin_pool):
     env = {
-        'ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK': '1',
         # `kernel_key` is only non-None for vz/firecracker, both of
         # which force `dev_split`, so this always lands on the
         # host-agent (there's no coord-side mode=all + real-virt path
@@ -624,6 +624,8 @@ def host_agent_resource(name, grpc_port, metrics_port, work_dir, egress_proxy_po
         'ENGRAM_EGRESS_DNS_PORT': egress_dns_port,
         'ENGRAM_GUEST_GATEWAY_PORT': guest_gateway_port,
         'ENGRAM_HOST_METRICS_ADDR': '0.0.0.0:' + metrics_port,
+        # The docker-compose registry serves plaintext HTTP on localhost:5001.
+        'ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK': '1',
         # ADR 0019: same OTLP target as the coord, so the host-side
         # restore/boot spans land in the same Jaeger trace.
         'OTEL_EXPORTER_OTLP_ENDPOINT': otel_endpoint,
