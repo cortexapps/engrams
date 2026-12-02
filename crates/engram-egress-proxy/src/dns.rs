@@ -1,10 +1,10 @@
 //! DNS proxy that applies each guest's hostname policy to one question per query.
-//! UDP queries use unique upstream IDs; replies restore the guest's original ID.
+//! UDP queries use random, unique upstream IDs; replies restore the guest's original ID.
 //! TCP queries use a separate upstream connection for each exchange.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
@@ -23,7 +23,7 @@ pub const DEFAULT_UPSTREAM: &str = "1.1.1.1:53";
 /// what glibc's resolver does before retrying.
 const UDP_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Deadline for establishing an upstream TCP connection.
+/// Deadline for one upstream TCP exchange, connect through response.
 const TCP_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Max DNS message size we'll buffer. EDNS bumps the typical 512
@@ -104,31 +104,66 @@ struct PendingQuery {
     question: Query,
 }
 
+static SECURE_RANDOM: LazyLock<&'static dyn rustls::crypto::SecureRandom> =
+    LazyLock::new(|| rustls::crypto::ring::default_provider().secure_random);
+
+/// Upper bound on one guest's in-flight UDP queries, so one guest cannot
+/// use all 65536 upstream IDs and deny DNS to the other guests on the host.
+const MAX_PENDING_PER_GUEST: usize = 1024;
+
 #[derive(Default)]
 struct PendingQueries {
     entries: HashMap<u16, Arc<PendingQuery>>,
-    next_id: u16,
+    per_guest: HashMap<IpAddr, usize>,
 }
 
 impl PendingQueries {
+    /// Allocate an unpredictable upstream ID. An off-path sender must guess
+    /// it (and the source port) to forge a reply.
     fn insert(&mut self, peer: SocketAddr, query: &Message) -> Option<(u16, Arc<PendingQuery>)> {
-        if self.entries.len() == usize::from(u16::MAX) + 1 {
+        let mut start = [0u8; 2];
+        SECURE_RANDOM.fill(&mut start).ok()?;
+        self.insert_from(u16::from_be_bytes(start), peer, query)
+    }
+
+    /// Take the first free ID at or after `start`.
+    fn insert_from(
+        &mut self,
+        start: u16,
+        peer: SocketAddr,
+        query: &Message,
+    ) -> Option<(u16, Arc<PendingQuery>)> {
+        let question = query.queries().first()?.clone();
+        if self.entries.len() > usize::from(u16::MAX)
+            || self.per_guest.get(&peer.ip()).copied().unwrap_or(0) >= MAX_PENDING_PER_GUEST
+        {
             return None;
         }
-        for _ in 0..=u16::MAX {
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1);
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(id) {
-                let entry = Arc::new(PendingQuery {
-                    peer,
-                    guest_id: query.id(),
-                    question: query.queries().first()?.clone(),
-                });
-                slot.insert(entry.clone());
-                return Some((id, entry));
+        let mut id = start;
+        while self.entries.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        let entry = Arc::new(PendingQuery {
+            peer,
+            guest_id: query.id(),
+            question,
+        });
+        self.entries.insert(id, entry.clone());
+        *self.per_guest.entry(peer.ip()).or_default() += 1;
+        Some((id, entry))
+    }
+
+    fn remove(&mut self, id: u16) -> Option<Arc<PendingQuery>> {
+        let entry = self.entries.remove(&id)?;
+        if let std::collections::hash_map::Entry::Occupied(mut count) =
+            self.per_guest.entry(entry.peer.ip())
+        {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
             }
         }
-        None
+        Some(entry)
     }
 
     fn remove_if_current(&mut self, id: u16, token: &Arc<PendingQuery>) {
@@ -138,7 +173,7 @@ impl PendingQueries {
             .get(&id)
             .is_some_and(|entry| Arc::ptr_eq(entry, token))
         {
-            self.entries.remove(&id);
+            self.remove(id);
         }
     }
 
@@ -158,7 +193,7 @@ impl PendingQueries {
         {
             return None;
         }
-        let entry = self.entries.remove(&response.id())?;
+        let entry = self.remove(response.id())?;
         packet[..2].copy_from_slice(&entry.guest_id.to_be_bytes());
         Some(entry.peer)
     }
@@ -311,9 +346,16 @@ async fn handle_tcp(
 }
 
 async fn forward_tcp(query_bytes: &[u8], upstream_addr: SocketAddr) -> std::io::Result<Vec<u8>> {
-    let mut up = tokio::time::timeout(TCP_UPSTREAM_TIMEOUT, TcpStream::connect(upstream_addr))
-        .await
-        .map_err(|_| std::io::Error::other("upstream connect timeout"))??;
+    tokio::time::timeout(
+        TCP_UPSTREAM_TIMEOUT,
+        exchange_tcp(query_bytes, upstream_addr),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream DNS timeout"))?
+}
+
+async fn exchange_tcp(query_bytes: &[u8], upstream_addr: SocketAddr) -> std::io::Result<Vec<u8>> {
+    let mut up = TcpStream::connect(upstream_addr).await?;
     let len = u16::try_from(query_bytes.len()).map_err(std::io::Error::other)?;
     up.write_all(&len.to_be_bytes()).await?;
     up.write_all(query_bytes).await?;
@@ -514,30 +556,45 @@ mod tests {
         let mut pending = PendingQueries::default();
         let query = make_query("a.allowed.example.", RecordType::A);
         let peer = "127.0.0.1:1234".parse().unwrap();
-        let (id, old) = pending.insert(peer, &query).unwrap();
+        let (id, old) = pending.insert_from(7, peer, &query).unwrap();
         pending.remove_if_current(id, &old);
-        pending.next_id = id;
-        let (new_id, new) = pending.insert(peer, &query).unwrap();
+        let (new_id, new) = pending.insert_from(7, peer, &query).unwrap();
         assert_eq!(id, new_id);
         pending.remove_if_current(id, &old);
         assert!(Arc::ptr_eq(pending.entries.get(&id).unwrap(), &new));
         pending.remove_if_current(id, &new);
         assert!(pending.entries.is_empty());
+        assert!(pending.per_guest.is_empty());
     }
 
     #[test]
-    fn id_exhaustion_never_overwrites_a_pending_query() {
+    fn allocation_skips_taken_ids_and_wraps() {
         let mut pending = PendingQueries::default();
         let query = make_query("a.allowed.example.", RecordType::A);
-        let peer = "127.0.0.1:1234".parse().unwrap();
-        let (first_id, first) = pending.insert(peer, &query).unwrap();
-        for _ in 0..u16::MAX {
-            assert!(pending.insert(peer, &query).is_some());
+        let ids: Vec<u16> = (0..3)
+            .map(|index| {
+                let peer = SocketAddr::from(([10, 200, 0, index], 53));
+                pending.insert_from(u16::MAX, peer, &query).unwrap().0
+            })
+            .collect();
+        assert_eq!(ids, [u16::MAX, 0, 1]);
+    }
+
+    #[test]
+    fn one_guest_cannot_take_every_transaction_id() {
+        let mut pending = PendingQueries::default();
+        let query = make_query("a.allowed.example.", RecordType::A);
+        let greedy = "10.200.0.2:1234".parse().unwrap();
+        let (first_id, first) = pending.insert(greedy, &query).unwrap();
+        for _ in 1..MAX_PENDING_PER_GUEST {
+            assert!(pending.insert(greedy, &query).is_some());
         }
-        assert!(pending.insert(peer, &query).is_none());
-        assert!(Arc::ptr_eq(pending.entries.get(&first_id).unwrap(), &first));
+        assert!(pending.insert(greedy, &query).is_none());
+        assert!(pending
+            .insert("10.200.0.6:1234".parse().unwrap(), &query)
+            .is_some());
         pending.remove_if_current(first_id, &first);
-        assert_eq!(pending.insert(peer, &query).unwrap().0, first_id);
+        assert!(pending.insert(greedy, &query).is_some());
     }
 
     #[test]
