@@ -124,9 +124,9 @@ mod tests {
     #[tokio::test]
     async fn configured_tokens_are_filtered_and_presented_tokens_are_exact() {
         let tokens = vec!["".into(), " ".into(), " Alpha ".into(), "beta".into()];
-        for token in ["Alpha", "beta"] {
+        for header in ["Bearer Alpha", "bearer beta"] {
             assert_eq!(
-                status(tokens.clone(), false, Some(&format!("Bearer {token}"))).await,
+                status(tokens.clone(), false, Some(header)).await,
                 StatusCode::OK
             );
         }
@@ -134,7 +134,7 @@ mod tests {
             "Bearer ",
             "Bearer alpha",
             "Bearer Alpha ",
-            "Bearer  Alpha",
+            "Bearer Al pha",
             "Basic Alpha",
         ] {
             assert_eq!(
