@@ -17,6 +17,12 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package
   registry or other service that resolves only to such an address in your network is no
   longer reachable from sessions, and no setting turns this off. ([#1849])
+- **The coordinator requires `ENGRAM_AUTH_TOKENS`.** An empty or unset value used to turn off
+  authentication on the internal HTTP routes that hosts call. It now refuses every such
+  request, so hosts cannot register or send heartbeats. Set the chart's
+  `auth.existingSecret` (the hosts send one of its tokens as `ENGRAM_COORDINATOR_TOKEN`)
+  before you upgrade. For local development only, `ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1`
+  keeps the old behavior when no token is set. ([#1850])
 - **The GitHub `metadata:read` power covers less.** It gave every `GET` under
   `/repos/<owner>/<repo>/`. It now gives the repository itself and the metadata endpoints
   (events, forks, license, stargazers, subscribers, stats, rules, rulesets, topics,
@@ -450,3 +456,4 @@ The first tagged release. See the
 [#1825]: https://github.com/cortexapps/engrams/pull/1825
 [#1826]: https://github.com/cortexapps/engrams/pull/1826
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
+[#1850]: https://github.com/cortexapps/engrams/pull/1850

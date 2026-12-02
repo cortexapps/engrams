@@ -81,7 +81,7 @@ lands where.
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string (from the coordinator Secret) |
-| `ENGRAM_AUTH_TOKENS` | Comma-separated machine bearer allow-list (host-agents + app-gRPC default) |
+| `ENGRAM_AUTH_TOKENS` | Comma-separated machine bearer allow-list (host-agents + app-gRPC default). Empty refuses every internal HTTP request |
 | `ENGRAM_BLOB_BACKEND` | `gcs` \| `s3` (\| `local` dev) |
 | `ENGRAM_GCS_BUCKET` | gcs: the chunks bucket |
 | `ENGRAM_S3_BUCKET` / `ENGRAM_S3_REGION` / `ENGRAM_S3_ENDPOINT_URL` | s3: bucket, SigV4 region, optional S3-compatible endpoint (MinIO/R2 — flips path-style) |

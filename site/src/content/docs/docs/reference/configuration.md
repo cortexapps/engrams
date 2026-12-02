@@ -13,7 +13,7 @@ where, for anyone reading a manifest or running a component outside the charts.
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string, from the coordinator's Secret. |
-| `ENGRAM_AUTH_TOKENS` | Comma-separated bearer tokens that hosts and the orchestrator present. |
+| `ENGRAM_AUTH_TOKENS` | Comma-separated bearer tokens that hosts and the orchestrator present. Empty means every host request is refused. |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer for the coordinator's private RPC port. Empty means every call is refused. |
 | `ENGRAM_BLOB_BACKEND` | `gcs`, `s3`, or `local` for development. |
 | `ENGRAM_GCS_BUCKET` | With `gcs`: the chunks bucket. |
