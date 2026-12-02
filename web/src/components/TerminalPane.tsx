@@ -146,6 +146,7 @@ function TerminalContent({ sessionId }: TerminalPaneProps) {
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let stableTimer: ReturnType<typeof setTimeout> | undefined;
     let retries = 0;
+    let opened = false;
 
     (async () => {
       let mod: typeof import("ghostty-web");
@@ -221,6 +222,10 @@ function TerminalContent({ sessionId }: TerminalPaneProps) {
           } catch {
             // ignore — close handler will surface the failure
           }
+          // ttyd starts a new shell for each connection, so the old screen
+          // stays above a fresh prompt. Mark where the new shell starts.
+          if (opened) term?.write("\r\n\x1b[2m[connection restored: new shell]\x1b[0m\r\n");
+          opened = true;
           setStatus("connected");
           // A brief open must not reset the budget during a repeated failure.
           stableTimer = setTimeout(() => {

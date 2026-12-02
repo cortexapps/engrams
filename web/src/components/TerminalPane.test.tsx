@@ -278,6 +278,20 @@ describe("TerminalPane reconnect", () => {
     expect(second.send).toHaveBeenCalledWith('{"AuthToken":"","columns":80,"rows":24}');
   });
 
+  test("marks where the new shell starts after an automatic reconnect", async () => {
+    vi.useFakeTimers();
+    render(<TerminalPane sessionId="s1" />);
+    await flush();
+    const term = MockTerminal.instances[0]!;
+    act(() => MockWebSocket.instances[0]!.onopen?.(new Event("open")));
+    const marker = expect.stringContaining("new shell");
+    expect(term.write).not.toHaveBeenCalledWith(marker);
+    closeSocket();
+    await advance(500);
+    act(() => MockWebSocket.instances[1]!.onopen?.(new Event("open")));
+    expect(term.write).toHaveBeenCalledWith(marker);
+  });
+
   test("resets the retry budget only after a stable connection", async () => {
     vi.useFakeTimers();
     render(<TerminalPane sessionId="s1" />);
