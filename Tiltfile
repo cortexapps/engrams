@@ -995,9 +995,8 @@ if dev_split:
 #
 # The web's vite proxy sends all /rpc + /api to the orchestrator on
 # :8787; the orchestrator owns better-auth sessions + per-user secrets
-# and proxies into the coordinator's app-gRPC (CONTROL_PLANE_GRPC_URL)
-# and REST (CONTROL_PLANE_HTTP_URL). So whenever the web runs, the
-# orchestrator must run too (same `if not skip_web` gate below).
+# and proxies into the coordinator's app-gRPC (CONTROL_PLANE_GRPC_URL).
+# So whenever the web runs, the orchestrator must run too (same `if not skip_web` gate below).
 #
 # `orchestrator-migrate` is a one-shot: it creates the orchestrator DB
 # if the postgres volume pre-existed initdb (the docker-entrypoint
@@ -1020,7 +1019,6 @@ orchestrator_env = {
     'ORCHESTRATOR_DATABASE_URL': orchestrator_db_url,
     'CONTROL_PLANE_BEARER': env_or('ENGRAM_APP_GRPC_TOKENS', 'dev-app-grpc-token'),
     'CONTROL_PLANE_GRPC_URL': 'http://127.0.0.1:50061',
-    'CONTROL_PLANE_HTTP_URL': 'http://127.0.0.1:8090',
     'ORCHESTRATOR_PORT': '8787',
     # ADR 0100: the review GitHub App's handle (its bot slug) that users
     # @-mention on a PR to trigger a review. Set GITHUB_APP_LOGIN to your App's
