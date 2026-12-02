@@ -46,7 +46,7 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 - The Helm value `orchestrator.connectionBrokerSecret` (`existingSecret`, `key`) gives the
   connection credential broker its own bearer. The chart sets it on the coordinator and the
   orchestrator. Unset, nothing changes: the broker uses the control-plane bearer. Set it
-  now: a later release will require it.
+  now: a later release will require it. ([#1859])
 
 ### Fixed
 
@@ -454,3 +454,4 @@ The first tagged release. See the
 [#1825]: https://github.com/cortexapps/engrams/pull/1825
 [#1826]: https://github.com/cortexapps/engrams/pull/1826
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
+[#1859]: https://github.com/cortexapps/engrams/pull/1859
