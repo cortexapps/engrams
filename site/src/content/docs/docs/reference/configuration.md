@@ -24,6 +24,7 @@ where, for anyone reading a manifest or running a component outside the charts.
 | `ENGRAM_SECRETS_BACKEND` | `gcp`, `aws`, or `env` for development. |
 | `ENGRAM_GCP_PROJECT_ID` | With `gcp`: the Secret Manager project. |
 | `ENGRAM_CHUNK_GC_INTERVAL_SECS`, `ENGRAM_CHUNK_GC_RETAIN_SECS` | How often chunk garbage collection runs, and how long an unreferenced chunk is kept before deletion. |
+| `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES` | Set to `1` to pull from or push to a registry whose name resolves to a private, loopback, or link-local address, such as an in-cluster registry or a cloud registry behind a private endpoint. Unset, those registries are refused. Set the same value on the coordinator and the host agents. |
 | `ENGRAM_PLACEMENT_POOL_FLOOR_BYTES` | Free space a node's session-disk pool must keep for the scheduler to place a new session on it; default 16 GiB. A node deletes the checkpoint volumes of evicted sessions it kept for a fast resume when its free space falls under twice this value, so set it on the host agents too. |
 
 Cloud credentials are ambient: Workload Identity on GKE, IRSA on EKS, bound to the
@@ -44,6 +45,7 @@ coordinator's ServiceAccount. There are no key files.
 | `ENGRAM_EGRESS_PROXY_PORT`, `ENGRAM_EGRESS_DNS_PORT`, `ENGRAM_GUEST_GATEWAY_PORT` | The proxy's listeners. Mandatory and non-zero; guest traffic is redirected to them. |
 | `ENGRAM_EGRESS_CA_SOURCE` | Where the proxy's certificate authority comes from. See below. |
 | `ENGRAM_WARM_STALL_SECS` | The stall budget for warm hooks during capture; default 120. |
+| `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES` | Must match the coordinator's. |
 
 ## The master key
 

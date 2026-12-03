@@ -13,8 +13,9 @@ workspace = true
 async-trait.workspace = true
 serde = { workspace = true, optional = true }
 tracing.workspace = true
-aes-gcm = "0.11"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 rand = "0.10"
+zeroize = "1.9"
 base64.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 

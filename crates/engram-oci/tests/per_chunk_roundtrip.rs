@@ -206,7 +206,7 @@ async fn spawn_registry() -> (SocketAddr, Registry, oneshot::Sender<()>) {
 async fn per_chunk_artifact_push_pull_roundtrip() {
     let (addr, reg, _shutdown) = spawn_registry().await;
     let uri = format!("127.0.0.1:{}/roundtrip:warm-1", addr.port());
-    let client = OciClient::new(Arc::new(AnonymousResolver));
+    let client = OciClient::new(Arc::new(AnonymousResolver)).with_insecure_loopback(true);
 
     // Three "chunks" with distinct content.
     let chunks: Vec<&[u8]> = vec![b"chunk-alpha", b"chunk-beta-longer", b"chunk-gamma"];

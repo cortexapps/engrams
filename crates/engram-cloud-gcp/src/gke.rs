@@ -1,19 +1,9 @@
-//! ADR 0044 K4: GKE node-pool actuator — the `NodePoolScaler` impl for GCP.
-//!
-//! **UNVALIDATED ON REAL INFRA.** No nested-virt GKE pool exists to exercise
-//! the full loop yet (it arrives with the K5 cutover), and the policy driving
-//! it is uncalibrated (no production load). The `setSize` call + the
-//! Workload-Identity token fetch are structurally correct and mirror this
-//! crate's metadata-server pattern, but treat this as observe-with-caution
-//! until a real pool exercises it.
-//!
-//! Auth: GKE Workload Identity → the GCE metadata server issues an OAuth token
-//! for the pod's bound service account. project / cluster / location are read
-//! from the same metadata server, so the only per-fleet config is the
-//! node-pool name.
+//! GKE node-pool scaling through the Container and Compute APIs.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::auth::{send_with_retry, MetadataTokenSource, TokenSource};
 use async_trait::async_trait;
 use engram_core::traits::cloud::NodePoolScaler;
 use engram_core::BackendError;
@@ -30,11 +20,7 @@ pub struct GkeNodePoolScaler {
     project: String,
     location: String,
     cluster: String,
-}
-
-#[derive(Deserialize)]
-struct TokenResp {
-    access_token: String,
+    tokens: Arc<dyn TokenSource>,
 }
 
 /// The slice of a GKE `nodePools.get` response we read: the managed
@@ -95,21 +81,18 @@ impl GkeNodePoolScaler {
             project,
             location,
             cluster,
+            tokens: Arc::new(
+                MetadataTokenSource::new().map_err(|e| BackendError::Sdk(Box::new(e)))?,
+            ),
         })
     }
 
-    async fn node_pool(&self, node_pool: &str, token: &str) -> Result<NodePoolResp, BackendError> {
+    async fn node_pool(&self, node_pool: &str) -> Result<NodePoolResp, BackendError> {
         let np_url = format!(
             "{CONTAINER_API}/projects/{}/locations/{}/clusters/{}/nodePools/{}",
             self.project, self.location, self.cluster, node_pool
         );
-        let resp = self
-            .http
-            .get(&np_url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| BackendError::Sdk(Box::new(e)))?;
+        let resp = self.send(|| self.http.get(&np_url)).await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -134,37 +117,26 @@ impl GkeNodePoolScaler {
         Ok(np)
     }
 
-    async fn token(&self) -> Result<String, BackendError> {
-        let resp = self
-            .http
-            .get(format!(
-                "{METADATA_BASE}/instance/service-accounts/default/token"
-            ))
-            .header("Metadata-Flavor", "Google")
-            .send()
+    async fn send(
+        &self,
+        request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, BackendError> {
+        send_with_retry(request, Some(self.tokens.as_ref()))
             .await
-            .map_err(|e| BackendError::Sdk(Box::new(e)))?;
-        if !resp.status().is_success() {
-            return Err(BackendError::Protocol(format!(
-                "gke token endpoint returned {}",
-                resp.status()
-            )));
-        }
-        Ok(resp
-            .json::<TokenResp>()
-            .await
-            .map_err(|e| BackendError::Sdk(Box::new(e)))?
-            .access_token)
+            .map_err(|e| BackendError::Sdk(Box::new(e)))
     }
 }
 
 async fn fetch_meta(http: &reqwest::Client, path: &str) -> Result<String, BackendError> {
-    let resp = http
-        .get(format!("{METADATA_BASE}/{path}"))
-        .header("Metadata-Flavor", "Google")
-        .send()
-        .await
-        .map_err(|e| BackendError::Sdk(Box::new(e)))?;
+    let resp = send_with_retry(
+        || {
+            http.get(format!("{METADATA_BASE}/{path}"))
+                .header("Metadata-Flavor", "Google")
+        },
+        None,
+    )
+    .await
+    .map_err(|e| BackendError::Sdk(Box::new(e)))?;
     if !resp.status().is_success() {
         return Err(BackendError::Protocol(format!(
             "gke metadata {path} returned {}",
@@ -180,23 +152,20 @@ async fn fetch_meta(http: &reqwest::Client, path: &str) -> Result<String, Backen
 #[async_trait]
 impl NodePoolScaler for GkeNodePoolScaler {
     async fn current_target(&self, node_pool: &str) -> Result<u32, BackendError> {
-        let token = self.token().await?;
-        let pool = self.node_pool(node_pool, &token).await?;
+        let pool = self.node_pool(node_pool).await?;
         let mut total = 0u32;
         for url in pool.instance_group_urls {
             let (zone, igm) = parse_igm_url(&url).ok_or_else(|| {
                 BackendError::Protocol(format!("invalid instance group URL: {url}"))
             })?;
             let resp = self
-                .http
-                .get(format!(
-                    "{COMPUTE_API}/projects/{}/zones/{zone}/instanceGroupManagers/{igm}",
-                    self.project
-                ))
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(|e| BackendError::Sdk(Box::new(e)))?;
+                .send(|| {
+                    self.http.get(format!(
+                        "{COMPUTE_API}/projects/{}/zones/{zone}/instanceGroupManagers/{igm}",
+                        self.project
+                    ))
+                })
+                .await?;
             if !resp.status().is_success() {
                 return Err(BackendError::Protocol(format!(
                     "compute instanceGroupManagers.get returned {}",
@@ -215,19 +184,17 @@ impl NodePoolScaler for GkeNodePoolScaler {
     }
 
     async fn set_size(&self, node_pool: &str, desired: u32) -> Result<(), BackendError> {
-        let token = self.token().await?;
         let url = format!(
             "{CONTAINER_API}/projects/{}/locations/{}/clusters/{}/nodePools/{}:setSize",
             self.project, self.location, self.cluster, node_pool
         );
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
-            .json(&serde_json::json!({ "nodeCount": desired }))
-            .send()
-            .await
-            .map_err(|e| BackendError::Sdk(Box::new(e)))?;
+            .send(|| {
+                self.http
+                    .post(&url)
+                    .json(&serde_json::json!({ "nodeCount": desired }))
+            })
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -252,8 +219,7 @@ impl NodePoolScaler for GkeNodePoolScaler {
     /// no-op success (idempotent). No LRO polling — same posture as
     /// `set_size`; the next reconcile re-observes the fleet.
     async fn remove_node(&self, node_pool: &str, node_name: &str) -> Result<(), BackendError> {
-        let token = self.token().await?;
-        let np = self.node_pool(node_pool, &token).await?;
+        let np = self.node_pool(node_pool).await?;
 
         // 2. Find the MIG that owns this node (by hash-prefix match).
         let owner = np
@@ -277,17 +243,19 @@ impl NodePoolScaler for GkeNodePoolScaler {
             "{COMPUTE_API}/projects/{}/zones/{zone}/instanceGroupManagers/{igm}/deleteInstances",
             self.project
         );
+        // Compute deduplicates retries with the same nonzero request ID.
+        let request_id = uuid::Uuid::new_v4().to_string();
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&serde_json::json!({
-                "instances": [format!("zones/{zone}/instances/{node_name}")],
-                "skipInstancesOnValidationError": true,
-            }))
-            .send()
-            .await
-            .map_err(|e| BackendError::Sdk(Box::new(e)))?;
+            .send(|| {
+                self.http
+                    .post(&url)
+                    .query(&[("requestId", &request_id)])
+                    .json(&serde_json::json!({
+                        "instances": [format!("zones/{zone}/instances/{node_name}")],
+                        "skipInstancesOnValidationError": true,
+                    }))
+            })
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -309,6 +277,45 @@ impl NodePoolScaler for GkeNodePoolScaler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scaler_retries_with_auth_and_preserves_request_body() {
+        use wiremock::matchers::{body_json, header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .and(header("authorization", "Bearer token"))
+            .and(body_json(serde_json::json!({"nodeCount": 2})))
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        503
+                    } else {
+                        200
+                    },
+                )
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let scaler = GkeNodePoolScaler {
+            http: engram_tls::client(),
+            project: "project".into(),
+            location: "zone".into(),
+            cluster: "cluster".into(),
+            tokens: Arc::new(crate::auth::StaticTokenSource("token".into())),
+        };
+        assert!(scaler
+            .send(|| scaler
+                .http
+                .post(server.uri())
+                .json(&serde_json::json!({"nodeCount": 2})))
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+    }
 
     #[test]
     fn parse_igm_url_extracts_zone_and_name() {
