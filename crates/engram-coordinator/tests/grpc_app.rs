@@ -74,9 +74,8 @@ fn outbox_rows(meta: &SimMetadataStore) -> std::collections::BTreeMap<String, Ou
 
 // ---------------------------------------------------------------------
 // Fixture: a fully-wired AppState over in-memory components, mirroring
-// tests/api.rs::build_app_with_tokens but with the app-gRPC bearer
-// allow-list (`app_grpc_tokens`) set instead of the REST `auth_tokens`.
-// `app_grpc_tokens` empty == fail closed.
+// tests/api.rs::build_app_with_tokens. The REST `auth_tokens` and the
+// app-gRPC `app_grpc_tokens` get the same list. An empty list fails closed.
 // ---------------------------------------------------------------------
 
 /// Token the test server is configured with — the happy-path credential.
@@ -112,6 +111,7 @@ fn test_state(app_grpc_tokens: Vec<String>) -> (Arc<AppState>, Arc<SimMetadataSt
     };
     let cfg = CoordinatorConfig {
         default_image_version: "warm-bootstrap".into(),
+        auth_tokens: app_grpc_tokens.clone(),
         app_grpc_tokens,
         ..CoordinatorConfig::default()
     };
@@ -1456,6 +1456,7 @@ async fn admin_pause_resume_preserves_state_and_error_mapping() {
                 axum::http::Request::builder()
                     .method("POST")
                     .uri(format!("/api/v1/admin/sessions/{sid}/{operation}"))
+                    .header("authorization", format!("Bearer {TEST_TOKEN}"))
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
