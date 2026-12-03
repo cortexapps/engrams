@@ -58,6 +58,10 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 - A session that spawns a child session gets a new prompt when the child finishes a turn.
   The prompt carries the child's outcome and its last message, so the parent does not have
   to poll for it. ([#1825])
+- The Helm value `orchestrator.connectionBrokerSecret` (`existingSecret`, `key`) gives the
+  connection credential broker its own bearer. The chart sets it on the coordinator and the
+  orchestrator. Unset, nothing changes: the broker uses the control-plane bearer. Set it
+  now: a later release will require it. ([#1859])
 
 ### Fixed
 
@@ -467,3 +471,4 @@ The first tagged release. See the
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
 [#1850]: https://github.com/cortexapps/engrams/pull/1850
 [#1852]: https://github.com/cortexapps/engrams/pull/1852
+[#1859]: https://github.com/cortexapps/engrams/pull/1859

@@ -76,6 +76,17 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.orchestrator.databaseSecret.existingSecret }}
                   key: {{ .Values.orchestrator.databaseSecret.bearerKey }}
+            {{- with .Values.orchestrator.connectionBrokerSecret }}
+            {{- if .existingSecret }}
+            # Unset, the orchestrator's broker falls back to CONTROL_PLANE_BEARER,
+            # which is also what the coordinator then sends.
+            - name: CONNECTION_BROKER_BEARER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret }}
+                  key: {{ .key }}
+            {{- end }}
+            {{- end }}
             - name: BETTER_AUTH_SECRET
               valueFrom:
                 secretKeyRef:
