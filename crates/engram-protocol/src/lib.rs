@@ -18,8 +18,10 @@ pub mod app;
 pub mod grpc;
 pub mod grpc_client;
 pub mod grpc_pool;
+mod handoff;
 pub mod heartbeat;
 pub mod wire;
 
+pub use handoff::HandoffMarker;
 pub use heartbeat::*;
 pub use wire::{WireExecRequest, REATTACH_GENERATION, WIRE_VERSION};

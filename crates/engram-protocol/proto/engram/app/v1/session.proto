@@ -55,6 +55,10 @@ service SessionService {
   // (ADR 0066), exactly as EnsureBrowser does for VNC.
   rpc EnsureIde(EnsureIdeRequest) returns (EnsureIdeResponse);
   rpc Resume(ResumeRequest) returns (ResumeResponse);
+  // Admin-only: freeze the guest in place without changing session state.
+  rpc PauseSession(PauseSessionRequest) returns (PauseSessionResponse);
+  // Admin-only: unfreeze in place. Use Resume to rehydrate an idle session.
+  rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse);
   rpc EvictLocal(EvictLocalRequest) returns (EvictLocalResponse);
   // ADR 0051: the explicit admin trigger for the idle-eviction primitive
   // (was POST /api/admin/sessions/:id/evict-idle). Fires the SAME pipeline
@@ -741,3 +745,18 @@ message PortOpen {
 
 // Clean teardown sentinel (see ProxyPortClose in host_service.proto).
 message PortClose {}
+
+message PauseSessionRequest {
+  string session_id = 1;
+}
+message PauseSessionResponse {
+  string session_id = 1;
+  string note = 2;
+}
+message ResumeSessionRequest {
+  string session_id = 1;
+}
+message ResumeSessionResponse {
+  string session_id = 1;
+  string note = 2;
+}

@@ -26,3 +26,22 @@ tonic::include_proto!("engram.app.v1");
 /// only — exposes no data.
 pub const FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/engram_app_descriptor.bin"));
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PauseSessionRequest, PauseSessionResponse, ResumeSessionRequest, ResumeSessionResponse,
+    };
+    use proptest::prelude::*;
+    use prost::Message;
+
+    proptest! {
+        #[test]
+        fn pause_resume_decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = PauseSessionRequest::decode(bytes.as_slice());
+            let _ = PauseSessionResponse::decode(bytes.as_slice());
+            let _ = ResumeSessionRequest::decode(bytes.as_slice());
+            let _ = ResumeSessionResponse::decode(bytes.as_slice());
+        }
+    }
+}

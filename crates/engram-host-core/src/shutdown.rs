@@ -24,26 +24,7 @@ pub fn capture_drain_budget(env_value: Option<f64>) -> Duration {
     Duration::from_secs_f64(secs)
 }
 
-/// ADR 0116 A-D2: the durable note a shutting-down host-agent leaves in
-/// its bindings directory for the successor generation — proof this was
-/// a PLANNED exit with a declared lease deadline. The successor adopts
-/// it (read + delete) and reports it on register; the coordinator uses
-/// it for observability only (register renews the lease regardless).
-/// Written FIRST in the SIGTERM ladder, before the heartbeat task is
-/// aborted, so the belt POST and the durable note both precede any
-/// silence the coordinator could observe.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct HandoffMarker {
-    /// Predecessor wall clock at declaration (unix ms). Same-node clock;
-    /// adoption latency derived from it is a histogram input, never a
-    /// decision.
-    pub declared_at_unix_ms: i64,
-    /// TTL the predecessor requested for its handoff window.
-    pub ttl_secs: u64,
-    /// Sandboxes resident at declaration (diagnostics).
-    #[serde(default)]
-    pub resident_sandboxes: u32,
-}
+pub use engram_protocol::HandoffMarker;
 
 /// File name of the handoff marker inside the bindings directory.
 pub const HANDOFF_MARKER_FILE: &str = "handoff.json";

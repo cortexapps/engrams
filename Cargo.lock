@@ -2930,6 +2930,7 @@ dependencies = [
  "engram-core",
  "engram-fill",
  "engram-harness-proto",
+ "engram-protocol",
  "engram-storage-local",
  "libc",
  "serde",
