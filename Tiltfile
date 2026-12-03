@@ -408,6 +408,9 @@ if not bin_dir:
 otel_endpoint = env_or('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://localhost:4317')
 
 coord_env = {
+    # Local hosts can call internal routes without a deployment token.
+    'ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH': '1',
+    'ENGRAM_AUTH_TOKENS': env_or('ENGRAM_AUTH_TOKENS', ''),
     'DATABASE_URL': 'postgres://engram:engram@localhost:5435/engram',
     'ENGRAM_BIND_ADDR': '127.0.0.1:8090',
     # ADR 0051: the app-gRPC surface is how the orchestrator (and the

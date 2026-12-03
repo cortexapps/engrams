@@ -681,10 +681,7 @@ pub(crate) async fn try_cancel_nominated_eviction(
     // (the exclusive claim requires no queued op). The RESULT threads
     // into the ascent: it is the causal half of the non-parked gate
     // (cancelled-a-queued-evict = the eviction never ran).
-    let cancelled_nomination = meta
-        .op_cancel_queued(id, OpKind::Evict)
-        .await
-        .unwrap_or(false);
+    let cancelled_nomination = meta.op_cancel_queued(id, OpKind::Evict).await?;
 
     // ADR 0079 (review finding #2): the ascent MUST run under a REAL op
     // claim, not the old `op_running_for == None` probe + unfenced
@@ -732,14 +729,8 @@ pub(crate) async fn try_cancel_nominated_eviction(
     }
 }
 
-/// The ADR 0074 rung-1/rung-2 ascent core: cancel any still-queued evict
-/// ops, un-pause a parked-paused VM in place, clear the park stamp, and
-/// flip the session back to `Active`. The CALLER guarantees no *foreign*
-/// running op owns the session — either it probed `op_running_for` first
-/// (the out-of-op wire path, [`try_cancel_nominated_eviction`], which
-/// passes `SessionFence::unfenced()`) or it IS the running op (the
-/// deliver verb, ADR 0079) and threads its own fence, which also stamps
-/// the un-pause host RPC.
+/// Cancel a queued eviction or unpause a parked VM, then return it to Active.
+/// The caller holds an op claim and supplies its fence for every mutation.
 pub(crate) async fn ascend_evicting_to_active(
     state: &SharedState,
     id: SessionId,
@@ -771,8 +762,7 @@ pub(crate) async fn ascend_evicting_to_active_with(
             .services
             .meta
             .op_cancel_queued(id, OpKind::Evict)
-            .await
-            .unwrap_or(false);
+            .await?;
     // ADR 0074 rung 2 (parked-paused ascent): if this session was parked
     // by PAUSING the VM in place (park_rung == 2), the sandbox is still
     // bound and alive — un-pause it BEFORE flipping the row back to
@@ -780,10 +770,10 @@ pub(crate) async fn ascend_evicting_to_active_with(
     // Only commit the Active transition if the un-pause succeeds; a
     // failed un-pause leaves the session Evicting for the reaper/normal
     // resume path rather than advertising Active over a paused VM.
-    let row = state.services.meta.get_session(id).await.ok();
-    let parked_paused = row.as_ref().map(|r| r.park_rung).unwrap_or(0) == 2;
+    let row = state.services.meta.get_session(id).await?;
+    let parked_paused = row.park_rung == 2;
     if parked_paused {
-        if let Some(sandbox_id) = row.as_ref().and_then(|r| r.sandbox_id) {
+        if let Some(sandbox_id) = row.sandbox_id {
             if let Err(e) = state.services.host.resume(sandbox_id, fence).await {
                 tracing::warn!(session_id = %id, %sandbox_id, error = %e,
                     "rung-2 ascent: un-pause failed; leaving session Evicting for the standard resume path");
@@ -845,7 +835,7 @@ pub(crate) async fn ascend_evicting_to_active_with(
                  ascending, the settle lands Idle and the resume retries");
             return Ok(false);
         }
-        let Some(sandbox_id) = row.as_ref().and_then(|r| r.sandbox_id) else {
+        let Some(sandbox_id) = row.sandbox_id else {
             tracing::debug!(session_id = %id,
                 "ascent: evicting session has no bound sandbox; leaving it to the settle");
             return Ok(false);
@@ -3281,5 +3271,43 @@ mod resume_queue_fence_tests {
                 .any(|e| e.kind == "status_changed"),
             "no stale StatusChanged event may land",
         );
+    }
+}
+
+#[cfg(test)]
+mod cancellation_failure_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn eviction_cancel_store_failure_returns_error() {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let state = crate::test_support::sim_state(meta.clone(), clock);
+        meta.set_outage(true);
+        let id = SessionId::from(uuid::Uuid::from_u128(1));
+        assert!(matches!(
+            try_cancel_nominated_eviction(&state, id).await,
+            Err(ApiError::Internal(_))
+        ));
+        assert!(matches!(
+            ascend_evicting_to_active_with(&state, id, SessionFence::unfenced(), false).await,
+            Err(ApiError::Internal(_))
+        ));
+        assert!(matches!(
+            ascend_evicting_to_active_with(&state, id, SessionFence::unfenced(), true).await,
+            Err(ApiError::Internal(_))
+        ));
+        meta.set_outage(false);
+        assert!(state
+            .services
+            .meta
+            .op_running_for(id)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

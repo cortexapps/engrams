@@ -338,7 +338,7 @@ pub(crate) async fn build_resume_egress_policy(
         .unwrap_or_default();
     let injects =
         crate::session_boot::resolve_inject_entries(state, session_id, policy.as_ref(), image)
-            .await;
+            .await?;
     let observes = crate::session_boot::build_observe_entries(policy.as_ref());
     // ADR 0118: replay the session's apps from the persisted RuntimeSpec. A
     // resume that dropped them would silently kill the app-to-app short circuit

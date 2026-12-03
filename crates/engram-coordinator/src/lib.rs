@@ -10,6 +10,7 @@ use std::sync::Arc;
 use engram_core::traits::{BlobStorage, HostClient, MetadataStore, SecretStore};
 
 pub mod api;
+mod auth;
 pub mod base_snapshot_retention;
 pub mod boot_bundle;
 pub mod boot_materializer;
@@ -54,6 +55,8 @@ mod span_parenting_tests;
 pub mod squashfs;
 pub mod state;
 pub mod teleport;
+#[cfg(test)]
+mod test_support;
 
 pub use config::CoordinatorConfig;
 pub use error::ApiError;

@@ -52,10 +52,8 @@ struct Cli {
     #[arg(long, env = "ENGRAM_DEFAULT_IMAGE", default_value = "warm-bootstrap")]
     default_image_version: String,
 
-    /// Comma-separated list of bearer tokens accepted on protected
-    /// endpoints. Empty (the default) disables auth and is intended
-    /// for local dev only. Production deployments populate this from
-    /// `ENGRAM_AUTH_TOKENS`.
+    /// Comma-separated bearer tokens for internal HTTP routes.
+    /// Empty rejects all requests unless ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1.
     #[arg(
         long,
         env = "ENGRAM_AUTH_TOKENS",
@@ -73,17 +71,13 @@ struct Cli {
     )]
     harness_listen_addr: std::net::SocketAddr,
 
-    /// Address the orchestrator-facing app gRPC server binds to (ADR 0051).
+    /// Address the orchestrator-facing app gRPC server binds to.
     #[arg(long, env = "ENGRAM_APP_GRPC_ADDR", default_value = "127.0.0.1:50061")]
     app_grpc_addr: std::net::SocketAddr,
 
-    /// Comma-separated bearer tokens accepted on the app gRPC surface
-    /// (ADR 0051 §5) — the orchestrator's machine credential, separate
-    /// from `--auth-tokens` (different caller, different blast radius,
-    /// independently rotatable; >1 entry only during rotation overlap).
-    /// Unlike `--auth-tokens`, empty does NOT disable auth: the app
-    /// surface fails closed and rejects every call until a token is
-    /// configured. Boot is unaffected.
+    /// Comma-separated bearer tokens for the app gRPC surface.
+    /// These are separate from the internal HTTP tokens. An empty list rejects
+    /// every app gRPC call, including when insecure internal HTTP is enabled.
     #[arg(
         long,
         env = "ENGRAM_APP_GRPC_TOKENS",
@@ -363,29 +357,14 @@ async fn main() -> Result<(), CoordinatorError> {
         local_path: cli.local_path.clone(),
         sandbox_backend: cli.sandbox_backend,
         default_image_version: cli.default_image_version.clone(),
-        // clap's value_delimiter splits even an empty default into a
-        // single "" entry — strip those so an unset env reads as truly
-        // empty (auth-off) rather than "exactly one token: empty string".
-        auth_tokens: cli
-            .auth_tokens
-            .iter()
-            .filter(|t| !t.is_empty())
-            .cloned()
-            .collect(),
+        auth_tokens: cli.auth_tokens.clone(),
+        allow_insecure_internal_auth: std::env::var("ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH")
+            .as_deref()
+            == Ok("1"),
         harness_listen_addr: cli.harness_listen_addr,
         app_grpc_addr: cli.app_grpc_addr,
-        // Same empty-entry stripping as `auth_tokens` above (clap's
-        // value_delimiter turns an unset env into one "" entry), plus
-        // trim so `a, b` rotation lists don't mint a " b" token. An
-        // empty result fails closed in grpc_app — never auth-off.
-        app_grpc_tokens: cli
-            .app_grpc_tokens
-            .iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect(),
-        // Treat a set-but-empty env var as unset (same reasoning as the
-        // token lists above) — an empty committer email must not stamp.
+        app_grpc_tokens: cli.app_grpc_tokens.clone(),
+        // An empty committer email must not stamp.
         git_committer_email: cli.git_committer_email.clone().filter(|e| !e.is_empty()),
         git_committer_name: cli.git_committer_name.clone(),
     };

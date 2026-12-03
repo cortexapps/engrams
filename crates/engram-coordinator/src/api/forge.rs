@@ -98,7 +98,7 @@ async fn op_fetch_credential(
         .meta
         .get_session_capabilities(session)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("read session capabilities: {e}"))?;
     // The git remote host (e.g. github.com); the integration validates it against
     // its own served host. This is the one caller that legitimately sets it.
     let hint = CredentialHint {
@@ -300,5 +300,36 @@ async fn process_request(state: &SharedState, req: ForgeRequest) -> ForgeRespons
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capability_read_failure_prevents_credential_minting() {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let state = crate::test_support::sim_state(meta.clone(), clock);
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
+            "test-token",
+        ));
+        let engine: Arc<dyn Integration> = forge.clone();
+        let session = SessionId::from(uuid::Uuid::from_u128(1));
+        meta.set_outage(true);
+        let error = op_fetch_credential(&state, session, &engine, None, None)
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("read session capabilities:"), "{error}");
+        assert!(forge.recorded_mint_caps().is_empty());
+        meta.set_outage(false);
+        op_fetch_credential(&state, session, &engine, None, None)
+            .await
+            .unwrap();
+        assert_eq!(forge.recorded_mint_caps(), vec![vec![]]);
     }
 }

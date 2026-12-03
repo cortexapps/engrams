@@ -1268,11 +1268,11 @@ impl SimWorld {
             clock,
             entropy: self.entropy.clone(),
         };
-        Arc::new(AppState::new_with_registry(
-            CoordinatorConfig::default(),
-            services,
-            registry,
-        ))
+        let cfg = CoordinatorConfig {
+            auth_tokens: vec![crate::workload::SIM_HTTP_TOKEN.to_string()],
+            ..CoordinatorConfig::default()
+        };
+        Arc::new(AppState::new_with_registry(cfg, services, registry))
     }
 }
 
