@@ -32,6 +32,15 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on the coordinator and the host agents (the
   charts' `extraEnv`) before you upgrade. Plain HTTP to a loopback registry also needs
   `ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1`; use it for local development only. ([#1852])
+- **The host-fleet operator's DaemonSet and pod access is namespaced.** The chart moves
+  these rules from the operator's ClusterRole to a new Role and RoleBinding in the release
+  namespace. A deployer with cluster-admin rights needs no change. If you install the chart
+  with an identity that has limited RBAC rights, that identity must hold the new Role's
+  rules before you upgrade, because Kubernetes refuses to create a Role with rules its
+  creator does not hold: `get`, `list`, `watch` and `patch` on `daemonsets`, and `get`,
+  `list`, `watch` and `delete` on `pods`, in the release namespace. It also needs `create`
+  on `roles` and `rolebindings` there, and `bind` on the Role. A HostFleet whose
+  `daemonSet.namespace` is a different namespace now gets Forbidden. ([#1853])
 - **The GitHub `metadata:read` power covers less.** It gave every `GET` under
   `/repos/<owner>/<repo>/`. It now gives the repository itself and the metadata endpoints
   (events, forks, license, stargazers, subscribers, stats, rules, rulesets, topics,
@@ -471,4 +480,5 @@ The first tagged release. See the
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
 [#1850]: https://github.com/cortexapps/engrams/pull/1850
 [#1852]: https://github.com/cortexapps/engrams/pull/1852
+[#1853]: https://github.com/cortexapps/engrams/pull/1853
 [#1859]: https://github.com/cortexapps/engrams/pull/1859

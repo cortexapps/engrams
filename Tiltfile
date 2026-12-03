@@ -1149,14 +1149,13 @@ local_resource('orchestrator',
 # key whose plaintext lands in var/dev-api-key (gitignored, 0600).
 # Idempotent — re-mints only when the file is missing or the key row is gone.
 local_resource('dev-api-key',
-    cmd=(
-        'cd orchestrator && ' +
-        'ORCHESTRATOR_DATABASE_URL=' + orchestrator_db_url + ' ' +
-        'BETTER_AUTH_SECRET="' + orchestrator_env['BETTER_AUTH_SECRET'] + '" ' +
-        'CONTROL_PLANE_BEARER="' + orchestrator_env['CONTROL_PLANE_BEARER'] + '" ' +
-        'ENGRAM_KEK_MASTER_KEY="' + orchestrator_env['ENGRAM_KEK_MASTER_KEY'] + '" ' +
-        'bun scripts/seed-dev-key.ts ../var/dev-api-key'
-    ),
+    cmd='cd orchestrator && bun scripts/seed-dev-key.ts ../var/dev-api-key',
+    env={
+        'ORCHESTRATOR_DATABASE_URL': orchestrator_db_url,
+        'BETTER_AUTH_SECRET': orchestrator_env['BETTER_AUTH_SECRET'],
+        'CONTROL_PLANE_BEARER': orchestrator_env['CONTROL_PLANE_BEARER'],
+        'ENGRAM_KEK_MASTER_KEY': orchestrator_env['ENGRAM_KEK_MASTER_KEY'],
+    },
     resource_deps=['orchestrator-migrate'],
     labels=['setup'])
 
