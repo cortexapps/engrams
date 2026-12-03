@@ -81,7 +81,7 @@ impl OciClient {
         let reference: oci_client::Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         let auth = self.auth_for(&reference).await?;
 
         let (manifest, digest) = client
@@ -164,7 +164,7 @@ impl OciClient {
         let reference: oci_client::Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         pull_layer_to_vec(client, &reference, &blob.to_descriptor()).await
     }
 
@@ -172,17 +172,9 @@ impl OciClient {
     /// bounded memory regardless of layer size, whole-file digest-verified
     /// before returning.
     ///
-    /// **Transient-resilient (the `dev-brain` incident).** A ~60 GiB
-    /// image's fat layers are long single-stream downloads; through GKE
-    /// Cloud NAT they hit idle/receive resets mid-body (reqwest:
-    /// `error decoding response body`). Rather than fail the layer — and
-    /// with it the whole image pull, which the enable scanner scrubs and
-    /// restarts from zero — this **keeps the bytes already written and
-    /// resumes** with `Range: bytes=<offset>-` (a 206 appends; a registry
-    /// that ignores `Range` and 200s restarts the layer from zero so we
-    /// never double a prefix), up to [`BlobRetryConfig::max_attempts`]
-    /// with exponential backoff (429 backs off harder). One re-auth on
-    /// 401 (GHCR bearer tokens live ~5 min) doesn't consume an attempt.
+    /// A partial transfer resumes with `Range` from the last written byte.
+    /// A server that ignores `Range` restarts the download from byte zero.
+    /// Retries use bounded exponential backoff; one 401 refresh is separate.
     ///
     /// A blob of at least [`RangedPullConfig::min_blob_bytes`] first
     /// downloads as concurrent `Range` requests. When that fails for any
@@ -221,7 +213,7 @@ impl OciClient {
                 ),
             }
         }
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         self.stream_blob_resumable(client, &reference, &desc, &blob.digest, dest)
             .await
     }
@@ -316,7 +308,7 @@ impl OciClient {
         use tokio::io::AsyncSeekExt as _;
 
         let cfg = self.blob_retry();
-        let client = self.client_for(reference);
+        let client = self.client_for(reference).await?;
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .open(path)

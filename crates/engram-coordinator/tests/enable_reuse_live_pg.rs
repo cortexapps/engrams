@@ -285,7 +285,7 @@ impl HostClient for FakeCaptureHost {
         // ADR 0093: no packer seam — the streaming pack runs for real
         // (pure Rust, no mke2fs needed in the test env).
         let materializer = Materializer::new(
-            OciClient::new(Arc::new(AnonymousResolver)),
+            OciClient::new(Arc::new(AnonymousResolver)).with_insecure_loopback(true),
             InitInjection {
                 vsock_port: 1024,
                 transport: Transport::Vsock,
@@ -515,7 +515,7 @@ async fn second_tag_with_identical_content_reuses_base_snapshot() {
         kek: Arc::new(engram_crypto::EnvVarKeyProvider::from_bytes(
             [0xab; 32], "test:v1",
         )),
-        oci: Arc::new(OciClient::new(Arc::new(AnonymousResolver))),
+        oci: Arc::new(OciClient::new(Arc::new(AnonymousResolver)).with_insecure_loopback(true)),
         auth_resolver: Arc::new(AnonymousResolver),
         blob: blob.clone(),
         chunk_store: chunk_store.clone(),

@@ -92,6 +92,7 @@ lands where.
 | `ENGRAM_GCP_PROJECT_ID` | gcp secrets backend: the Secret Manager project |
 | `ENGRAM_CHUNK_GC_INTERVAL_SECS` / `ENGRAM_CHUNK_GC_RETAIN_SECS` | chunk-GC cadence / unreferenced retention |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer (fail-closed when empty) |
+| `ENGRAM_CONNECTION_BROKER_BEARER` | The bearer for calls to the orchestrator's connection credential broker. Must match the orchestrator's `CONNECTION_BROKER_BEARER`. The chart reads both from `orchestrator.connectionBrokerSecret`; unset, both use `CONTROL_PLANE_BEARER` |
 
 Cloud credentials are ambient: GKE Workload Identity / EKS IRSA on
 the coordinator's ServiceAccount — no key files.

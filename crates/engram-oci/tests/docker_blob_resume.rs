@@ -1,5 +1,5 @@
 //! Transient-resume tests for the standard-docker layer pull
-//! (`pull_docker_blob_to_file`) — the `dev-brain` incident.
+//! (`pull_docker_blob_to_file`).
 //!
 //! A fat layer's long single-stream GB download through GKE Cloud NAT
 //! gets reset mid-body (reqwest: `error decoding response body`). The
@@ -10,7 +10,7 @@
 //! 401 once — the `per_chunk_roundtrip.rs` / `materialize.rs` pattern.
 //!
 //! Each property is proved with the least data: a 2 KB synthetic blob,
-//! a millisecond backoff, no network, no Docker.
+//! a millisecond backoff, and a loopback registry.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -225,11 +225,13 @@ async fn spawn(mode: Mode, blob: Bytes) -> (SocketAddr, Registry, oneshot::Sende
 /// A client whose blob-retry backoff is milliseconds, so the exhaustion
 /// path doesn't sleep for real seconds.
 fn fast_client() -> OciClient {
-    OciClient::new(Arc::new(AnonymousResolver)).with_blob_retry(BlobRetryConfig {
-        max_attempts: 5,
-        base_backoff: Duration::from_millis(1),
-        rate_limit_backoff: Duration::from_millis(1),
-    })
+    OciClient::new(Arc::new(AnonymousResolver))
+        .with_insecure_loopback(true)
+        .with_blob_retry(BlobRetryConfig {
+            max_attempts: 5,
+            base_backoff: Duration::from_millis(1),
+            rate_limit_backoff: Duration::from_millis(1),
+        })
 }
 
 fn blob_ref(blob: &Bytes) -> DockerBlobRef {

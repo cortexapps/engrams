@@ -439,6 +439,8 @@ coord_env = {
     'ENGRAM_BLOB_BACKEND': 'gcs' if dev_split else env_or('ENGRAM_BLOB_BACKEND', 'local'),
     'ENGRAM_GCS_BUCKET': env_or('ENGRAM_GCS_BUCKET', 'engram-snapshots-test'),
     'STORAGE_EMULATOR_HOST': env_or('STORAGE_EMULATOR_HOST', 'http://localhost:4443'),
+    # The docker-compose registry serves plaintext HTTP on localhost:5001.
+    'ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK': '1',
     'OTEL_EXPORTER_OTLP_ENDPOINT': otel_endpoint,
     'RUST_LOG': 'info,engram=debug',
 }
@@ -625,6 +627,8 @@ def host_agent_resource(name, grpc_port, metrics_port, work_dir, egress_proxy_po
         'ENGRAM_EGRESS_DNS_PORT': egress_dns_port,
         'ENGRAM_GUEST_GATEWAY_PORT': guest_gateway_port,
         'ENGRAM_HOST_METRICS_ADDR': '0.0.0.0:' + metrics_port,
+        # The docker-compose registry serves plaintext HTTP on localhost:5001.
+        'ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK': '1',
         # ADR 0019: same OTLP target as the coord, so the host-side
         # restore/boot spans land in the same Jaeger trace.
         'OTEL_EXPORTER_OTLP_ENDPOINT': otel_endpoint,
@@ -1145,14 +1149,13 @@ local_resource('orchestrator',
 # key whose plaintext lands in var/dev-api-key (gitignored, 0600).
 # Idempotent — re-mints only when the file is missing or the key row is gone.
 local_resource('dev-api-key',
-    cmd=(
-        'cd orchestrator && ' +
-        'ORCHESTRATOR_DATABASE_URL=' + orchestrator_db_url + ' ' +
-        'BETTER_AUTH_SECRET="' + orchestrator_env['BETTER_AUTH_SECRET'] + '" ' +
-        'CONTROL_PLANE_BEARER="' + orchestrator_env['CONTROL_PLANE_BEARER'] + '" ' +
-        'ENGRAM_KEK_MASTER_KEY="' + orchestrator_env['ENGRAM_KEK_MASTER_KEY'] + '" ' +
-        'bun scripts/seed-dev-key.ts ../var/dev-api-key'
-    ),
+    cmd='cd orchestrator && bun scripts/seed-dev-key.ts ../var/dev-api-key',
+    env={
+        'ORCHESTRATOR_DATABASE_URL': orchestrator_db_url,
+        'BETTER_AUTH_SECRET': orchestrator_env['BETTER_AUTH_SECRET'],
+        'CONTROL_PLANE_BEARER': orchestrator_env['CONTROL_PLANE_BEARER'],
+        'ENGRAM_KEK_MASTER_KEY': orchestrator_env['ENGRAM_KEK_MASTER_KEY'],
+    },
     resource_deps=['orchestrator-migrate'],
     labels=['setup'])
 

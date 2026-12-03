@@ -23,6 +23,24 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   `auth.existingSecret` (the hosts send one of its tokens as `ENGRAM_COORDINATOR_TOKEN`)
   before you upgrade. For local development only, `ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1`
   keeps the old behavior when no token is set. ([#1850])
+- **The coordinator and hosts refuse private image registries.** A registry whose name
+  resolves to a loopback, private (RFC 1918, CGNAT), link-local or metadata address is now
+  refused, so image enables and pulls from it fail. This includes a registry in the cluster
+  and a registry behind a private endpoint (an ECR VPC endpoint with private DNS, or
+  Artifact Registry through Private Service Connect). Public registries, such as `ghcr.io`
+  and `pkg.dev`, are not affected. To keep a private registry, set
+  `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on the coordinator and the host agents (the
+  charts' `extraEnv`) before you upgrade. Plain HTTP to a loopback registry also needs
+  `ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1`; use it for local development only. ([#1860])
+- **The host-fleet operator's DaemonSet and pod access is namespaced.** The chart moves
+  these rules from the operator's ClusterRole to a new Role and RoleBinding in the release
+  namespace. A deployer with cluster-admin rights needs no change. If you install the chart
+  with an identity that has limited RBAC rights, that identity must hold the new Role's
+  rules before you upgrade, because Kubernetes refuses to create a Role with rules its
+  creator does not hold: `get`, `list`, `watch` and `patch` on `daemonsets`, and `get`,
+  `list`, `watch` and `delete` on `pods`, in the release namespace. It also needs `create`
+  on `roles` and `rolebindings` there, and `bind` on the Role. A HostFleet whose
+  `daemonSet.namespace` is a different namespace now gets Forbidden. ([#1860])
 - **The GitHub `metadata:read` power covers less.** It gave every `GET` under
   `/repos/<owner>/<repo>/`. It now gives the repository itself and the metadata endpoints
   (events, forks, license, stargazers, subscribers, stats, rules, rulesets, topics,
@@ -49,6 +67,10 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 - A session that spawns a child session gets a new prompt when the child finishes a turn.
   The prompt carries the child's outcome and its last message, so the parent does not have
   to poll for it. ([#1825])
+- The Helm value `orchestrator.connectionBrokerSecret` (`existingSecret`, `key`) gives the
+  connection credential broker its own bearer. The chart sets it on the coordinator and the
+  orchestrator. Unset, nothing changes: the broker uses the control-plane bearer. Set it
+  now: a later release will require it. ([#1860])
 
 ### Fixed
 
@@ -457,3 +479,4 @@ The first tagged release. See the
 [#1826]: https://github.com/cortexapps/engrams/pull/1826
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
 [#1850]: https://github.com/cortexapps/engrams/pull/1850
+[#1860]: https://github.com/cortexapps/engrams/pull/1860

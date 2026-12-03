@@ -1973,4 +1973,34 @@ mod tests {
         // Adoption is consume-once.
         assert!(adopt_handoff_marker(dir.path()).is_none());
     }
+
+    /// The on-disk marker bytes are pinned, and every post-crash state of the
+    /// tmp-then-rename write recovers: a torn marker at any byte offset is
+    /// removed and reads as a fresh start, and a leftover tmp sibling is ignored.
+    #[test]
+    fn handoff_marker_disk_format_and_crash_states() {
+        let pinned = "{\n  \"declared_at_unix_ms\": 1765432100000,\n  \"ttl_secs\": 600,\n  \"resident_sandboxes\": 4\n}";
+        let marker = engram_host_core::shutdown::HandoffMarker {
+            declared_at_unix_ms: 1_765_432_100_000,
+            ttl_secs: 600,
+            resident_sandboxes: 4,
+        };
+        assert_eq!(serde_json::to_string_pretty(&marker).unwrap(), pinned);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bindings = dir.path().join("bindings");
+        std::fs::create_dir_all(&bindings).expect("bindings dir");
+        let path = bindings.join(engram_host_core::shutdown::HANDOFF_MARKER_FILE);
+        for len in 0..pinned.len() {
+            std::fs::write(&path, &pinned.as_bytes()[..len]).expect("write torn marker");
+            assert!(adopt_handoff_marker(dir.path()).is_none(), "torn at {len}");
+            assert!(!path.exists(), "torn marker at {len} not removed");
+        }
+
+        std::fs::write(bindings.join(".handoff.json.tmp"), &pinned.as_bytes()[..10])
+            .expect("write tmp sibling");
+        assert!(adopt_handoff_marker(dir.path()).is_none());
+        std::fs::write(&path, pinned).expect("write marker");
+        assert_eq!(adopt_handoff_marker(dir.path()), Some(marker));
+    }
 }

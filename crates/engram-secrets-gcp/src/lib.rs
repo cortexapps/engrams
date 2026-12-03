@@ -28,8 +28,8 @@
 
 pub mod ca;
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -43,126 +43,8 @@ use serde::Deserialize;
 /// [`GcpSecretManager::with_base_url`].
 pub(crate) const DEFAULT_SECRETMANAGER_BASE: &str = "https://secretmanager.googleapis.com";
 
-/// Default metadata-server token endpoint. Overridable for tests.
-const DEFAULT_METADATA_TOKEN_URL: &str =
-    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
-
-// ---------------------------------------------------------------------
-// TokenSource
-// ---------------------------------------------------------------------
-
-/// Fetches an OAuth bearer token suitable for calling
-/// `secretmanager.googleapis.com`. Trait so tests can inject a
-/// static value without hitting the metadata server.
-#[async_trait]
-pub trait TokenSource: Send + Sync {
-    async fn token(&self) -> Result<String, SecretError>;
-}
-
-/// Returns a fixed token. Test fixture.
-#[derive(Clone, Debug)]
-pub struct StaticTokenSource(pub String);
-
-#[async_trait]
-impl TokenSource for StaticTokenSource {
-    async fn token(&self) -> Result<String, SecretError> {
-        Ok(self.0.clone())
-    }
-}
-
-/// Fetches tokens from the GCE/GKE instance metadata server. Caches
-/// the token in memory until 60 s before expiry. The metadata server
-/// itself caches across the same lifetime, but skipping the round-trip
-/// keeps session-create latency tight when several secrets resolve in
-/// a row.
-pub struct MetadataTokenSource {
-    http: reqwest::Client,
-    endpoint: String,
-    cache: Mutex<Option<CachedToken>>,
-}
-
-#[derive(Clone)]
-struct CachedToken {
-    bearer: String,
-    not_after: Instant,
-}
-
-#[derive(Deserialize)]
-struct MetadataTokenResponse {
-    access_token: String,
-    /// Seconds until expiry, per RFC 6749. Metadata server returns ~3600.
-    expires_in: u64,
-}
-
-impl MetadataTokenSource {
-    pub fn new() -> Result<Self, SecretError> {
-        let http = engram_tls::client_builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| SecretError::Backend(Box::new(e)))?;
-        Ok(Self {
-            http,
-            endpoint: DEFAULT_METADATA_TOKEN_URL.into(),
-            cache: Mutex::new(None),
-        })
-    }
-
-    /// Override the metadata endpoint. For tests pointing at a mock
-    /// server.
-    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.endpoint = endpoint.into();
-        self
-    }
-}
-
-#[async_trait]
-impl TokenSource for MetadataTokenSource {
-    async fn token(&self) -> Result<String, SecretError> {
-        if let Some(tok) = self
-            .cache
-            .lock()
-            .expect("token cache mutex poisoned")
-            .as_ref()
-        {
-            if tok.not_after > Instant::now() {
-                return Ok(tok.bearer.clone());
-            }
-        }
-
-        let resp = self
-            .http
-            .get(&self.endpoint)
-            .header("Metadata-Flavor", "Google")
-            .send()
-            .await
-            .map_err(|e| SecretError::Backend(Box::new(e)))?;
-        let status = resp.status();
-        if status.is_client_error() {
-            return Err(SecretError::Unauthorized(format!(
-                "metadata-server returned {status} fetching access token"
-            )));
-        }
-        if !status.is_success() {
-            return Err(SecretError::Backend(
-                format!("metadata-server returned {status} fetching access token").into(),
-            ));
-        }
-        let body: MetadataTokenResponse = resp
-            .json()
-            .await
-            .map_err(|e| SecretError::Protocol(format!("metadata-server token JSON: {e}")))?;
-
-        // Refresh 60 s before actual expiry so we don't trip into an
-        // expired token mid-request.
-        let lifetime = Duration::from_secs(body.expires_in.saturating_sub(60).max(30));
-        let cached = CachedToken {
-            bearer: body.access_token.clone(),
-            not_after: Instant::now() + lifetime,
-        };
-        *self.cache.lock().expect("token cache mutex poisoned") = Some(cached);
-        Ok(body.access_token)
-    }
-}
+use engram_cloud_gcp::auth::send_with_retry;
+pub use engram_cloud_gcp::auth::{MetadataTokenSource, StaticTokenSource, TokenSource};
 
 // ---------------------------------------------------------------------
 // GcpSecretManager
@@ -286,22 +168,15 @@ pub(crate) async fn access_payload(
     path: &str,
 ) -> Result<Option<Vec<u8>>, SecretError> {
     let url = format!("{base_url}/v1/{path}:access");
-    let bearer = token_source.token().await?;
-
-    let resp = http
-        .get(&url)
-        .bearer_auth(&bearer)
-        .send()
-        .await
-        .map_err(|e| SecretError::Backend(Box::new(e)))?;
+    let resp = send_with_retry(|| http.get(&url), Some(token_source.as_ref())).await?;
 
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if status == reqwest::StatusCode::FORBIDDEN {
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(SecretError::Unauthorized(format!(
-            "Secret Manager denied access to `{path}` (status 403); \
+            "Secret Manager denied access to `{path}` (status {status}); \
              check Workload Identity binding for `roles/secretmanager.secretAccessor`"
         )));
     }
@@ -357,6 +232,58 @@ mod tests {
     use super::*;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn get_refreshes_rejected_metadata_token_and_recovers_from_503() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = MockServer::start().await;
+        let token_count = AtomicUsize::new(0);
+        Mock::given(path("/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                let token = if token_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "old"
+                } else {
+                    "new"
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": token, "expires_in": 3600}))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(header("authorization", "Bearer old"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let attempts = AtomicUsize::new(0);
+        Mock::given(header("authorization", "Bearer new"))
+            .respond_with(move |_: &wiremock::Request| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"payload": {"data": BASE64_STANDARD.encode("secret")}}),
+                    )
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let manager = manager(&server).with_token_source(Arc::new(
+            MetadataTokenSource::new()
+                .unwrap()
+                .with_endpoint(format!("{}/token", server.uri())),
+        ));
+        assert_eq!(
+            manager
+                .get(&ctx(), "KEY", &schema(None))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("secret")
+        );
+    }
 
     fn ctx() -> SecretContext<'static> {
         SecretContext {

@@ -63,15 +63,9 @@ pub(crate) async fn evict_idle_core(
     Ok(EvictIdleResponse { session_id, status })
 }
 
-// ---------------------------------------------------------------------
-// ADR 0045 Phase F — pause / resume a microVM in place (the freeze/flush
-// test surface). Thin admin passthroughs to the FC pause/resume
-// primitive: freeze or unfreeze the running guest WITHOUT snapshotting,
-// destroying, or changing session state. The session stays `Active`; a
-// paused guest simply stops executing until resumed. Distinct from
-// teleport/evac (which relocate) and from idle-eviction (which
-// snapshots + suspends to `Idle`).
-// ---------------------------------------------------------------------
+// Pause and resume freeze or unfreeze the guest in place. Session state does not change.
+// The HTTP adapters serve orchestrators that do not call the app-gRPC methods.
+// Remove them only after no deployed or rollback-target orchestrator calls them.
 
 #[derive(Serialize)]
 pub struct PauseResumeResponse {
@@ -79,13 +73,18 @@ pub struct PauseResumeResponse {
     pub note: &'static str,
 }
 
-/// `POST /api/admin/sessions/:id/pause` — freeze the session's running
-/// microVM in place. 409 if the session has no live sandbox (idle / not
-/// yet started).
+/// HTTP compatibility adapter for in-place pause.
 pub async fn pause_session(
     State(state): State<SharedState>,
     Path(session_id): Path<SessionId>,
 ) -> Result<Json<PauseResumeResponse>, ApiError> {
+    pause_session_core(&state, session_id).await.map(Json)
+}
+
+pub(crate) async fn pause_session_core(
+    state: &SharedState,
+    session_id: SessionId,
+) -> Result<PauseResumeResponse, ApiError> {
     let sandbox_id = state.resolve_sandbox(session_id).await.ok_or_else(|| {
         ApiError::Conflict(
             "session has no live sandbox to pause — it is idle or not yet started".into(),
@@ -99,20 +98,24 @@ pub async fn pause_session(
         .await
         .map_err(|e| ApiError::Internal(format!("pause sandbox: {e}")))?;
     tracing::info!(%session_id, %sandbox_id, "admin: froze microVM in place");
-    Ok(Json(PauseResumeResponse {
+    Ok(PauseResumeResponse {
         session_id,
         note: "paused",
-    }))
+    })
 }
 
-/// `POST /api/admin/sessions/:id/resume` — unfreeze a `pause`d microVM in
-/// place. Note: this is the *in-place* unfreeze, NOT `/sessions/:id/resume`
-/// (which rehydrates an `Idle` session from a snapshot). 409 if the
-/// session has no live sandbox.
+/// HTTP compatibility adapter for in-place resume.
 pub async fn resume_session(
     State(state): State<SharedState>,
     Path(session_id): Path<SessionId>,
 ) -> Result<Json<PauseResumeResponse>, ApiError> {
+    resume_session_core(&state, session_id).await.map(Json)
+}
+
+pub(crate) async fn resume_session_core(
+    state: &SharedState,
+    session_id: SessionId,
+) -> Result<PauseResumeResponse, ApiError> {
     let sandbox_id = state.resolve_sandbox(session_id).await.ok_or_else(|| {
         ApiError::Conflict(
             "session has no live sandbox to resume in place — it is idle or not yet started".into(),
@@ -126,10 +129,10 @@ pub async fn resume_session(
         .await
         .map_err(|e| ApiError::Internal(format!("resume sandbox: {e}")))?;
     tracing::info!(%session_id, %sandbox_id, "admin: unfroze microVM in place");
-    Ok(Json(PauseResumeResponse {
+    Ok(PauseResumeResponse {
         session_id,
         note: "resumed",
-    }))
+    })
 }
 
 // ---------------------------------------------------------------------

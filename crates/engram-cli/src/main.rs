@@ -356,7 +356,7 @@ impl Ctx {
     /// pointer when no key is resolvable — every RPC verb calls through
     /// here, so the logged-out failure mode is one consistent message.
     fn clients(&self) -> CliResult<Clients> {
-        let Some(key) = resolve_api_key(&self.host) else {
+        let Some(key) = resolve_api_key(&self.host)? else {
             return fail(format!(
                 "not logged in to {} — run `engrams auth login` (or set ENGRAMS_API_KEY)",
                 self.host

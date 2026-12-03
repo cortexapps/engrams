@@ -33,6 +33,7 @@ use engram_core::types::BindingDisposition;
 use engram_core::{HostId, SandboxId, SessionId, SessionState};
 use engram_harness_proto::HarnessEvent;
 use engram_protocol::heartbeat::{EnabledImageRef, HostCapacityReport, ManifestDigest};
+use engram_protocol::HandoffMarker;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument as _;
 
@@ -70,23 +71,6 @@ pub struct RegisterRequest {
     /// `#[serde(default)]` for legacy host-agents.
     #[serde(default)]
     pub handoff_marker: Option<HandoffMarker>,
-}
-
-/// ADR 0116 A-D2: the durable note a shutting-down host-agent leaves
-/// beside its binding records for the successor generation. Mirrored in
-/// `engram-host-core::shutdown` (the writer); duplicated shape rather
-/// than a shared dep because the coordinator only OBSERVES it.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct HandoffMarker {
-    /// Predecessor's wall clock at declaration (unix ms). Same-node
-    /// clock, so adoption latency derived from it is honest to within
-    /// node clock error — fine for a histogram, never a decision input.
-    pub declared_at_unix_ms: i64,
-    /// The TTL the predecessor asked its belt POST for.
-    pub ttl_secs: u64,
-    /// Sandboxes resident at declaration (diagnostics only).
-    #[serde(default)]
-    pub resident_sandboxes: u32,
 }
 
 #[derive(Serialize)]
@@ -2049,28 +2033,6 @@ mod tests {
         assert!(ingest_span(session_id, &chunk, None).is_none());
         assert!(!ingest_span(session_id, &chunk, Some(traceparent)).is_none());
         assert!(!ingest_span(session_id, &idle, None).is_none());
-    }
-
-    /// ADR 0116 A-D2 wire pin: the coordinator's `HandoffMarker` mirror
-    /// must decode exactly what `engram_host_core::shutdown::HandoffMarker`
-    /// serializes — the shapes are deliberately duplicated (the coord only
-    /// OBSERVES the marker), so this JSON literal is the interop contract.
-    /// A field rename on either side fails here, not in a mixed fleet.
-    #[test]
-    fn handoff_marker_wire_shape_is_pinned() {
-        let from_host = r#"{
-            "declared_at_unix_ms": 1765432100000,
-            "ttl_secs": 600,
-            "resident_sandboxes": 4
-        }"#;
-        let m: HandoffMarker = serde_json::from_str(from_host).expect("decode host marker");
-        assert_eq!(m.declared_at_unix_ms, 1_765_432_100_000);
-        assert_eq!(m.ttl_secs, 600);
-        assert_eq!(m.resident_sandboxes, 4);
-        // Legacy host (no resident count field) decodes with the default.
-        let minimal = r#"{"declared_at_unix_ms": 1, "ttl_secs": 2}"#;
-        let m: HandoffMarker = serde_json::from_str(minimal).expect("decode minimal");
-        assert_eq!(m.resident_sandboxes, 0);
     }
 
     use engram_core::types::session::SessionMode;

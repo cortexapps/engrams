@@ -41,19 +41,10 @@ pub(crate) mod storage;
 pub(crate) mod upload;
 
 pub fn router(state: SharedState) -> Router {
-    // ADR 0051: the web-facing (protected / session-scoped / member / admin /
-    // auth-flow) human routers are GONE. The orchestrator owns all web traffic
-    // and calls the coordinator exclusively over the app-gRPC surface
-    // (`grpc_app/*`), which delegates to the transport-agnostic `*_core` fns.
-    // Only the internal (host → coord) ingestion, the in-guest forge seam, the
-    // admin pause/resume control plane, and health probes remain on HTTP.
-    //
-    // Production note: ENGRAM_AUTH_TOKENS must include the orchestrator's
-    // bearer so its REST proxy calls to /admin/sessions/:id/pause and
-    // /admin/sessions/:id/resume (the only remaining REST control verbs,
-    // pending their gRPC promotion) are authenticated. The orchestrator sends
-    // CONTROL_PLANE_BEARER on those requests; ensure both tokens agree at
-    // deploy time.
+    // The orchestrator uses app-gRPC. HTTP serves host ingestion, in-guest
+    // forge requests, health probes, and the admin pause/resume routes for
+    // orchestrators that do not call the app-gRPC methods. While those routes
+    // exist, ENGRAM_AUTH_TOKENS must include the orchestrator's bearer.
     let auth_state = auth::AuthState::new(
         state.cfg.auth_tokens.clone(),
         state.cfg.allow_insecure_internal_auth,
@@ -64,8 +55,7 @@ pub fn router(state: SharedState) -> Router {
     // traffic authenticated by the deployment bearer (`require_bearer`).
     // pause/resume live here (not a human surface) behind the same bearer.
     let internal = Router::new()
-        // ADR 0045 Phase F: freeze / unfreeze a microVM in place.
-        // In prod: ENGRAM_AUTH_TOKENS must include the orchestrator's bearer.
+        // In-place freeze / unfreeze for orchestrators that do not use app-gRPC.
         .route("/admin/sessions/{id}/pause", post(admin::pause_session))
         .route("/admin/sessions/{id}/resume", post(admin::resume_session))
         .route("/hosts/register", post(host_http::register))
