@@ -2319,7 +2319,7 @@ dependencies = [
  "engram-storage-s3",
  "engram-testkit",
  "futures",
- "metrics",
+ "metrics 0.25.1",
  "tempfile",
  "tokio",
  "tracing",
@@ -2339,7 +2339,7 @@ dependencies = [
  "engram-storage-s3",
  "engram-testkit",
  "futures",
- "metrics",
+ "metrics 0.25.1",
  "nix 0.32.0",
  "parking_lot 0.13.0",
  "proptest",
@@ -2480,7 +2480,7 @@ dependencies = [
  "hmac 0.13.0",
  "http-body-util",
  "jsonwebtoken 11.1.0",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "parking_lot 0.13.0",
  "proptest",
@@ -2714,7 +2714,7 @@ dependencies = [
  "engram-chunk-store",
  "engram-core",
  "engram-storage-local",
- "metrics",
+ "metrics 0.25.1",
  "parking_lot 0.13.0",
  "tempfile",
  "tokio",
@@ -2894,7 +2894,7 @@ dependencies = [
  "jemalloc_pprof",
  "libc",
  "libublk",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "nix 0.32.0",
  "parking_lot 0.13.0",
@@ -2956,7 +2956,7 @@ dependencies = [
  "futures",
  "k8s-openapi",
  "kube",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "schemars",
  "serde",
@@ -3179,7 +3179,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
- "metrics",
+ "metrics 0.25.1",
  "parking_lot 0.13.0",
  "rcgen",
  "rtnetlink",
@@ -5331,6 +5331,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5343,7 +5353,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -5360,7 +5370,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.4",
  "rand_xoshiro",
@@ -8083,7 +8093,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -9359,7 +9369,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
