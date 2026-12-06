@@ -123,10 +123,11 @@ pub struct ChunkGcConfig {
     /// Batching is what makes the write side a non-factor. Defaults to
     /// 1000. Override via `ENGRAM_CHUNK_GC_UPSERT_BATCH`.
     pub upsert_batch_size: usize,
-    /// Wall-clock budget for one mark pass. When it expires the pass
-    /// stops at a shard boundary and the cursor persists, so the next
-    /// tick resumes where this one stopped. THE guarantee that a sweep
-    /// makes bounded progress and always ends. Defaults to 300s.
+    /// Wall-clock budget for one mark pass's walk, from the end of its
+    /// pin-set collect. When it expires the pass stops at a shard boundary
+    /// and the cursor persists, so the next tick resumes where this one
+    /// stopped. THE guarantee that a sweep makes bounded progress and
+    /// always ends. Defaults to 300s.
     /// Override via `ENGRAM_CHUNK_GC_MARK_BUDGET_SECS`.
     pub mark_budget: Duration,
     /// Wall-clock budget for one promote pass.
@@ -478,11 +479,6 @@ async fn run_mark_pass(
         clock,
         ..
     } = *ctx;
-    // `now_mono`, not `now_utc`: this is an elapsed-time budget, and a
-    // monotonic Duration is what a fake clock can drive (ADR 0098 D1 —
-    // an opaque `Instant` cannot be minted by a simulated clock).
-    let deadline = clock.now_mono() + cfg.mark_budget;
-
     let gen_before = meta.chunk_generation().await?;
     // The set is dropped before the promote pass collects its own, so the
     // two are never resident at once.
@@ -491,6 +487,15 @@ async fn run_mark_pass(
     report.pin_set_size = pin_set.len();
     report.pin_set_shards = shards.len();
     report.pin_set_bytes = pin_set.estimated_bytes();
+
+    // The budget is for the walk, so it starts after the collect, and it
+    // is checked AFTER each group: every pass walks at least one group,
+    // so the cursor always moves. A collect reads every pinned manifest,
+    // and when the budget covered it the pass could walk nothing.
+    // `now_mono`, not `now_utc`: this is an elapsed-time budget, and a
+    // monotonic Duration is what a fake clock can drive (ADR 0098 D1 —
+    // an opaque `Instant` cannot be minted by a simulated clock).
+    let deadline = clock.now_mono() + cfg.mark_budget;
 
     // Walk the key space in hash-prefix shards, resuming at the cursor.
     //
@@ -505,16 +510,6 @@ async fn run_mark_pass(
     // so "chunk X is unpinned" remains a sound conclusion from one shard.
     let mut scanned = 0usize;
     for group in shards.chunks(cfg.shard_concurrency.max(1)) {
-        if clock.now_mono() >= deadline {
-            tracing::info!(
-                scanned,
-                next_shard = group[0],
-                budget_secs = cfg.mark_budget.as_secs(),
-                "chunk-gc mark: budget spent; cursor persists and the next tick resumes"
-            );
-            break;
-        }
-
         // Shards are independent, so they are the natural unit of
         // parallelism. Listing dominates the mark pass — ~113M objects
         // is ~113k list round-trips, over an hour walked serially — and
@@ -542,6 +537,15 @@ async fn run_mark_pass(
         report.next_shard = (start_shard + scanned as u32) % SHARD_SPACE as u32;
         if let Some(e) = failure {
             return Err(e);
+        }
+        if scanned < shards.len() && clock.now_mono() >= deadline {
+            tracing::info!(
+                scanned,
+                next_shard = report.next_shard,
+                budget_secs = cfg.mark_budget.as_secs(),
+                "chunk-gc mark: budget spent; cursor persists and the next tick resumes"
+            );
+            break;
         }
     }
     // A full cycle is when the walk passes the last shard.

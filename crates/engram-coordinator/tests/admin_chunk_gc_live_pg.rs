@@ -1513,3 +1513,34 @@ async fn deletes_failing_in_consecutive_shards_stop_the_promote_pass() {
         "one failed delete in each of the first two shards, then the pass stops"
     );
 }
+
+/// A spent mark budget still walks one group of shards, so the cursor
+/// moves. The budget counts from the end of the pin-set collect; when it
+/// counted the collect too, a slow collect left `scanned=0` every tick.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn a_spent_mark_budget_still_walks_one_group() {
+    let Some(rig) = rig().await else { return };
+    let cfg = ChunkGcConfig {
+        mark_budget: Duration::from_secs(0),
+        shard_concurrency: 4,
+        grace_period: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let report = run_one_sweep_inner(
+        rig.meta.clone(),
+        rig.blob.clone(),
+        &rig.chunk_store,
+        &cfg,
+        SweepMode::DryRun,
+        &system_clock(),
+        10,
+    )
+    .await;
+    assert_eq!(
+        report.shards_scanned, 4,
+        "one group of shard_concurrency shards"
+    );
+    assert_eq!(report.next_shard, 14, "the cursor moves past the group");
+    assert!(report.mark_error.is_none());
+}
