@@ -1646,15 +1646,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-epoch"
-version = "0.9.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-queue"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2319,7 +2310,7 @@ dependencies = [
  "engram-storage-s3",
  "engram-testkit",
  "futures",
- "metrics",
+ "metrics 0.24.6",
  "tempfile",
  "tokio",
  "tracing",
@@ -2339,7 +2330,7 @@ dependencies = [
  "engram-storage-s3",
  "engram-testkit",
  "futures",
- "metrics",
+ "metrics 0.24.6",
  "nix 0.32.0",
  "parking_lot 0.13.0",
  "proptest",
@@ -2480,7 +2471,7 @@ dependencies = [
  "hmac 0.13.0",
  "http-body-util",
  "jsonwebtoken 11.1.0",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "parking_lot 0.13.0",
  "proptest",
@@ -2714,7 +2705,7 @@ dependencies = [
  "engram-chunk-store",
  "engram-core",
  "engram-storage-local",
- "metrics",
+ "metrics 0.24.6",
  "parking_lot 0.13.0",
  "tempfile",
  "tokio",
@@ -2894,7 +2885,7 @@ dependencies = [
  "jemalloc_pprof",
  "libc",
  "libublk",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "nix 0.32.0",
  "parking_lot 0.13.0",
@@ -2956,7 +2947,7 @@ dependencies = [
  "futures",
  "k8s-openapi",
  "kube",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "schemars",
  "serde",
@@ -3179,7 +3170,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
- "metrics",
+ "metrics 0.24.6",
  "parking_lot 0.13.0",
  "rcgen",
  "rtnetlink",
@@ -5331,19 +5322,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "metrics-exporter-prometheus"
-version = "0.18.3"
+name = "metrics"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1db0d8f1fc9e62caebd0319e11eaec5822b0186c171568f0480b46a0137f9108"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
 dependencies = [
- "base64 0.22.1",
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
+name = "metrics-exporter-prometheus"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35b1bf7b78f45da08f1b25d6ca972ba8ea827ecb212ce84ea9356ccc0d34887f"
+dependencies = [
+ "base64 0.23.1",
  "evmap",
  "http-body-util",
  "hyper",
  "hyper-util",
  "indexmap",
  "ipnet",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -5353,16 +5354,16 @@ dependencies = [
 
 [[package]]
 name = "metrics-util"
-version = "0.20.4"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96f8722f8562635f92f8ed992f26df0532266eb03d5202607c20c0d7e9745e13"
+checksum = "d79fb220b4d9d7f17069360c58dfcefa37cc9d1eb455b340de00551d14139d89"
 dependencies = [
- "crossbeam-epoch",
  "crossbeam-utils",
- "hashbrown 0.16.1",
- "metrics",
+ "hashbrown 0.17.0",
+ "loom",
+ "metrics 0.25.1",
  "quanta",
- "rand 0.9.4",
+ "rand 0.10.2",
  "rand_xoshiro",
  "rapidhash",
  "sketches-ddsketch",
@@ -6734,11 +6735,11 @@ dependencies = [
 
 [[package]]
 name = "rand_xoshiro"
-version = "0.7.0"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
+checksum = "905ba3ffb2d41441ed3382287a8c9d7cde1bdf49c33db808956e9f01ebb13436"
 dependencies = [
- "rand_core 0.9.5",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -7632,9 +7633,9 @@ checksum = "b2aa850e253778c88a04c3d7323b043aeda9d3e30d5971937c1855769763678e"
 
 [[package]]
 name = "sketches-ddsketch"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c6f73aeb92d671e0cc4dca167e59b2deb6387c375391bc99ee743f326994a2b"
+checksum = "e53e2f8d4e9c692f23a90208fad6a64862f413e286d533f1f649f160e2d5caee"
 
 [[package]]
 name = "slab"
@@ -9748,7 +9749,6 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.4.2",
  "hashbrown 0.15.5",
- "hashbrown 0.16.1",
  "hashbrown 0.17.0",
  "hyper",
  "hyper-rustls",
