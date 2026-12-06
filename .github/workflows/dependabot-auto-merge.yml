@@ -30,10 +30,12 @@ jobs:
   dependabot:
     name: Auto-approve + enable auto-merge (patch/minor)
     runs-on: ubuntu-latest
-    # Belt-and-suspenders: this job only runs for Dependabot's
-    # actor, but the `if:` makes it impossible for a forked PR or
-    # a misconfigured trigger to ever execute the approval step.
-    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    # Dependabot's PRs only. This does not check `github.actor`: when a
+    # person or a bot comments `@dependabot rebase`, the actor is the
+    # requester even though Dependabot pushes. The push dismisses the
+    # approval, so an actor check leaves the PR unapproved for good. The
+    # "Decide" step checks the commits themselves instead.
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
 
     steps:
       - name: Read Dependabot metadata
@@ -61,7 +63,25 @@ jobs:
         id: decide
         env:
           DEPS_JSON: ${{ steps.metadata.outputs.updated-dependencies-json }}
+          COMMITS_URL: ${{ github.event.pull_request.commits_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # Every commit must be Dependabot's (signed) or engrams-agent's,
+          # which pushes fixes onto Dependabot PRs and does not sign them.
+          # fetch-metadata checks the first commit only, and anyone with
+          # write access can push another on top. A PR with any other
+          # commit is left for human review, like a major bump.
+          OTHERS=$(gh api --paginate "$COMMITS_URL" --jq '.[]
+            | select(
+                (.author.login == "dependabot[bot]" and .commit.verification.verified)
+                or .author.login == "engrams-agent[bot]"
+                | not)
+            | .sha')
+          if [ -n "$OTHERS" ]; then
+            echo "Commits from authors other than Dependabot or engrams-agent: $OTHERS — leaving for human review."
+            echo "auto-merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # An empty list is not a Dependabot PR shape — every one of them
           # bumps at least one dependency. It means `fetch-metadata` returned
           # nothing, which a bump of that action itself can cause. Shrugging
