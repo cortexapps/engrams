@@ -92,9 +92,10 @@ pub struct CollectSpec {
     /// shards from the END, so the covered shards are always a prefix
     /// of this list.
     pub shards: Vec<u8>,
-    /// Upper limit for the estimated table bytes of the pin set. One
-    /// shard is always kept, even when it alone is larger: a sweep that
-    /// covers nothing never makes progress.
+    /// Upper limit for the estimated table bytes of the pin set,
+    /// including the peak while a table resizes (old and new tables are
+    /// both alive). One shard is always kept, even when it alone is
+    /// larger: a sweep that covers nothing never makes progress.
     pub budget_bytes: usize,
     /// Concurrent manifest fetches.
     pub concurrency: usize,
@@ -180,10 +181,33 @@ pub struct PinSet {
     by_shard: Vec<Option<HashSet<u64>>>,
     /// The covered shards, in the order the spec gave them.
     covered: Vec<u8>,
+    /// Estimated table bytes of every covered set.
+    bytes: usize,
+    /// See [`CollectSpec::budget_bytes`].
+    budget_bytes: usize,
+}
+
+/// Estimated heap bytes of one table. The std `HashSet` allocates a
+/// power-of-two bucket count and fills it to 7/8 before it grows.
+fn table_bytes(set: &HashSet<u64>) -> usize {
+    match set.capacity() {
+        0 => 0,
+        cap if cap < 8 => (cap + 1).next_power_of_two() * BYTES_PER_BUCKET,
+        cap => (cap * 8 / 7).next_power_of_two() * BYTES_PER_BUCKET,
+    }
+}
+
+/// Estimated heap bytes of `set`'s table after its next growth: double
+/// the buckets, or 4 buckets for an empty set.
+fn grown_table_bytes(set: &HashSet<u64>) -> usize {
+    match table_bytes(set) {
+        0 => 4 * BYTES_PER_BUCKET,
+        bytes => bytes * 2,
+    }
 }
 
 impl PinSet {
-    fn covering(shards: &[u8]) -> Self {
+    fn covering(shards: &[u8], budget_bytes: usize) -> Self {
         let mut by_shard: Vec<Option<HashSet<u64>>> = vec![None; SHARD_SPACE];
         let mut covered = Vec::with_capacity(shards.len());
         for &shard in shards {
@@ -193,7 +217,12 @@ impl PinSet {
                 covered.push(shard);
             }
         }
-        Self { by_shard, covered }
+        Self {
+            by_shard,
+            covered,
+            bytes: 0,
+            budget_bytes,
+        }
     }
 
     fn key(hash: &ChunkHash) -> u64 {
@@ -236,34 +265,49 @@ impl PinSet {
         self.len() == 0
     }
 
-    /// Estimated heap bytes of the tables. The std `HashSet` allocates a
-    /// power-of-two bucket count and fills it to 7/8 before it grows.
+    /// Estimated heap bytes of the tables.
     pub fn estimated_bytes(&self) -> usize {
-        self.by_shard
-            .iter()
-            .flatten()
-            .map(|set| match set.capacity() {
-                0 => 0,
-                cap if cap < 8 => (cap + 1).next_power_of_two() * BYTES_PER_BUCKET,
-                cap => (cap * 8 / 7).next_power_of_two() * BYTES_PER_BUCKET,
-            })
-            .sum()
+        self.bytes
     }
 
+    /// Add `hash` if its shard is covered.
+    ///
+    /// The budget is checked BEFORE a table grows, against the resize
+    /// peak: every table plus the new one, while the old one is still
+    /// alive. Shards are dropped from the end until the growth fits. A
+    /// check after the fact is too late, because hashes spread evenly and
+    /// every shard's table fills and doubles at about the same time.
     fn insert(&mut self, hash: &ChunkHash) {
-        if let Some(Some(set)) = self.by_shard.get_mut(hash.as_bytes()[0] as usize) {
-            set.insert(Self::key(hash));
+        let shard = hash.as_bytes()[0];
+        let key = Self::key(hash);
+        let Some(Some(set)) = self.by_shard.get(shard as usize) else {
+            return;
+        };
+        if set.contains(&key) {
+            return;
         }
-    }
-
-    /// Drop covered shards from the end until the tables fit
-    /// `budget_bytes`, keeping at least one.
-    fn trim_to(&mut self, budget_bytes: usize) {
-        while self.covered.len() > 1 && self.estimated_bytes() > budget_bytes {
-            if let Some(shard) = self.covered.pop() {
-                self.by_shard[shard as usize] = None;
+        if set.len() == set.capacity() {
+            let grown = grown_table_bytes(set);
+            while self.covered.len() > 1 && self.bytes + grown > self.budget_bytes {
+                if self.drop_last_shard() == Some(shard) {
+                    return;
+                }
             }
         }
+        if let Some(Some(set)) = self.by_shard.get_mut(shard as usize) {
+            let before = table_bytes(set);
+            set.insert(key);
+            self.bytes = self.bytes - before + table_bytes(set);
+        }
+    }
+
+    /// Stop covering the last covered shard and free its table.
+    fn drop_last_shard(&mut self) -> Option<u8> {
+        let shard = self.covered.pop()?;
+        if let Some(set) = self.by_shard[shard as usize].take() {
+            self.bytes -= table_bytes(&set);
+        }
+        Some(shard)
     }
 
     /// Collect the pin set for `spec.shards`, within `spec.budget_bytes`.
@@ -303,7 +347,7 @@ impl PinSet {
         spec: &CollectSpec,
     ) -> Result<PinSetCollection, GcError> {
         let max_rounds = spec.max_rounds.max(1);
-        let mut pin_set = Self::covering(&spec.shards);
+        let mut pin_set = Self::covering(&spec.shards, spec.budget_bytes);
         let mut fetched: HashSet<ManifestRef> = HashSet::new();
         let mut rounds = 0usize;
 
@@ -332,8 +376,7 @@ impl PinSet {
         }
     }
 
-    /// Fetch `refs` with a bounded fan-out and fold their hashes in,
-    /// trimming to the budget after each manifest.
+    /// Fetch `refs` with a bounded fan-out and fold their hashes in.
     async fn fetch_into(
         &mut self,
         chunk_store: &ChunkStore,
@@ -356,7 +399,6 @@ impl PinSet {
             for chunk_ref in result?.chunks {
                 self.insert(&chunk_ref.hash);
             }
-            self.trim_to(spec.budget_bytes);
         }
         Ok(())
     }
@@ -1018,6 +1060,38 @@ mod tests {
         assert!(got.may_be_pinned(&ChunkHash::of(b"a")));
     }
 
+    /// Every shard's table fills and doubles at about the same time,
+    /// because hashes spread evenly. The budget must hold through those
+    /// doublings, not only after a whole manifest is folded in.
+    #[test]
+    fn budget_holds_after_every_insert_while_shards_grow_together() {
+        let order: Vec<u8> = (0..16).collect();
+        let budget = 64 * 1024;
+        let mut set = PinSet::covering(&order, budget);
+        let mut inserted = Vec::new();
+        for i in 0u32..40_000 {
+            let hash = ChunkHash::of(&i.to_le_bytes());
+            let mut bytes = *hash.as_bytes();
+            bytes[0] = (i % 16) as u8;
+            let hash = ChunkHash::from_bytes(bytes);
+            set.insert(&hash);
+            inserted.push(hash);
+            assert!(
+                set.covered_shards().len() == 1 || set.estimated_bytes() <= budget,
+                "over budget after insert {i}: {} > {budget}",
+                set.estimated_bytes()
+            );
+        }
+        let covered = set.covered_shards().len();
+        assert!(covered < order.len(), "the budget dropped shards");
+        assert_eq!(set.covered_shards(), &order[..covered]);
+        for hash in &inserted {
+            if set.covers(hash.as_bytes()[0]) {
+                assert!(set.may_be_pinned(hash), "a covered shard is complete");
+            }
+        }
+    }
+
     /// The set keys on 8 bytes of the hash, so a hash that shares the
     /// shard byte and those 8 bytes with a pinned one reads as pinned —
     /// the safe direction. A hash that differs in them reads as unpinned.
@@ -1027,7 +1101,7 @@ mod tests {
         pinned[0] = 7;
         pinned[1..9].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         pinned[31] = 0xAA;
-        let mut set = PinSet::covering(&[7]);
+        let mut set = PinSet::covering(&[7], usize::MAX);
         set.insert(&ChunkHash::from_bytes(pinned));
 
         let mut same_key = pinned;
