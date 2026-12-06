@@ -5,14 +5,15 @@
 //! 1. Claim the lease and read the shard cursor
 //!    (`claim_chunk_gc_sweep`). A replica that loses the claim sits the
 //!    tick out — two pods advancing one cursor would skip shards.
-//! 2. **Mark pass**: collect the pin set once, then walk hash-prefix
-//!    shards (`chunks/sha256/<2 hex>/`) from the cursor,
-//!    `shard_concurrency` at a time, paging each shard and batching the
-//!    candidate upserts. Stops at a shard boundary when `mark_budget`
-//!    expires; the cursor persists so the next tick resumes there.
-//! 3. **Promote pass**: delete candidates past `grace_period`, after
-//!    re-verifying the live pin set, until the backlog clears or
-//!    `promote_budget` expires.
+//! 2. **Mark pass**: collect the pin set for as many shards from the
+//!    cursor as fit `pin_set_budget_bytes`, then walk those hash-prefix
+//!    shards (`chunks/sha256/<2 hex>/`), `shard_concurrency` at a time,
+//!    paging each shard and batching the candidate upserts. Stops at a
+//!    shard boundary when `mark_budget` expires; the cursor persists so
+//!    the next tick resumes there.
+//! 3. **Promote pass**: delete candidates past `grace_period` in the
+//!    shards the mark pass covered, after re-verifying the live pin set,
+//!    until the backlog clears or `promote_budget` expires.
 //! 4. Persist the cursor and release the lease.
 //!
 //! The two passes are INDEPENDENT: mark walks storage, promote only
@@ -43,22 +44,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use engram_chunk_store::{ChunkHash, ChunkStore, GcError, PinSet};
+use engram_chunk_store::{
+    shard_order, ChunkHash, ChunkStore, CollectSpec, GcError, PinSet, SHARD_SPACE,
+};
 use engram_core::traits::{BlobStorage, MetadataStore};
 
 use crate::state::SharedState;
 
 /// Blob-storage prefix the chunk sweep walks.
 const CHUNK_PREFIX: &str = "chunks/sha256/";
-
-/// Hash-prefix shards the chunk space splits into. Keys are
-/// `chunks/sha256/<2 hex>/<62 hex>`, so the first byte gives 256
-/// independent slices that can be walked separately and in parallel.
-///
-/// Slicing is what makes the sweep bounded. A slice is still classified
-/// against the COMPLETE pin set, so "chunk X is unpinned" stays a sound
-/// conclusion — only the key space is partitioned, never the pin set.
-const SHARD_COUNT: usize = 256;
 
 /// Sweep configuration. Defaults match the active-development
 /// posture: GC enabled, hourly cadence, 24h candidate grace.
@@ -89,31 +83,20 @@ pub struct ChunkGcConfig {
     pub list_page_size: usize,
     /// Concurrent manifest fetches inside `PinSet::collect`.
     ///
-    /// The chunk-store default is 16, whose own doc sizes it for
-    /// "fleet-scale (100s of manifests)". Prod is an order of magnitude
-    /// past that: the pin set spans ~5,600 manifest refs (2,234
-    /// live-session disk, 1,407 recoverable-snapshot disk, 1,430 memory,
-    /// 554 cold bases, plus the enabled images), each roughly 722 KiB, so
-    /// a 16-way collect moves ~4 GB and runs tens of seconds.
-    ///
-    /// Collect DURATION is what makes the promote pass's generation
-    /// bracket fail: `chunk_generation` ticks ~2.3x/min in prod, so a
-    /// window measured in tens of seconds is likely to have a bump land
-    /// inside it, and three such attempts in a row exhaust the budget and
-    /// skip a drain. Shortening the window is the direct fix — it cuts the
-    /// chance of a racing publish roughly proportionally, and speeds the
-    /// mark pass too. Defaults to 64. Override via
-    /// `ENGRAM_CHUNK_GC_PIN_SET_CONCURRENCY`.
+    /// Every collect reads every pinned manifest, thousands of them at
+    /// hundreds of KiB each, so this sets how long a collect takes. A
+    /// shorter collect also makes a publish that races it less likely.
+    /// Defaults to 64. Override via `ENGRAM_CHUNK_GC_PIN_SET_CONCURRENCY`.
     pub pin_set_concurrency: usize,
-    /// Shards this tick covers, starting at the cursor.
+    /// Upper limit for the pin set's estimated table bytes.
     ///
-    /// THE memory knob. The pin set is filtered to exactly these shards,
-    /// so coordinator heap is `pin_set * shards_per_tick / 256` instead
-    /// of the whole ~14M-hash set. Lower it if the sweep approaches its
-    /// memory limit; raise it to finish a full cycle in fewer ticks.
-    /// Defaults to 32 (12.5% of the pin set). Override via
-    /// `ENGRAM_CHUNK_GC_SHARDS_PER_TICK`.
-    pub shards_per_tick: usize,
+    /// THE memory knob. The pin set covers shards from the cursor onward
+    /// until its tables reach this size, so the shards a tick covers fall
+    /// as the fleet pins more chunks, and coordinator heap does not grow.
+    /// A fixed shard count let the heap grow with the fleet until it
+    /// passed the container limit. Defaults to 512 MiB. Override via
+    /// `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB`.
+    pub pin_set_budget_bytes: usize,
     /// Hash-prefix shards walked CONCURRENTLY inside one mark pass.
     ///
     /// Chunk keys are `chunks/sha256/<2 hex>/<62 hex>`, so the space
@@ -169,7 +152,7 @@ impl Default for ChunkGcConfig {
             max_restart_attempts: 3,
             pin_set_concurrency: 64,
             list_page_size: 1000,
-            shards_per_tick: 32,
+            pin_set_budget_bytes: 512 << 20,
             shard_concurrency: 16,
             upsert_batch_size: 1000,
             mark_budget: Duration::from_secs(300),
@@ -208,14 +191,14 @@ impl ChunkGcConfig {
                 cfg.list_page_size = n.clamp(1, 1000);
             }
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_SHARDS_PER_TICK") {
+        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB") {
             if let Ok(n) = v.parse::<usize>() {
-                cfg.shards_per_tick = n.clamp(1, SHARD_COUNT);
+                cfg.pin_set_budget_bytes = n.saturating_mul(1 << 20);
             }
         }
         if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_SHARD_CONCURRENCY") {
             if let Ok(n) = v.parse::<usize>() {
-                cfg.shard_concurrency = n.clamp(1, SHARD_COUNT);
+                cfg.shard_concurrency = n.clamp(1, SHARD_SPACE);
             }
         }
         if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_UPSERT_BATCH") {
@@ -264,8 +247,13 @@ pub struct SweepReport {
     /// failed. Indicates stray non-chunk keys at the prefix
     /// (shouldn't happen; surfaced for diagnostic visibility).
     pub malformed_keys: usize,
-    /// Size of the pin set at the time the sweep completed.
+    /// Keys in the mark pass's pin set.
     pub pin_set_size: usize,
+    /// Shards the mark pass's pin set covered: how far this tick could
+    /// reach within `pin_set_budget_bytes`.
+    pub pin_set_shards: usize,
+    /// Estimated table bytes of the mark pass's pin set.
+    pub pin_set_bytes: usize,
     /// Number of unpinned chunks observed. In `Full` mode each
     /// was upserted as a candidate; in `DryRun` this is what
     /// *would* be marked.
@@ -296,7 +284,7 @@ pub struct SweepReport {
     /// Shard the NEXT tick should resume at. The caller persists it as
     /// the cursor; wrapping past 255 back to 0 is a completed cycle.
     pub next_shard: u32,
-    /// Shards walked by this mark pass. `SHARD_COUNT` means the walk
+    /// Shards walked by this mark pass. `SHARD_SPACE` means the walk
     /// covered the whole key space in one tick.
     pub shards_scanned: usize,
     /// Whether this mark pass finished a full cycle of the key space
@@ -384,16 +372,11 @@ pub async fn run_one_sweep_inner(
         mode,
         clock,
     };
-    let (shard_list, shard_mask) = tick_shards(start_shard, cfg.shards_per_tick);
-    if let Err(e) = run_mark_pass(
-        &mark_ctx,
-        start_shard,
-        &shard_list,
-        &shard_mask,
-        &mut report,
-    )
-    .await
-    {
+    // The promote pass drains the shards the mark pass's pin set covered.
+    // When the mark pass fails before it knows them, it tries every shard
+    // from the cursor, under the same memory budget.
+    let mut promote_shards = shard_order(start_shard as u8);
+    if let Err(e) = run_mark_pass(&mark_ctx, start_shard, &mut promote_shards, &mut report).await {
         tracing::warn!(
             error = %e,
             "chunk-gc mark pass failed; promote pass still runs on existing candidates"
@@ -417,8 +400,7 @@ pub async fn run_one_sweep_inner(
             chunk_store,
             cfg,
             clock,
-            &shard_list,
-            &shard_mask,
+            &promote_shards,
         )
         .await
         {
@@ -456,11 +438,12 @@ struct MarkCtx<'a> {
     clock: &'a Arc<dyn engram_core::traits::Clock>,
 }
 
+/// `shards` holds every shard from the cursor on entry; the pass cuts it
+/// to the shards its pin set covers, for the promote pass.
 async fn run_mark_pass(
     ctx: &MarkCtx<'_>,
     start_shard: u32,
-    shard_list: &[usize],
-    shard_mask: &[bool; SHARD_COUNT],
+    shards: &mut Vec<u8>,
     report: &mut SweepReport,
 ) -> Result<(), GcError> {
     let MarkCtx {
@@ -476,12 +459,13 @@ async fn run_mark_pass(
     let deadline = clock.now_mono() + cfg.mark_budget;
 
     let gen_before = meta.chunk_generation().await?;
-    // Filtered to this tick's shards only — see `collect_pin_set`. The
-    // set is dropped before the promote pass collects its own, so the two
-    // are never resident at once (that 2x spike is what OOMKilled the
-    // coordinator on 2026-09-03).
-    let pin_set = collect_pin_set(meta, chunk_store, cfg, shard_mask).await?;
+    // The set is dropped before the promote pass collects its own, so the
+    // two are never resident at once.
+    let pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
+    shards.truncate(pin_set.covered_shards().len());
     report.pin_set_size = pin_set.len();
+    report.pin_set_shards = shards.len();
+    report.pin_set_bytes = pin_set.estimated_bytes();
 
     // Walk the key space in hash-prefix shards, resuming at the cursor.
     //
@@ -491,26 +475,20 @@ async fn run_mark_pass(
     // the mark pass ran 46 hours without finishing, so the promote pass
     // never ran and nothing was ever deleted.
     //
-    // Slicing stays CORRECT because each shard is classified against the
-    // COMPLETE pin set collected above. Only the key space is
-    // partitioned, never the pin set, so "chunk X is unpinned" remains a
-    // sound conclusion from one shard.
-    let mut shard = (start_shard as usize) % SHARD_COUNT;
+    // Slicing stays CORRECT because the pin set holds every pinned hash
+    // of each shard it covers, and the walk visits covered shards only,
+    // so "chunk X is unpinned" remains a sound conclusion from one shard.
     let mut scanned = 0usize;
-    let group_len = shard_list.len();
-    while scanned < group_len {
+    for group in shards.chunks(cfg.shard_concurrency.max(1)) {
         if clock.now_mono() >= deadline {
             tracing::info!(
                 scanned,
-                next_shard = shard,
+                next_shard = group[0],
                 budget_secs = cfg.mark_budget.as_secs(),
                 "chunk-gc mark: budget spent; cursor persists and the next tick resumes"
             );
             break;
         }
-        let group: Vec<usize> = (0..cfg.shard_concurrency.min(group_len - scanned))
-            .map(|i| (shard + i) % SHARD_COUNT)
-            .collect();
 
         // Shards are independent, so they are the natural unit of
         // parallelism. Listing dominates the mark pass — ~113M objects
@@ -535,16 +513,14 @@ async fn run_mark_pass(
             }
         }
         scanned += group.len();
-        shard = (shard + group.len()) % SHARD_COUNT;
         report.shards_scanned = scanned;
-        report.next_shard = shard as u32;
+        report.next_shard = (start_shard + scanned as u32) % SHARD_SPACE as u32;
         if let Some(e) = failure {
             return Err(e);
         }
     }
-    // A tick covers its group, not the whole space; a full cycle is when
-    // the cursor wraps past the last shard.
-    report.full_cycle_completed = (shard as u32) < start_shard || group_len >= SHARD_COUNT;
+    // A full cycle is when the walk passes the last shard.
+    report.full_cycle_completed = start_shard as usize % SHARD_SPACE + scanned >= SHARD_SPACE;
 
     // The barrier is a DIAGNOSTIC, not a restart trigger. The mark pass
     // only ever ADDS candidate rows, and the promote pass re-verifies
@@ -579,11 +555,7 @@ struct ShardScan {
 /// issued ONE DB round trip per unpinned chunk, which metered the sweep
 /// at ~335 inserts/s. A page's worth per statement makes the write side
 /// a non-factor.
-async fn walk_shard(
-    ctx: &MarkCtx<'_>,
-    pin_set: &PinSet,
-    shard: usize,
-) -> Result<ShardScan, GcError> {
+async fn walk_shard(ctx: &MarkCtx<'_>, pin_set: &PinSet, shard: u8) -> Result<ShardScan, GcError> {
     let MarkCtx {
         meta,
         blob,
@@ -607,7 +579,7 @@ async fn walk_shard(
                 out.malformed += 1;
                 continue;
             };
-            if pin_set.contains(&hash) {
+            if pin_set.may_be_pinned(&hash) {
                 continue;
             }
             out.marked += 1;
@@ -647,8 +619,7 @@ async fn promote_expired(
     chunk_store: &ChunkStore,
     cfg: &ChunkGcConfig,
     clock: &Arc<dyn engram_core::traits::Clock>,
-    shard_list: &[usize],
-    shard_mask: &[bool; SHARD_COUNT],
+    shards: &[u8],
 ) -> Result<(usize, usize, usize), GcError> {
     let now = clock.now_utc();
     // Monotonic, like the mark pass: a fake clock can drive an elapsed
@@ -663,9 +634,8 @@ async fn promote_expired(
     let mut errors = 0usize;
     let mut processed = 0usize;
 
-    // Collected AFTER the mark pass dropped its own, so only ONE filtered
-    // pin set is ever resident — the 2x spike is what OOMKilled the
-    // coordinator on 2026-09-03.
+    // Collected AFTER the mark pass dropped its own, so only ONE pin set
+    // is ever resident.
     //
     // Reused across batches only while `chunk_generation` is unchanged.
     // The generation moves in the same transaction as every flush /
@@ -680,12 +650,12 @@ async fn promote_expired(
     // re-pinned mid-drain — the content-addressed "image refresh
     // re-pins a shared base-memory chunk" case — and 404 the manifest
     // that now references it.
-    let mut pin_set = collect_pin_set(meta, chunk_store, cfg, shard_mask).await?;
+    let mut pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
     let mut pin_gen = meta.chunk_generation().await?;
     let mut pin_refreshes = 0usize;
 
-    'shards: for &shard in shard_list {
-        let (lo, hi) = engram_chunk_store::shard_hash_bounds(shard as u8);
+    'shards: for &shard in shards {
+        let (lo, hi) = engram_chunk_store::shard_hash_bounds(shard);
         loop {
             if clock.now_mono() >= deadline {
                 tracing::info!(
@@ -710,9 +680,20 @@ async fn promote_expired(
                 // memory property while restoring the freshness check.
                 // `take` for the drop side effect, not the value.
                 drop(std::mem::take(&mut pin_set));
-                pin_set = collect_pin_set(meta, chunk_store, cfg, shard_mask).await?;
+                pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
                 pin_gen = meta.chunk_generation().await?;
                 pin_refreshes += 1;
+            }
+            // A pin set that grew past the budget covers fewer shards. An
+            // uncovered shard reads as all-pinned, which would clear its
+            // candidate rows without deleting their blobs, so stop here.
+            if !pin_set.covers(shard) {
+                tracing::info!(
+                    shard,
+                    "chunk-gc promote: the re-collected pin set no longer covers this shard; \
+                     the backlog continues next tick"
+                );
+                break 'shards;
             }
 
             let (batch_deleted, batch_repinned, batch_errors, resolved) =
@@ -754,51 +735,28 @@ async fn promote_expired(
     Ok((deleted, repinned, errors))
 }
 
-/// The shards this tick covers, and the mask that filters the pin set to
-/// them. Wraps past 255 back to 0.
-fn tick_shards(start_shard: u32, count: usize) -> (Vec<usize>, [bool; SHARD_COUNT]) {
-    let count = count.clamp(1, SHARD_COUNT);
-    let mut mask = [false; SHARD_COUNT];
-    let mut list = Vec::with_capacity(count);
-    for i in 0..count {
-        let sh = ((start_shard as usize) + i) % SHARD_COUNT;
-        mask[sh] = true;
-        list.push(sh);
-    }
-    (list, mask)
-}
-
-/// Collect a pin set for the promote pass.
+/// Collect the pin set for `shards`, most wanted first, within
+/// `cfg.pin_set_budget_bytes`. See [`PinSet::collect`].
 ///
-/// Delegates to [`PinSet::collect_converging`], which converges on the
-/// REF SET instead of on `chunk_generation`. The old bracket retried
-/// whenever the generation moved, but the generation ticks on every
-/// flush / enable_image / record_snapshot — most of which cannot change
-/// the pin set — so it fired constantly, and each false positive cost a
-/// full ~4 GB manifest re-fetch. In prod 43% of sweeps exhausted the
-/// budget and skipped their drain outright (2026-09-01).
-///
-/// A ref is `(manifest_id, version)`, so re-reading the ref set detects
-/// exactly the publishes that matter, for seven cheap SQL queries. The
-/// result is a superset of the live pin set, which is the safe direction
-/// for both passes.
-///
-/// There is deliberately NO skip path any more. A non-converged collect
-/// has still fetched every ref it saw, so the set remains valid as of
-/// the last read — declining to drain would forfeit reclamation for no
-/// safety gain.
+/// There is deliberately NO skip path. A non-converged collect has still
+/// fetched every ref it saw, so the set remains valid as of the last
+/// read — declining to drain would forfeit reclamation for no safety
+/// gain.
 async fn collect_pin_set(
     meta: &dyn MetadataStore,
     chunk_store: &ChunkStore,
     cfg: &ChunkGcConfig,
-    shards: &[bool; SHARD_COUNT],
+    shards: &[u8],
 ) -> Result<PinSet, GcError> {
-    let collected = PinSet::collect_converging_for_shards(
+    let collected = PinSet::collect(
         meta,
         chunk_store,
-        cfg.pin_set_concurrency,
-        cfg.max_restart_attempts as usize,
-        shards,
+        &CollectSpec {
+            shards: shards.to_vec(),
+            budget_bytes: cfg.pin_set_budget_bytes,
+            concurrency: cfg.pin_set_concurrency,
+            max_rounds: cfg.max_restart_attempts as usize,
+        },
     )
     .await?;
     if !collected.converged {
@@ -837,7 +795,7 @@ async fn promote_batch(
     // a concurrency slot.
     let mut to_delete: Vec<[u8; 32]> = Vec::with_capacity(expired.len());
     for hash_bytes in expired {
-        if pin_set.contains(&ChunkHash::from_bytes(hash_bytes)) {
+        if pin_set.may_be_pinned(&ChunkHash::from_bytes(hash_bytes)) {
             // Re-pinned since it was marked — rescue: drop the stale
             // candidate row, keep the blob.
             repinned += 1;

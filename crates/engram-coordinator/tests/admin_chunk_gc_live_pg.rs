@@ -46,7 +46,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use engram_chunk_store::{ChunkHash, ChunkRef, ChunkStore, Manifest, ManifestKind, ManifestRef};
+use engram_chunk_store::{
+    ChunkHash, ChunkRef, ChunkStore, Manifest, ManifestKind, ManifestRef, SHARD_SPACE,
+};
 use engram_coordinator::chunk_gc::{run_one_sweep_inner, ChunkGcConfig, SweepMode, SweepReport};
 use engram_core::traits::{BlobStorage, MetadataStore, GC_CANDIDATE_EXACT_CAP};
 use engram_core::types::registry::EnabledImage;
@@ -139,6 +141,28 @@ async fn record_disk_snapshot(
         })
         .await
         .expect("record disk-only snapshot");
+}
+
+/// Pin 64 chunks, which land across many shards, through a recoverable
+/// snapshot of a new session.
+async fn pin_chunks_across_shards(rig: &TestRig) {
+    let bodies: Vec<Vec<u8>> = (0..64u8).map(|i| vec![b'p', i]).collect();
+    let refs: Vec<&[u8]> = bodies.iter().map(|b| b.as_slice()).collect();
+    let pinned_mref = seed_manifest(&rig.chunk_store, &refs, ManifestKind::Disk).await;
+
+    let session_id = rig
+        .meta
+        .create_session(SessionSpec {
+            image: format!("pin-filter:{}", Uuid::new_v4()),
+            mode: SessionMode::Agent,
+        })
+        .await
+        .expect("create session");
+    rig.meta
+        .transition_session_created(session_id, SandboxId::new())
+        .await
+        .expect("assign sandbox");
+    record_disk_snapshot(rig, session_id, pinned_mref).await;
 }
 
 /// Plant an orphan chunk under `chunks/sha256/<2>/<62>` with
@@ -262,7 +286,6 @@ async fn pin_set_covers_every_source_and_dry_run_is_pure() {
 
     // ---- dry-run sweep ----
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         enabled: true,
         interval: Duration::from_secs(3600),
         grace_period: Duration::from_secs(0),
@@ -393,7 +416,6 @@ async fn full_sweep_with_zero_grace_promotes_orphan_and_keeps_pinned() {
 
     // grace_period=0 → orphan promotes on the same sweep.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -533,7 +555,6 @@ async fn promote_skips_candidate_that_became_repinned() {
     // grace=0 → the candidate row is "expired" on this sweep, so promote
     // considers it for deletion — and must skip it because it's pinned.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -591,7 +612,6 @@ async fn nonzero_grace_protects_recent_candidates() {
     // grace=1h — candidate ends up in the table but does NOT
     // delete on this sweep.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(3600),
         ..ChunkGcConfig::default()
     };
@@ -635,7 +655,6 @@ async fn nonzero_grace_protects_recent_candidates() {
     // promotes (proves first_seen_at didn't get bumped on re-
     // sighting, which would extend the window).
     let cfg_zero = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -709,7 +728,6 @@ async fn non_recoverable_snapshots_do_not_pin() {
         .expect("record snapshot");
 
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -822,7 +840,6 @@ async fn base_snapshot_memfile_pinned_even_when_snapshot_not_recoverable() {
         .expect("upsert enabled image");
 
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -869,7 +886,6 @@ async fn mark_failure_still_promotes_already_expired_candidates() {
     // Sweep 1: healthy listing, non-zero grace — the orphan is recorded as
     // a candidate but not yet deletable.
     let marking = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -909,7 +925,6 @@ async fn mark_failure_still_promotes_already_expired_candidates() {
     );
     let faulty_store = ChunkStore::new(faulty.clone());
     let promoting = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..Default::default()
     };
@@ -972,7 +987,6 @@ async fn promote_drains_multiple_batches_in_one_sweep() {
 
     // Batch size 10 over 25 orphans: a single-page promote would leave 15.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         promote_batch_size: 10,
         ..Default::default()
@@ -1027,7 +1041,6 @@ async fn promote_respects_the_wall_clock_budget() {
     // Zero budget: the pass must decline to delete anything even though
     // every candidate is past its (zero) grace.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         promote_budget: Duration::from_secs(0),
         ..Default::default()
@@ -1073,12 +1086,13 @@ async fn mark_pass_resumes_from_the_shard_cursor() {
     for _ in 0..40 {
         orphans.push(plant_orphan(rig.blob.as_ref()).await);
     }
+    pin_chunks_across_shards(&rig).await;
 
-    // One shard group per tick, so a single sweep cannot cover all 256.
+    // A zero memory budget keeps only the shards up to the next one that
+    // holds a pin, so the walk genuinely spans several ticks — that is
+    // the property under test.
     let cfg = ChunkGcConfig {
-        // A SMALL group so the walk genuinely spans several ticks —
-        // that is the property under test.
-        shards_per_tick: 8,
+        pin_set_budget_bytes: 0,
         grace_period: Duration::from_secs(3600),
         shard_concurrency: 8,
         ..Default::default()
@@ -1103,18 +1117,20 @@ async fn mark_pass_resumes_from_the_shard_cursor() {
         total_marked += report.candidates_marked;
         start = report.next_shard;
         ticks += 1;
-        if report.full_cycle_completed || ticks > 64 {
+        if report.full_cycle_completed || ticks > SHARD_SPACE {
             break;
         }
     }
 
     assert!(
-        ticks <= 64,
+        ticks > 1 && ticks <= SHARD_SPACE,
         "the cursor must advance and the walk must terminate"
     );
-    assert_eq!(
-        total_marked, 40,
-        "every orphan is found exactly once across the full cycle"
+    // The tick that passes shard 255 goes on into the next cycle, so the
+    // first shards can be walked twice. A re-walk only re-marks.
+    assert!(
+        total_marked >= 40,
+        "every orphan is found across the full cycle (marked {total_marked})"
     );
     assert_eq!(
         rig.meta
@@ -1123,7 +1139,7 @@ async fn mark_pass_resumes_from_the_shard_cursor() {
             .expect("count")
             .count,
         40,
-        "all 40 recorded, none double-counted"
+        "the 40 orphans are recorded once each, and no pinned chunk is marked"
     );
 }
 
@@ -1136,7 +1152,6 @@ async fn full_cycle_wraps_the_cursor() {
     plant_orphan(rig.blob.as_ref()).await;
 
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(3600),
         shard_concurrency: 64,
         ..Default::default()
@@ -1176,7 +1191,6 @@ async fn mark_pass_walks_every_page_of_the_chunk_space() {
     // 37 chunks at 5 keys per page = 8 pages. A single-page mark pass
     // would see 5.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(3600),
         list_page_size: 5,
         ..Default::default()
@@ -1267,7 +1281,6 @@ async fn promote_failure_preserves_mark_cursor_progress() {
     let faulty_store = ChunkStore::new(faulty.clone());
 
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         shard_concurrency: 64,
         ..Default::default()
@@ -1324,42 +1337,24 @@ async fn promote_failure_preserves_mark_cursor_progress() {
     );
 }
 
-/// The pin set is FILTERED to the tick's shards. This is the property
-/// that stops coordinator heap scaling with the fleet — an unfiltered
-/// ~14M-hash set is what OOMKilled the sweep on 2026-09-03 and froze
-/// reclamation for four days.
+/// The pin set stays within `pin_set_budget_bytes` by covering fewer
+/// shards. This is the property that stops coordinator heap scaling
+/// with the fleet: a pin set sized by a shard count grows until it
+/// passes the container memory limit.
 ///
-/// Asserted through `pin_set_size`: pin the same manifests, sweep a
-/// narrow shard group, and only the pinned chunks whose hash falls in
-/// that group may be resident.
+/// Asserted through the report: pin the same manifests, sweep with no
+/// budget and with a zero budget, and the zero-budget tick must hold
+/// fewer keys, cover fewer shards, and walk only the shards it covers.
 #[tokio::test]
 #[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
-async fn pin_set_is_filtered_to_the_tick_shards() {
+async fn pin_set_stays_within_its_memory_budget() {
     let Some(rig) = rig().await else { return };
 
-    // Enough pinned chunks that they land across many shards.
-    let bodies: Vec<Vec<u8>> = (0..64u8).map(|i| vec![b'p', i]).collect();
-    let refs: Vec<&[u8]> = bodies.iter().map(|b| b.as_slice()).collect();
-    let pinned_mref = seed_manifest(&rig.chunk_store, &refs, ManifestKind::Disk).await;
-
-    let session_id = rig
-        .meta
-        .create_session(SessionSpec {
-            image: format!("pin-filter:{}", Uuid::new_v4()),
-            mode: SessionMode::Agent,
-        })
-        .await
-        .expect("create session");
-    let sandbox_id = SandboxId::new();
-    rig.meta
-        .transition_session_created(session_id, sandbox_id)
-        .await
-        .expect("assign sandbox");
-    record_disk_snapshot(&rig, session_id, pinned_mref).await;
+    pin_chunks_across_shards(&rig).await;
 
     // Whole space in one tick: every pinned chunk is resident.
     let wide = ChunkGcConfig {
-        shards_per_tick: 256,
+        pin_set_budget_bytes: usize::MAX,
         grace_period: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -1378,9 +1373,10 @@ async fn pin_set_is_filtered_to_the_tick_shards() {
         "an unfiltered tick holds every pinned chunk"
     );
 
-    // One shard: only the pinned chunks whose hash starts with that byte.
+    // No budget: the tick keeps only the shards before the second one
+    // that holds a pin.
     let narrow = ChunkGcConfig {
-        shards_per_tick: 1,
+        pin_set_budget_bytes: 0,
         grace_period: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -1394,15 +1390,20 @@ async fn pin_set_is_filtered_to_the_tick_shards() {
         0,
     )
     .await;
+    assert_eq!(all.pin_set_shards, SHARD_SPACE);
     assert!(
         one.pin_set_size < all.pin_set_size,
-        "a 1/256th tick must hold strictly less than the whole pin set \
+        "a budgeted tick must hold strictly less than the whole pin set \
          (got {} vs {})",
         one.pin_set_size,
         all.pin_set_size
     );
+    assert!(
+        one.pin_set_shards < SHARD_SPACE,
+        "the budget dropped shards"
+    );
     assert_eq!(
-        one.shards_scanned, 1,
-        "the tick covered exactly its one shard"
+        one.shards_scanned, one.pin_set_shards,
+        "the tick walked exactly the shards its pin set covers"
     );
 }
