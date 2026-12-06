@@ -39,7 +39,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       with:
         targets: x86_64-unknown-linux-musl
     # Install protoc via apt: arduino/setup-protoc@v3 with a pinned
@@ -55,14 +55,14 @@ runs:
         sudo apt-get install -y -qq --no-install-recommends protobuf-compiler
         protoc --version
     - name: Setup mold linker
-      uses: rui314/setup-mold@v1
-    - uses: Swatinem/rust-cache@v2
+      uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         shared-key: ${{ inputs.rust-cache-shared-key }}
-    - uses: taiki-e/install-action@nextest
+    - uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
     # `just` runs the `bundles-squashfs` recipe that stages the `browser`
     # squashfs the e2e_vnc test mounts (ADR 0064).
-    - uses: taiki-e/install-action@just
+    - uses: taiki-e/install-action@587bed68da67264763892ab76adba3ee277abb6e # just
 
     # /dev/kvm is mode 0660 root:kvm by default on hosted runners;
     # relax to 0666 so the runner user can boot microVMs without
@@ -108,7 +108,7 @@ runs:
     # 1.3.0 to 1.3.1, and this action shares the `oras pull` path with
     # bake-images.yml. Pin so the tool moves on purpose, not as a
     # side effect of an action bump.
-    - uses: oras-project/setup-oras@v2
+    - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2
       with:
         version: 1.3.0
 
@@ -163,7 +163,7 @@ runs:
     # the download is kept even when the tests later fail.
     - name: Restore FC kernel + rootfs artifacts
       id: fc-artifacts
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ~/.cache/engram-fc-test
         key: fc-test-artifacts-${{ hashFiles('crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh') }}
@@ -190,7 +190,7 @@ runs:
     # "cache already exists" warning, not a failure.
     - name: Save FC kernel + rootfs artifacts
       if: steps.fc-artifacts.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ~/.cache/engram-fc-test
         key: ${{ steps.fc-artifacts.outputs.cache-primary-key }}

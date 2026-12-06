@@ -142,11 +142,11 @@ jobs:
       dockerfiles: ${{ steps.lanes.outputs.dockerfiles }}
       images_matrix: ${{ steps.lanes.outputs.images_matrix }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Full history so the PR base SHA is present for the diff.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Detect changed lanes
         id: lanes
         run: |
@@ -202,9 +202,9 @@ jobs:
     if: needs.detect.outputs.test_deploy == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # The Blacksmith runner image ships helm but not terraform.
-      - uses: hashicorp/setup-terraform@v4
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4
         with:
           terraform_wrapper: false
       - name: Tool versions
@@ -281,8 +281,8 @@ jobs:
     if: needs.detect.outputs.test_integrations_cli == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install build dependencies
         run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
       - name: Build and start the bundle
@@ -309,8 +309,8 @@ jobs:
     if: needs.detect.outputs.test_rust == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
       # ADR 0013: `engram-protocol/build.rs` invokes `protoc` to
@@ -339,8 +339,8 @@ jobs:
       # ld) and on test-e2e-stack (downloads prebuilt binaries, no
       # native link step happens).
       - name: Setup mold linker
-        uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Shared with test-linux + test-e2e-stack: all three build
           # the workspace's debug profile, so cargo's `target/debug/`
@@ -354,7 +354,7 @@ jobs:
       # nixpkgs; CI uses taiki-e/install-action to avoid a slow
       # `cargo install` from source.
       - name: Install cargo-hakari
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-hakari
 
@@ -437,8 +437,8 @@ jobs:
       AWS_SECRET_ACCESS_KEY: minioadmin
       AWS_REGION: us-east-1
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       # Install protoc via apt: arduino/setup-protoc@v3 with a pinned
       # version *still* called the GH releases API to validate and
       # 401'd with "Bad credentials" on a not-rare-enough fraction
@@ -451,14 +451,14 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends protobuf-compiler
           protoc --version
       - name: Setup mold linker
-        uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Shared with lint + test-e2e-stack — see lint's cache step
           # for the rationale (debug-profile workspace dep graph).
           shared-key: workspace-debug
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
 
       # Postgres via plain `docker run` rather than `services:` for the
       # same reason as fake-gcs-server below: service containers can't
@@ -642,8 +642,8 @@ jobs:
       CFLAGS_x86_64_unknown_linux_musl: "-idirafter /opt/uapi"
       BINDGEN_EXTRA_CLANG_ARGS: "-idirafter /opt/uapi"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-unknown-linux-musl
       # Install protoc via apt: arduino/setup-protoc@v3 with a pinned
@@ -657,7 +657,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends protobuf-compiler
           protoc --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install musl-tools + kernel uapi headers
         # linux-libc-dev: uffd-handler's transitive userfaultfd-sys build
         # script compiles a C shim that #includes <linux/types.h>, absent
@@ -729,8 +729,8 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 9
       # Node 26 ("Lithium") is the newest Active LTS line: LTS since
@@ -747,7 +747,7 @@ jobs:
       #   - flake.nix               (`nodejs_<major>`, the `nix develop` shell)
       # They had drifted to 20 / 24 / 22 respectively; Node 20 went EOL
       # 2026-04-30, so CI was building on an unsupported runtime.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 26
           cache: pnpm
@@ -795,11 +795,11 @@ jobs:
       run:
         working-directory: site
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 9
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 26
           cache: pnpm
@@ -856,8 +856,8 @@ jobs:
       # schema before the suite; DBOS creates its own `dbos` schema on launch.
       ORCHESTRATOR_DATABASE_URL: postgres://postgres:engram@localhost:5432/engram_orchestrator_test
     steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           # `.bun-version` is the ONE place the runtime version lives; the
           # orchestrator Dockerfile pins the same value and the drift guard
@@ -937,11 +937,11 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Lint (fatal). Split from breaking because a single buf-action run
       # can't make one check fatal and another advisory.
       - name: buf lint (fatal)
-        uses: bufbuild/buf-action@v1
+        uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1
         with:
           # Pin to the locally-verified buf CLI; bump deliberately. A new
           # buf release can surface new lint rules (1.69.0 added
@@ -970,7 +970,7 @@ jobs:
         id: breaking
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        uses: bufbuild/buf-action@v1
+        uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1
         with:
           version: 1.69.0
           input: crates/engram-protocol/proto
@@ -1030,7 +1030,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/fc-setup
         with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
@@ -1099,7 +1099,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/fc-setup
         with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
@@ -1139,7 +1139,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/fc-setup
         with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
@@ -1265,8 +1265,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install protoc and the pool tools
         run: |
           install() {
@@ -1285,10 +1285,10 @@ jobs:
             getent hosts azure.archive.ubuntu.com archive.ubuntu.com || true
             install
           fi
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: ublk-root
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
       - name: Build the dm-thin pool and load ublk
         run: |
           sudo env POOL_DIR=/var/lib/engram/thin POOL_DATA_SIZE=4G POOL_META_SIZE=128M \
@@ -1351,7 +1351,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/fc-setup
         with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
@@ -1366,7 +1366,7 @@ jobs:
       # tolerates whatever version is in the cache and only
       # re-downloads when the cache misses.
       - name: Cache Claude Code CLI
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/engram-e2e-harness
           # Refresh every ~week — gives some staleness so we
@@ -1482,9 +1482,9 @@ jobs:
       # uploads as a workflow artifact and never touches GHCR.
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           rustflags: ''
           target: x86_64-unknown-linux-musl
@@ -1498,7 +1498,7 @@ jobs:
         run: sudo apt-get install -y -qq --no-install-recommends musl-tools
 
       - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Shares with bake-demo-image matrix (same musl + host
           # release deps) so the second job warms instantly off the
@@ -1574,7 +1574,7 @@ jobs:
       # Always runs so the artifact exists regardless of whether the
       # GHCR push below ran.
       - name: Upload staged harness as workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: harness-claude-artifact
           path: ${{ steps.stage.outputs.dir }}
@@ -1597,7 +1597,7 @@ jobs:
           echo "dir=$STAGE" >> "$GITHUB_OUTPUT"
 
       - name: Upload staged Codex harness as workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: harness-codex-artifact
           path: ${{ steps.stage_codex.outputs.dir }}
@@ -1609,7 +1609,7 @@ jobs:
       # stamp) and future consumers see the same artifact.
       - name: Log in to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1688,7 +1688,7 @@ jobs:
       matrix:
         variant: [demo]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # ADR 0080: a session image is a plain `docker build && docker push`
       # of a standard OCI image — no engram-cli bake, no agentd/ttyd
@@ -1696,7 +1696,7 @@ jobs:
       # host-side (MaterializeImage) at enable time. So this job is now a
       # straight buildx build+push, same shape as bake-images.yml.
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1721,10 +1721,10 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build + push ${{ matrix.variant }} image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: deploy/${{ matrix.variant }}/Dockerfile
@@ -1760,9 +1760,9 @@ jobs:
       || github.event_name == 'merge_group'
       || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           rustflags: ''
           target: x86_64-unknown-linux-musl
@@ -1783,10 +1783,10 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
 
       - name: Setup mold linker
-        uses: rui314/setup-mold@v1
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
       - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Shared with bake-demo-image — see that job's cache step
           # for the rationale (release+musl dep graph).
@@ -1817,7 +1817,7 @@ jobs:
               -p engram-agentd
 
       - name: Upload e2e binaries
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: e2e-binaries
           path: |
@@ -1937,19 +1937,19 @@ jobs:
       # artifact) instead of a debug build.
       ENGRAMS_BIN: ${{ github.workspace }}/target/release/engrams
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           rustflags: ''
 
       # nextest is what every other test step in this workflow uses.
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
 
       # The Tiltfile's `bootstrap` local_resource runs `just bootstrap`,
       # so the runner needs `just` (Blacksmith runners don't ship it; the
       # other CI jobs hit cargo directly).
-      - uses: taiki-e/install-action@just
+      - uses: taiki-e/install-action@587bed68da67264763892ab76adba3ee277abb6e # just
 
       # Install protoc via apt: arduino/setup-protoc@v3 with a pinned
       # version *still* called the GH releases API to validate and
@@ -1964,7 +1964,7 @@ jobs:
           protoc --version
 
       - name: Cache cargo build (for the e2e test binary itself)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Shared with lint + test-linux: the e2e_stack test binary
           # links in engram-coordinator's full dep graph at debug
@@ -1991,7 +1991,7 @@ jobs:
       # The forked firecracker the host image ships, as in the fc-setup
       # action: keyed by the submodule's gitlink SHA, and an error when the
       # artifact is missing.
-      - uses: oras-project/setup-oras@v2
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2
         with:
           version: 1.3.0
 
@@ -2011,7 +2011,7 @@ jobs:
           firecracker --version
 
       - name: Cache FC kernel + rootfs artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/engram-fc-test
           key: fc-test-artifacts-${{ hashFiles('crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh') }}
@@ -2046,7 +2046,7 @@ jobs:
       # `x86_64-unknown-linux-musl/release/...`. Downloading directly
       # into `./target/` reconstructs the expected layout in place.
       - name: Download e2e binaries
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: e2e-binaries
           path: ./target/
@@ -2076,7 +2076,7 @@ jobs:
 
       # The orchestrator (a core stack member — the Tiltfile boots it even
       # under ENGRAM_SKIP_WEB=1) runs on bun.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: .bun-version
 
@@ -2099,13 +2099,13 @@ jobs:
       # resolves the built-in from the host's current_bundles + its embedded
       # descriptor.
       - name: Download harness-claude artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: harness-claude-artifact
           path: var/harness-claude-stage
 
       - name: Download harness-codex artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: harness-codex-artifact
           path: var/harness-codex-stage
@@ -2288,18 +2288,18 @@ jobs:
     if: needs.detect.outputs.test_rust == 'true'
     runs-on: blacksmith-6vcpu-macos-15  # arm64, has Xcode CLT pre-installed
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-darwin
       # ADR 0013: engram-protocol/build.rs needs protoc.
-      - uses: arduino/setup-protoc@v3
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
       - name: Install entitlements (verify file is well-formed plist)
         run: plutil -lint crates/engram-sandbox-vz/entitlements.plist
       - name: Build sandbox-vz test binaries (nextest shape)
@@ -2333,7 +2333,7 @@ jobs:
       #    gate (ADR 0096 D3).
       - name: Cache VZ test artifacts (kernel + Alpine minirootfs)
         if: always()
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/engram-vz-test
           key: vz-test-artifacts-${{ hashFiles('crates/engram-sandbox-vz/scripts/pull-kernel.sh', 'crates/engram-sandbox-vz/scripts/make-test-rootfs.sh') }}
@@ -2383,13 +2383,13 @@ jobs:
     if: needs.detect.outputs.test_rust == 'true'
     runs-on: blacksmith-6vcpu-macos-15
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: arduino/setup-protoc@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
       # Same default set as Linux minus engram-sandbox-vz (the `vz` job runs that
       # codesigned) — catches macOS-only regressions in cross-platform crates.
       - name: cargo nextest run --workspace --exclude engram-sandbox-vz
@@ -2412,15 +2412,15 @@ jobs:
     if: needs.detect.outputs.test_rust == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install protoc
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends protobuf-compiler
       - name: Setup mold linker
-        uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: workspace-release-sim
       # R3 (#722): faithful hosts are the swarm default now — every seed
@@ -2445,19 +2445,19 @@ jobs:
     if: needs.detect.outputs.test_cosim == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install protoc
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends protobuf-compiler
       - name: Setup mold linker
-        uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: workspace-cosim
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
       - name: directed boundary scenarios
         run: cargo nextest run -p engram-dst-cosim
       # The seeded boundary swarm (rung 2, #784). Sized honestly for the
@@ -2509,12 +2509,12 @@ jobs:
       matrix:
         image: ${{ fromJSON(needs.detect.outputs.images_matrix) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build ${{ matrix.image }}
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: docker/${{ matrix.image }}.Dockerfile
