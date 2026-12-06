@@ -1130,6 +1130,8 @@ pub async fn chunk_gc_run_once(state: &SharedState, cfg: &ChunkGcConfig, claiman
         listed = report.listed_chunks,
         malformed = report.malformed_keys,
         pinned = report.pin_set_size,
+        pin_set_shards = report.pin_set_shards,
+        pin_set_bytes = report.pin_set_bytes,
         candidates = report.candidates_marked,
         shards_scanned = report.shards_scanned,
         next_shard = report.next_shard,
