@@ -3503,6 +3503,7 @@ impl MetadataStore for SimMetadataStore {
         let now = self.now();
         let mut db = self.db.lock();
         if db.chunk_gc_sweep.claimed_by.as_deref() == Some(claimant) {
+            check_shard_cursor(next_shard)?;
             db.chunk_gc_sweep.claimed_at = Some(now);
             db.chunk_gc_sweep.next_shard = next_shard;
             db.chunk_gc_sweep.updated_at = Some(now);
@@ -3520,6 +3521,7 @@ impl MetadataStore for SimMetadataStore {
         let now = self.now();
         let mut db = self.db.lock();
         if db.chunk_gc_sweep.claimed_by.as_deref() == Some(claimant) {
+            check_shard_cursor(next_shard)?;
             db.chunk_gc_sweep.claimed_by = None;
             db.chunk_gc_sweep.claimed_at = None;
             db.chunk_gc_sweep.next_shard = next_shard;
@@ -5756,4 +5758,17 @@ fn append_event_idempotent_locked(
         rewound_at: None,
     });
     Ok(Some(idx))
+}
+
+/// The 0119 CHECK on `chunk_gc_sweep_state.next_shard`. Postgres checks
+/// only a row the guarded UPDATE matches, so callers test it after the
+/// claimant guard.
+fn check_shard_cursor(next_shard: u32) -> Result<(), MetaError> {
+    if next_shard < 256 {
+        Ok(())
+    } else {
+        Err(MetaError::Db(
+            format!("sim: chunk_gc_sweep_state next_shard {next_shard} violates its check").into(),
+        ))
+    }
 }
