@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use engram_chunk_store::{
-    shard_order, ChunkHash, ChunkStore, CollectSpec, GcError, PinSet, SHARD_SPACE,
+    shard_order, ChunkHash, ChunkStore, CollectSpec, Convergence, GcError, PinSet, SHARD_SPACE,
 };
 use engram_core::traits::{BlobStorage, MetadataStore};
 
@@ -390,7 +390,16 @@ async fn sweep(ctx: &SweepCtx<'_>, start_shard: u32, lease_holder: Option<&str>)
     // When the mark pass fails before it knows them, it tries every shard
     // from the cursor, under the same memory budget.
     let mut promote_shards = shard_order(start_shard as u8);
-    if let Err(e) = run_mark_pass(ctx, start_shard, &mut promote_shards, &mut report).await {
+    let mut pins = None;
+    if let Err(e) = run_mark_pass(
+        ctx,
+        start_shard,
+        &mut promote_shards,
+        &mut pins,
+        &mut report,
+    )
+    .await
+    {
         tracing::warn!(
             error = %e,
             "chunk-gc mark pass failed; promote pass still runs on existing candidates"
@@ -416,7 +425,7 @@ async fn sweep(ctx: &SweepCtx<'_>, start_shard: u32, lease_holder: Option<&str>)
     // and the unreached shards would never be scanned — the exact
     // outcome the cursor exists to prevent.
     if mode == SweepMode::Full {
-        match promote_expired(meta, blob, chunk_store, cfg, clock, &promote_shards).await {
+        match promote_expired(meta, blob, chunk_store, cfg, clock, &promote_shards, pins).await {
             Ok((deletes, repinned, errors)) => {
                 report.promoted_deletes = deletes;
                 report.promote_repinned_skips = repinned;
@@ -459,17 +468,25 @@ impl<'a> SweepCtx<'a> {
     }
 }
 
+/// A pin set and the `chunk_generation` read before its last ref read.
+struct Pins {
+    set: PinSet,
+    generation: u64,
+}
+
 /// Mark pass: classify the stored chunks of the covered shards against
 /// the live pin set and record the unpinned ones as candidates. Writes
 /// only to `chunk_gc_candidates` (never to BlobStorage), so a failure
 /// here is recoverable — the next sweep re-classifies from scratch.
 ///
 /// `shards` holds every shard from the cursor on entry; the pass cuts it
-/// to the shards its pin set covers, for the promote pass.
+/// to the shards its pin set covers, and leaves that set in `pins`, for
+/// the promote pass.
 async fn run_mark_pass(
     ctx: &SweepCtx<'_>,
     start_shard: u32,
     shards: &mut Vec<u8>,
+    pins: &mut Option<Pins>,
     report: &mut SweepReport,
 ) -> Result<(), GcError> {
     let SweepCtx {
@@ -480,9 +497,12 @@ async fn run_mark_pass(
         ..
     } = *ctx;
     let gen_before = meta.chunk_generation().await?;
-    // The set is dropped before the promote pass collects its own, so the
-    // two are never resident at once.
-    let pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
+    let pin_set = &pins
+        .insert(Pins {
+            set: collect_pin_set(meta, chunk_store, cfg, shards).await?,
+            generation: gen_before,
+        })
+        .set;
     shards.truncate(pin_set.covered_shards().len());
     report.pin_set_size = pin_set.len();
     report.pin_set_shards = shards.len();
@@ -515,7 +535,7 @@ async fn run_mark_pass(
         // is ~113k list round-trips, over an hour walked serially — and
         // this is what turns a full cycle into minutes.
         let scans =
-            futures::future::join_all(group.iter().map(|&sh| walk_shard(ctx, &pin_set, sh))).await;
+            futures::future::join_all(group.iter().map(|&sh| walk_shard(ctx, pin_set, sh))).await;
 
         // Fold in whatever completed BEFORE surfacing an error, so a
         // failed shard still leaves the cursor and counters reflecting
@@ -649,6 +669,7 @@ async fn promote_expired(
     cfg: &ChunkGcConfig,
     clock: &Arc<dyn engram_core::traits::Clock>,
     shards: &[u8],
+    pins: Option<Pins>,
 ) -> Result<(usize, usize, usize), GcError> {
     let now = clock.now_utc();
     // Monotonic, like the mark pass: a fake clock can drive an elapsed
@@ -663,14 +684,16 @@ async fn promote_expired(
     let mut errors = 0usize;
     let mut processed = 0usize;
 
-    // Collected AFTER the mark pass dropped its own, so only ONE pin set
-    // is ever resident.
+    // The mark pass's set when there is one, so only ONE pin set is ever
+    // resident and the promote pass does not read every manifest again.
     //
     // Reused across batches only while `chunk_generation` is unchanged.
     // The generation moves in the same transaction as every flush /
     // enable_image / record_snapshot, so an unchanged generation is proof
     // that no manifest — and therefore no pin — has moved since the
-    // collect. When it moves, re-collect BEFORE the next batch.
+    // set's last ref read. When it moves, refresh the set BEFORE the next
+    // batch. A refresh fetches only the manifest versions it has not
+    // folded in, so it costs seconds where a full collect cost minutes.
     //
     // This re-check is load-bearing, not an optimisation. The drain runs
     // up to `promote_budget` (900s by default) across every shard in the
@@ -680,12 +703,20 @@ async fn promote_expired(
     // re-pins a shared base-memory chunk" case — and 404 the manifest
     // that now references it.
     //
-    // Read the generation BEFORE the collect. A publish that commits
-    // after the collect's last ref read then shows as a moved generation
-    // at the next batch. Read after the collect, its generation would be
-    // taken as current while its pins are missing from the set.
-    let mut pin_gen = meta.chunk_generation().await?;
-    let mut pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
+    // Read the generation BEFORE each collect or refresh. A publish that
+    // commits after the last ref read then shows as a moved generation at
+    // the next batch. Read after it, its generation would be taken as
+    // current while its pins are missing from the set.
+    let mut pins = match pins {
+        Some(pins) => pins,
+        None => {
+            let generation = meta.chunk_generation().await?;
+            Pins {
+                set: collect_pin_set(meta, chunk_store, cfg, shards).await?,
+                generation,
+            }
+        }
+    };
     let mut pin_refreshes = 0usize;
     let mut failed_shards_in_a_row = 0usize;
 
@@ -709,20 +740,15 @@ async fn promote_expired(
             let batch_len = expired.len();
 
             let gen_now = meta.chunk_generation().await?;
-            if gen_now != pin_gen {
-                // Free the stale set BEFORE collecting, so the two are
-                // never resident together — that is what keeps the
-                // memory property while restoring the freshness check.
-                // `take` for the drop side effect, not the value.
-                drop(std::mem::take(&mut pin_set));
-                pin_gen = gen_now;
-                pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
+            if gen_now != pins.generation {
+                pins.generation = gen_now;
+                refresh_pin_set(meta, chunk_store, cfg, &mut pins.set).await?;
                 pin_refreshes += 1;
             }
             // A pin set that grew past the budget covers fewer shards. An
             // uncovered shard reads as all-pinned, which would clear its
             // candidate rows without deleting their blobs, so stop here.
-            if !pin_set.covers(shard) {
+            if !pins.set.covers(shard) {
                 tracing::info!(
                     shard,
                     "chunk-gc promote: the re-collected pin set no longer covers this shard; \
@@ -732,7 +758,7 @@ async fn promote_expired(
             }
 
             let (batch_deleted, batch_repinned, batch_errors, resolved) =
-                promote_batch(blob, &pin_set, expired, cfg.promote_concurrency).await;
+                promote_batch(blob, &pins.set, expired, cfg.promote_concurrency).await;
             meta.delete_gc_candidates(&resolved).await?;
 
             deleted += batch_deleted;
@@ -771,7 +797,7 @@ async fn promote_expired(
     if pin_refreshes > 0 {
         tracing::debug!(
             pin_refreshes,
-            "chunk-gc promote: re-collected the shard-filtered pin set on generation bumps"
+            "chunk-gc promote: refreshed the pin set on generation bumps"
         );
     }
     if repinned > 0 {
@@ -809,19 +835,43 @@ async fn collect_pin_set(
         },
     )
     .await?;
-    if !collected.converged {
+    note_convergence(collected.convergence);
+    Ok(collected.pin_set)
+}
+
+/// Fold the manifest versions published since `set`'s last ref read into
+/// it. See [`PinSet::refresh`].
+async fn refresh_pin_set(
+    meta: &dyn MetadataStore,
+    chunk_store: &ChunkStore,
+    cfg: &ChunkGcConfig,
+    set: &mut PinSet,
+) -> Result<(), GcError> {
+    let convergence = set
+        .refresh(
+            meta,
+            chunk_store,
+            cfg.pin_set_concurrency,
+            cfg.max_restart_attempts as usize,
+        )
+        .await?;
+    note_convergence(convergence);
+    Ok(())
+}
+
+fn note_convergence(convergence: Convergence) {
+    if !convergence.converged {
         ::metrics::counter!(
             crate::metrics::GC_PIN_SET_UNCONVERGED_TOTAL,
             "sweep" => "chunk",
         )
         .increment(1);
         tracing::info!(
-            rounds = collected.rounds,
+            rounds = convergence.rounds,
             "chunk-gc: ref set still moving at the round cap; the pin set is a valid superset \
              as of the last read, so the drain proceeds"
         );
     }
-    Ok(collected.pin_set)
 }
 
 /// Delete one batch of expired candidates, up to `concurrency` deletes in

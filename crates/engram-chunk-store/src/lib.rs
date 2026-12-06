@@ -68,7 +68,8 @@ pub use error::{ChunkStoreError, Result};
 pub use file::ChunkFileStats;
 pub use first_touch::FirstTouch;
 pub use gc::{
-    shard_hash_bounds, shard_order, CollectSpec, GcError, PinSet, PinSetCollection, SHARD_SPACE,
+    shard_hash_bounds, shard_order, CollectSpec, Convergence, GcError, PinSet, PinSetCollection,
+    SHARD_SPACE,
 };
 pub use manifest::{
     ChunkHash, ChunkRef, ChunkSize, Manifest, ManifestDelta, ManifestKind, ManifestRef,

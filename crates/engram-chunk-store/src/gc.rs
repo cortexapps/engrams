@@ -110,11 +110,18 @@ pub struct PinSetCollection {
     /// A superset of the live pin set as of the final ref read, for the
     /// shards it covers.
     pub pin_set: PinSet,
+    pub convergence: Convergence,
+}
+
+/// How a collect or a refresh ended.
+#[derive(Clone, Copy, Debug)]
+pub struct Convergence {
     /// Fetch rounds it took. `1` means nothing was published while the
-    /// manifests were being read — the common case.
+    /// manifests were being read — the common case. `0` is a refresh
+    /// that found no new ref.
     pub rounds: usize,
     /// Whether the ref set went quiet before `max_rounds`. `false` still
-    /// yields a usable set (see [`PinSet::collect`]); it signals publish
+    /// yields a usable set (see [`PinSet::refresh`]); it signals publish
     /// pressure, not an error.
     pub converged: bool,
 }
@@ -185,6 +192,9 @@ pub struct PinSet {
     bytes: usize,
     /// See [`CollectSpec::budget_bytes`].
     budget_bytes: usize,
+    /// The refs already folded in. A manifest version is written once,
+    /// so a ref's chunks never change and a refresh skips it.
+    fetched: HashSet<ManifestRef>,
 }
 
 /// Estimated heap bytes of one table. The std `HashSet` allocates a
@@ -222,6 +232,7 @@ impl PinSet {
             covered,
             bytes: 0,
             budget_bytes,
+            fetched: HashSet::new(),
         }
     }
 
@@ -316,18 +327,35 @@ impl PinSet {
     /// it, the collect drops the last covered shard and its table, and
     /// goes on with the rest. A shard is only ever kept if it saw every
     /// manifest, so each covered shard is complete.
+    pub async fn collect(
+        meta: &dyn MetadataStore,
+        chunk_store: &ChunkStore,
+        spec: &CollectSpec,
+    ) -> Result<PinSetCollection, GcError> {
+        let mut pin_set = Self::covering(&spec.shards, spec.budget_bytes);
+        let convergence = pin_set
+            .refresh(meta, chunk_store, spec.concurrency, spec.max_rounds)
+            .await?;
+        Ok(PinSetCollection {
+            pin_set,
+            convergence,
+        })
+    }
+
+    /// Fold in every ref in the current ref set that this set has not
+    /// folded in yet. On a fresh set that is the whole collect; after a
+    /// publish it is the new manifest versions only, so a refresh costs
+    /// the manifests that changed instead of every pinned manifest. A
+    /// ref that left the ref set stays folded in: the set is a superset.
     ///
-    /// The collect CONVERGES ON THE REF SET rather than on
-    /// `chunk_generation`. It is not atomic: it runs the pin-source list
-    /// queries and then fans out manifest fetches over a wall-clock
-    /// window, so a manifest published mid-collect can be missed.
-    /// `chunk_generation` ticks on EVERY flush / enable_image /
-    /// record_snapshot, most of which do not change the ref set, so a
-    /// retry on it fires constantly and re-fetches every manifest. A
-    /// `ManifestRef` is `(manifest_id, version)`, so a new manifest
-    /// VERSION is a new ref: re-reading the ref set detects exactly the
-    /// publishes that can change the pin set. Each round fetches only
-    /// refs not already fetched.
+    /// It CONVERGES ON THE REF SET rather than on `chunk_generation`. A
+    /// fetch is not atomic: it runs the pin-source list queries and then
+    /// fans out manifest fetches over a wall-clock window, so a manifest
+    /// published mid-fetch can be missed. `chunk_generation` ticks on
+    /// EVERY flush / enable_image / record_snapshot, most of which do not
+    /// change the ref set. A `ManifestRef` is `(manifest_id, version)`,
+    /// so a new manifest VERSION is a new ref: re-reading the ref set
+    /// detects exactly the publishes that can change the pin set.
     ///
     /// The result is a SUPERSET of the true pin set as of the final ref
     /// read. A superset is the safe direction for both sweep passes: the
@@ -336,39 +364,36 @@ impl PinSet {
     /// Hitting `max_rounds` is NOT a failure and never justifies skipping
     /// a drain: every ref seen up to that point has been fetched, so the
     /// set is still valid as of the last read. It only means the fleet is
-    /// publishing manifests faster than the walk converges.
+    /// publishing manifests faster than the fetch converges.
     ///
     /// The residual race — a manifest published after the final ref read
     /// but before a delete — is inherent to any lock-free design and is
     /// what the promote pass's per-candidate re-check exists to narrow.
-    pub async fn collect(
+    ///
+    /// On an error the set may hold part of a round; do not use it.
+    pub async fn refresh(
+        &mut self,
         meta: &dyn MetadataStore,
         chunk_store: &ChunkStore,
-        spec: &CollectSpec,
-    ) -> Result<PinSetCollection, GcError> {
-        let max_rounds = spec.max_rounds.max(1);
-        let mut pin_set = Self::covering(&spec.shards, spec.budget_bytes);
-        let mut fetched: HashSet<ManifestRef> = HashSet::new();
+        concurrency: usize,
+        max_rounds: usize,
+    ) -> Result<Convergence, GcError> {
+        let max_rounds = max_rounds.max(1);
         let mut rounds = 0usize;
-
         loop {
             let refs = collect_manifest_refs(meta).await?;
-            let new: Vec<ManifestRef> = refs.difference(&fetched).copied().collect();
+            let new: Vec<ManifestRef> = refs.difference(&self.fetched).copied().collect();
             if new.is_empty() {
-                return Ok(PinSetCollection {
-                    pin_set,
+                return Ok(Convergence {
                     rounds,
                     converged: true,
                 });
             }
-
-            pin_set.fetch_into(chunk_store, &new, spec).await?;
-            fetched.extend(new);
+            self.fetch_into(chunk_store, &new, concurrency).await?;
+            self.fetched.extend(new);
             rounds += 1;
-
             if rounds >= max_rounds {
-                return Ok(PinSetCollection {
-                    pin_set,
+                return Ok(Convergence {
                     rounds,
                     converged: false,
                 });
@@ -381,9 +406,9 @@ impl PinSet {
         &mut self,
         chunk_store: &ChunkStore,
         refs: &[ManifestRef],
-        spec: &CollectSpec,
+        concurrency: usize,
     ) -> Result<(), GcError> {
-        let semaphore = Arc::new(Semaphore::new(spec.concurrency.max(1)));
+        let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
         let mut fetches = FuturesUnordered::new();
         for r in refs.iter().copied() {
             let permit_sem = semaphore.clone();
@@ -933,8 +958,11 @@ mod tests {
         let got = PinSet::collect(&meta, &store, &spec(4, 3))
             .await
             .expect("collect");
-        assert!(got.converged, "a quiet ref set must converge");
-        assert_eq!(got.rounds, 1, "one fetch round, then a quiet re-read");
+        assert!(got.convergence.converged, "a quiet ref set must converge");
+        assert_eq!(
+            got.convergence.rounds, 1,
+            "one fetch round, then a quiet re-read"
+        );
         assert_eq!(got.pin_set.len(), 2);
     }
 
@@ -955,8 +983,11 @@ mod tests {
         let got = PinSet::collect(&meta, &store, &spec(4, 4))
             .await
             .expect("collect");
-        assert!(got.converged);
-        assert_eq!(got.rounds, 2, "a second round fetched the late ref");
+        assert!(got.convergence.converged);
+        assert_eq!(
+            got.convergence.rounds, 2,
+            "a second round fetched the late ref"
+        );
         assert_eq!(
             got.pin_set.len(),
             2,
@@ -984,8 +1015,11 @@ mod tests {
         let got = PinSet::collect(&meta, &store, &spec(4, 2))
             .await
             .expect("collect");
-        assert!(!got.converged, "a never-quiet ref set hits the cap");
-        assert_eq!(got.rounds, 2, "stopped at max_rounds");
+        assert!(
+            !got.convergence.converged,
+            "a never-quiet ref set hits the cap"
+        );
+        assert_eq!(got.convergence.rounds, 2, "stopped at max_rounds");
         assert!(
             got.pin_set.len() >= 2,
             "every ref fetched before the cap is present — not an empty or partial set"
@@ -1058,6 +1092,39 @@ mod tests {
         .pin_set;
         assert_eq!(got.covered_shards(), &[first]);
         assert!(got.may_be_pinned(&ChunkHash::of(b"a")));
+    }
+
+    /// A refresh fetches only refs it has not folded in. The first
+    /// manifest is deleted from storage after the collect: a refresh that
+    /// re-fetched it would fail. The new manifest's chunks are folded in,
+    /// and a ref that left the ref set stays folded in (a superset).
+    #[tokio::test]
+    async fn refresh_fetches_only_new_refs() {
+        let (store, dir) = fresh_store();
+        let first = seed_manifest(&store, &[b"first"], ManifestKind::Disk).await;
+        let mut meta = PinSetMockMeta {
+            snap_disk: vec![first],
+            ..Default::default()
+        };
+        let mut pins = PinSet::collect(&meta, &store, &spec(4, 3))
+            .await
+            .expect("collect")
+            .pin_set;
+
+        std::fs::remove_file(dir.path().join(first.storage_key())).expect("delete first");
+        let second = seed_manifest(&store, &[b"second"], ManifestKind::Disk).await;
+        meta.snap_disk = vec![second];
+        // A new store over the same storage: its manifest cache is empty,
+        // so a re-fetch of `first` would fail instead of hitting memory.
+        let store = ChunkStore::new(Arc::new(LocalBlobStorage::new(dir.path().to_path_buf())));
+
+        let refreshed = pins.refresh(&meta, &store, 4, 3).await.expect("refresh");
+        assert_eq!(refreshed.rounds, 1, "one round, for the new ref only");
+        assert!(pins.may_be_pinned(&ChunkHash::of(b"second")));
+        assert!(pins.may_be_pinned(&ChunkHash::of(b"first")), "a superset");
+
+        let quiet = pins.refresh(&meta, &store, 4, 3).await.expect("refresh");
+        assert_eq!(quiet.rounds, 0, "no new ref, no fetch");
     }
 
     /// Every shard's table fills and doubles at about the same time,
