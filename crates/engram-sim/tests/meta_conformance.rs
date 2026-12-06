@@ -2672,6 +2672,47 @@ async fn chunk_gc_sweep_lease(ctx: &Ctx) {
     );
 }
 
+/// The mid-sweep checkpoint: it persists the cursor, keeps the lease,
+/// and renews it, so a holder that dies after its mark pass still
+/// advances the walk. A wrong claimant changes nothing.
+async fn chunk_gc_sweep_checkpoint(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let stale = Duration::from_secs(1800);
+
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-a", stale).await.unwrap(),
+        Some(0)
+    );
+
+    // Wrong claimant: no cursor move.
+    meta.checkpoint_chunk_gc_sweep("pod-b", 99).await.unwrap();
+
+    // The holder checkpoints late in its window. The lease stays held.
+    ctx.clock.advance(Duration::from_secs(1700));
+    meta.checkpoint_chunk_gc_sweep("pod-a", 32).await.unwrap();
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-b", stale).await.unwrap(),
+        None,
+        "a checkpoint keeps the lease"
+    );
+
+    // Past the ORIGINAL claim's window but inside the renewed one.
+    ctx.clock.advance(Duration::from_secs(200));
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-b", stale).await.unwrap(),
+        None,
+        "a checkpoint renews the lease"
+    );
+
+    // The holder dies. Takeover resumes at the checkpointed cursor, not
+    // the one it claimed at.
+    ctx.clock.advance(Duration::from_secs(1801));
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-b", stale).await.unwrap(),
+        Some(32)
+    );
+}
+
 /// GC candidates: first_seen_at is sticky across re-upserts; the
 /// expiry cutoff keys on it; delete removes.
 async fn gc_candidates(ctx: &Ctx) {
@@ -4253,6 +4294,10 @@ conformance!(
     super::gc_candidates_shard_range
 );
 conformance!(t_chunk_gc_sweep_lease, super::chunk_gc_sweep_lease);
+conformance!(
+    t_chunk_gc_sweep_checkpoint,
+    super::chunk_gc_sweep_checkpoint
+);
 conformance!(t_host_lifecycle, super::host_lifecycle);
 conformance!(t_bundle_pin_set_union, super::bundle_pin_set_union);
 

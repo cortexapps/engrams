@@ -8664,6 +8664,27 @@ impl MetadataStore for PostgresStore {
         Ok(shard.map(|s| s as u32))
     }
 
+    /// Persist the cursor and renew the claim, guarded on the claimant.
+    async fn checkpoint_chunk_gc_sweep(
+        &self,
+        claimant: &str,
+        next_shard: u32,
+    ) -> Result<(), MetaError> {
+        let now = self.clock.now_utc();
+        sqlx::query(
+            "UPDATE chunk_gc_sweep_state
+                SET claimed_at = $3, next_shard = $2, updated_at = $3
+              WHERE id AND claimed_by = $1",
+        )
+        .bind(claimant)
+        .bind(next_shard as i32)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Persist the cursor and free the lease, guarded on the claimant so
     /// a taken-over holder cannot clobber the new owner's cursor.
     async fn release_chunk_gc_sweep(

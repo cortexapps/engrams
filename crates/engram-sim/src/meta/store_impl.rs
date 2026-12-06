@@ -3493,6 +3493,23 @@ impl MetadataStore for SimMetadataStore {
         Ok(Some(db.chunk_gc_sweep.next_shard))
     }
 
+    /// Cursor persist + claim renewal, guarded on the claimant.
+    async fn checkpoint_chunk_gc_sweep(
+        &self,
+        claimant: &str,
+        next_shard: u32,
+    ) -> Result<(), MetaError> {
+        self.gate()?;
+        let now = self.now();
+        let mut db = self.db.lock();
+        if db.chunk_gc_sweep.claimed_by.as_deref() == Some(claimant) {
+            db.chunk_gc_sweep.claimed_at = Some(now);
+            db.chunk_gc_sweep.next_shard = next_shard;
+            db.chunk_gc_sweep.updated_at = Some(now);
+        }
+        Ok(())
+    }
+
     /// Cursor persist + release, guarded on the claimant.
     async fn release_chunk_gc_sweep(
         &self,

@@ -11,10 +11,14 @@
 //!    paging each shard and batching the candidate upserts. Stops at a
 //!    shard boundary when `mark_budget` expires; the cursor persists so
 //!    the next tick resumes there.
-//! 3. **Promote pass**: delete candidates past `grace_period` in the
+//! 3. Checkpoint the cursor under the lease
+//!    (`checkpoint_chunk_gc_sweep`), which also renews it. The promote
+//!    pass runs longest, and a sweep that dies in it must not hold the
+//!    walk on one slice.
+//! 4. **Promote pass**: delete candidates past `grace_period` in the
 //!    shards the mark pass covered, after re-verifying the live pin set,
 //!    until the backlog clears or `promote_budget` expires.
-//! 4. Persist the cursor and release the lease.
+//! 5. Persist the cursor and release the lease.
 //!
 //! The two passes are INDEPENDENT: mark walks storage, promote only
 //! needs rows an earlier tick wrote, so a mark failure degrades the tick
@@ -303,27 +307,17 @@ pub struct SweepReport {
     pub mark_error: Option<String>,
 }
 
-/// Convenience wrapper that pulls `meta` / `blob` / `chunk_store`
-/// off the shared state. Background loop + admin handlers call this;
-/// integration tests in commit 6 call [`run_one_sweep_inner`]
-/// directly with their own service handles (no SharedState fixture
-/// needed).
+/// One sweep over the shared state's services, outside the sweep lease.
+/// The admin endpoints call this; the scheduled tick is
+/// [`chunk_gc_run_once`], and tests call [`run_one_sweep_inner`] with
+/// their own service handles.
 pub async fn run_one_sweep(
     state: &SharedState,
     cfg: &ChunkGcConfig,
     mode: SweepMode,
     start_shard: u32,
 ) -> SweepReport {
-    run_one_sweep_inner(
-        state.services.meta.clone(),
-        state.services.blob.clone(),
-        &state.services.chunk_store,
-        cfg,
-        mode,
-        &state.services.clock,
-        start_shard,
-    )
-    .await
+    sweep(&SweepCtx::of(state, cfg, mode), start_shard, None).await
 }
 
 /// Run one sweep cycle against a given set of services. The
@@ -351,6 +345,29 @@ pub async fn run_one_sweep_inner(
     clock: &Arc<dyn engram_core::traits::Clock>,
     start_shard: u32,
 ) -> SweepReport {
+    let ctx = SweepCtx {
+        meta: meta.as_ref(),
+        blob: blob.as_ref(),
+        chunk_store,
+        cfg,
+        mode,
+        clock,
+    };
+    sweep(&ctx, start_shard, None).await
+}
+
+/// One sweep. With `lease_holder`, the cursor is checkpointed under that
+/// claim as soon as the mark pass ends, so a sweep that dies in its
+/// promote pass still advances the walk.
+async fn sweep(ctx: &SweepCtx<'_>, start_shard: u32, lease_holder: Option<&str>) -> SweepReport {
+    let SweepCtx {
+        meta,
+        blob,
+        chunk_store,
+        cfg,
+        mode,
+        clock,
+    } = *ctx;
     let mut report = SweepReport {
         next_shard: start_shard,
         ..Default::default()
@@ -364,24 +381,24 @@ pub async fn run_one_sweep_inner(
     // on EVERY sweep since 2026-07-16, stranding 8.9M expired candidates
     // (~9.5 TB) that needed no listing to delete, while the bucket grew
     // 7.9 TB -> 120.7 TB. Degrade the sweep; never void it.
-    let mark_ctx = MarkCtx {
-        meta: meta.as_ref(),
-        blob: blob.as_ref(),
-        chunk_store,
-        cfg,
-        mode,
-        clock,
-    };
     // The promote pass drains the shards the mark pass's pin set covered.
     // When the mark pass fails before it knows them, it tries every shard
     // from the cursor, under the same memory budget.
     let mut promote_shards = shard_order(start_shard as u8);
-    if let Err(e) = run_mark_pass(&mark_ctx, start_shard, &mut promote_shards, &mut report).await {
+    if let Err(e) = run_mark_pass(ctx, start_shard, &mut promote_shards, &mut report).await {
         tracing::warn!(
             error = %e,
             "chunk-gc mark pass failed; promote pass still runs on existing candidates"
         );
         report.mark_error = Some(e.to_string());
+    }
+    if let Some(claimant) = lease_holder {
+        if let Err(e) = meta
+            .checkpoint_chunk_gc_sweep(claimant, report.next_shard)
+            .await
+        {
+            tracing::warn!(error = %e, "chunk-gc: could not checkpoint the shard cursor");
+        }
     }
 
     // -------- promote pass (Full only) --------
@@ -394,16 +411,7 @@ pub async fn run_one_sweep_inner(
     // and the unreached shards would never be scanned — the exact
     // outcome the cursor exists to prevent.
     if mode == SweepMode::Full {
-        match promote_expired(
-            meta.as_ref(),
-            blob.as_ref(),
-            chunk_store,
-            cfg,
-            clock,
-            &promote_shards,
-        )
-        .await
-        {
+        match promote_expired(meta, blob, chunk_store, cfg, clock, &promote_shards).await {
             Ok((deletes, repinned, errors)) => {
                 report.promoted_deletes = deletes;
                 report.promote_repinned_skips = repinned;
@@ -422,14 +430,9 @@ pub async fn run_one_sweep_inner(
     report
 }
 
-/// Mark pass: classify every stored chunk against the live pin set and
-/// record the unpinned ones as candidates. Writes only to
-/// `chunk_gc_candidates` (never to BlobStorage), so a failure here is
-/// recoverable — the next sweep re-classifies from scratch.
-/// The immutable inputs a mark pass and its shard walks share. Bundled
-/// so both take a handful of arguments instead of a long positional
-/// list, and so `walk_shard` can be handed one borrow.
-struct MarkCtx<'a> {
+/// The immutable inputs a sweep, its mark pass and its shard walks
+/// share, so each takes one borrow instead of a long positional list.
+struct SweepCtx<'a> {
     meta: &'a dyn MetadataStore,
     blob: &'a dyn BlobStorage,
     chunk_store: &'a ChunkStore,
@@ -438,15 +441,33 @@ struct MarkCtx<'a> {
     clock: &'a Arc<dyn engram_core::traits::Clock>,
 }
 
+impl<'a> SweepCtx<'a> {
+    fn of(state: &'a SharedState, cfg: &'a ChunkGcConfig, mode: SweepMode) -> Self {
+        Self {
+            meta: state.services.meta.as_ref(),
+            blob: state.services.blob.as_ref(),
+            chunk_store: &state.services.chunk_store,
+            cfg,
+            mode,
+            clock: &state.services.clock,
+        }
+    }
+}
+
+/// Mark pass: classify the stored chunks of the covered shards against
+/// the live pin set and record the unpinned ones as candidates. Writes
+/// only to `chunk_gc_candidates` (never to BlobStorage), so a failure
+/// here is recoverable — the next sweep re-classifies from scratch.
+///
 /// `shards` holds every shard from the cursor on entry; the pass cuts it
 /// to the shards its pin set covers, for the promote pass.
 async fn run_mark_pass(
-    ctx: &MarkCtx<'_>,
+    ctx: &SweepCtx<'_>,
     start_shard: u32,
     shards: &mut Vec<u8>,
     report: &mut SweepReport,
 ) -> Result<(), GcError> {
-    let MarkCtx {
+    let SweepCtx {
         meta,
         chunk_store,
         cfg,
@@ -555,8 +576,8 @@ struct ShardScan {
 /// issued ONE DB round trip per unpinned chunk, which metered the sweep
 /// at ~335 inserts/s. A page's worth per statement makes the write side
 /// a non-factor.
-async fn walk_shard(ctx: &MarkCtx<'_>, pin_set: &PinSet, shard: u8) -> Result<ShardScan, GcError> {
-    let MarkCtx {
+async fn walk_shard(ctx: &SweepCtx<'_>, pin_set: &PinSet, shard: u8) -> Result<ShardScan, GcError> {
+    let SweepCtx {
         meta,
         blob,
         cfg,
@@ -995,7 +1016,8 @@ pub async fn chunk_gc_run_once(state: &SharedState, cfg: &ChunkGcConfig, claiman
     };
 
     let started = state.services.clock.now_utc();
-    let report = run_one_sweep(state, cfg, SweepMode::Full, start_shard).await;
+    let ctx = SweepCtx::of(state, cfg, SweepMode::Full);
+    let report = sweep(&ctx, start_shard, Some(claimant)).await;
     let elapsed = (state.services.clock.now_utc() - started)
         .to_std()
         .unwrap_or_default();
@@ -1003,7 +1025,8 @@ pub async fn chunk_gc_run_once(state: &SharedState, cfg: &ChunkGcConfig, claiman
     // Always persist the cursor. A sweep ALWAYS yields a report — both
     // passes record their failure into it rather than discarding it — so
     // whatever shards the mark pass did reach are never re-walked, no
-    // matter which pass degraded.
+    // matter which pass degraded. The sweep already checkpointed it after
+    // the mark pass; this write also frees the lease.
     if let Err(e) = state
         .services
         .meta
