@@ -55,6 +55,10 @@ use engram_core::traits::{BlobStorage, MetadataStore};
 
 use crate::state::SharedState;
 
+/// Consecutive shards whose whole promote batch fails before the promote
+/// pass stops. One is a shard's objects; two is storage.
+const MAX_FAILED_SHARDS_IN_A_ROW: usize = 2;
+
 /// Blob-storage prefix the chunk sweep walks.
 const CHUNK_PREFIX: &str = "chunks/sha256/";
 
@@ -679,6 +683,7 @@ async fn promote_expired(
     let mut pin_gen = meta.chunk_generation().await?;
     let mut pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
     let mut pin_refreshes = 0usize;
+    let mut failed_shards_in_a_row = 0usize;
 
     'shards: for &shard in shards {
         let (lo, hi) = engram_chunk_store::shard_hash_bounds(shard);
@@ -731,13 +736,28 @@ async fn promote_expired(
             errors += batch_errors;
             processed += batch_len;
 
+            // A shard whose whole batch fails is skipped, so it cannot hold
+            // back the shards after it on every tick. Two such shards in a
+            // row mean storage is failing, not one shard's objects.
             if resolved.is_empty() {
+                failed_shards_in_a_row += 1;
+                if failed_shards_in_a_row >= MAX_FAILED_SHARDS_IN_A_ROW {
+                    tracing::warn!(
+                        batch_errors,
+                        shard,
+                        "chunk-gc promote: whole batches failed to delete in consecutive \
+                         shards; stopping drain this sweep"
+                    );
+                    break 'shards;
+                }
                 tracing::warn!(
                     batch_errors,
-                    "chunk-gc promote: whole batch failed to delete; stopping drain this sweep"
+                    shard,
+                    "chunk-gc promote: whole batch failed to delete; skipping this shard"
                 );
-                break 'shards;
+                continue 'shards;
             }
+            failed_shards_in_a_row = 0;
             if (batch_len as i64) < cfg.promote_batch_size {
                 break;
             }

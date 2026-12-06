@@ -1407,3 +1407,109 @@ async fn pin_set_stays_within_its_memory_budget() {
         "the tick walked exactly the shards its pin set covers"
     );
 }
+
+/// Plant orphans until `n` of them sit in distinct shards. Returns them in
+/// planting order.
+async fn orphans_in_distinct_shards(blob: &dyn BlobStorage, n: usize) -> Vec<ChunkHash> {
+    let mut out: Vec<ChunkHash> = Vec::new();
+    while out.len() < n {
+        let orphan = plant_orphan(blob).await;
+        if out.iter().all(|o| o.as_bytes()[0] != orphan.as_bytes()[0]) {
+            out.push(orphan);
+        } else {
+            blob.delete(&orphan.storage_key()).await.expect("delete");
+        }
+    }
+    out
+}
+
+/// A shard whose deletes keep failing is skipped, so the shards after it
+/// are still drained. When the walk covers every shard in one tick, the
+/// cursor comes back to the same shard each tick, so stopping at the
+/// failing shard would starve every shard behind it for good.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn a_shard_whose_deletes_fail_does_not_starve_later_shards() {
+    let Some(rig) = rig().await else { return };
+    let orphans = orphans_in_distinct_shards(rig.blob.as_ref(), 2).await;
+    let (stuck, healthy) = (orphans[0], orphans[1]);
+    let stuck_shard = stuck.as_bytes()[0];
+
+    let (faulty, _counters) = engram_testkit::storage::FaultyBlobStorage::arc(
+        rig.blob.clone(),
+        engram_testkit::storage::FaultPlan::new().fail_delete(
+            &format!("chunks/sha256/{stuck_shard:02x}/"),
+            engram_testkit::storage::InjectedError::Sdk("object is retention-locked".into()),
+        ),
+    );
+    let store = ChunkStore::new(faulty.clone());
+    let cfg = ChunkGcConfig {
+        grace_period: Duration::from_secs(0),
+        ..Default::default()
+    };
+    // Start at the failing shard, so it is the first one the promote
+    // pass drains.
+    run_one_sweep_inner(
+        rig.meta.clone(),
+        faulty.clone(),
+        &store,
+        &cfg,
+        SweepMode::Full,
+        &system_clock(),
+        stuck_shard as u32,
+    )
+    .await;
+
+    assert!(
+        rig.blob.exists(&stuck.storage_key()).await.expect("exists"),
+        "the failing delete leaves its blob"
+    );
+    assert!(
+        !rig.blob
+            .exists(&healthy.storage_key())
+            .await
+            .expect("exists"),
+        "the shard after the failing one is still drained"
+    );
+}
+
+/// Whole batches that fail in two shards in a row mean storage is down:
+/// the promote pass stops instead of failing a batch in every shard.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn deletes_failing_in_consecutive_shards_stop_the_promote_pass() {
+    let Some(rig) = rig().await else { return };
+    let orphans = orphans_in_distinct_shards(rig.blob.as_ref(), 3).await;
+    let mut shards: Vec<u8> = orphans.iter().map(|o| o.as_bytes()[0]).collect();
+    shards.sort_unstable();
+
+    let (faulty, counters) = engram_testkit::storage::FaultyBlobStorage::arc(
+        rig.blob.clone(),
+        engram_testkit::storage::FaultPlan::new().fail_delete(
+            "chunks/",
+            engram_testkit::storage::InjectedError::Sdk("service unavailable".into()),
+        ),
+    );
+    let store = ChunkStore::new(faulty.clone());
+    let cfg = ChunkGcConfig {
+        grace_period: Duration::from_secs(0),
+        ..Default::default()
+    };
+    let report = run_one_sweep_inner(
+        rig.meta.clone(),
+        faulty.clone(),
+        &store,
+        &cfg,
+        SweepMode::Full,
+        &system_clock(),
+        shards[0] as u32,
+    )
+    .await;
+
+    assert_eq!(report.promoted_deletes, 0);
+    assert_eq!(
+        counters.deletes_attempted(),
+        2,
+        "one failed delete in each of the first two shards, then the pass stops"
+    );
+}
