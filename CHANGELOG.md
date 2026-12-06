@@ -67,6 +67,9 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Added
 
+- The coordinator uses jemalloc on Linux, exports its allocator statistics as
+  `engram_coordinator_allocator_*_bytes`, and writes a heap profile to `/tmp` on `SIGUSR2`,
+  as the host agent does. ([#1874])
 - The GitHub powers `vulnerability_alerts:read` (list Dependabot alerts) and
   `vulnerability_alerts:write` (dismiss one). ([#1822])
 - A session that spawns a child session gets a new prompt when the child finishes a turn.
@@ -79,6 +82,11 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Fixed
 
+- The chunk sweep walked no shards when reading the pinned manifests took its whole mark
+  budget, and its delete pass read every pinned manifest again before almost every batch. The
+  mark budget now starts after that read and every sweep walks at least one group of shards,
+  and the pin set is refreshed by reading only the manifests published since the last read.
+  ([#1874])
 - The chunk sweep ran out of memory on every run once the fleet pinned enough chunks, so it
   never finished and reclaimed nothing. Its pin set now has a memory budget and uses 9
   bytes per chunk instead of 33. A sweep that stops in its delete pass still moves the
@@ -493,3 +501,4 @@ The first tagged release. See the
 [#1850]: https://github.com/cortexapps/engrams/pull/1850
 [#1860]: https://github.com/cortexapps/engrams/pull/1860
 [#1869]: https://github.com/cortexapps/engrams/pull/1869
+[#1874]: https://github.com/cortexapps/engrams/pull/1874
