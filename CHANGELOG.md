@@ -59,6 +59,11 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 - **To use the new GitHub powers,** the GitHub App needs the matching permission:
   Dependabot alerts (`vulnerability_alerts`) for `vulnerability_alerts:read` and `:write`.
   ([#1822])
+- **`ENGRAM_CHUNK_GC_SHARDS_PER_TICK` is gone.** The chunk sweep now sizes its pin set by
+  memory: `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB` (default `512`) is the upper limit, and each
+  sweep covers as many shards as fit in it. The old variable is ignored. If you set it to
+  keep the coordinator under its memory limit, remove it, and lower the budget if the
+  coordinator has less than about 1 GiB to spare. ([#1869])
 
 ### Added
 
@@ -74,6 +79,13 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Fixed
 
+- The chunk sweep ran out of memory on every run once the fleet pinned enough chunks, so it
+  never finished and reclaimed nothing. Its pin set now has a memory budget and uses 9
+  bytes per chunk instead of 33. A sweep that stops in its delete pass still moves the
+  shard cursor on, so the next sweep starts on new shards. ([#1869])
+- The chunk sweep could delete a chunk that a manifest published during its pin-set read
+  had just started to use. It now reads the pin generation before the pin set, so such a
+  publish forces a new read before the next delete. ([#1869])
 - A session could stop taking prompts after a burst of prompts broke its harness connection.
   The harness waited forever to exit while another task held its event channel, so it was
   never replaced. It now exits within seconds and a fresh harness takes over. ([#1826])
@@ -480,3 +492,4 @@ The first tagged release. See the
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
 [#1850]: https://github.com/cortexapps/engrams/pull/1850
 [#1860]: https://github.com/cortexapps/engrams/pull/1860
+[#1869]: https://github.com/cortexapps/engrams/pull/1869

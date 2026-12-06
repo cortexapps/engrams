@@ -207,6 +207,14 @@ pub enum ListFaultKind {
     Error(InjectedError),
 }
 
+/// A scripted delete failure.
+#[derive(Clone, Debug)]
+pub struct DeleteFault {
+    pub key: KeyMatch,
+    pub when: When,
+    pub err: InjectedError,
+}
+
 /// A deterministic, reproducible script of storage faults.
 ///
 /// Build it fluently:
@@ -225,6 +233,7 @@ pub struct FaultPlan {
     pub gets: Vec<GetFault>,
     pub heads: Vec<HeadFault>,
     pub lists: Vec<ListFault>,
+    pub deletes: Vec<DeleteFault>,
 }
 
 impl FaultPlan {
@@ -266,6 +275,16 @@ impl FaultPlan {
         })
     }
 
+    /// Shorthand: fail every delete of a key under `prefix` with `err`.
+    pub fn fail_delete(mut self, prefix: &str, err: InjectedError) -> Self {
+        self.deletes.push(DeleteFault {
+            key: KeyMatch::Prefix(prefix.to_string()),
+            when: When::Always,
+            err,
+        });
+        self
+    }
+
     /// Shorthand: fail the Nth put of *any* key with `err`.
     pub fn fail_nth_put(self, n: u64, err: InjectedError) -> Self {
         self.with_put(PutFault {
@@ -293,6 +312,8 @@ pub struct Counters {
     pub heads_faulted: AtomicU64,
     pub lists_attempted: AtomicU64,
     pub lists_faulted: AtomicU64,
+    pub deletes_attempted: AtomicU64,
+    pub deletes_faulted: AtomicU64,
 }
 
 macro_rules! counter_accessors {
@@ -317,6 +338,8 @@ impl Counters {
         heads_faulted,
         lists_attempted,
         lists_faulted,
+        deletes_attempted,
+        deletes_faulted,
     );
 }
 
@@ -331,6 +354,7 @@ struct Hits {
     gets: Vec<AtomicU64>,
     heads: Vec<AtomicU64>,
     lists: Vec<AtomicU64>,
+    deletes: Vec<AtomicU64>,
 }
 
 /// Scripted fault-injecting wrapper around an `Arc<dyn BlobStorage>`.
@@ -352,6 +376,7 @@ impl FaultyBlobStorage {
             gets: (0..plan.gets.len()).map(|_| AtomicU64::new(0)).collect(),
             heads: (0..plan.heads.len()).map(|_| AtomicU64::new(0)).collect(),
             lists: (0..plan.lists.len()).map(|_| AtomicU64::new(0)).collect(),
+            deletes: (0..plan.deletes.len()).map(|_| AtomicU64::new(0)).collect(),
         };
         Self {
             inner,
@@ -418,6 +443,20 @@ impl FaultyBlobStorage {
             let count = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if fired.is_none() && rule.when.fires(count) {
                 fired = Some(rule.kind.clone());
+            }
+        }
+        fired
+    }
+
+    fn delete_fault_for(&self, key: &str) -> Option<InjectedError> {
+        let mut fired: Option<InjectedError> = None;
+        for (rule, hit) in self.plan.deletes.iter().zip(self.hits.deletes.iter()) {
+            if !rule.key.matches(key) {
+                continue;
+            }
+            let count = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if fired.is_none() && rule.when.fires(count) {
+                fired = Some(rule.err.clone());
             }
         }
         fired
@@ -627,6 +666,15 @@ impl BlobStorage for FaultyBlobStorage {
     }
 
     async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        self.counters
+            .deletes_attempted
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(err) = self.delete_fault_for(key) {
+            self.counters
+                .deletes_faulted
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(err.to_blob_error());
+        }
         self.inner.delete(key).await
     }
 

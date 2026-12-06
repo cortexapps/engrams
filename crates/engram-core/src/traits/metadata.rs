@@ -3354,6 +3354,19 @@ pub trait MetadataStore: Send + Sync {
         Ok(Some(0))
     }
 
+    /// Persist the shard cursor and renew the sweep lease, keeping it.
+    /// The sweep calls this when its mark pass ends, so a sweep that dies
+    /// in its promote pass still advances the cursor. Guarded on
+    /// `claimant`, like the release. Default (mock): no-op.
+    async fn checkpoint_chunk_gc_sweep(
+        &self,
+        claimant: &str,
+        next_shard: u32,
+    ) -> Result<(), MetaError> {
+        let _ = (claimant, next_shard);
+        Ok(())
+    }
+
     /// Persist the shard cursor and release the sweep lease. Guarded on
     /// `claimant` so a stale holder that was taken over cannot clobber
     /// the new holder's cursor. Idempotent. Default (mock): no-op.
