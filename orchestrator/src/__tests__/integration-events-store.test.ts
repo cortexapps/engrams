@@ -91,13 +91,16 @@ describe("integration-event store (live PG)", () => {
 
   test.skipIf(!dbReachable)("observed event keys are distinct and sorted", async () => {
     const store = makeIntegrationEventStore();
-    const stamp = Date.now();
-    await store.record(input(`k1-${stamp}`, `zz-${stamp}`));
-    await store.record(input(`k2-${stamp}`, `aa-${stamp}`));
-    await store.record(input(`k3-${stamp}`, `aa-${stamp}`));
+    // A UUID, not a timestamp: the sibling tests record keys on the same
+    // connection that end in `Date.now()` too, and can run in the same
+    // millisecond.
+    const tag = crypto.randomUUID();
+    await store.record(input(`k1-${tag}`, `zz-${tag}`));
+    await store.record(input(`k2-${tag}`, `aa-${tag}`));
+    await store.record(input(`k3-${tag}`, `aa-${tag}`));
     const keys = await store.listObservedEventKeys(CONNECTION_ID);
-    const mine = keys.filter((k) => k.endsWith(String(stamp)));
-    expect(mine).toEqual([`aa-${stamp}`, `zz-${stamp}`]);
+    const mine = keys.filter((k) => k.endsWith(tag));
+    expect(mine).toEqual([`aa-${tag}`, `zz-${tag}`]);
   });
 
   test.skipIf(!dbReachable)("connection delete cascades the ledger", async () => {
