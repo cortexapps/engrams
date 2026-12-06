@@ -83,6 +83,9 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   never finished and reclaimed nothing. Its pin set now has a memory budget and uses 9
   bytes per chunk instead of 33. A sweep that stops in its delete pass still moves the
   shard cursor on, so the next sweep starts on new shards. ([#1869])
+- The chunk sweep could delete a chunk that a manifest published during its pin-set read
+  had just started to use. It now reads the pin generation before the pin set, so such a
+  publish forces a new read before the next delete. ([#1869])
 - A session could stop taking prompts after a burst of prompts broke its harness connection.
   The harness waited forever to exit while another task held its event channel, so it was
   never replaced. It now exits within seconds and a fresh harness takes over. ([#1826])
