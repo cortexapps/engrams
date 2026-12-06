@@ -56,11 +56,11 @@ function d2RuntimePlugin(): Plugin {
       type: "text/javascript; charset=utf-8",
     },
     "/d2/d2.wasm": {
-      source: () => readFile("node_modules/@terrastruct/d2/dist/node-esm/d2.wasm"),
+      source: () => readFile("node_modules/@terrastruct/d2/dist/wasm/d2.wasm"),
       type: "application/wasm",
     },
     "/d2/wasm_exec.js": {
-      source: () => readFile("node_modules/@terrastruct/d2/dist/node-esm/wasm_exec.js"),
+      source: () => readFile("node_modules/@terrastruct/d2/dist/wasm/wasm_exec.js"),
       type: "text/javascript; charset=utf-8",
     },
   } as const;
