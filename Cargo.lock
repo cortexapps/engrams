@@ -2310,7 +2310,7 @@ dependencies = [
  "engram-storage-s3",
  "engram-testkit",
  "futures",
- "metrics 0.24.6",
+ "metrics",
  "tempfile",
  "tokio",
  "tracing",
@@ -2330,7 +2330,7 @@ dependencies = [
  "engram-storage-s3",
  "engram-testkit",
  "futures",
- "metrics 0.24.6",
+ "metrics",
  "nix 0.32.0",
  "parking_lot 0.13.0",
  "proptest",
@@ -2471,7 +2471,7 @@ dependencies = [
  "hmac 0.13.0",
  "http-body-util",
  "jsonwebtoken 11.1.0",
- "metrics 0.24.6",
+ "metrics",
  "metrics-exporter-prometheus",
  "parking_lot 0.13.0",
  "proptest",
@@ -2705,7 +2705,7 @@ dependencies = [
  "engram-chunk-store",
  "engram-core",
  "engram-storage-local",
- "metrics 0.24.6",
+ "metrics",
  "parking_lot 0.13.0",
  "tempfile",
  "tokio",
@@ -2885,7 +2885,7 @@ dependencies = [
  "jemalloc_pprof",
  "libc",
  "libublk",
- "metrics 0.24.6",
+ "metrics",
  "metrics-exporter-prometheus",
  "nix 0.32.0",
  "parking_lot 0.13.0",
@@ -2947,7 +2947,7 @@ dependencies = [
  "futures",
  "k8s-openapi",
  "kube",
- "metrics 0.24.6",
+ "metrics",
  "metrics-exporter-prometheus",
  "schemars",
  "serde",
@@ -3170,7 +3170,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
- "metrics 0.24.6",
+ "metrics",
  "parking_lot 0.13.0",
  "rcgen",
  "rtnetlink",
@@ -5313,16 +5313,6 @@ dependencies = [
 
 [[package]]
 name = "metrics"
-version = "0.24.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
-dependencies = [
- "portable-atomic",
- "rapidhash",
-]
-
-[[package]]
-name = "metrics"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
@@ -5344,7 +5334,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "ipnet",
- "metrics 0.25.1",
+ "metrics",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -5361,7 +5351,7 @@ dependencies = [
  "crossbeam-utils",
  "hashbrown 0.17.0",
  "loom",
- "metrics 0.25.1",
+ "metrics",
  "quanta",
  "rand 0.10.2",
  "rand_xoshiro",
