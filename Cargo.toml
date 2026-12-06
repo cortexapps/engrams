@@ -17,6 +17,7 @@ members = [
     "crates/engram-agentd",
     "crates/engram-uffd-handler",
     "crates/engram-telemetry",
+    "crates/engram-heap-profile",
     "crates/engram-sandbox-firecracker",
     "crates/engram-sandbox-process",
     "crates/engram-sandbox-vz",
@@ -169,6 +170,7 @@ engram-tui = { path = "crates/engram-tui" }
 engram-chunk-store = { path = "crates/engram-chunk-store" }
 engram-fill = { path = "crates/engram-fill" }
 engram-telemetry = { path = "crates/engram-telemetry" }
+engram-heap-profile = { path = "crates/engram-heap-profile" }
 
 # async / runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "process", "signal", "sync", "time"] }
@@ -270,9 +272,9 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 metrics = "0.25"
-# #1003: jemalloc for the host-agent — mid-size buffer churn through
-# musl mallocng retains ~48 MiB groups; jemalloc adds predictable decay
-# AND the sampling heap profiler that names allocation sites in prod.
+# jemalloc for the long-running binaries, through engram-heap-profile:
+# predictable decay under buffer churn, and the sampled heap profiler
+# that names allocation sites in prod.
 tikv-jemallocator = { version = "0.6", features = ["profiling", "stats"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 jemalloc_pprof = { version = "0.8", features = ["symbolize"] }

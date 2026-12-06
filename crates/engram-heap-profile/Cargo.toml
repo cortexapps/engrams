@@ -1,0 +1,22 @@
+[package]
+name = "engram-heap-profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "jemalloc as the global allocator, its sampled heap profiler, and allocator-stats gauges."
+
+[lints]
+workspace = true
+
+[dependencies]
+metrics.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+# Linux only: macOS dev builds keep the default allocator.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { workspace = true }
+tikv-jemalloc-ctl = { workspace = true }
+jemalloc_pprof = { workspace = true }

@@ -11,6 +11,10 @@ use engram_core::HostId;
 use engram_postgres::PostgresStore;
 use engram_secrets_dev::EnvSecretStore;
 
+// jemalloc on Linux, with the sampled heap profiler. See
+// engram-heap-profile.
+engram_heap_profile::global_allocator!();
+
 #[derive(Parser, Debug)]
 #[command(name = "engram-coordinator", version, about)]
 struct Cli {
@@ -349,6 +353,9 @@ async fn main() -> Result<(), CoordinatorError> {
     // inside `init`; we don't want a busy 9090 to keep the coord
     // from coming up.
     engram_coordinator::metrics::init(cli.metrics_addr);
+    // SIGUSR2 → symbolized pprof heap dump in /tmp (the pod's writable
+    // emptyDir); allocator stats as Prometheus gauges every 30 s.
+    engram_heap_profile::spawn(PathBuf::from("/tmp"), "engram_coordinator");
 
     let cfg = CoordinatorConfig {
         bind_addr: cli.bind_addr.clone(),

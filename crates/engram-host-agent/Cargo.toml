@@ -33,6 +33,7 @@ name = "engram-host-agent"
 path = "src/main.rs"
 
 [dependencies]
+engram-heap-profile.workspace = true
 engram-tls.workspace = true
 engram-core.workspace = true
 engram-host-core.workspace = true
@@ -116,14 +117,6 @@ userfaultfd = { version = "0.9", features = ["linux5_13"] }
 # that wakes its queue thread.
 libublk = "0.4.8"
 io-uring = "0.7"
-# #1003: jemalloc as the global allocator (prod is musl-static; musl
-# mallocng retained 23 GB of ~48 MiB groups under chunk-buffer churn)
-# + the sampled heap profiler (SIGUSR2 → pprof dump) + allocator
-# stats exported as first-class Prometheus gauges. Linux-gated the
-# same way as userfaultfd so macOS dev builds stay allocator-default.
-tikv-jemallocator = { workspace = true }
-tikv-jemalloc-ctl = { workspace = true }
-jemalloc_pprof = { workspace = true }
 
 [dev-dependencies]
 engram-uffd-handler.workspace = true
