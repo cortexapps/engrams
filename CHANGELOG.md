@@ -79,6 +79,9 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Fixed
 
+- The orchestrator could crash when the coordinator stopped answering keepalive pings, for
+  example while it was close to its memory limit. Every orchestrator pod connected to that
+  coordinator exited in the same second. ([#1872])
 - The chunk sweep ran out of memory on every run once the fleet pinned enough chunks, so it
   never finished and reclaimed nothing. Its pin set now has a memory budget and uses 9
   bytes per chunk instead of 33. A sweep that stops in its delete pass still moves the
@@ -493,3 +496,4 @@ The first tagged release. See the
 [#1850]: https://github.com/cortexapps/engrams/pull/1850
 [#1860]: https://github.com/cortexapps/engrams/pull/1860
 [#1869]: https://github.com/cortexapps/engrams/pull/1869
+[#1872]: https://github.com/cortexapps/engrams/pull/1872
