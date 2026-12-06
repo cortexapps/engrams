@@ -1,7 +1,7 @@
 name: Auto-enqueue green PRs
 
 # Enqueues green, auto-merge-enabled PRs into the merge queue — the rulesets
-# auto-merge workaround. Serves two producers that enable auto-merge elsewhere:
+# auto-merge workaround — and approves the Dependabot ones first. Serves two producers that enable auto-merge elsewhere:
 #   - Dependabot patch/minor bumps (enabled by dependabot-auto-merge.yml), and
 #   - automated Firecracker-fork upstream bumps labeled `fc-fork-bump` (opened +
 #     auto-merge-enabled by rebase-fc-fork.yml, ADR 0045 Phase B M4).
@@ -154,6 +154,7 @@ jobs:
             core.setOutput('pr_node_id', pr.node_id);
             core.setOutput('head_sha', headSha);
             core.setOutput('pr_number', String(pr.number));
+            core.setOutput('is_dependabot', String(isDependabot));
 
       - name: Generate App token
         if: steps.gate.outputs.enqueue == 'true'
@@ -162,6 +163,25 @@ jobs:
         with:
           app-id: ${{ secrets.AUTOMERGE_APP_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      # The `main` ruleset needs one approval, and a push dismisses it.
+      # Approving here, on every green CI run, covers a rebase that anyone
+      # requested. The App is a different identity from dependabot[bot],
+      # and its key never reaches a Dependabot-triggered run. `--approve`
+      # is skipped when the PR already has a current approval.
+      - name: Approve Dependabot PR
+        if: steps.gate.outputs.enqueue == 'true' && steps.gate.outputs.is_dependabot == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.gate.outputs.pr_number }}
+        run: |
+          decision=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json reviewDecision -q .reviewDecision)
+          if [ "$decision" = "APPROVED" ]; then
+            echo "PR #${PR_NUMBER} is already approved."
+          else
+            gh pr review "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --approve \
+              --body "Auto-approved: Dependabot patch/minor bump, all required checks green."
+          fi
 
       - name: Enqueue into merge queue
         if: steps.gate.outputs.enqueue == 'true'
