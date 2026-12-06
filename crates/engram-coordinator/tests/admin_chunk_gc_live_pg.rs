@@ -1227,7 +1227,8 @@ async fn mark_pass_walks_every_page_of_the_chunk_space() {
 }
 
 /// A promote-pass failure must NOT throw away the mark pass's cursor
-/// progress.
+/// progress. The fault is a manifest published during the mark pass
+/// that the promote pass's refresh cannot read.
 ///
 /// The two passes fail independently, and the mark pass is what advances
 /// the shard cursor. Propagating a promote error out of
@@ -1241,44 +1242,36 @@ async fn mark_pass_walks_every_page_of_the_chunk_space() {
 async fn promote_failure_preserves_mark_cursor_progress() {
     let Some(rig) = rig().await else { return };
 
-    // A ChunkStore keeps its last 16 manifests. With 32 pinned, the mark
-    // pass makes 32 manifest GETs, and the promote pass must read at
-    // least 16 of them from the store again.
-    const PINNED: u64 = 32;
-    for i in 0..PINNED {
-        let content = format!("keepme-{i}");
-        let session_disk =
-            seed_manifest(&rig.chunk_store, &[content.as_bytes()], ManifestKind::Disk).await;
-        let session_id = rig
-            .meta
-            .create_session(SessionSpec {
-                image: format!("promote-fault:{}", Uuid::new_v4()),
-                mode: SessionMode::Agent,
-            })
-            .await
-            .expect("create session");
-        rig.meta
-            .transition_session_created(session_id, SandboxId::new())
-            .await
-            .expect("assign sandbox");
-        record_disk_snapshot(&rig, session_id, session_disk).await;
-    }
-
+    let kept = seed_manifest(&rig.chunk_store, &[b"keepme"], ManifestKind::Disk).await;
+    let session_id = rig
+        .meta
+        .create_session(SessionSpec {
+            image: format!("promote-fault:{}", Uuid::new_v4()),
+            mode: SessionMode::Agent,
+        })
+        .await
+        .expect("create session");
+    rig.meta
+        .transition_session_created(session_id, SandboxId::new())
+        .await
+        .expect("assign sandbox");
+    record_disk_snapshot(&rig, session_id, kept).await;
     let orphan = plant_orphan(rig.blob.as_ref()).await;
 
-    // Fail manifest GETs after the mark pass's: its collect succeeds, the
-    // promote pass's collect does not.
-    let (faulty, _counters) = engram_testkit::storage::FaultyBlobStorage::arc(
-        rig.blob.clone(),
-        engram_testkit::storage::FaultPlan::new().with_get(engram_testkit::storage::GetFault {
-            key: engram_testkit::storage::KeyMatch::Contains("manifests/".to_string()),
-            when: engram_testkit::storage::When::FromNth(PINNED + 1),
-            kind: engram_testkit::storage::GetFaultKind::NotFound(
-                engram_testkit::storage::InjectedError::Sdk("injected promote fault".into()),
-            ),
-        }),
-    );
-    let faulty_store = ChunkStore::new(faulty.clone());
+    // While the mark pass walks, a snapshot is recorded whose manifest
+    // cannot be read. That moves the generation, so the promote pass
+    // refreshes its pin set before its first batch, and the refresh
+    // fails: the promote pass fails after a complete mark pass.
+    let late = seed_manifest(&rig.chunk_store, &[b"late"], ManifestKind::Disk).await;
+    let blob: Arc<dyn BlobStorage> = Arc::new(PublishDuringMark {
+        inner: rig.blob.clone(),
+        meta: rig.meta.clone(),
+        session_id,
+        late,
+        refuse_late: true,
+        published: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store = ChunkStore::new(blob.clone());
 
     let cfg = ChunkGcConfig {
         grace_period: Duration::from_secs(0),
@@ -1287,8 +1280,8 @@ async fn promote_failure_preserves_mark_cursor_progress() {
     };
     let report = run_one_sweep_inner(
         rig.meta.clone(),
-        faulty.clone(),
-        &faulty_store,
+        blob.clone(),
+        &store,
         &cfg,
         SweepMode::Full,
         &system_clock(),
@@ -1303,28 +1296,30 @@ async fn promote_failure_preserves_mark_cursor_progress() {
     );
     assert!(
         report.promote_error.is_some(),
-        "the injected fault should have failed the promote pass"
+        "the refresh of the unreadable manifest should have failed the promote pass"
     );
     assert_eq!(
         report.promoted_deletes, 0,
         "nothing deleted when promote could not verify the pin set"
     );
-
     // The load-bearing assertions: the mark pass's work survives.
     assert!(
         report.full_cycle_completed,
         "the mark pass walked the space"
     );
     assert_eq!(report.shards_scanned, 256);
-    assert_eq!(report.candidates_marked, 1, "the orphan was still marked");
+    // The orphan, and the late manifest's chunk: it was unpinned when the
+    // mark pass collected. The promote pass's re-check is what rescues a
+    // chunk pinned after that, and here it fails before any delete.
+    assert_eq!(report.candidates_marked, 2, "the orphan was still marked");
     assert_eq!(
         rig.meta
             .count_gc_candidates(GC_CANDIDATE_EXACT_CAP)
             .await
             .expect("count")
             .count,
-        1,
-        "the candidate row is committed despite the promote failure"
+        2,
+        "the candidate rows are committed despite the promote failure"
     );
     // And the orphan's blob is untouched — a failed promote deletes
     // nothing, it does not delete blindly.
@@ -1335,6 +1330,164 @@ async fn promote_failure_preserves_mark_cursor_progress() {
             .expect("exists"),
         "a failed promote must not delete"
     );
+}
+
+/// A chunk pinned while the mark pass walks is marked, because the mark
+/// pass's pin set predates the pin. The promote pass reuses that set, and
+/// the moved generation makes it refresh before its first batch: the
+/// refresh folds the new manifest in, so the chunk is rescued, not
+/// deleted. Deleting it would lose data the new snapshot references.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn a_chunk_pinned_during_the_mark_pass_is_not_deleted() {
+    let Some(rig) = rig().await else { return };
+    let session_id = rig
+        .meta
+        .create_session(SessionSpec {
+            image: format!("pin-during-mark:{}", Uuid::new_v4()),
+            mode: SessionMode::Agent,
+        })
+        .await
+        .expect("create session");
+    rig.meta
+        .transition_session_created(session_id, SandboxId::new())
+        .await
+        .expect("assign sandbox");
+    let orphan = plant_orphan(rig.blob.as_ref()).await;
+    let late = seed_manifest(&rig.chunk_store, &[b"pinned-mid-mark"], ManifestKind::Disk).await;
+    let blob: Arc<dyn BlobStorage> = Arc::new(PublishDuringMark {
+        inner: rig.blob.clone(),
+        meta: rig.meta.clone(),
+        session_id,
+        late,
+        refuse_late: false,
+        published: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store = ChunkStore::new(blob.clone());
+    let cfg = ChunkGcConfig {
+        grace_period: Duration::from_secs(0),
+        shard_concurrency: 64,
+        ..Default::default()
+    };
+    let report = run_one_sweep_inner(
+        rig.meta.clone(),
+        blob.clone(),
+        &store,
+        &cfg,
+        SweepMode::Full,
+        &system_clock(),
+        0,
+    )
+    .await;
+
+    assert!(report.mark_error.is_none() && report.promote_error.is_none());
+    assert_eq!(report.candidates_marked, 2, "the orphan and the late chunk");
+    assert_eq!(report.promoted_deletes, 1, "only the orphan");
+    assert_eq!(
+        report.promote_repinned_skips, 1,
+        "the late chunk is rescued"
+    );
+    let pinned = ChunkHash::of(b"pinned-mid-mark");
+    assert!(
+        rig.blob
+            .exists(&pinned.storage_key())
+            .await
+            .expect("exists"),
+        "a chunk the new snapshot references must survive"
+    );
+    assert!(!rig
+        .blob
+        .exists(&orphan.storage_key())
+        .await
+        .expect("exists"));
+}
+
+/// Blob storage that records a snapshot of `late` on the first chunk
+/// listing (the mark pass's walk), and with `refuse_late` fails every
+/// read of that manifest. Everything else goes to `inner`.
+struct PublishDuringMark {
+    inner: Arc<dyn BlobStorage>,
+    meta: Arc<dyn MetadataStore>,
+    session_id: engram_core::SessionId,
+    late: ManifestRef,
+    refuse_late: bool,
+    published: std::sync::atomic::AtomicBool,
+}
+
+impl PublishDuringMark {
+    fn refuse(&self, key: &str) -> Result<(), engram_core::BlobError> {
+        if self.refuse_late && key == self.late.storage_key() {
+            return Err(engram_core::BlobError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStorage for PublishDuringMark {
+    async fn put_streaming(
+        &self,
+        key: &str,
+        body: engram_core::traits::ByteStream,
+    ) -> Result<u64, engram_core::BlobError> {
+        self.inner.put_streaming(key, body).await
+    }
+    async fn get_streaming(
+        &self,
+        key: &str,
+    ) -> Result<engram_core::traits::ByteStream, engram_core::BlobError> {
+        self.refuse(key)?;
+        self.inner.get_streaming(key).await
+    }
+    async fn get(&self, key: &str) -> Result<bytes::Bytes, engram_core::BlobError> {
+        self.refuse(key)?;
+        self.inner.get(key).await
+    }
+    async fn head(
+        &self,
+        key: &str,
+    ) -> Result<engram_core::traits::BlobObjectMeta, engram_core::BlobError> {
+        self.inner.head(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), engram_core::BlobError> {
+        self.inner.delete(key).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, engram_core::BlobError> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<engram_core::traits::ListPage, engram_core::BlobError> {
+        if prefix.starts_with("chunks/")
+            && !self
+                .published
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.meta
+                .record_snapshot(SnapshotRecord {
+                    id: SnapshotId::new(),
+                    session_id: Some(self.session_id),
+                    host_id: None,
+                    image_version: "disk-only".into(),
+                    size_bytes: 0,
+                    created_at: Utc::now(),
+                    last_accessed_at: Utc::now(),
+                    swap_manifest: None,
+                    disk_manifest: Some(self.late),
+                    memory_manifest: None,
+                    recoverable: true,
+                    aux_bundles: vec![],
+                    events_cursor: None,
+                    fc_snapshot_version: None,
+                })
+                .await
+                .expect("record snapshot during mark");
+        }
+        self.inner.list_prefix_page(prefix, cursor, limit).await
+    }
 }
 
 /// The pin set stays within `pin_set_budget_bytes` by covering fewer
@@ -1512,4 +1665,35 @@ async fn deletes_failing_in_consecutive_shards_stop_the_promote_pass() {
         2,
         "one failed delete in each of the first two shards, then the pass stops"
     );
+}
+
+/// A spent mark budget still walks one group of shards, so the cursor
+/// moves. The budget counts from the end of the pin-set collect; when it
+/// counted the collect too, a slow collect left `scanned=0` every tick.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn a_spent_mark_budget_still_walks_one_group() {
+    let Some(rig) = rig().await else { return };
+    let cfg = ChunkGcConfig {
+        mark_budget: Duration::from_secs(0),
+        shard_concurrency: 4,
+        grace_period: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let report = run_one_sweep_inner(
+        rig.meta.clone(),
+        rig.blob.clone(),
+        &rig.chunk_store,
+        &cfg,
+        SweepMode::DryRun,
+        &system_clock(),
+        10,
+    )
+    .await;
+    assert_eq!(
+        report.shards_scanned, 4,
+        "one group of shard_concurrency shards"
+    );
+    assert_eq!(report.next_shard, 14, "the cursor moves past the group");
+    assert!(report.mark_error.is_none());
 }

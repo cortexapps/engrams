@@ -2447,6 +2447,7 @@ dependencies = [
  "engram-git-dev",
  "engram-git-github",
  "engram-harness-proto",
+ "engram-heap-profile",
  "engram-host-agent",
  "engram-kms-aws",
  "engram-mount-manifest",
@@ -2838,6 +2839,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-heap-profile"
+version = "0.1.0"
+dependencies = [
+ "jemalloc_pprof",
+ "metrics",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
+ "tokio",
+ "tracing",
+ "workspace-hack",
+]
+
+[[package]]
 name = "engram-host-agent"
 version = "0.1.0"
 dependencies = [
@@ -2861,6 +2875,7 @@ dependencies = [
  "engram-fill",
  "engram-harness-noop",
  "engram-harness-proto",
+ "engram-heap-profile",
  "engram-host-core",
  "engram-migrate-proto",
  "engram-oci",
@@ -2882,7 +2897,6 @@ dependencies = [
  "futures-util",
  "hex",
  "io-uring",
- "jemalloc_pprof",
  "libc",
  "libublk",
  "metrics",
@@ -2895,8 +2909,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "tikv-jemalloc-ctl",
- "tikv-jemallocator",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite 0.30.0",
