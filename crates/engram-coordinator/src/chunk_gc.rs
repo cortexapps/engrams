@@ -671,8 +671,13 @@ async fn promote_expired(
     // re-pinned mid-drain — the content-addressed "image refresh
     // re-pins a shared base-memory chunk" case — and 404 the manifest
     // that now references it.
-    let mut pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
+    //
+    // Read the generation BEFORE the collect. A publish that commits
+    // after the collect's last ref read then shows as a moved generation
+    // at the next batch. Read after the collect, its generation would be
+    // taken as current while its pins are missing from the set.
     let mut pin_gen = meta.chunk_generation().await?;
+    let mut pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
     let mut pin_refreshes = 0usize;
 
     'shards: for &shard in shards {
@@ -701,8 +706,8 @@ async fn promote_expired(
                 // memory property while restoring the freshness check.
                 // `take` for the drop side effect, not the value.
                 drop(std::mem::take(&mut pin_set));
+                pin_gen = gen_now;
                 pin_set = collect_pin_set(meta, chunk_store, cfg, shards).await?;
-                pin_gen = meta.chunk_generation().await?;
                 pin_refreshes += 1;
             }
             // A pin set that grew past the budget covers fewer shards. An
