@@ -2313,8 +2313,8 @@ impl MetadataStore for SimMetadataStore {
         Ok(crossed)
     }
 
-    /// Every Active+bound session with its newest event (fallback:
-    /// created_at) — TTL params unused, classification is caller-side.
+    /// Every Active+bound session with its newest event kind and
+    /// `quiet_since` — TTL params unused, classification is caller-side.
     async fn list_idle_scan_candidates(
         &self,
         _soft_ttl_secs: i64,
@@ -2327,13 +2327,21 @@ impl MetadataStore for SimMetadataStore {
             .values()
             .filter(|r| r.session.status == SessionState::Active && r.session.sandbox_id.is_some())
             .map(|r| {
-                let last = db.session_events.get(&r.session.id).and_then(|v| v.last());
+                let newest_first = db
+                    .session_events
+                    .get(&r.session.id)
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .map(|e| (e.kind.as_str(), e.created_at));
+                let (quiet_since, last_event_kind) =
+                    engram_core::traits::metadata::quiet_since(newest_first, r.session.created_at);
                 engram_core::traits::metadata::IdleScanCandidate {
                     session_id: r.session.id,
                     sandbox_id: r.session.sandbox_id,
                     host_id: r.session.host_id,
-                    last_event_at: last.map(|e| e.created_at).unwrap_or(r.session.created_at),
-                    last_event_kind: last.map(|e| e.kind.clone()),
+                    quiet_since,
+                    last_event_kind,
                     shell_pinned_until: r.shell_pinned_until,
                 }
             })

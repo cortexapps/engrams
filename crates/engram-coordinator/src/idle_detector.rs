@@ -8,10 +8,14 @@
 //! detector's EXACT semantics:
 //!
 //! - **soft TTL** (default 300s, `ENGRAM_IDLE_TTL_SECS`): newest event
-//!   is `harness_idle` and older than the TTL — the agent finished a
-//!   turn and nobody followed up. (An interleaving event replaces
-//!   `harness_idle` as newest, which is the hub's clear-on-any-event
-//!   rule by construction.)
+//!   is `harness_idle` and the session has been quiet for the TTL — the
+//!   agent finished a turn and nobody followed up. (An interleaving event
+//!   replaces `harness_idle` as newest, which is the hub's
+//!   clear-on-any-event rule by construction.) Quiet time counts from the
+//!   first of a run of re-announced states: every checkpoint makes the
+//!   harness reattach and log `harness_idle` again, and a checkpoint
+//!   interval below the TTL would otherwise keep the session resident
+//!   forever.
 //! - **hard TTL** (default 28800s = 8h, `ENGRAM_IDLE_HARD_TTL_SECS`):
 //!   any-event silence — the backstop for adapters that never emit
 //!   `Idle`.
@@ -223,8 +227,7 @@ fn classify(
     if c.shell_pinned_until.is_some_and(|t| t > now) {
         return None;
     }
-    let last = c.last_event_at;
-    let age = now.signed_duration_since(last).to_std().ok()?;
+    let age = now.signed_duration_since(c.quiet_since).to_std().ok()?;
     if age >= cfg.hard_ttl {
         return Some(IdleKind::Hard);
     }
@@ -294,7 +297,7 @@ async fn nominate(
                 session_id = %c.session_id,
                 sandbox_id = ?c.sandbox_id,
                 kind = ?kind,
-                last_event_at = %c.last_event_at,
+                quiet_since = %c.quiet_since,
                 "idle detector nominated session for eviction",
             );
             let _ = state
@@ -352,7 +355,7 @@ mod tests {
             suggested_title: None,
         };
         let (state, mini, _local) = build_state_for_session(session);
-        // No events at all → last_event_at falls back to created_at
+        // No events at all → quiet_since falls back to created_at
         // (8h20m ago) → hard TTL (8h) crossed.
         run_once(&IdleDetectorConfig::default(), &state)
             .await
@@ -369,6 +372,57 @@ mod tests {
         );
     }
 
+    /// A guest checkpointed every minute reattaches its harness every
+    /// minute, and each reattach logs `harness_idle` again. The session
+    /// still went quiet when its first idle landed, so the soft TTL fires.
+    #[tokio::test]
+    async fn run_once_nominates_through_reattach_reannouncements() {
+        use crate::state::tests::build_state_for_session;
+        use engram_core::types::event::PersistedEvent;
+        let now = Utc::now();
+        let id = SessionId::new();
+        let session = engram_core::types::Session {
+            id,
+            status: engram_core::types::SessionState::Active,
+            host_id: None,
+            sandbox_id: Some(SandboxId::new()),
+            image: "test/repo:idle-reattach".into(),
+            mode: engram_core::types::session::SessionMode::Agent,
+            created_at: now - chrono::Duration::seconds(3_600),
+            last_active_at: now - chrono::Duration::seconds(3_600),
+            last_event_at: None,
+            park_rung: 0,
+            parked_at: None,
+            suggested_title: None,
+        };
+        let (state, mini, _local) = build_state_for_session(session);
+        let event = |idx: i64, kind: &str, age_secs: i64| PersistedEvent {
+            idx,
+            kind: kind.into(),
+            payload: serde_json::json!({}),
+            created_at: now - chrono::Duration::seconds(age_secs),
+            recovery_epoch: 0,
+            rewound_at: None,
+        };
+        {
+            let mut events = mini.events.lock();
+            events.push(event(0, "run_completed", 3_000));
+            // The first idle is 50 minutes old; one re-announcement a
+            // minute since then, the newest a minute ago.
+            for (idx, age) in (1..).zip((30..=3_000).rev().step_by(60)) {
+                events.push(event(idx, "harness_idle", age));
+            }
+        }
+        run_once(&IdleDetectorConfig::default(), &state)
+            .await
+            .expect("run_once");
+        assert_eq!(
+            mini.session.lock().status,
+            engram_core::types::SessionState::Evicting,
+            "re-announced idles must not keep a quiet session resident",
+        );
+    }
+
     fn cand(
         now: DateTime<Utc>,
         age_secs: i64,
@@ -379,7 +433,7 @@ mod tests {
             session_id: SessionId::new(),
             sandbox_id: Some(SandboxId::new()),
             host_id: None,
-            last_event_at: now - chrono::Duration::seconds(age_secs),
+            quiet_since: now - chrono::Duration::seconds(age_secs),
             last_event_kind: kind.map(String::from),
             shell_pinned_until: pinned_in.map(|s| now + chrono::Duration::seconds(s)),
         }
