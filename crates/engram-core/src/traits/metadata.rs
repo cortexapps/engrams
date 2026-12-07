@@ -113,12 +113,87 @@ pub struct IdleScanCandidate {
     pub session_id: SessionId,
     pub sandbox_id: Option<crate::SandboxId>,
     pub host_id: Option<crate::HostId>,
-    /// Newest session_event time, falling back to the session's
-    /// created_at when no events exist yet.
-    pub last_event_at: chrono::DateTime<chrono::Utc>,
+    /// When the session last did something: see [`quiet_since`].
+    pub quiet_since: chrono::DateTime<chrono::Utc>,
     /// Kind of the newest event (`None` = no events yet).
     pub last_event_kind: Option<String>,
     pub shell_pinned_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Harness states that a harness announces again on every reattach.
+/// Every Firecracker snapshot resets vsock, so each checkpoint makes the
+/// harness reattach and log its current state again.
+pub const REANNOUNCED_EVENT_KINDS: [&str; 3] = ["harness_idle", "harness_parked", "harness_busy"];
+
+/// When a session last did something, from its events newest first
+/// (falling back to `created_at` when there are none), and the newest
+/// event's kind. A trailing run of one re-announced state counts from
+/// the run's first event: the later ones are reattaches, not activity.
+pub fn quiet_since<'a>(
+    newest_first: impl IntoIterator<Item = (&'a str, chrono::DateTime<chrono::Utc>)>,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> (chrono::DateTime<chrono::Utc>, Option<String>) {
+    let mut events = newest_first.into_iter();
+    let Some((kind, mut since)) = events.next() else {
+        return (created_at, None);
+    };
+    if REANNOUNCED_EVENT_KINDS.contains(&kind) {
+        for (_, at) in events.take_while(|(older, _)| *older == kind) {
+            since = at;
+        }
+    }
+    (since, Some(kind.to_owned()))
+}
+
+#[cfg(test)]
+mod quiet_since_tests {
+    use super::quiet_since;
+    use chrono::{DateTime, Duration, Utc};
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + Duration::seconds(secs)
+    }
+
+    #[test]
+    fn no_events_is_quiet_since_creation() {
+        assert_eq!(quiet_since([], at(5)), (at(5), None));
+    }
+
+    #[test]
+    fn a_run_of_one_reannounced_state_counts_from_its_first_event() {
+        let newest_first = [
+            ("harness_idle", at(40)),
+            ("harness_idle", at(30)),
+            ("harness_idle", at(20)),
+            ("run_completed", at(10)),
+        ];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(20), Some("harness_idle".into()))
+        );
+    }
+
+    #[test]
+    fn a_change_of_state_starts_a_new_run() {
+        let newest_first = [
+            ("harness_idle", at(40)),
+            ("harness_busy", at(30)),
+            ("harness_idle", at(20)),
+        ];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(40), Some("harness_idle".into()))
+        );
+    }
+
+    #[test]
+    fn other_kinds_count_from_the_newest_event() {
+        let newest_first = [("agent_message", at(40)), ("agent_message", at(30))];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(40), Some("agent_message".into()))
+        );
+    }
 }
 
 /// ADR 0103: the two durable-exec lifecycle markers in the session event
@@ -856,7 +931,7 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<(), MetaError>;
 
     /// ADR 0073 phase 4: one row per Active+bound session for the idle
-    /// scan — newest event (kind + time), host, and the shell pin. The
+    /// scan — newest event kind, [`quiet_since`], host, and the shell pin. The
     /// detector classifies soft/hard client-side so the TTL policy
     /// lives in one place.
     async fn list_idle_scan_candidates(

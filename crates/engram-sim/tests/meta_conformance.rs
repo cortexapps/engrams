@@ -7457,3 +7457,64 @@ conformance!(
     t_capture_job_epoch_fences_reassignment_and_redrive,
     super::capture_job_epoch_fences_reassignment_and_redrive
 );
+
+/// The idle scan's `quiet_since`: a trailing run of one re-announced
+/// harness state counts from the run's first event, any other newest
+/// event counts from itself, and a session with no events counts from
+/// its creation. Only Active, bound sessions are listed.
+async fn idle_scan_quiet_since(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let id = meta.create_session(spec("conf:idle-scan")).await.unwrap();
+    meta.transition_session_created(id, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    let candidate = || async {
+        let all = meta.list_idle_scan_candidates(300, 28_800).await.unwrap();
+        let mine: Vec<_> = all.into_iter().filter(|c| c.session_id == id).collect();
+        assert_eq!(mine.len(), 1, "an Active, bound session is listed once");
+        let c = mine.into_iter().next().unwrap();
+        (c.quiet_since, c.last_event_kind)
+    };
+    let created_at = meta.get_session(id).await.unwrap().created_at;
+    assert_eq!(candidate().await, (created_at, None));
+
+    let append = |kind: &'static str| async move {
+        ctx.clock.advance(Duration::from_secs(60));
+        meta.append_session_event(id, kind, serde_json::json!({}))
+            .await
+            .unwrap();
+        ctx.clock.now_utc()
+    };
+    let completed = append("run_completed").await;
+    assert_eq!(candidate().await, (completed, Some("run_completed".into())));
+
+    let first_idle = append("harness_idle").await;
+    for _ in 0..3 {
+        append("harness_idle").await;
+    }
+    assert_eq!(candidate().await, (first_idle, Some("harness_idle".into())));
+
+    let busy = append("harness_busy").await;
+    assert_eq!(candidate().await, (busy, Some("harness_busy".into())));
+    let idle_again = append("harness_idle").await;
+    append("harness_idle").await;
+    assert_eq!(candidate().await, (idle_again, Some("harness_idle".into())));
+
+    append("agent_message").await;
+    let newest = append("agent_message").await;
+    assert_eq!(candidate().await, (newest, Some("agent_message".into())));
+
+    meta.transition_session(id, SessionState::Evicting, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert!(meta
+        .list_idle_scan_candidates(300, 28_800)
+        .await
+        .unwrap()
+        .iter()
+        .all(|c| c.session_id != id));
+}
+conformance!(t_idle_scan_quiet_since, super::idle_scan_quiet_since);

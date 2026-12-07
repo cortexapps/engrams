@@ -3137,13 +3137,12 @@ impl MetadataStore for PostgresStore {
         Ok(attempts.max(0) as u32)
     }
 
-    /// ADR 0034 L3 backstop: Active sessions whose newest
-    /// session_events row is older than `idle_for_secs`. COALESCE to
-    /// the session's own `created_at` covers a freshly-created Active
-    /// session that has not emitted events yet (it still gets the
-    /// full TTL before the backstop will touch it). The per-session
-    /// MAX is served by `idx_session_events_session_created`
-    /// (migration 0050).
+    /// Every Active+bound session with its newest event kind and
+    /// `quiet_since` (see `engram_core::traits::metadata::quiet_since`).
+    /// `created_at` covers a session with no events yet. `le` reads the
+    /// newest row; when it is a re-announced state, `before_run` walks back
+    /// over the run to the newest row of another kind and `run` reads the
+    /// row after it. All three walk the `(session_id, idx)` primary key.
     async fn list_idle_scan_candidates(
         &self,
         _soft_ttl_secs: i64,
@@ -3159,7 +3158,8 @@ impl MetadataStore for PostgresStore {
         let rows = sqlx::query(
             r#"
             SELECT s.id, s.sandbox_id, s.host_id, s.shell_pinned_until, s.created_at,
-                   le.kind AS last_kind, le.created_at AS last_event_at
+                   le.kind AS last_kind,
+                   COALESCE(run.created_at, le.created_at) AS quiet_since
             FROM sessions s
             LEFT JOIN LATERAL (
                 SELECT e.kind, e.created_at
@@ -3168,9 +3168,24 @@ impl MetadataStore for PostgresStore {
                 ORDER BY e.idx DESC
                 LIMIT 1
             ) le ON true
+            LEFT JOIN LATERAL (
+                SELECT e.idx
+                FROM session_events e
+                WHERE e.session_id = s.id AND e.kind <> le.kind
+                ORDER BY e.idx DESC
+                LIMIT 1
+            ) before_run ON le.kind = ANY($1)
+            LEFT JOIN LATERAL (
+                SELECT e.created_at
+                FROM session_events e
+                WHERE e.session_id = s.id AND e.idx > COALESCE(before_run.idx, -1)
+                ORDER BY e.idx
+                LIMIT 1
+            ) run ON le.kind = ANY($1)
             WHERE s.status = 'active' AND s.sandbox_id IS NOT NULL
             "#,
         )
+        .bind(&engram_core::traits::metadata::REANNOUNCED_EVENT_KINDS[..])
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -3181,13 +3196,13 @@ impl MetadataStore for PostgresStore {
             let host: Option<uuid::Uuid> = r.try_get("host_id").map_err(db_err)?;
             let created_at: chrono::DateTime<chrono::Utc> =
                 r.try_get("created_at").map_err(db_err)?;
-            let last_event_at: Option<chrono::DateTime<chrono::Utc>> =
-                r.try_get("last_event_at").map_err(db_err)?;
+            let quiet_since: Option<chrono::DateTime<chrono::Utc>> =
+                r.try_get("quiet_since").map_err(db_err)?;
             out.push(engram_core::traits::metadata::IdleScanCandidate {
                 session_id: SessionId::from(id),
                 sandbox_id: sandbox.map(SandboxId::from),
                 host_id: host.map(engram_core::HostId::from),
-                last_event_at: last_event_at.unwrap_or(created_at),
+                quiet_since: quiet_since.unwrap_or(created_at),
                 last_event_kind: r.try_get("last_kind").map_err(db_err)?,
                 shell_pinned_until: r.try_get("shell_pinned_until").map_err(db_err)?,
             });

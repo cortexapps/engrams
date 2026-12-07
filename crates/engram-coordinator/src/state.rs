@@ -2545,9 +2545,8 @@ pub(crate) mod tests {
     #[async_trait]
     impl MetadataStore for MiniMeta {
         /// ADR 0073: derive the idle-scan candidate from the mock's own
-        /// session + event rows — the same "newest event" semantics the
-        /// PG lateral implements, so idle_detector tests exercise real
-        /// classification against realistic state.
+        /// session + event rows with the stores' `quiet_since`, so
+        /// idle_detector tests exercise real classification.
         async fn list_idle_scan_candidates(
             &self,
             _soft_ttl_secs: i64,
@@ -2558,13 +2557,16 @@ pub(crate) mod tests {
                 return Ok(Vec::new());
             }
             let events = self.events.lock();
-            let last = events.last();
+            let (quiet_since, last_event_kind) = engram_core::traits::metadata::quiet_since(
+                events.iter().rev().map(|e| (e.kind.as_str(), e.created_at)),
+                session.created_at,
+            );
             Ok(vec![engram_core::traits::metadata::IdleScanCandidate {
                 session_id: session.id,
                 sandbox_id: session.sandbox_id,
                 host_id: session.host_id,
-                last_event_at: last.map(|e| e.created_at).unwrap_or(session.created_at),
-                last_event_kind: last.map(|e| e.kind.clone()),
+                quiet_since,
+                last_event_kind,
                 shell_pinned_until: None,
             }])
         }
