@@ -775,7 +775,8 @@ async fn main() -> Result<(), CoordinatorError> {
     // ADR 0057 C2: the broker carries the static mint-kind registry; engines are
     // built lazily from `services.secrets` (org store → deployment → the boot-env
     // fallback layered above), so no eager GitHub App build at boot.
-    let integrations = engram_coordinator::integrations::IntegrationBroker::new();
+    let integrations = engram_coordinator::integrations::IntegrationBroker::new()
+        .with_remote(engram_coordinator::integrations::RemoteConnectionBroker::from_env());
 
     // ADR 0051: the coordinator no longer assembles a human auth runtime.
     // The orchestrator owns auth/authz; the coordinator authenticates only

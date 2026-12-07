@@ -31,6 +31,7 @@ import type { ConnectError } from "@connectrpc/connect";
  * credential broker mints from the session's IMMUTABLE snapshot, not from the
  * current row — a connection edited after a session booted must not change
  * what that session can do — and the snapshot carries only these fields.
+ * `genericOidcIssuer` is absent on a snapshot an earlier build wrote.
  */
 export interface ProviderConnection {
   id: string;
@@ -38,9 +39,11 @@ export interface ProviderConnection {
   provider: string;
   displayName: string;
   config: Record<string, unknown>;
+  genericOidcIssuer?: boolean;
 }
 import type { IntegrationPolicyJson } from "../../connectors/registry.ts";
 import type { ResolvedIntegrationGrant } from "../grants.ts";
+import type { MintIdentity } from "../oidc.ts";
 
 /** A short-lived credential the proxy injects on the guest's behalf. */
 export interface MintedCredential {
@@ -50,15 +53,7 @@ export interface MintedCredential {
   expiresAt: Date;
 }
 
-/** Who the credential is minted for. Provider-neutral. */
-export interface MintIdentity {
-  sessionId: string;
-  organizationId: string;
-  connectionId: string;
-  userId: string;
-  /** Content hash of the compiled profile snapshot this session booted with. */
-  profileSnapshotId: string;
-}
+export type { MintIdentity };
 
 /** Provider-owned fixed credential use. It is never an OAuth scope. */
 export type CredentialPurpose = string;
@@ -75,7 +70,7 @@ export interface ProviderSetupDoc {
 
 /** What `setupDoc` needs from the deployment, rather than from the row. */
 export interface ProviderSetupContext {
-  /** Public OIDC issuer this deployment publishes. */
+  /** The public OIDC issuer the connection's assertions carry. */
   issuer: string;
   /** Deployment identity carried in the `engrams_organization` claim. */
   deploymentId: string;

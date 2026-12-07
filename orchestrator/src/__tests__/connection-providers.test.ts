@@ -224,7 +224,9 @@ describe("connection provider seam", () => {
         sessionId: "s",
         organizationId: "o",
         connectionId: "gcp-1",
+        provider: "gcp",
         userId: "u",
+        profileId: null,
         profileSnapshotId: "sha256:x",
       },
     );

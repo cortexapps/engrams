@@ -23,6 +23,7 @@ import type {
   IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import type { ProfileStore } from "../db/profiles.ts";
+import type { MintIdentity } from "../integrations/oidc.ts";
 import { invalidateRegistry } from "../connectors/registry.ts";
 import { IntegrationService } from "../gen/engram/app/v1/integration_pb.ts";
 import type { MintKind } from "../gen/engram/app/v1/mint_pb.ts";
@@ -170,6 +171,7 @@ function fakeConnectionStore(seed: IntegrationConnectionRow[] = []): Integration
         provider,
         displayName: `${provider} default`,
         isDefault: true,
+        genericOidcIssuer: true,
         config: {},
         enabled: true,
         testedAt: new Date(0),
@@ -186,6 +188,7 @@ function fakeConnectionStore(seed: IntegrationConnectionRow[] = []): Integration
         id: `connection-${sequence}`,
         ...input,
         isDefault: false,
+        genericOidcIssuer: true,
         enabled: false,
         testedAt: null,
         createdAt: now,
@@ -311,16 +314,20 @@ describe("IntegrationService (native)", () => {
   test("Google Cloud connection requires a successful WIF test before enable", async () => {
     const connections = fakeConnectionStore();
     const exchanged: string[] = [];
+    const exchangedIssuers: string[] = [];
+    const testIdentities: MintIdentity[] = [];
     const s = await spawn({
       getSession: makeGetSession("a", "admin"),
       connectors: fakeStore().store,
       connections,
       profiles: noProfiles,
-      issuer: "https://tenant.example/api/v1/integrations/google-cloud/oidc",
+      baseUrl: "https://tenant.example",
       deploymentId: "tenant.example",
       now: () => new Date("2026-07-31T12:02:00Z"),
-      googleExchange: async (_config, identity) => {
+      googleExchange: async (_config, identity, options) => {
         exchanged.push(identity.connectionId);
+        exchangedIssuers.push(options.issuer);
+        testIdentities.push(identity);
         return { accessToken: "host-only-token", expiresAt: new Date("2026-07-31T12:07:00Z") };
       },
     });
@@ -350,9 +357,9 @@ describe("IntegrationService (native)", () => {
       expect(setup.terraform).toContain(
         "assertion.engrams_organization == 'tenant.example'",
       );
-      expect(setup.terraform).toContain(
-        'issuer_uri        = "https://tenant.example/api/v1/integrations/google-cloud/oidc"',
-      );
+      // A connection this build creates trusts the generic issuer.
+      expect(setup.issuer).toBe("https://tenant.example/api/v1/oidc");
+      expect(setup.terraform).toContain('issuer_uri        = "https://tenant.example/api/v1/oidc"');
       expect(setup.gcloudScript).toContain("roles/iam.workloadIdentityUser");
       expect(setup.terraform).not.toContain("private_key");
 
@@ -377,6 +384,15 @@ describe("IntegrationService (native)", () => {
 
       expect((await s.client.testConnection({ id })).ok).toBe(true);
       expect(exchanged).toEqual([id]);
+      expect(exchangedIssuers).toEqual(["https://tenant.example/api/v1/oidc"]);
+      // A test mint has no session: a fresh UUID stands in for the subject,
+      // and no profile or snapshot is claimed.
+      expect(testIdentities[0]).toMatchObject({
+        provider: "gcp",
+        profileId: null,
+        profileSnapshotId: null,
+      });
+      expect(testIdentities[0]!.sessionId).toMatch(/^[0-9a-f-]{36}$/);
       expect((await s.client.setConnectionEnabled({ id, enabled: true })).connection!.enabled).toBe(true);
 
       const updated = await s.client.updateConnection({
@@ -387,6 +403,23 @@ describe("IntegrationService (native)", () => {
       });
       expect(updated.connection!.enabled).toBe(false);
       expect(updated.connection!.testedAt).toBe("");
+
+      // A connection from an earlier build keeps the issuer its WIF pool
+      // pins, in the setup document and in a mint, across an update.
+      (await connections.get(id))!.genericOidcIssuer = false;
+      await s.client.updateConnection({
+        id,
+        alias: "prod-readonly",
+        displayName: "Production read only",
+        googleCloud: created.connection!.googleCloud,
+      });
+      const legacyIssuer = "https://tenant.example/api/v1/integrations/google-cloud/oidc";
+      const legacySetup = await s.client.getGoogleCloudSetup({ id });
+      expect(legacySetup.issuer).toBe(legacyIssuer);
+      expect(legacySetup.terraform).toContain(`issuer_uri        = "${legacyIssuer}"`);
+      expect((await s.client.testConnection({ id })).ok).toBe(true);
+      expect(exchangedIssuers.at(-1)).toBe(legacyIssuer);
+
       expect((await s.client.deleteConnection({ id })).deleted).toBe(true);
     } finally {
       await s.close();
@@ -397,7 +430,7 @@ describe("IntegrationService (native)", () => {
     const s = await spawn({
       getSession: makeGetSession("a", "admin"),
       connectors: fakeStore().store,
-      issuer: "http://127.0.0.1:8787/api/v1/integrations/google-cloud/oidc",
+      baseUrl: "http://127.0.0.1:8787",
     });
     try {
       await expectErr(s.client.createConnection({

@@ -53,15 +53,15 @@ import {
 } from "../db/integration-connections.ts";
 import { makeProfileStore, type ProfileStore } from "../db/profiles.ts";
 import { makeIntegrationOidcKeyStore } from "../db/integration-oidc-keys.ts";
-import { assertGoogleCloudConfig, makeGoogleWifBroker } from "../integrations/google-wif.ts";
+import { assertGoogleCloudConfig } from "../integrations/google-wif.ts";
+import { connectionIssuer, oidcIssuer } from "../integrations/oidc.ts";
 import {
   connectionProvider,
   connectionProviders,
   makeConnectionProviders,
   type ConnectionProvider,
 } from "../integrations/providers/index.ts";
-import { makeGoogleProvider } from "../integrations/providers/google.ts";
-import { googleOidcIssuer } from "../routes/google-oidc.ts";
+import { makeGoogleProvider, type GoogleProviderDeps } from "../integrations/providers/google.ts";
 
 /** Logo upload cap — comfortably fits an SVG (KBs) or a square PNG at icon size. */
 const LOGO_MAX_BYTES = 512 * 1024;
@@ -134,8 +134,9 @@ export interface IntegrationDeps {
   connections?: IntegrationConnectionStore;
   profiles?: ProfileStore;
   now?: () => Date;
-  googleExchange?: ReturnType<typeof makeGoogleWifBroker>["exchange"];
-  issuer?: string;
+  googleExchange?: GoogleProviderDeps["exchange"];
+  /** The deployment's public URL. Defaults to the configured one. */
+  baseUrl?: string;
   /** Deployment identity emitted as the `engrams_organization` claim. */
   deploymentId?: string;
   /** Override the whole provider registry (a suite with its own providers). */
@@ -388,12 +389,15 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
   });
   const profiles = deps?.profiles ?? makeProfileStore(getDb());
   const now = deps?.now ?? (() => new Date());
-  const issuer = deps?.issuer ?? googleOidcIssuer();
+  const baseUrl = deps?.baseUrl ?? config.baseUrl;
+  // Deployment readiness depends on the public origin only, which every
+  // issuer shares.
+  const issuer = oidcIssuer(baseUrl);
   const deploymentId = deps?.deploymentId ?? config.deploymentId;
   // Tests inject a stub exchange; production takes the shared registry.
   const providers = deps?.providers ??
     (deps?.googleExchange
-      ? makeConnectionProviders([makeGoogleProvider({ exchange: deps.googleExchange })])
+      ? makeConnectionProviders([makeGoogleProvider({ exchange: deps.googleExchange, baseUrl })])
       : connectionProviders());
   const requireProvider = (key: string) => requireProviderIn(providers, key);
   const requireConnection = (id: string) => requireConnectionIn(providers, connections, id);
@@ -781,11 +785,13 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         // A real mint, discarded. Anything short of one leaves the operator to
         // discover a broken trust policy when a session boots.
         await provider.mint(row, {
-          sessionId: `connection-test:${row.id}`,
+          sessionId: crypto.randomUUID(),
           organizationId: deploymentId,
           connectionId: row.id,
+          provider: row.provider,
           userId: "administrator",
-          profileSnapshotId: "connection-test",
+          profileId: null,
+          profileSnapshotId: null,
         });
         await connections.markTested(row.id, now());
         return { ok: true, message: "credential exchange and impersonation succeeded" };
@@ -815,9 +821,10 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       await requireAdmin(ctx, getSession);
       const { row, provider } = await requireConnection(req.id);
       provider.assertDeploymentReady?.({ issuer, deploymentId });
-      const setup = provider.setupDoc(row, { issuer, deploymentId });
+      const connectionIss = connectionIssuer(row, baseUrl);
+      const setup = provider.setupDoc(row, { issuer: connectionIss, deploymentId });
       return {
-        issuer,
+        issuer: connectionIss,
         audience: setup.audience,
         subjectAttribute: "google.subject=assertion.sub",
         connectionAttribute: "attribute.engrams_connection=assertion.engrams_connection",

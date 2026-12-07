@@ -125,7 +125,11 @@ fails every Google Cloud mint during the roll and after a rollback.
 
 A connection that the new build creates cannot mint on an older build, because
 the older build always signs with the legacy `iss`. This applies to a rollback
-and to old pods during the roll.
+and to old pods during the roll. A session that an older build creates for such
+a connection has a snapshot without the flag, so it keeps the legacy `iss` and
+its mints fail for its whole life, also after the new build serves again. A new
+session corrects it. The older build also shows the legacy issuer in the setup
+document of such a connection.
 
 #### Claims contract and closed `subjectScope` enum
 

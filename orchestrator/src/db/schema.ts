@@ -1180,6 +1180,8 @@ export interface IntegrationConnectionSnapshot {
   provider: string;
   displayName: string;
   config: Record<string, unknown>;
+  /** Absent on a snapshot an earlier build wrote. See `connectionIssuer`. */
+  genericOidcIssuer?: boolean;
 }
 
 export const DEFAULT_PROFILE_NETWORK: ProfileNetwork = {
@@ -1750,6 +1752,9 @@ export const integrationConnection = pgTable(
     displayName: text("display_name").notNull(),
     isDefault: boolean("is_default").notNull().default(false),
     config: jsonb("config").$type<Record<string, unknown>>().notNull().default({}),
+    /** ADR 0127: false only on a row an earlier build created. See
+     * `connectionIssuer`. */
+    genericOidcIssuer: boolean("generic_oidc_issuer").notNull().default(false),
     enabled: boolean("enabled").notNull().default(false),
     testedAt: timestamp("tested_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

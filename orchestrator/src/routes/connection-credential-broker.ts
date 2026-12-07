@@ -7,7 +7,6 @@ import { ConnectError, Code } from "@connectrpc/connect";
 
 import { config } from "../config.ts";
 import { getDb } from "../db/client.ts";
-import { makeIntegrationOidcKeyStore } from "../db/integration-oidc-keys.ts";
 import {
   task,
   taskSession,
@@ -15,8 +14,7 @@ import {
   type ProfileIntegrationGrant,
 } from "../db/schema.ts";
 import { errorMessage, log as rootLog } from "../log.ts";
-import type { makeGoogleWifBroker } from "../integrations/google-wif.ts";
-import { makeGoogleProvider } from "../integrations/providers/google.ts";
+import { makeGoogleProvider, type GoogleProviderDeps } from "../integrations/providers/google.ts";
 import {
   connectionProviders,
   makeConnectionProviders,
@@ -25,7 +23,6 @@ import {
   type ProviderConnection,
 } from "../integrations/providers/index.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
-import { googleOidcIssuer } from "./google-oidc.ts";
 import { sessions as controlPlaneSessions } from "../control-plane/client.ts";
 
 /**
@@ -105,10 +102,11 @@ export function makeConnectionCredentialBrokerRoute(deps: {
   db?: ReturnType<typeof getDb>;
   bearer?: string;
   now?: () => Date;
-  issuer?: string;
+  /** The deployment's public URL. Defaults to the configured one. */
+  baseUrl?: string;
   /** Deployment identity emitted as the `engrams_organization` claim. */
   organizationId?: string;
-  exchange?: ReturnType<typeof makeGoogleWifBroker>["exchange"];
+  exchange?: GoogleProviderDeps["exchange"];
   /** Override the whole provider registry (a suite with its own providers). */
   providers?: ReadonlyMap<string, ConnectionProvider>;
   sessions?: CredentialBrokerSessionStore;
@@ -119,13 +117,14 @@ export function makeConnectionCredentialBrokerRoute(deps: {
   // This must match the coordinator's ENGRAM_CONNECTION_BROKER_BEARER.
   const bearer = deps.bearer ?? config.connectionBrokerBearer;
   const now = deps.now ?? (() => new Date());
-  const issuer = deps.issuer ?? googleOidcIssuer();
   const organizationId = deps.organizationId ?? config.deploymentId;
   // Minting is the provider's job. The broker owns what is provider-NEUTRAL:
   // authorization, session lifetime, the token cache, and the audit record.
   const providers = deps.providers ??
     (deps.exchange
-      ? makeConnectionProviders([makeGoogleProvider({ exchange: deps.exchange })])
+      ? makeConnectionProviders([
+          makeGoogleProvider({ exchange: deps.exchange, baseUrl: deps.baseUrl }),
+        ])
       : connectionProviders());
   const sessions = deps.sessions ?? {
     async get(sessionId: string): Promise<CredentialBrokerSession | null> {
@@ -230,7 +229,9 @@ export function makeConnectionCredentialBrokerRoute(deps: {
           sessionId: request.sessionId,
           organizationId,
           connectionId: request.connectionId,
+          provider: connection.provider,
           userId: principalId,
+          profileId: session.profileId,
           profileSnapshotId,
         }, purpose);
         token = { accessToken: minted.token, expiresAt: minted.expiresAt };

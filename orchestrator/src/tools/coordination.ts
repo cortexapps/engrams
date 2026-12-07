@@ -183,9 +183,13 @@ async function descendants(ctx: ToolContext): Promise<Array<TaskRow & { sessionI
   );
 }
 
-function snapshotConnectionStore(policy: TaskLaunchPolicy): IntegrationConnectionStore {
+/** A read-only connection store over the connections a parent launched with. */
+export function snapshotConnectionStore(
+  policy: Pick<TaskLaunchPolicy, "integrationConnections">,
+): IntegrationConnectionStore {
   const rows: IntegrationConnectionRow[] = policy.integrationConnections.map((connection) => ({
     ...connection,
+    genericOidcIssuer: connection.genericOidcIssuer ?? false,
     isDefault: false,
     enabled: true,
     testedAt: null,

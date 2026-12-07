@@ -161,6 +161,15 @@ pub enum CredentialMintSource {
         connection_id: String,
         provider: String,
     },
+    /// ADR 0127: the inject value is a token the orchestrator's connection
+    /// broker gets in exchange for a deployment-signed OIDC assertion. The
+    /// entry keeps its header template and the resolved value is the RAW
+    /// token, as for `OauthConnector`. NEVER a value. New variant appended
+    /// (bincode variant indexes are the wire): wire v39.
+    Federated {
+        connection_id: String,
+        provider: String,
+    },
 }
 
 /// ADR 0057: one profile-defined secret the session injects. The value lives in
@@ -599,6 +608,20 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<CredentialMintSource>(&json).unwrap(),
             oauth
+        );
+
+        let federated = CredentialMintSource::Federated {
+            connection_id: "conn-1".into(),
+            provider: "entra_graph".into(),
+        };
+        let json = serde_json::to_string(&federated).unwrap();
+        assert_eq!(
+            json,
+            r#"{"federated":{"connection_id":"conn-1","provider":"entra_graph"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<CredentialMintSource>(&json).unwrap(),
+            federated
         );
 
         // An inject entry without a mint_source (every pre-existing static

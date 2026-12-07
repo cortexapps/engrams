@@ -23,7 +23,13 @@ import {
   appendGooglePolicy,
   validateGoogleGrants,
 } from "../google-policy.ts";
-import { assertGoogleCloudConfig, googleOAuthScope, googleSetupDoc } from "../google-wif.ts";
+import {
+  assertGoogleCloudConfig,
+  googleOAuthScope,
+  googleSetupDoc,
+  type GoogleExchangeOptions,
+} from "../google-wif.ts";
+import { connectionIssuer } from "../oidc.ts";
 import type {
   ConnectionProvider,
   CredentialPurpose,
@@ -39,8 +45,10 @@ export interface GoogleProviderDeps {
   exchange(
     config: ReturnType<typeof assertGoogleCloudConfig>,
     identity: MintIdentity,
-    scopes?: readonly string[],
+    options: GoogleExchangeOptions,
   ): Promise<{ accessToken: string; expiresAt: Date }>;
+  /** The deployment's public URL. Defaults to the configured one. */
+  baseUrl?: string;
 }
 
 export function makeGoogleProvider(deps: GoogleProviderDeps): ConnectionProvider {
@@ -123,7 +131,10 @@ export function makeGoogleProvider(deps: GoogleProviderDeps): ConnectionProvider
       if (purpose !== "api" && !config.cloudSqlPostgresInstance) {
         throw new Error("Cloud SQL credential requested without a configured instance");
       }
-      const token = await deps.exchange(config, identity, [googleOAuthScope(purpose)]);
+      const token = await deps.exchange(config, identity, {
+        issuer: connectionIssuer(connection, deps.baseUrl),
+        scopes: [googleOAuthScope(purpose)],
+      });
       return { kind: "bearer", token: token.accessToken, expiresAt: token.expiresAt };
     },
 

@@ -109,6 +109,7 @@ async function spawn(deps: ProfileDeps) {
       provider: id.slice(8),
       displayName: id,
       isDefault: true,
+      genericOidcIssuer: true,
       config: {},
       enabled: true,
       testedAt: new Date(0),
@@ -438,6 +439,7 @@ describe("ProfileService — auth + field filtering", () => {
         provider: "gcp",
         displayName: "Production read only",
         isDefault: false,
+        genericOidcIssuer: true,
         config: {
           workloadIdentityProvider:
             "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
@@ -511,6 +513,7 @@ describe("ProfileService — auth + field filtering", () => {
         provider: "gcp",
         displayName: "Production read only",
         isDefault: false,
+        genericOidcIssuer: true,
         config: {
           workloadIdentityProvider:
             "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
@@ -734,7 +737,7 @@ describe("user-scoped grants (ADR 0115)", () => {
         id === "default-acme" || id === "alt-acme"
           ? {
               id, alias: id, provider: "acme", displayName: id,
-              isDefault: id === "default-acme", config: {}, enabled: true,
+              isDefault: id === "default-acme", genericOidcIssuer: true, config: {}, enabled: true,
               testedAt: new Date(0), createdAt: new Date(0), updatedAt: new Date(0),
             }
           : null,

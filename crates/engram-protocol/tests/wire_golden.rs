@@ -401,6 +401,32 @@ fn session_egress_policy_oauth_user() -> SessionEgressPolicy {
     }
 }
 
+/// ADR 0127: `Federated` mint source — a token the orchestrator's connection
+/// broker exchanges a signed assertion for. Same raw-token/real-template
+/// contract as `OauthConnector`. Pins the trailing variant's encoding
+/// (index 3) inside a fully-populated entry.
+fn session_egress_policy_federated() -> SessionEgressPolicy {
+    SessionEgressPolicy {
+        injects: vec![EgressInjectEntry {
+            secret: "federated-access-token".into(),
+            header_name: "Authorization".into(),
+            header_template: "Bearer {}".into(),
+            allow_hosts: vec!["graph.microsoft.com".into()],
+            allow_host_patterns: vec![],
+            methods: vec!["GET".into()],
+            path_globs: vec!["/v1.0/users*".into()],
+            graphql_operation: String::new(),
+            graphql_field: String::new(),
+            mint_source: Some(CredentialMintSource::Federated {
+                connection_id: "conn-entra".into(),
+                provider: "entra_graph".into(),
+            }),
+            expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
+        }],
+        ..session_egress_policy()
+    }
+}
+
 /// Issue #539 (historical): `Vec<WarmStageRecord>` used to cross the
 /// coord<->host wire as the `CaptureProgress.warm_stages_bincode`
 /// payload; ADR 0084 P1b deleted that RPC (and P4 deleted the
@@ -501,6 +527,10 @@ fn struct_payloads_golden() {
         "session_egress_policy_oauth_user",
         &session_egress_policy_oauth_user(),
     );
+    assert_golden_no_eq(
+        "session_egress_policy_federated",
+        &session_egress_policy_federated(),
+    );
     // `Vec<WarmStageRecord>` — the `CaptureProgress.warm_stages_bincode`
     // payload (issue #539). `WarmStageRecord` derives `PartialEq`.
     assert_golden("warm_stages", &warm_stages());
@@ -563,6 +593,14 @@ fn nested_enum_variant_indices() {
         },
         2,
         "CredentialMintSource::OauthUser",
+    );
+    assert_variant_index(
+        &CredentialMintSource::Federated {
+            connection_id: "conn-entra".into(),
+            provider: "entra_graph".into(),
+        },
+        3,
+        "CredentialMintSource::Federated",
     );
 
     assert_golden("network_default_allow", &NetworkDefault::Allow);
@@ -702,8 +740,11 @@ fn wire_version_pinned() {
     // 37 -> 38: MigrationItem::DiskBlockAt replaces DiskChunkAt at bincode
     // index 2 (protobuf 7) and DiskPrecopyInfo is appended (bincode 4,
     // protobuf 8); the capture reports block counts. No golden embeds either.
+    // 38 -> 39: ADR 0127 — `CredentialMintSource` gains the TRAILING
+    // `Federated` variant. Existing goldens keep their bytes; the
+    // federated-policy golden is ADDED and the variant index is pinned at 3.
     assert_eq!(
-        WIRE_VERSION, 38,
+        WIRE_VERSION, 39,
         "WIRE_VERSION changed — confirm payload goldens were regenerated too"
     );
 }
@@ -755,6 +796,10 @@ fn regen_golden() {
     write(
         "session_egress_policy_oauth_user",
         &session_egress_policy_oauth_user(),
+    );
+    write(
+        "session_egress_policy_federated",
+        &session_egress_policy_federated(),
     );
     write("warm_stages", &warm_stages());
     // ADR 0080 phase 3b — MaterializeImage payloads (see
