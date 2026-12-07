@@ -3402,14 +3402,11 @@ pub trait MetadataStore: Send + Sync {
     /// Expired candidates whose `content_hash` falls in `[lo, hi)`.
     ///
     /// The shard-scoped form of [`Self::list_expired_gc_candidates`].
-    /// Deliberately UNORDERED: the range predicate rides the
-    /// `content_hash` primary key, and adding `ORDER BY first_seen_at`
-    /// would force a sort of the whole range. Ordering only ever bought
-    /// oldest-first fairness, which shard-scoped promotion supersedes —
-    /// every shard is visited each cycle regardless.
-    ///
-    /// Verified against the 67M-row prod table: Bitmap Index Scan on
-    /// `chunk_gc_candidates_pkey`, no sort.
+    /// Ascending by `content_hash`, the primary key's own order, so a
+    /// caller pages by key: the next page starts just after the last hash
+    /// returned. Restarting each page at the shard's start would walk the
+    /// index entries of every row the earlier pages deleted, dead until
+    /// vacuum, so each page would cost more than the one before.
     async fn list_expired_gc_candidates_in_range(
         &self,
         _cutoff: chrono::DateTime<chrono::Utc>,

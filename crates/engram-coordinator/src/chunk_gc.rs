@@ -721,7 +721,7 @@ async fn promote_expired(
     let mut failed_shards_in_a_row = 0usize;
 
     'shards: for &shard in shards {
-        let (lo, hi) = engram_chunk_store::shard_hash_bounds(shard);
+        let (mut lo, hi) = engram_chunk_store::shard_hash_bounds(shard);
         loop {
             if clock.now_mono() >= deadline {
                 tracing::info!(
@@ -734,9 +734,11 @@ async fn promote_expired(
             let expired = meta
                 .list_expired_gc_candidates_in_range(cutoff, &lo, &hi, cfg.promote_batch_size)
                 .await?;
-            if expired.is_empty() {
+            let Some(last) = expired.last() else {
                 break;
-            }
+            };
+            // The smallest key above `last`: the next page starts there.
+            lo = [last.as_slice(), &[0]].concat();
             let batch_len = expired.len();
 
             let gen_now = meta.chunk_generation().await?;

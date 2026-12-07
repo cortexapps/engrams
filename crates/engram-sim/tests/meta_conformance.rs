@@ -2524,15 +2524,23 @@ async fn gc_candidates_shard_range(ctx: &Ctx) {
         "a cutoff before first_seen_at excludes the shard's rows"
     );
 
-    // The limit caps the page.
-    let (lo, hi) = bounds(0x00);
-    assert_eq!(
-        meta.list_expired_gc_candidates_in_range(cutoff, &lo, &hi, 1)
+    // The limit caps the page, and pages come in key order: the next
+    // page starts at the smallest key above the last hash returned.
+    let (mut lo, hi) = bounds(0x00);
+    let mut paged = Vec::new();
+    loop {
+        let page = meta
+            .list_expired_gc_candidates_in_range(cutoff, &lo, &hi, 1)
             .await
-            .unwrap()
-            .len(),
-        1
-    );
+            .unwrap();
+        assert!(page.len() <= 1, "the limit caps the page");
+        let Some(last) = page.last() else { break };
+        lo = [last.as_slice(), &[0]].concat();
+        paged.extend(page);
+    }
+    let mut sorted = vec![h00, h00b];
+    sorted.sort();
+    assert_eq!(paged, sorted, "key-ordered pages cover the shard once");
 }
 
 /// Past `exact_cap` the backlog stops being an exact count: a 22.7M-row

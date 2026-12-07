@@ -8827,6 +8827,7 @@ impl MetadataStore for PostgresStore {
               WHERE content_hash >= $2
                 AND content_hash <  $3
                 AND first_seen_at < $1
+              ORDER BY content_hash
               LIMIT $4",
         )
         .bind(cutoff)
