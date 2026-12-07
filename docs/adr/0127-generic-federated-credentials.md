@@ -103,12 +103,29 @@ upgrades zero-downtime:
    and `/api/v1/integrations/google-cloud/oidc/jwks` mounted as a thin alias
    backed by the same `IntegrationOidcKeyStore`, reporting the legacy URL as its
    discovery `issuer`.
-2. Backfill existing `gcp` rows in `integration_connection` with a temporary
-   config marker (`legacyGoogleOidcIssuer: true`). Connections carrying that
-   marker mint JWTs with the legacy `iss`; all new connections (including new
-   GCP connections) mint with `/api/v1/oidc`.
-3. Retire the legacy alias and flag in the contract phase once existing GCP WIF
-   pools have re-applied their updated setup.
+2. Add the column `integration_connection.generic_oidc_issuer`
+   (`boolean NOT NULL DEFAULT false`). The new build sets it to `true` on every
+   connection it creates, default connections included. An ordinary
+   `UpdateConnection` keeps the stored value. There is no backfill: an existing
+   row keeps `false`.
+3. One helper selects the `iss`. A connection mints with the legacy `iss` only
+   when `provider == "gcp"` and the flag is not set. All other connections mint
+   with `/api/v1/oidc`. The session snapshot carries the flag, so a snapshot
+   written before this change (flag absent) keeps the legacy `iss`.
+4. A Google Cloud WIF provider has one `issuer_uri`, so changing it in place
+   breaks live sessions. To migrate, the operator adds a second provider to the
+   pool with the new issuer, then updates the connection to name that provider
+   and to set the flag. Live sessions keep their snapshot and the old provider.
+5. Retire the legacy alias and the column in the contract phase, when no row
+   has the flag unset and no live session holds a snapshot without it.
+
+A config marker (`legacyGoogleOidcIssuer: true`) with a backfill is not safe:
+Google Cloud config validation rejects unknown keys, so an old orchestrator pod
+fails every Google Cloud mint during the roll and after a rollback.
+
+A connection that the new build creates cannot mint on an older build, because
+the older build always signs with the legacy `iss`. This applies to a rollback
+and to old pods during the roll.
 
 #### Claims contract and closed `subjectScope` enum
 
@@ -174,13 +191,22 @@ standard OAuth 2.0 exchanges over `oidc.signAssertion`:
 
 - `tokenUrl` must be `https://` with no embedded username/password and no
   whitespace or control characters.
-- Exchange requests disable HTTP redirects (`redirect: "error"`), enforce a
-  bounded timeout (10 seconds), and reject private, loopback, link-local, and
-  cloud-metadata IP addresses after DNS resolution.
-- `tokenUrl`'s host is broker-only: it is never added to session
-  `network.allow_hosts`, and `parseConnector` rejects any connector whose
-  `injects` targets the `tokenUrl` host.
-- Tokens, assertions, and exchange response bodies are never logged.
+- One helper, `orchestrator/src/integrations/guarded-https.ts`, sends every
+  request to an operator-supplied URL: the token exchange, the in-process
+  `test.path` probe, and the `run-op.ts` probe. It uses `node:https` with a
+  validating `lookup` callback, so the address that passes the check is the
+  address the socket dials. It rejects private, loopback, link-local,
+  cloud-metadata, and unspecified addresses, including IPv4-mapped IPv6 and a
+  literal-IP host. It does not follow redirects, and it bounds the time
+  (10 seconds) and the response size.
+- The compiled policy never adds `tokenUrl`'s host to session
+  `network.allow_hosts`, and `parseConnector` rejects a connector whose
+  `injects` target the `tokenUrl` host. The check runs on the literal host at
+  parse time and again after `{settings.X}` interpolation. A session with
+  allow-all networking can still reach the host. That is accepted: the guest
+  holds no assertion, so it cannot complete an exchange.
+- Tokens, assertions, and exchange response bodies are never logged. An error
+  carries the HTTP status and the OAuth `error` code only.
 
 **Google Cloud specialization:**
 
@@ -249,6 +275,12 @@ Validation and compilation rules:
   `"connection" | "profile" | "session"`.
 - `credential.injects` requires at least one `{ header, template?, hosts? }`
   entry with **no `secretRef`**.
+- `parseConnector` handles `"federated"` as an explicit third case at each
+  branch on the credential source. A federated connector cannot also declare
+  an `oauth` facet or a `userCredential`. `hosts: []` is valid when a
+  `kind: "hosts"` setting supplies the hosts.
+- The catalog reports `credentialSource: "federated"`; the web does not map it
+  to `"inject"`.
 - Literal values work directly in `tokenUrl`, `clientId`, and `audience` for
   single-tenant custom connectors (no `settings` required). `{settings.<name>}`
   placeholders are validated at parse time against declared `settings` and
@@ -262,7 +294,10 @@ Validation and compilation rules:
   upstream unreachable instead of opening an unauthenticated bypass.
 - **Multi-connection conflict detection:** Generalize `matchersOverlap` (moved
   out of `google-policy.ts`) so any two connections targeting the same host with
-  overlapping `(method, path)` matchers are rejected at compile time.
+  overlapping `(method, path)` matchers are rejected at compile time. The
+  function gains intersection logic for plain path globs. Today it treats every
+  glob without the `segment-path:` prefix as overlapping, which rejects most
+  pairs of connectors.
 - **Connector status:** A federated connector reads `"available"` if the
   deployment lacks a public HTTPS issuer or any required setting is unset;
   otherwise `"connected"` (for singleton connectors) or derived from enabled
@@ -271,23 +306,33 @@ Validation and compilation rules:
 #### Generalized `settings` and `connectionModel`
 
 - Add `connectionModel?: "singleton" | "named"` to `Connector` (default
-  `"singleton"`).
+  `"singleton"`). The catalog entry already carries `connection_model`; the
+  connector field feeds it.
 - Extend `ConnectorSetting.kind` from `"host"` to `"host" | "hosts" | "string"`,
   with optional `required` (default `true` when no `default` is set) and
-  `pattern` (validated regex string for `"string"` fields).
+  `pattern` (validated regex string for `"string"` fields). Setting
+  descriptors travel inside `Connector.config_json`; the proto has no message
+  for them.
+- A `"hosts"` value is stored as exact hostnames joined by commas, because
+  stored settings are a string map. One helper splits the value and validates
+  each hostname.
 - Store all connection configuration in `integration_connection.config` as
   validated non-secret JSON. At session launch, `task_session.integration_connections`
-  captures the immutable snapshot, including resolved federated config, so the
-  broker never depends on mutable rows after boot.
+  captures the immutable snapshot. The snapshot holds only the connection row
+  today, so it gains the resolved federated block (settings interpolated) and
+  the issuer flag. The broker never reads the mutable `connector` row after
+  boot. A child session copies both fields from the parent's launch policy.
 
 ### 4. Coordinator routing and direct orchestrator server-side ops
 
 #### Removing `if provider == "gcp"` from the coordinator
 
-`engram-egress-proxy`'s refresh call (`POST /hosts/:id/sessions/:sid/inject/refresh`)
-sends only `(session_id, mint_source)` — not `header_template`. Existing live
-sessions with `CredentialMintSource::Connection` store `header_template = "{}"`
-and expect a pre-rendered header value (`"Bearer <token>"`) on refresh, whereas
+`engram-egress-proxyd`'s refresh call (`POST /hosts/:id/sessions/:sid/inject/refresh`)
+sends `(session_id, mint_source, purpose)` — not `header_template`. The
+orchestrator emits a `CredentialMintSource::Connection` entry with an empty
+`header_name` and `header_template`; the coordinator sets the name and the
+`"{}"` template at boot. These entries
+expect a pre-rendered header value (`"Bearer <token>"`) on refresh, whereas
 declarative connectors keep their real `header_name` and `header_template` and
 expect the **raw token** on both boot and refresh (the exact reason
 `OauthConnector` and `OauthUser` exist as distinct variants in
@@ -305,20 +350,23 @@ during a rolling deploy:
    }
    ```
 2. In `crates/engram-coordinator/src/session_boot.rs`:
-   - For `CredentialMintSource::Federated`, both `resolve_inject_entries` and
-     `refresh_inject_header` call `mint_remote_connection_credential` and return
-     the **raw token**; `EgressInjectEntry` keeps `inj.header_name` and
-     `inj.header_template` (identical to `OauthConnector` / `OauthUser`).
-   - Delete `if provider == "gcp"` from the `CredentialMintSource::Connection`
-     arm: add `IntegrationBroker::has_local_provider(provider)` (true for
-     registered Rust mint engines such as `github`) and route any non-local
+   - Boot and refresh share `mint_inject_header`. Its
+     `CredentialMintSource::Federated` arm calls
+     `mint_remote_connection_credential` and returns the **raw token**;
+     `EgressInjectEntry` keeps `inj.header_name` and `inj.header_template`
+     (identical to `OauthConnector` / `OauthUser`).
+   - Delete the `if provider == "gcp"` test that follows the `match`: add
+     `IntegrationBroker::has_local_provider(provider)` and route any non-local
      legacy `Connection` entry to `mint_remote_connection_inject_header`
      (pre-rendered `Authorization: Bearer <token>`), keeping already-running GCP
-     sessions refreshable across the roll.
+     sessions refreshable across the roll. A provider is local when it has an
+     eager engine or a registered mint descriptor, so `github` stays local when
+     its secrets are not configured.
 3. In `crates/engram-coordinator/src/api/host_http.rs`:
-   - Accept both `CredentialMintSource::Federated` and legacy
-     `CredentialMintSource::Connection` for non-`"api"` host-only credential
-     purposes (such as Cloud SQL tunnels).
+   - The refresh route also serves host-only credential purposes (such as
+     Cloud SQL tunnels) through its `purpose` field. For a purpose other than
+     `"api"`, accept both `CredentialMintSource::Federated` and legacy
+     `CredentialMintSource::Connection`.
 
 `engram-host-agent`, `engram-egress-proxy`, `engram-egress-proxyd`, and
 `engram-agentd` need zero behavioral changes; the existing refresh rail
@@ -335,7 +383,11 @@ Federated connectors hold no org secrets; the orchestrator already owns
   rendered inject header, validate HTTP status and JSON `ok !== false`, and
   discard the token. For `subjectScope: "profile"`, accept an optional
   `profile_id` on the test RPC so an admin can test against a granting profile;
-  reject cleanly if omitted.
+  reject cleanly if omitted. The `profile_id` must name an existing profile
+  that grants the connection. A test mint uses a fresh UUID as its session id
+  and carries no `engrams_session` claim.
+- **Broker:** A mint with `subjectScope: "profile"` fails when the session has
+  no `profileId`.
 - **Server-side ops (`orchestrator/src/integrations/run-op.ts`):** For
   `credential.source === "federated"`, permit `subjectScope === "connection"`
   directly in-process (both Mode A request execution and Mode B bearer
@@ -369,9 +421,12 @@ parallel integration system:
 - **Session-lifetime enforcement.** The internal broker
   (`POST /internal/v1/integrations/credentials/mint`) continues to verify live
   control-plane session status and evicts cached tokens when a session ends.
-- **Fail-closed egress and SSRF defense.** `tokenUrl` is HTTPS-only,
-  redirect-free, and IP-filtered against private/metadata ranges; neither
-  `tokenUrl`'s host nor federated API hosts are added to `network.allow_hosts`.
+- **Fail-closed egress and SSRF defense.** Every request to an
+  operator-supplied URL is HTTPS-only, redirect-free, and dials only an address
+  that passed the private/metadata range check; neither `tokenUrl`'s host nor
+  federated API hosts are added to `network.allow_hosts`.
+- **Legacy issuer is Google Cloud only.** No connection of another provider
+  can mint with the legacy `iss`.
 - **Immutable launch snapshots.** Editing or disabling a connection blocks new
   sessions without mutating or breaking active sessions mid-flight.
 
@@ -384,16 +439,23 @@ Every phase is safe across rolling deploys and rollbacks:
    `UpdateConnectionRequest`, add generic `GetConnectionSetup` alongside
    `GetGoogleCloudSetup`, and mount `/api/v1/oidc` alongside
    `/api/v1/integrations/google-cloud/oidc`.
-2. **Preserve existing GCP connections.** A one-time backfill sets
-   `legacyGoogleOidcIssuer: true` on pre-existing `gcp` rows so their live WIF
-   pools keep working with zero operator action during the upgrade.
+2. **Preserve existing GCP connections.** An existing `gcp` row keeps
+   `generic_oidc_issuer = false` and the legacy `iss`, so its live WIF pool
+   keeps working with zero operator action during the upgrade.
 3. **Clean coordinator↔host wire evolution.** Appending trailing
    `CredentialMintSource::Federated` follows the standard `WIRE_VERSION` roll
    path (same as `OauthConnector` and `OauthUser`), while existing live GCP
    sessions carrying `Connection` continue refreshing with pre-rendered
    `Authorization: Bearer` headers until they complete.
-4. **Contract in a tracked follow-up.** Legacy compatibility shims
-   (`/api/v1/integrations/google-cloud/oidc`, `legacyGoogleOidcIssuer`,
+4. **The orchestrator emits `federated` one release after the variant ships.**
+   The session policy is stored as JSON in Postgres and in each host's egress
+   file. A coordinator or a host-agent without the variant cannot parse a
+   policy that contains it: a resume fails, and a restarted host-agent skips
+   the file. Phase 2 therefore deploys only after the Phase 1 build runs on
+   every coordinator and host. The rollback floor for Phase 2 and later is the
+   Phase 1 build.
+5. **Contract in a tracked follow-up.** Legacy compatibility shims
+   (`/api/v1/integrations/google-cloud/oidc`, `generic_oidc_issuer`,
    `GoogleCloudConnectionConfig` proto fields, and `GetGoogleCloudSetup`) are
    removed once deployed builds and existing GCP WIF pools have rolled over
    (tracked in #1847).
@@ -401,10 +463,13 @@ Every phase is safe across rolling deploys and rollbacks:
 ## Phased Implementation Plan
 
 1. **Phase 1 — Generic OIDC issuer, exchange engine, and coordinator routing**
-   - Extract `oidc.ts`, `federated-exchange.ts`, and `routes/oidc.ts` (with
-     legacy GCP issuer alias, IAP public paths, and Helm example update).
-   - Add `engrams_session` and `engrams_profile` claims; thread `profileId` into
-     `MintIdentity` in `connection-credential-broker.ts`.
+   - Extract `oidc.ts`, `federated-exchange.ts`, `guarded-https.ts`, and
+     `routes/oidc.ts` (with legacy GCP issuer alias, IAP public paths, and Helm
+     example update).
+   - Add the `generic_oidc_issuer` column and carry the flag in the session
+     snapshot.
+   - Add `engrams_provider`, `engrams_session`, and `engrams_profile` claims;
+     thread `profileId` into `MintIdentity`.
    - Rewrite `google-wif.ts` exchange onto `federated-exchange.ts`.
    - Add `CredentialMintSource::Federated` (with `WIRE_VERSION` bump and
      `wire_golden.rs` pin) and replace `if provider == "gcp"` in
@@ -415,18 +480,24 @@ Every phase is safe across rolling deploys and rollbacks:
      interpolation, generalized overlap detection).
    - Wire `connection-credential-broker.ts`, `connectorStatus`, `TestConnector`
      / `TestConnection` (with optional `profile_id`), and `run-op.ts`.
-   - Add the generic **OIDC Federation Setup** card to the web UI and add a
-     sample Entra ID custom connector JSON in `orchestrator/src/connectors/samples/`.
+   - Add generic `GetConnectionSetup` to `integration.proto`, the generic
+     **OIDC Federation Setup** card, and a JSON import path in the custom
+     connector dialog (the form builds `inject` connectors only).
+   - Add a sample Entra ID custom connector JSON in
+     `orchestrator/src/connectors/examples/` (`samples/` holds event fixtures).
 3. **Phase 3 — Unify GCP onto `Connector` and retire one-off UI/provider code**
    - Add `gcp.json` + narrow GCP extension (impersonation, Cloud SQL tunnel,
      GCE metadata, denylist, setup templates); remove `integrations/providers/*`,
      `google-wif.ts`, and `PROTO_CONFIG_BY_PROVIDER`.
-   - Expand `integration.proto` with `config_json` and `GetConnectionSetup`, and
-     replace `GoogleCloudConnections.tsx` / `GoogleCloudSetupPage.tsx` with the
-     generic named-connection and setup components.
+   - Expand `integration.proto` with `config_json`, and replace
+     `GoogleCloudConnections.tsx` / `GoogleCloudSetupPage.tsx` with the generic
+     named-connection and setup components. The web also reads the Google
+     Cloud config in `useConnectorViews.ts`, `SessionProfileEditor.tsx`,
+     `IntegrationsPanel.tsx`, and `profileIntegrations.ts`.
+   - Add the issuer migration action for an existing connection.
 4. **Phase 4 — Contract (#1847)**
    - Remove the legacy `/api/v1/integrations/google-cloud/oidc` route,
-     `legacyGoogleOidcIssuer`, `GoogleCloudConnectionConfig`, and
+     `generic_oidc_issuer`, `GoogleCloudConnectionConfig`, and
      `GetGoogleCloudSetup` after live deployments and GCP WIF pools migrate.
 
 ## Testing Strategy
