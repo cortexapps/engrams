@@ -15,8 +15,8 @@
 
 import { getDb } from "../../db/client.ts";
 import { makeIntegrationOidcKeyStore } from "../../db/integration-oidc-keys.ts";
-import { googleOidcIssuer } from "../../routes/google-oidc.ts";
 import { makeGoogleWifBroker } from "../google-wif.ts";
+import { makeOidcSigner } from "../oidc.ts";
 import { makeGoogleProvider } from "./google.ts";
 import type { ConnectionProvider } from "./provider.ts";
 import type { ResolvedIntegrationGrant } from "../grants.ts";
@@ -49,8 +49,7 @@ export function makeConnectionProviders(
 let broker: ReturnType<typeof makeGoogleWifBroker> | undefined;
 function googleBroker(): ReturnType<typeof makeGoogleWifBroker> {
   broker ??= makeGoogleWifBroker({
-    keys: makeIntegrationOidcKeyStore(getDb()),
-    issuer: googleOidcIssuer(),
+    signer: makeOidcSigner({ keys: makeIntegrationOidcKeyStore(getDb()) }),
   });
   return broker;
 }
@@ -60,7 +59,7 @@ let cached: ReadonlyMap<string, ConnectionProvider> | undefined;
 export function connectionProviders(): ReadonlyMap<string, ConnectionProvider> {
   cached ??= makeConnectionProviders([
     makeGoogleProvider({
-      exchange: (config, identity, scopes) => googleBroker().exchange(config, identity, scopes),
+      exchange: (config, identity, options) => googleBroker().exchange(config, identity, options),
     }),
   ]);
   return cached;

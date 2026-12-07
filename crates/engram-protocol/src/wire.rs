@@ -175,7 +175,10 @@ use serde::{Deserialize, Serialize};
 // snapshot before the pause: MigrationItem::DiskBlockAt replaces
 // DiskChunkAt at the same index, DiskPrecopyInfo is appended, and the
 // capture reports sealed and precopy block counts.
-pub const WIRE_VERSION: u32 = 38;
+// v39 (ADR 0127): `CredentialMintSource` gains the trailing `Federated`
+// variant. Every existing encoding is unchanged, but a v38 host cannot decode
+// a policy that carries the new variant, so the roll is lockstep.
+pub const WIRE_VERSION: u32 = 39;
 
 /// Whether a host-agent build can adopt the microVMs the previous build left
 /// running (ADR 0126). Two builds with the same number can reattach each

@@ -162,6 +162,7 @@ const fakeConnections = (): IntegrationConnectionStore => {
         provider,
         displayName: provider,
         isDefault: id.startsWith("default-"),
+        genericOidcIssuer: true,
         config: {},
         enabled: true,
         testedAt: new Date(0),
@@ -1091,6 +1092,7 @@ describe("compileSessionCreateInput", () => {
       provider: "gcp",
       displayName: "Dev VM",
       isDefault: false,
+      genericOidcIssuer: true,
       config: {
         workloadIdentityProvider:
           "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/engrams-dev",
@@ -1131,6 +1133,8 @@ describe("compileSessionCreateInput", () => {
         provider: "gcp",
         displayName: "Dev VM",
         config: expect.any(Object),
+        // The session keeps the issuer its connection had at launch.
+        genericOidcIssuer: true,
       },
     ]);
   });
@@ -1961,6 +1965,7 @@ describe("createSessionForExistingTask", () => {
             alias: "default-github",
             provider: "github",
             displayName: "github",
+            genericOidcIssuer: true,
             config: {},
           },
         ],

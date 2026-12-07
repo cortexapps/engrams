@@ -31,6 +31,7 @@ function grant(
       provider: "gcp",
       displayName: "Production read only",
       isDefault: false,
+      genericOidcIssuer: true,
       config: {
         workloadIdentityProvider: "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/oidc",
         serviceAccountEmail: "reader@customer.iam.gserviceaccount.com",

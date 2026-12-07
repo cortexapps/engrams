@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
-import type { GoogleAccessToken, WifIdentity } from "../integrations/google-wif.ts";
+import type { GoogleAccessToken } from "../integrations/google-wif.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
+import type { MintIdentity } from "../integrations/oidc.ts";
 import {
   bearerMatches,
   makeConnectionCredentialBrokerRoute,
@@ -86,7 +87,7 @@ describe("named-connection credential broker", () => {
       sessions,
       sessionStatus: async () => "active",
       now: () => new Date("2026-07-31T12:00:00Z"),
-      exchange: async (_config, _identity, scopes = []) => {
+      exchange: async (_config, _identity, { scopes }) => {
         captured.push([...scopes]);
         return { accessToken: `token-${captured.length}`, expiresAt: new Date("2026-07-31T13:00:00Z") };
       },
@@ -103,17 +104,18 @@ describe("named-connection credential broker", () => {
     let exchanges = 0;
     const exchangedPrincipals: string[] = [];
     const exchangedOrganizations: string[] = [];
-    const exchangedSnapshots: string[] = [];
+    const exchangedSnapshots: Array<string | null> = [];
+    const identities: MintIdentity[] = [];
     const app = makeConnectionCredentialBrokerRoute({
       db: {} as never,
       bearer: "broker-secret",
       sessions: sessionStore(),
       sessionStatus: async () => "active",
       now: () => new Date("2026-07-31T12:00:00Z"),
-      issuer: "https://tenant.example/api/v1/integrations/google-cloud/oidc",
       organizationId: "tenant.example",
-      exchange: async (_config, identity: WifIdentity): Promise<GoogleAccessToken> => {
+      exchange: async (_config, identity): Promise<GoogleAccessToken> => {
         exchanges += 1;
+        identities.push(identity);
         exchangedPrincipals.push(identity.userId);
         exchangedOrganizations.push(identity.organizationId);
         exchangedSnapshots.push(identity.profileSnapshotId);
@@ -142,6 +144,45 @@ describe("named-connection credential broker", () => {
       integrationGrants: sessionGrants,
       integrationConnections: [connection],
     })]);
+    // The session, its profile and the connection's provider come from the
+    // immutable session record.
+    expect(identities[0]).toMatchObject({
+      sessionId: "session-1",
+      connectionId: "connection-1",
+      provider: "gcp",
+      profileId: "profile-1",
+    });
+  });
+
+  test("the issuer follows the flag in the session's connection snapshot", async () => {
+    const issuerFor = async (snapshot: Record<string, unknown>) => {
+      const sessions = sessionStore();
+      const originalGet = sessions.get.bind(sessions);
+      sessions.get = async (sessionId) => {
+        const session = await originalGet(sessionId);
+        if (session) session.integrationConnections = [{ ...structuredClone(connection), ...snapshot }];
+        return session;
+      };
+      const issuers: string[] = [];
+      const app = makeConnectionCredentialBrokerRoute({
+        db: {} as never,
+        bearer: "broker-secret",
+        sessions,
+        sessionStatus: async () => "active",
+        baseUrl: "https://tenant.example",
+        exchange: async (_config, _identity, { issuer }) => {
+          issuers.push(issuer);
+          return { accessToken: "token", expiresAt: new Date(Date.now() + 3_600_000) };
+        },
+      });
+      expect((await app.request(path, post(body))).status).toBe(200);
+      return issuers[0];
+    };
+
+    // A snapshot from an earlier build has no flag: its WIF pool pins the
+    // legacy issuer.
+    expect(await issuerFor({})).toBe("https://tenant.example/api/v1/integrations/google-cloud/oidc");
+    expect(await issuerFor({ genericOidcIssuer: true })).toBe("https://tenant.example/api/v1/oidc");
   });
 
   test("rejects a connection that is absent from either session snapshot", async () => {
@@ -184,7 +225,6 @@ describe("named-connection credential broker", () => {
       sessions: sessionStore(),
       sessionStatus: async () => status,
       now: () => new Date("2026-07-31T12:00:00Z"),
-      issuer: "https://tenant.example/api/v1/integrations/google-cloud/oidc",
       organizationId: "tenant.example",
       exchange: async (): Promise<GoogleAccessToken> => {
         exchanges += 1;

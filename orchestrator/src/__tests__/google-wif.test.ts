@@ -9,6 +9,8 @@ import {
   makeGoogleWifBroker,
 } from "../integrations/google-wif.ts";
 import { deniedGoogleHosts } from "../integrations/google-credential-denylist.ts";
+import type { GuardedRequest } from "../integrations/guarded-https.ts";
+import { makeOidcSigner } from "../integrations/oidc.ts";
 
 const PROVIDER =
   "//iam.googleapis.com/projects/123456/locations/global/" +
@@ -61,14 +63,29 @@ describe("Google WIF broker", () => {
     expect(setup.terraform).toContain('type     = "CLOUD_IAM_SERVICE_ACCOUNT"');
   });
 
-  test("mints immutable, exact-audience claims with injected time and entropy", async () => {
+  test("exchanges only through fixed Google STS and IAM Credentials endpoints", async () => {
+    const calls: GuardedRequest[] = [];
     const broker = makeGoogleWifBroker({
-      keys: signingKeys(),
-      issuer: "https://tenant.example/oidc",
+      signer: makeOidcSigner({
+        keys: signingKeys(),
+        now: () => new Date("2026-07-31T12:00:00.000Z"),
+        randomId: () => "jti-1",
+      }),
       now: () => new Date("2026-07-31T12:00:00.000Z"),
-      randomId: () => "jti-1",
+      https: async (request) => {
+        calls.push(request);
+        return calls.length === 1
+          ? { status: 200, body: JSON.stringify({ access_token: "federated-token", expires_in: 3600 }) }
+          : {
+              status: 200,
+              body: JSON.stringify({
+                accessToken: "service-account-token",
+                expireTime: "2026-07-31T12:05:00.000Z",
+              }),
+            };
+      },
     });
-    const token = await broker.mintSubjectToken({
+    const token = await broker.exchange({
       workloadIdentityProvider: PROVIDER,
       serviceAccountEmail: "engram-reader@customer.iam.gserviceaccount.com",
       endpoints: ["compute.googleapis.com"],
@@ -76,54 +93,13 @@ describe("Google WIF broker", () => {
       sessionId: "11111111-1111-4111-8111-111111111111",
       organizationId: "tenant-1",
       connectionId: "connection-1",
+      provider: "gcp",
       userId: "user-1",
-      profileSnapshotId: "profile-1:session-1",
-    });
-
-    expect(decodePart(token, 0)).toMatchObject({ alg: "RS256", typ: "JWT", kid: "key-1" });
-    expect(decodePart(token, 1)).toEqual({
-      iss: "https://tenant.example/oidc",
-      sub: "11111111-1111-4111-8111-111111111111",
-      aud: PROVIDER,
-      iat: 1785499200,
-      nbf: 1785499195,
-      exp: 1785499500,
-      jti: "jti-1",
-      engrams_organization: "tenant-1",
-      engrams_connection: "connection-1",
-      engrams_user: "user-1",
-      engrams_profile_snapshot: "profile-1:session-1",
-    });
-  });
-
-  test("exchanges only through fixed Google STS and IAM Credentials endpoints", async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const broker = makeGoogleWifBroker({
-      keys: signingKeys(),
-      issuer: "https://tenant.example/oidc",
-      now: () => new Date("2026-07-31T12:00:00.000Z"),
-      randomId: () => "jti-1",
-      fetch: (async (input, init) => {
-        calls.push({ url: String(input), init });
-        if (calls.length === 1) {
-          return Response.json({ access_token: "federated-token" });
-        }
-        return Response.json({
-          accessToken: "service-account-token",
-          expireTime: "2026-07-31T12:05:00.000Z",
-        });
-      }) as typeof fetch,
-    });
-    const token = await broker.exchange({
-      workloadIdentityProvider: PROVIDER,
-      serviceAccountEmail: "engram-reader@customer.iam.gserviceaccount.com",
-      endpoints: ["compute.googleapis.com"],
-    }, {
-      sessionId: "session-1",
-      organizationId: "tenant-1",
-      connectionId: "connection-1",
-      userId: "user-1",
+      profileId: "profile-1",
       profileSnapshotId: "profile-snapshot-1",
+    }, {
+      issuer: "https://tenant.example/oidc",
+      scopes: ["https://www.googleapis.com/auth/sqlservice.login"],
     });
 
     expect(calls.map((call) => call.url)).toEqual([
@@ -131,18 +107,75 @@ describe("Google WIF broker", () => {
       "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" +
         "engram-reader%40customer.iam.gserviceaccount.com:generateAccessToken",
     ]);
-    const stsBody = new URLSearchParams(String(calls[0]!.init?.body));
+    const stsBody = new URLSearchParams(calls[0]!.body);
+    expect(stsBody.get("grant_type")).toBe("urn:ietf:params:oauth:grant-type:token-exchange");
     expect(stsBody.get("audience")).toBe(PROVIDER);
     expect(stsBody.get("subject_token_type")).toBe("urn:ietf:params:oauth:token-type:jwt");
-    expect(new Headers(calls[1]!.init?.headers).get("authorization")).toBe("Bearer federated-token");
-    expect(JSON.parse(String(calls[1]!.init?.body))).toEqual({
-      scope: ["https://www.googleapis.com/auth/cloud-platform"],
+    expect(stsBody.get("requested_token_type")).toBe("urn:ietf:params:oauth:token-type:access_token");
+    // The STS scope is fixed; the requested purpose scopes the IAM call only.
+    expect(stsBody.get("scope")).toBe("https://www.googleapis.com/auth/cloud-platform");
+
+    // The provider's attribute mapping and condition read these claims.
+    expect(decodePart(stsBody.get("subject_token")!, 1)).toMatchObject({
+      iss: "https://tenant.example/oidc",
+      sub: "11111111-1111-4111-8111-111111111111",
+      aud: PROVIDER,
+      engrams_organization: "tenant-1",
+      engrams_connection: "connection-1",
+    });
+
+    expect(calls[1]!.headers?.authorization).toBe("Bearer federated-token");
+    expect(JSON.parse(calls[1]!.body!)).toEqual({
+      scope: ["https://www.googleapis.com/auth/sqlservice.login"],
       lifetime: "900s",
     });
     expect(token).toEqual({
       accessToken: "service-account-token",
       expiresAt: new Date("2026-07-31T12:05:00.000Z"),
     });
+  });
+
+  test("a failed exchange step reports its status and stops", async () => {
+    const identity = {
+      sessionId: "11111111-1111-4111-8111-111111111111",
+      organizationId: "tenant-1",
+      connectionId: "connection-1",
+      provider: "gcp",
+      userId: "user-1",
+      profileId: null,
+      profileSnapshotId: null,
+    };
+    const config = {
+      workloadIdentityProvider: PROVIDER,
+      serviceAccountEmail: "engram-reader@customer.iam.gserviceaccount.com",
+      endpoints: [],
+    };
+    const options = { issuer: "https://tenant.example/oidc", scopes: [] };
+    const signer = makeOidcSigner({ keys: signingKeys() });
+
+    let calls = 0;
+    const stsDenied = makeGoogleWifBroker({
+      signer,
+      https: async () => {
+        calls += 1;
+        return { status: 400, body: JSON.stringify({ error: "invalid_grant" }) };
+      },
+    });
+    await expect(stsDenied.exchange(config, identity, options)).rejects.toThrow(
+      "token endpoint sts.googleapis.com returned status 400 (invalid_grant)",
+    );
+    expect(calls).toBe(1);
+
+    const iamDenied = makeGoogleWifBroker({
+      signer,
+      https: async (request) =>
+        request.url.startsWith("https://sts.")
+          ? { status: 200, body: JSON.stringify({ access_token: "federated-token" }) }
+          : { status: 403, body: "{}" },
+    });
+    await expect(iamDenied.exchange(config, identity, options)).rejects.toThrow(
+      "Google service account impersonation failed with status 403",
+    );
   });
 
   test("applies Google's own rules to pool and provider ids", () => {

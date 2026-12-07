@@ -20,6 +20,8 @@ export interface IntegrationConnectionRow {
   displayName: string;
   isDefault: boolean;
   config: Record<string, unknown>;
+  /** See `connectionIssuer`. Set on create; no ordinary update changes it. */
+  genericOidcIssuer: boolean;
   enabled: boolean;
   testedAt: Date | null;
   createdAt: Date;
@@ -59,6 +61,7 @@ function toRow(r: typeof connectionTable.$inferSelect): IntegrationConnectionRow
     displayName: r.displayName,
     isDefault: r.isDefault,
     config: (r.config ?? {}) as Record<string, unknown>,
+    genericOidcIssuer: r.genericOidcIssuer,
     enabled: r.enabled,
     testedAt: r.testedAt ?? null,
     createdAt: r.createdAt,
@@ -109,7 +112,7 @@ export function makeIntegrationConnectionStore(
     async create(input) {
       const rows = await db
         .insert(connectionTable)
-        .values({ id: crypto.randomUUID(), ...input, enabled: false })
+        .values({ id: crypto.randomUUID(), ...input, genericOidcIssuer: true, enabled: false })
         .returning();
       return toRow(rows[0]!);
     },
@@ -168,6 +171,7 @@ export function makeIntegrationConnectionStore(
         displayName,
         isDefault: true,
         config: {},
+        genericOidcIssuer: true,
         enabled: true,
         testedAt: new Date(0),
       }).onConflictDoNothing();

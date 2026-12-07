@@ -24,6 +24,20 @@ export interface IntegrationSnapshot {
   integrationConnections: readonly IntegrationConnectionSnapshot[];
 }
 
+/** The part of a connection row a session keeps for its whole life. */
+export function snapshotConnection(row: IntegrationConnectionRow): IntegrationConnectionSnapshot {
+  return {
+    id: row.id,
+    alias: row.alias,
+    provider: row.provider,
+    displayName: row.displayName,
+    config: structuredClone(row.config),
+    // Written only when set, so a row from an earlier build snapshots to the
+    // shape that build wrote.
+    ...(row.genericOidcIssuer ? { genericOidcIssuer: true } : {}),
+  };
+}
+
 /** Recursively sort object keys so the hash survives a JSONB round-trip
  * (Postgres jsonb does not preserve object key order; arrays keep order). */
 function canonicalize(value: unknown): unknown {

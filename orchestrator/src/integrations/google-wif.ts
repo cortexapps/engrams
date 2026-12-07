@@ -1,10 +1,10 @@
 /** Google Workload Identity Federation token broker (ADR 0109). */
 
-import { createPrivateKey, createSign, type KeyObject } from "node:crypto";
-
-import type { IntegrationOidcKeyStore } from "../db/integration-oidc-keys.ts";
 import type { GoogleCloudConnectionConfig } from "../db/integration-connections.ts";
+import { exchangeTokenExchange } from "./federated-exchange.ts";
 import { isDeniedGoogleHost } from "./google-credential-denylist.ts";
+import type { HttpsClient } from "./guarded-https.ts";
+import type { MintIdentity, OidcSigner } from "./oidc.ts";
 
 const STS_URL = "https://sts.googleapis.com/v1/token";
 const IAM_CREDENTIALS_ORIGIN = "https://iamcredentials.googleapis.com";
@@ -26,35 +26,27 @@ export function googleOAuthScope(purpose: string): string {
       throw new Error(`unsupported Google credential purpose "${purpose}"`);
   }
 }
-const SUBJECT_TOKEN_LIFETIME_SECONDS = 300;
 // The host proxy refreshes minted credentials five minutes before expiry.
 // Keep the Google access token short-lived but longer than that refresh window,
 // so ordinary requests do not call the internal broker on every connection.
 const ACCESS_TOKEN_LIFETIME_SECONDS = 900;
-
-export interface WifIdentity {
-  sessionId: string;
-  organizationId: string;
-  connectionId: string;
-  userId: string;
-  profileSnapshotId: string;
-}
 
 export interface GoogleAccessToken {
   accessToken: string;
   expiresAt: Date;
 }
 
-export interface GoogleWifBrokerDeps {
-  keys: IntegrationOidcKeyStore;
+export interface GoogleExchangeOptions {
+  /** The `iss` the connection's WIF provider trusts. See `connectionIssuer`. */
   issuer: string;
-  now?: () => Date;
-  randomId?: () => string;
-  fetch?: typeof fetch;
+  /** OAuth scopes of the service-account token. */
+  scopes: readonly string[];
 }
 
-function base64Url(value: string | Buffer): string {
-  return Buffer.from(value).toString("base64url");
+export interface GoogleWifBrokerDeps {
+  signer: OidcSigner;
+  https?: HttpsClient;
+  now?: () => Date;
 }
 
 export function googleOidcAudience(provider: string): string {
@@ -143,100 +135,77 @@ export function assertGoogleCloudConfig(value: Record<string, unknown>): GoogleC
   };
 }
 
+const GOOGLE_REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * The client for Google's fixed endpoints. It has no address check: a
+ * deployment can resolve `googleapis.com` to a private endpoint.
+ */
+const googleHttps: HttpsClient = async ({ url, method, headers, body }) => {
+  const response = await fetch(url, {
+    method,
+    headers,
+    body,
+    redirect: "manual",
+    signal: AbortSignal.timeout(GOOGLE_REQUEST_TIMEOUT_MS),
+  });
+  return { status: response.status, body: await response.text() };
+};
+
 export function makeGoogleWifBroker(deps: GoogleWifBrokerDeps) {
+  const https = deps.https ?? googleHttps;
   const now = deps.now ?? (() => new Date());
-  const randomId = deps.randomId ?? (() => crypto.randomUUID());
-  const fetchFn = deps.fetch ?? fetch;
-  // Parse each signing key's PEM once per kid instead of on every mint. A
-  // deployment publishes at most a handful of kids (active + retiring), so
-  // reset the cache if it ever grows past that.
-  const keyObjects = new Map<string, KeyObject>();
-  function keyObjectFor(kid: string, privateKeyPem: string): KeyObject {
-    let cached = keyObjects.get(kid);
-    if (!cached) {
-      if (keyObjects.size >= 8) keyObjects.clear();
-      cached = createPrivateKey(privateKeyPem);
-      keyObjects.set(kid, cached);
-    }
-    return cached;
-  }
 
-  async function mintSubjectToken(
-    config: GoogleCloudConnectionConfig,
-    identity: WifIdentity,
-  ): Promise<string> {
-    const issuedAt = Math.floor(now().getTime() / 1000);
-    const key = await deps.keys.getOrCreateActive(new Date(issuedAt * 1000));
-    const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: key.kid }));
-    const payload = base64Url(JSON.stringify({
-      iss: deps.issuer,
-      sub: identity.sessionId,
-      aud: googleOidcAudience(config.workloadIdentityProvider),
-      iat: issuedAt,
-      nbf: issuedAt - 5,
-      exp: issuedAt + SUBJECT_TOKEN_LIFETIME_SECONDS,
-      jti: randomId(),
-      engrams_organization: identity.organizationId,
-      engrams_connection: identity.connectionId,
-      engrams_user: identity.userId,
-      engrams_profile_snapshot: identity.profileSnapshotId,
-    }));
-    const input = `${header}.${payload}`;
-    const signer = createSign("RSA-SHA256");
-    signer.update(input);
-    signer.end();
-    return `${input}.${signer.sign(keyObjectFor(key.kid, key.privateKeyPem), "base64url")}`;
-  }
-
+  /** STS token exchange, then impersonation of the connection's service account. */
   async function exchange(
     config: GoogleCloudConnectionConfig,
-    identity: WifIdentity,
-    scopes: readonly string[] = [GOOGLE_OAUTH_SCOPES.api],
+    identity: MintIdentity,
+    options: GoogleExchangeOptions,
   ): Promise<GoogleAccessToken> {
-    const subjectToken = await mintSubjectToken(config, identity);
-    const stsResponse = await fetchFn(STS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        audience: googleOidcAudience(config.workloadIdentityProvider),
-        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-        requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
-        scope: GOOGLE_OAUTH_SCOPES.api,
-        subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
-        subject_token: subjectToken,
-      }),
+    const audience = googleOidcAudience(config.workloadIdentityProvider);
+    const assertion = await deps.signer.signAssertion({
+      issuer: options.issuer,
+      audience,
+      // The provider's attribute mapping reads `google.subject` from `sub`.
+      subjectScope: "session",
+      identity,
     });
-    if (!stsResponse.ok) {
-      throw new Error(`Google STS exchange failed with status ${stsResponse.status}`);
-    }
-    const sts = await stsResponse.json() as { access_token?: string };
-    if (!sts.access_token) throw new Error("Google STS response did not contain an access token");
+    const federated = await exchangeTokenExchange(https, {
+      tokenUrl: STS_URL,
+      audience,
+      assertion,
+      scopes: [GOOGLE_OAUTH_SCOPES.api],
+    }, now);
 
-    const impersonationUrl =
-      `${IAM_CREDENTIALS_ORIGIN}/v1/projects/-/serviceAccounts/` +
-      `${encodeURIComponent(config.serviceAccountEmail)}:generateAccessToken`;
-    const iamResponse = await fetchFn(impersonationUrl, {
+    const iamResponse = await https({
+      url: `${IAM_CREDENTIALS_ORIGIN}/v1/projects/-/serviceAccounts/` +
+        `${encodeURIComponent(config.serviceAccountEmail)}:generateAccessToken`,
       method: "POST",
       headers: {
-        authorization: `Bearer ${sts.access_token}`,
+        authorization: `Bearer ${federated.accessToken}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        scope: [...scopes],
+        scope: [...options.scopes],
         lifetime: `${ACCESS_TOKEN_LIFETIME_SECONDS}s`,
       }),
     });
-    if (!iamResponse.ok) {
+    if (iamResponse.status !== 200) {
       throw new Error(`Google service account impersonation failed with status ${iamResponse.status}`);
     }
-    const iam = await iamResponse.json() as { accessToken?: string; expireTime?: string };
-    if (!iam.accessToken || !iam.expireTime) {
+    let iam: { accessToken?: string; expireTime?: string } = {};
+    try {
+      iam = JSON.parse(iamResponse.body);
+    } catch {
+      // A parse error can quote the body; the check below reports it instead.
+    }
+    if (!iam?.accessToken || !iam.expireTime) {
       throw new Error("Google IAM Credentials response was incomplete");
     }
     return { accessToken: iam.accessToken, expiresAt: new Date(iam.expireTime) };
   }
 
-  return { mintSubjectToken, exchange };
+  return { exchange };
 }
 
 /**

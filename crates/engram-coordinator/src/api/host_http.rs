@@ -1674,6 +1674,20 @@ pub async fn refresh_inject(
             session.status.as_str()
         )));
     }
+    // A host-only purpose exists only for a source the orchestrator mints.
+    let remote_connection = {
+        use engram_core::types::integration::CredentialMintSource as Source;
+        match &req.mint_source {
+            Source::Federated { connection_id, .. } => Some(connection_id),
+            Source::Connection {
+                connection_id,
+                provider,
+            } if !state.integrations.has_local_provider(provider) => Some(connection_id),
+            Source::Connection { .. }
+            | Source::OauthConnector { .. }
+            | Source::OauthUser { .. } => None,
+        }
+    };
     let (header_name, secret, expires_at) = if req.purpose.as_str() == "api" {
         let (header, expires_at) =
             crate::session_boot::refresh_inject_header(&state, session_id, &req.mint_source)
@@ -1685,12 +1699,9 @@ pub async fn refresh_inject(
                     ))
                 })?;
         (header.name, header.value, expires_at)
-    } else if let engram_core::types::integration::CredentialMintSource::Connection {
-        connection_id,
-        ..
-    } = &req.mint_source
-    {
+    } else if let Some(connection_id) = remote_connection {
         let (token, expires_at) = crate::session_boot::mint_remote_connection_credential(
+            &state,
             session_id,
             connection_id,
             req.purpose.clone(),
@@ -1977,6 +1988,93 @@ mod tests {
             Err(ApiError::Internal(_))
         ));
         assert_eq!(forge.recorded_mint_caps().len(), 1);
+    }
+
+    /// A host-only purpose (a Cloud SQL tunnel login) returns the raw token
+    /// for both remote sources, and is refused for a source the orchestrator
+    /// does not mint.
+    #[tokio::test]
+    async fn a_host_only_purpose_mints_the_raw_token_for_remote_sources() {
+        use crate::test_support::{FakeConnectionBroker, FAKE_BROKER_EXPIRY};
+        use engram_core::traits::MetadataStore;
+        use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let mut state = sim_state(meta.clone(), clock);
+        let broker = FakeConnectionBroker::start().await;
+        Arc::get_mut(&mut state).unwrap().integrations = broker.integrations();
+        let session = meta
+            .create_session(engram_core::types::session::SessionSpec {
+                image: "test/image:v1".into(),
+                mode: Default::default(),
+            })
+            .await
+            .unwrap();
+        let host = HostId::from(uuid::Uuid::from_u128(1));
+        meta.assign_session_host(session, Some(host)).await.unwrap();
+        let call = |mint_source| {
+            refresh_inject(
+                State(state.clone()),
+                Path((host, session)),
+                Json(RefreshInjectRequest {
+                    mint_source,
+                    purpose: CredentialPurpose::new("cloud_sql_login"),
+                }),
+            )
+        };
+
+        for (index, mint_source) in [
+            CredentialMintSource::Federated {
+                connection_id: "conn-new".into(),
+                provider: "gcp".into(),
+            },
+            CredentialMintSource::Connection {
+                connection_id: "conn-old".into(),
+                provider: "gcp".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = call(mint_source).await.unwrap();
+            assert_eq!(response.header_name, "");
+            assert_eq!(response.secret, format!("tok-{}", index + 1));
+            assert_eq!(
+                response.expires_at,
+                FAKE_BROKER_EXPIRY.parse::<DateTime<Utc>>().unwrap()
+            );
+        }
+        let requests = broker.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| (
+                    request.body["connectionId"].as_str().unwrap(),
+                    request.body["purpose"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("conn-new", "cloud_sql_login"),
+                ("conn-old", "cloud_sql_login")
+            ]
+        );
+
+        for local in [
+            CredentialMintSource::OauthConnector {
+                connection_id: "conn-linear".into(),
+                provider: "linear".into(),
+            },
+            CredentialMintSource::Connection {
+                connection_id: "conn-github".into(),
+                provider: "github".into(),
+            },
+        ] {
+            assert!(matches!(call(local).await, Err(ApiError::BadRequest(_))));
+        }
+        assert_eq!(broker.requests().len(), 2);
     }
 
     /// Heartbeats within one window share a read; the next window reads

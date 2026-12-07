@@ -22,7 +22,7 @@ import linearEventsRoute from "./routes/linear-events.ts";
 import vantaEventsRoute from "./routes/vanta-events.ts";
 import hooksRoute from "./routes/hooks.ts";
 import reviewsDispatchRoute from "./routes/reviews-dispatch.ts";
-import { makeGoogleOidcRoute } from "./routes/google-oidc.ts";
+import { makeOidcRoute } from "./routes/oidc.ts";
 import { makeConnectionCredentialBrokerRoute } from "./routes/connection-credential-broker.ts";
 import { makeOidcKeyAdminRoute } from "./routes/oidc-key-admin.ts";
 import { startOidcKeyRotation } from "./integrations/oidc-key-rotation.ts";
@@ -283,9 +283,9 @@ app.route("/", authRoute);
 // Public auth posture for the SPA login page (which doors are open). Sits
 // alongside the better-auth mount; unauthenticated by design (pre-login).
 app.route("/", authConfigRoute);
-// ADR 0109: public OIDC metadata for customer WIF providers. No session or
-// credential data is returned from these endpoints.
-app.route("/", makeGoogleOidcRoute());
+// Public OIDC metadata for the identity providers that trust this deployment
+// (ADR 0127). These endpoints return no session or credential data.
+app.route("/", makeOidcRoute());
 // Host-only broker endpoint. The broker's own bearer authenticates callers
 // (CONNECTION_BROKER_BEARER; the coordinator sends
 // ENGRAM_CONNECTION_BROKER_BEARER).

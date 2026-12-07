@@ -70,6 +70,7 @@ import {
   grantsToCapabilities,
   integrationSnapshotHash,
   resolveIntegrationGrants,
+  snapshotConnection,
   withConnectionMemo,
 } from "../integrations/grants.ts";
 import {
@@ -745,13 +746,7 @@ export async function compileSessionCreateInput(
       ...new Map(
         activeResolvedGrants.map(({ connection }) => [
           connection.id,
-          {
-            id: connection.id,
-            alias: connection.alias,
-            provider: connection.provider,
-            displayName: connection.displayName,
-            config: structuredClone(connection.config),
-          } satisfies IntegrationConnectionSnapshot,
+          snapshotConnection(connection),
         ]),
       ).values(),
     ],
