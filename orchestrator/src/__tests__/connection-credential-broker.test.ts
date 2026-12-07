@@ -1,29 +1,47 @@
 import { describe, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 
+import { connectorRegistry, resolveConnectorFederated, connectionSettings } from "../connectors/registry.ts";
+import type { IntegrationConnectionSnapshot } from "../db/schema.ts";
+import type { IntegrationOidcKeyStore } from "../db/integration-oidc-keys.ts";
 import type { FederatedSpec } from "../integrations/federated-exchange.ts";
-import type { FederatedConnection } from "../integrations/federated-mint.ts";
-import type { GoogleAccessToken } from "../integrations/google-wif.ts";
+import {
+  makeFederatedMinter,
+  type FederatedConnection,
+  type FederatedMinter,
+} from "../integrations/federated-mint.ts";
+import type { GuardedRequest } from "../integrations/guarded-https.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
-import type { MintIdentity } from "../integrations/oidc.ts";
+import { makeOidcSigner, type MintIdentity } from "../integrations/oidc.ts";
 import {
   bearerMatches,
   makeConnectionCredentialBrokerRoute,
   type CredentialBrokerSessionStore,
 } from "../routes/connection-credential-broker.ts";
 
-const connection = {
+/** A Google Cloud connection as an earlier build snapshots it: no `federated` block. */
+const connection: IntegrationConnectionSnapshot = {
   id: "connection-1",
   alias: "prod-readonly",
   provider: "gcp",
   displayName: "Production read only",
   config: {
     workloadIdentityProvider:
-      "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/oidc",
+      "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/oidc-dev",
     serviceAccountEmail: "reader@customer.iam.gserviceaccount.com",
     endpoints: ["compute.googleapis.com"],
     cloudSqlPostgresInstance: "customer:us-central1:prod",
   },
 };
+
+/** The exchange the built-in gcp connector resolves for `connection`. */
+function googleExchange(): FederatedSpec {
+  const connector = connectorRegistry().get("gcp");
+  if (!connector) throw new Error("the built-in gcp connector is missing");
+  const spec = resolveConnectorFederated(connector, connectionSettings(connection));
+  if (!spec) throw new Error("the gcp connector resolves no exchange");
+  return spec;
+}
 
 const sessionGrants = [{
   connectionId: "connection-1",
@@ -31,7 +49,10 @@ const sessionGrants = [{
   resourceConstraints: [],
 }];
 
-function sessionStore(): CredentialBrokerSessionStore {
+function sessionStore(
+  snapshot: IntegrationConnectionSnapshot = connection,
+  grants = sessionGrants,
+): CredentialBrokerSessionStore {
   return {
     async get(sessionId) {
       if (sessionId !== "session-1") return null;
@@ -39,12 +60,34 @@ function sessionStore(): CredentialBrokerSessionStore {
         userId: "user-1",
         principalId: "user-1",
         profileId: "profile-1",
-        integrationGrants: structuredClone(sessionGrants),
-        integrationConnections: [structuredClone(connection)],
+        integrationGrants: structuredClone(grants),
+        integrationConnections: [structuredClone(snapshot)],
       };
     },
   };
 }
+
+interface MintCall {
+  connection: FederatedConnection;
+  identity: MintIdentity;
+  purpose: string | undefined;
+}
+
+/** A minter that records each call and returns a numbered token. */
+function recordingMinter(expiresAt = new Date("2026-07-31T13:00:00Z")): FederatedMinter & { calls: MintCall[] } {
+  const calls: MintCall[] = [];
+  return {
+    calls,
+    async mint(connection, identity, purpose) {
+      calls.push({ connection, identity, purpose });
+      return { token: `host-token-${calls.length}`, expiresAt };
+    },
+  };
+}
+
+const refusingMinter: FederatedMinter = {
+  async mint() { throw new Error("must not mint"); },
+};
 
 function post(body: Record<string, string>, bearer = "broker-secret"): RequestInit {
   return {
@@ -57,57 +100,100 @@ function post(body: Record<string, string>, bearer = "broker-secret"): RequestIn
 const body = { sessionId: "session-1", connectionId: "connection-1" };
 const path = "/internal/v1/integrations/credentials/mint";
 
+function signingKeys(): IntegrationOidcKeyStore {
+  const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  return {
+    async getOrCreateActive() {
+      return {
+        kid: "key-1",
+        publicJwk: pair.publicKey.export({ format: "jwk" }),
+        privateKeyPem: pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+        state: "active",
+        createdAt: new Date(0),
+        publishUntil: null,
+      };
+    },
+    async listPublished() { return []; },
+    async rotate() { throw new Error("unused"); },
+  };
+}
+
+function decodePart(token: string, index: number): Record<string, unknown> {
+  return JSON.parse(Buffer.from(token.split(".")[index]!, "base64url").toString("utf8"));
+}
+
 describe("named-connection credential broker", () => {
-  test("Cloud SQL scopes require the Cloud SQL grant and cache separately", async () => {
+  test("Cloud SQL purposes require the Cloud SQL grant and cache separately", async () => {
     const denied = makeConnectionCredentialBrokerRoute({
       db: {} as never,
       bearer: "broker-secret",
       sessions: sessionStore(),
       sessionStatus: async () => "active",
-      exchange: async () => { throw new Error("must not mint"); },
+      federated: refusingMinter,
     });
-    expect((await denied.request(path, post({ ...body, purpose: "cloud_sql_login" }))).status)
-      .toBe(403);
+    for (const purpose of ["cloud_sql_login", "cloud_sql_admin"]) {
+      expect((await denied.request(path, post({ ...body, purpose }))).status).toBe(403);
+    }
 
-    const sessions = sessionStore();
-    const originalGet = sessions.get.bind(sessions);
-    sessions.get = async (sessionId) => {
-      const session = await originalGet(sessionId);
-      if (session) {
-        session.integrationGrants = [{
-          connectionId: "connection-1",
-          operation: "cloudsql.postgres.connect",
-          resourceConstraints: [],
-        }];
-      }
-      return session;
-    };
-    const captured: string[][] = [];
+    const minter = recordingMinter();
     const app = makeConnectionCredentialBrokerRoute({
       db: {} as never,
       bearer: "broker-secret",
-      sessions,
+      sessions: sessionStore(connection, [{
+        connectionId: "connection-1",
+        operation: "cloudsql.postgres.connect",
+        resourceConstraints: [],
+      }]),
       sessionStatus: async () => "active",
       now: () => new Date("2026-07-31T12:00:00Z"),
-      exchange: async (_config, _identity, { scopes }) => {
-        captured.push([...scopes]);
-        return { accessToken: `token-${captured.length}`, expiresAt: new Date("2026-07-31T13:00:00Z") };
-      },
+      federated: minter,
     });
     expect((await app.request(path, post({ ...body, purpose: "cloud_sql_admin" }))).status).toBe(200);
     expect((await app.request(path, post({ ...body, purpose: "cloud_sql_login" }))).status).toBe(200);
-    expect(captured).toEqual([
+    expect((await app.request(path, post({ ...body, purpose: "cloud_sql_login" }))).status).toBe(200);
+    expect(minter.calls.map((call) => call.purpose)).toEqual(["cloud_sql_admin", "cloud_sql_login"]);
+    // A purpose that no operation authorizes is refused before any mint.
+    expect((await app.request(path, post({ ...body, purpose: "storage_admin" }))).status).toBe(400);
+    expect((await app.request(path, post({ ...body, purpose: "Not A Purpose" }))).status).toBe(400);
+    expect(minter.calls).toHaveLength(2);
+  });
+
+  test("Cloud SQL purposes ask IAM for the Cloud SQL scopes", async () => {
+    const iamScopes: unknown[] = [];
+    const app = makeConnectionCredentialBrokerRoute({
+      db: {} as never,
+      bearer: "broker-secret",
+      sessions: sessionStore(connection, [{
+        connectionId: "connection-1",
+        operation: "cloudsql.postgres.connect",
+        resourceConstraints: [],
+      }]),
+      sessionStatus: async () => "active",
+      now: () => new Date("2026-07-31T12:00:00Z"),
+      federated: makeFederatedMinter({
+        signer: makeOidcSigner({ keys: signingKeys() }),
+        https: async (request: GuardedRequest) => {
+          if (request.url === "https://sts.googleapis.com/v1/token") {
+            return { status: 200, body: JSON.stringify({ access_token: "federated-token" }) };
+          }
+          iamScopes.push(JSON.parse(request.body ?? "{}").scope);
+          return {
+            status: 200,
+            body: JSON.stringify({ accessToken: "sql-token", expireTime: "2026-07-31T12:15:00Z" }),
+          };
+        },
+      }),
+    });
+    expect((await app.request(path, post({ ...body, purpose: "cloud_sql_admin" }))).status).toBe(200);
+    expect((await app.request(path, post({ ...body, purpose: "cloud_sql_login" }))).status).toBe(200);
+    expect(iamScopes).toEqual([
       ["https://www.googleapis.com/auth/sqlservice.admin"],
       ["https://www.googleapis.com/auth/sqlservice.login"],
     ]);
   });
 
   test("mints from the immutable session snapshot and caches by session and connection", async () => {
-    let exchanges = 0;
-    const exchangedPrincipals: string[] = [];
-    const exchangedOrganizations: string[] = [];
-    const exchangedSnapshots: Array<string | null> = [];
-    const identities: MintIdentity[] = [];
+    const minter = recordingMinter(new Date("2026-07-31T12:05:00Z"));
     const app = makeConnectionCredentialBrokerRoute({
       db: {} as never,
       bearer: "broker-secret",
@@ -115,17 +201,7 @@ describe("named-connection credential broker", () => {
       sessionStatus: async () => "active",
       now: () => new Date("2026-07-31T12:00:00Z"),
       organizationId: "tenant.example",
-      exchange: async (_config, identity): Promise<GoogleAccessToken> => {
-        exchanges += 1;
-        identities.push(identity);
-        exchangedPrincipals.push(identity.userId);
-        exchangedOrganizations.push(identity.organizationId);
-        exchangedSnapshots.push(identity.profileSnapshotId);
-        return {
-          accessToken: `host-token-${exchanges}`,
-          expiresAt: new Date("2026-07-31T12:05:00Z"),
-        };
-      },
+      federated: minter,
     });
 
     const first = await app.request(path, post(body));
@@ -136,55 +212,109 @@ describe("named-connection credential broker", () => {
       expiresAt: "2026-07-31T12:05:00.000Z",
     });
     expect((await app.request(path, post(body))).status).toBe(200);
-    expect(exchanges).toBe(1);
-    expect(exchangedPrincipals).toEqual(["user-1"]);
-    // A-claims: the organization claim is the deployment id, and the profile
-    // snapshot claim is the content-hash of the immutable snapshot.
-    expect(exchangedOrganizations).toEqual(["tenant.example"]);
-    expect(exchangedSnapshots).toEqual([integrationSnapshotHash({
-      profileId: "profile-1",
-      integrationGrants: sessionGrants,
-      integrationConnections: [connection],
-    })]);
-    // The session, its profile and the connection's provider come from the
-    // immutable session record.
-    expect(identities[0]).toMatchObject({
+    expect(minter.calls).toHaveLength(1);
+    const [call] = minter.calls;
+    expect(call?.purpose).toBe("api");
+    // The organization claim is the deployment id, and the profile snapshot
+    // claim is the content hash of the immutable snapshot.
+    expect(call?.identity).toEqual({
       sessionId: "session-1",
+      organizationId: "tenant.example",
       connectionId: "connection-1",
       provider: "gcp",
+      userId: "user-1",
       profileId: "profile-1",
+      profileSnapshotId: integrationSnapshotHash({
+        profileId: "profile-1",
+        integrationGrants: sessionGrants,
+        integrationConnections: [connection],
+      }),
     });
+    // The snapshot's config goes to the minter, and its exchange comes from
+    // the connector and that config.
+    expect(call?.connection.config).toEqual(connection.config);
+    expect(call?.connection.federated).toEqual(googleExchange());
   });
 
-  test("the issuer follows the flag in the session's connection snapshot", async () => {
-    const issuerFor = async (snapshot: Record<string, unknown>) => {
-      const sessions = sessionStore();
-      const originalGet = sessions.get.bind(sessions);
-      sessions.get = async (sessionId) => {
-        const session = await originalGet(sessionId);
-        if (session) session.integrationConnections = [{ ...structuredClone(connection), ...snapshot }];
-        return session;
-      };
-      const issuers: string[] = [];
+  test("a snapshot's exchange does not follow the connection row", async () => {
+    // A snapshot that holds its exchange mints with it, even where the
+    // connector would resolve another one from the config.
+    const pinned: FederatedSpec = {
+      ...googleExchange(),
+      audience:
+        "//iam.googleapis.com/projects/999/locations/global/workloadIdentityPools/pinned/providers/pinned-oidc",
+    };
+    const minter = recordingMinter();
+    const app = makeConnectionCredentialBrokerRoute({
+      db: {} as never,
+      bearer: "broker-secret",
+      sessions: sessionStore({ ...connection, genericOidcIssuer: true, federated: pinned }),
+      sessionStatus: async () => "active",
+      federated: minter,
+    });
+    expect((await app.request(path, post(body))).status).toBe(200);
+    expect(minter.calls[0]?.connection.federated).toEqual(pinned);
+    expect(minter.calls[0]?.connection.genericOidcIssuer).toBe(true);
+  });
+
+  test("an older Google Cloud snapshot mints with the issuer its flag selects", async () => {
+    const mintFor = async (snapshot: IntegrationConnectionSnapshot) => {
+      const calls: GuardedRequest[] = [];
       const app = makeConnectionCredentialBrokerRoute({
         db: {} as never,
         bearer: "broker-secret",
-        sessions,
+        sessions: sessionStore(snapshot),
         sessionStatus: async () => "active",
-        baseUrl: "https://tenant.example",
-        exchange: async (_config, _identity, { issuer }) => {
-          issuers.push(issuer);
-          return { accessToken: "token", expiresAt: new Date(Date.now() + 3_600_000) };
-        },
+        organizationId: "tenant-1",
+        federated: makeFederatedMinter({
+          signer: makeOidcSigner({ keys: signingKeys() }),
+          baseUrl: "https://tenant.example",
+          https: async (request) => {
+            calls.push(request);
+            return request.url === "https://sts.googleapis.com/v1/token"
+              ? { status: 200, body: JSON.stringify({ access_token: "federated-token" }) }
+              : {
+                  status: 200,
+                  body: JSON.stringify({ accessToken: "ya29.session", expireTime: "2099-01-01T00:00:00Z" }),
+                };
+          },
+        }),
       });
-      expect((await app.request(path, post(body))).status).toBe(200);
-      return issuers[0];
+      const response = await app.request(path, post(body));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ kind: "bearer", token: "ya29.session" });
+      expect(calls.map((call) => call.url)).toEqual([
+        "https://sts.googleapis.com/v1/token",
+        "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" +
+          "reader%40customer.iam.gserviceaccount.com:generateAccessToken",
+      ]);
+      const sts = new URLSearchParams(calls[0]!.body);
+      expect(sts.get("audience")).toBe(String(connection.config.workloadIdentityProvider));
+      return decodePart(sts.get("subject_token")!, 1);
     };
 
-    // A snapshot from an earlier build has no flag: its WIF pool pins the
-    // legacy issuer.
-    expect(await issuerFor({})).toBe("https://tenant.example/api/v1/integrations/google-cloud/oidc");
-    expect(await issuerFor({ genericOidcIssuer: true })).toBe("https://tenant.example/api/v1/oidc");
+    // A snapshot with no flag: its pool trusts the Google-only issuer.
+    expect(await mintFor(connection)).toMatchObject({
+      iss: "https://tenant.example/api/v1/integrations/google-cloud/oidc",
+      sub: "session-1",
+      engrams_organization: "tenant-1",
+      engrams_connection: "connection-1",
+    });
+    expect((await mintFor({ ...connection, genericOidcIssuer: true })).iss)
+      .toBe("https://tenant.example/api/v1/oidc");
+  });
+
+  test("an older Google Cloud snapshot whose config does not resolve an exchange fails the mint", async () => {
+    const { workloadIdentityProvider: _dropped, ...config } = connection.config;
+    const app = makeConnectionCredentialBrokerRoute({
+      db: {} as never,
+      bearer: "broker-secret",
+      sessions: sessionStore({ ...connection, config }),
+      sessionStatus: async () => "active",
+      federated: refusingMinter,
+    });
+    // A host tries a failed mint again; it does not try a refused one.
+    expect((await app.request(path, post(body))).status).toBe(502);
   });
 
   test("rejects a connection that is absent from either session snapshot", async () => {
@@ -200,9 +330,18 @@ describe("named-connection credential broker", () => {
       bearer: "broker-secret",
       sessions,
       sessionStatus: async () => "active",
-      exchange: async () => { throw new Error("must not run"); },
+      federated: refusingMinter,
     });
     expect((await app.request(path, post(body))).status).toBe(403);
+
+    const ungranted = makeConnectionCredentialBrokerRoute({
+      db: {} as never,
+      bearer: "broker-secret",
+      sessions: sessionStore(connection, []),
+      sessionStatus: async () => "active",
+      federated: refusingMinter,
+    });
+    expect((await ungranted.request(path, post(body))).status).toBe(403);
   });
 
   test("rejects callers without the broker bearer", async () => {
@@ -211,16 +350,16 @@ describe("named-connection credential broker", () => {
       bearer: "broker-secret",
       sessions: sessionStore(),
       sessionStatus: async () => "active",
-      exchange: async () => { throw new Error("must not run"); },
+      federated: refusingMinter,
     });
     expect((await app.request(path, post(body, "wrong"))).status).toBe(401);
   });
 
-  // O6: `task_session` rows outlive the session; authorization is bounded by
-  // the session's LIFETIME.
+  // `task_session` rows outlive the session; the session's lifetime bounds
+  // its authorization.
   test("refuses to mint for an ended or deleted session and evicts its cache", async () => {
     let status: string | null = "active";
-    let exchanges = 0;
+    const minter = recordingMinter();
     const app = makeConnectionCredentialBrokerRoute({
       db: {} as never,
       bearer: "broker-secret",
@@ -228,18 +367,12 @@ describe("named-connection credential broker", () => {
       sessionStatus: async () => status,
       now: () => new Date("2026-07-31T12:00:00Z"),
       organizationId: "tenant.example",
-      exchange: async (): Promise<GoogleAccessToken> => {
-        exchanges += 1;
-        return {
-          accessToken: `host-token-${exchanges}`,
-          expiresAt: new Date("2026-07-31T13:00:00Z"),
-        };
-      },
+      federated: minter,
     });
 
     // Live: mints and caches.
     expect((await app.request(path, post(body))).status).toBe(200);
-    expect(exchanges).toBe(1);
+    expect(minter.calls).toHaveLength(1);
 
     // Ended: 403 even though a fresh cached token exists, and the cache entry
     // is evicted.
@@ -252,24 +385,21 @@ describe("named-connection credential broker", () => {
     // exchange rather than serving the ended-session token.
     status = "active";
     expect((await app.request(path, post(body))).status).toBe(200);
-    expect(exchanges).toBe(2);
+    expect(minter.calls).toHaveLength(2);
   });
 
   test("fails closed when the session status probe fails", async () => {
-    let exchanges = 0;
+    const minter = recordingMinter();
     const app = makeConnectionCredentialBrokerRoute({
       db: {} as never,
       bearer: "broker-secret",
       sessions: sessionStore(),
       sessionStatus: async () => { throw new Error("control plane unreachable"); },
-      exchange: async (): Promise<GoogleAccessToken> => {
-        exchanges += 1;
-        return { accessToken: "must-not-mint", expiresAt: new Date("2026-07-31T13:00:00Z") };
-      },
+      federated: minter,
     });
     // 502 (retryable), never a mint on unverified session state.
     expect((await app.request(path, post(body))).status).toBe(502);
-    expect(exchanges).toBe(0);
+    expect(minter.calls).toHaveLength(0);
   });
 });
 
@@ -314,7 +444,6 @@ describe("federated connection minting", () => {
       },
       sessionStatus: async () => "active",
       now: () => new Date("2026-07-31T12:00:00Z"),
-      providers: new Map(),
       federated: {
         async mint(connection, identity) {
           // The real minter derives the subject, so a profile scope with no

@@ -48,12 +48,14 @@ import {
   compileCliIntegrations,
   policyHasContent,
   loadRegistry,
+  connectionSettings,
   resolveConnectorFederated,
   storedSettingsOf,
   type Connector,
   type CustomConnectorSource,
   type IntegrationSecretJson,
 } from "../connectors/registry.ts";
+import { connectorExtension } from "../connectors/extensions.ts";
 import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import { compileToolManifest } from "../tools/manifest.ts";
 import { tools as productionTools, type ToolRegistry } from "../tools/registry.ts";
@@ -73,17 +75,11 @@ import {
   defaultConnectionGrants,
   grantsToCapabilities,
   integrationSnapshotHash,
+  extensionGrants,
   resolveIntegrationGrants,
   snapshotConnection,
   withConnectionMemo,
 } from "../integrations/grants.ts";
-import {
-  compileProviderPolicy,
-  providerCliSurfaces,
-  providerGuestBundles,
-  providerGuestEnv,
-  providerGuestServices,
-} from "../integrations/providers/index.ts";
 import { makeModelRouterStore, type ModelRouterStore } from "../db/model-routers.ts";
 import {
   getModelRouterDefinition,
@@ -575,15 +571,22 @@ export async function compileSessionCreateInput(
   // values, so the CLI reaches exactly the host the policy opens.
   const settingsByProvider: Record<string, Record<string, string>> = {};
   for (const { connection } of resolvedEffectiveGrants) {
-    settingsByProvider[connection.provider] ??= storedSettingsOf(connection.config);
+    settingsByProvider[connection.provider] ??= connectionSettings(connection);
   }
   const cliPlan = compileCliIntegrations(surfacedCapabilities, registry, settingsByProvider);
   for (const [k, v] of Object.entries(cliPlan.dummyEnv)) harness[k] = v;
   for (const [k, v] of Object.entries(cliPlan.settingsEnv)) harness[k] = v;
-  // Connector-backed CLIs, then the ones a named connection makes usable. The
-  // second list comes from the provider registry, so a new provider surfaces
-  // its CLI without a branch here.
-  const enabledCli = [...cliPlan.enabled, ...providerCliSurfaces(activeResolvedGrants)];
+  const activeExtensions = extensionGrants(activeResolvedGrants);
+  // The CLIs of connector `cli` facets, then the CLIs of extensions.
+  const enabledCli = [
+    ...cliPlan.enabled,
+    ...activeExtensions.map(({ provider, extension }) => ({
+      provider,
+      displayName: extension.cli.displayName,
+      bins: [...extension.cli.bins],
+      doc: extension.cli.doc,
+    })),
+  ];
   if (enabledCli.length > 0) harness.ENGRAM_CLI_INTEGRATIONS = JSON.stringify(enabledCli);
   const baseToolRegistry = deps.toolRegistry ?? productionTools;
   const manifestRegistry: ToolRegistry = opts.excludeHumanInteractionTools
@@ -654,14 +657,13 @@ export async function compileSessionCreateInput(
   // ADR 0097: the browser bundle carries a local image-observation tool. It
   // is harness-native (not a connector capability) and is enabled only when
   // the corresponding skill is mounted into this session.
-  // Where a guest looks for each present provider's credential. The values
-  // come from the provider itself, so a new one needs no branch here.
-  Object.assign(harness, providerGuestEnv(activeResolvedGrants));
+  // Where a guest looks for the credential of each extension's provider.
+  for (const { extension } of activeExtensions) Object.assign(harness, extension.guestEnv);
   const selectedSkills = [
     ...new Set([
       ...profile.skills,
       ...cliPlan.bundles,
-      ...providerGuestBundles(activeResolvedGrants),
+      ...activeExtensions.flatMap(({ extension }) => [...extension.guestBundles]),
     ]),
   ];
   if (selectedSkills.includes("browser")) harness.ENGRAM_BROWSER_VIEW_ENABLED = "1";
@@ -683,7 +685,8 @@ export async function compileSessionCreateInput(
       // ADR 0115: only a human compile stamps the user subject below, so a
       // programmatic session's user-scoped grants fall back to org authority.
       userScoped: grant.credentialScope === "user",
-      settings: storedSettingsOf(connection.config),
+      settings: connectionSettings(connection),
+      connection,
     })),
     registry,
     {
@@ -711,8 +714,6 @@ export async function compileSessionCreateInput(
     };
     policy.secrets.push(secret);
   }
-  compileProviderPolicy(policy, activeResolvedGrants);
-  policy.guest_services = providerGuestServices(activeResolvedGrants);
   // ADR 0063 B4: a programmatic task (cron / Slack / API) authenticates the
   // harness with the ORG credential, not a per-user token. The org-secret value
   // never leaves the coordinator (ADR 0057), so we can't read it here — instead
@@ -767,16 +768,18 @@ export async function compileSessionCreateInput(
 /**
  * The exchange a federated connector's connection launches with. Undefined
  * for another credential source, and for an exchange that does not resolve:
- * the policy then holds no entry for the connection either.
+ * the policy then holds no entry for the connection either. Undefined also
+ * for a connector with an extension: the broker resolves that exchange from
+ * the snapshot config, which is the snapshot shape every build reads.
  */
 function launchFederated(
   registry: Map<string, Connector>,
   connection: IntegrationConnectionRow,
 ): FederatedSpec | undefined {
   const connector = registry.get(connection.provider);
-  if (!connector) return undefined;
+  if (!connector || connectorExtension(connection.provider)) return undefined;
   try {
-    return resolveConnectorFederated(connector, storedSettingsOf(connection.config)) ?? undefined;
+    return resolveConnectorFederated(connector, connectionSettings(connection)) ?? undefined;
   } catch (error) {
     log.warn(
       { provider: connection.provider, connectionId: connection.id, error: errorMessage(error) },

@@ -636,9 +636,12 @@ registerSpecTools(tools, {
 const integrationConnections = makeIntegrationConnectionStore(getDb());
 const configuredConnectors = await loadRegistry(makeConnectorStore(getDb()));
 await Promise.all([
-  ...[...configuredConnectors.values()].map((connector) =>
-    integrationConnections.ensureDefault(connector.provider, `${connector.display.name} (default)`),
-  ),
+  // A named connector has no default connection: an administrator creates each one.
+  ...[...configuredConnectors.values()]
+    .filter((connector) => connector.connectionModel !== "named")
+    .map((connector) =>
+      integrationConnections.ensureDefault(connector.provider, `${connector.display.name} (default)`),
+    ),
   integrationConnections.ensureDefault("engram", "Engrams tools"),
 ]);
 // ADR 0119 D7: the shipped built-in automations (PR review, Slack brain),

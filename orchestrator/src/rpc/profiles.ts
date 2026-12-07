@@ -58,12 +58,9 @@ import {
 import {
   grantsToCapabilities,
   resolveIntegrationGrants,
+  validateExtensionGrants,
   type ResolvedIntegrationGrant,
 } from "../integrations/grants.ts";
-import {
-  isProviderCapability,
-  validateProviderGrants,
-} from "../integrations/providers/index.ts";
 import { normalizeRepos, type DiscoveredRepo } from "./profile-repos.ts";
 import {
   discoverProfileRepos as runRepoDiscovery,
@@ -417,13 +414,9 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
     // endpoint membership) is enforced at session-create — editing a
     // connection auto-disables it, and that must never block unrelated edits
     // of every profile that grants it.
-    validateProviderGrants(resolved);
+    validateExtensionGrants(resolved);
     const capabilities = grantsToCapabilities(resolved);
     for (const c of capabilities) {
-      // A named-connection capability is authorized by its CONNECTION, not by a
-      // connector in the registry, so the "which connector grants this?" check
-      // below does not apply to it.
-      if (isProviderCapability(c)) continue;
       if (builtInToolCapabilities.has(c)) continue;
       const parsed = parseCapability(c);
       if (!parsed) {

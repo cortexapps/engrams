@@ -1,5 +1,6 @@
 /** Mints an access token for a federated connection: sign an assertion, then exchange it. */
 
+import { connectorExtension } from "../connectors/extensions.ts";
 import { exchangeFederated, type FederatedSpec } from "./federated-exchange.ts";
 import { makeGuardedHttps, type HttpsClient } from "./guarded-https.ts";
 import { connectionIssuer, deploymentOidcSigner, type MintIdentity, type OidcSigner } from "./oidc.ts";
@@ -16,6 +17,8 @@ export interface FederatedConnection {
   provider: string;
   genericOidcIssuer?: boolean;
   federated: FederatedSpec;
+  /** The stored config. The provider's extension reads it; the exchange does not. */
+  config?: Readonly<Record<string, unknown>>;
 }
 
 export interface FederatedToken {
@@ -24,12 +27,16 @@ export interface FederatedToken {
 }
 
 export interface FederatedMinter {
-  /** Rejects when the subject scope needs a profile the identity does not have. */
-  mint(connection: FederatedConnection, identity: MintIdentity): Promise<FederatedToken>;
+  /**
+   * Rejects when the subject scope needs a profile the identity does not
+   * have, and when `purpose` is not `api` for a provider with no extension.
+   */
+  mint(connection: FederatedConnection, identity: MintIdentity, purpose?: string): Promise<FederatedToken>;
 }
 
 export function makeFederatedMinter(deps: {
   signer?: OidcSigner;
+  /** Replaces the client of every provider. */
   https?: HttpsClient;
   now?: () => Date;
   /** The deployment's public URL. Defaults to the configured one. */
@@ -38,11 +45,17 @@ export function makeFederatedMinter(deps: {
   const now = deps.now ?? (() => new Date());
   // Built on first use: the default signer opens the database.
   let signer = deps.signer;
-  let https = deps.https;
+  let guarded: HttpsClient | undefined;
   return {
-    async mint(connection, identity) {
+    async mint(connection, identity, purpose = "api") {
+      const extension = connectorExtension(connection.provider);
+      if (!extension && purpose !== "api") {
+        throw new Error(`"${connection.provider}" has no credential purpose "${purpose}"`);
+      }
+      const config = connection.config ?? {};
+      extension?.checkMint({ config, purpose });
       signer ??= deploymentOidcSigner();
-      https ??= makeGuardedHttps();
+      const https = deps.https ?? extension?.tokenClient ?? (guarded ??= makeGuardedHttps());
       const spec = connection.federated;
       const assertion = await signer.signAssertion({
         issuer: connectionIssuer(connection, deps.baseUrl),
@@ -52,6 +65,9 @@ export function makeFederatedMinter(deps: {
       });
       const requestedAt = now();
       const token = await exchangeFederated(https, spec, assertion, now);
+      if (extension) {
+        return extension.finishMint({ https, config, token, purpose });
+      }
       return {
         token: token.accessToken,
         expiresAt: token.expiresAt ?? new Date(requestedAt.getTime() + UNSTATED_TOKEN_LIFETIME_MS),

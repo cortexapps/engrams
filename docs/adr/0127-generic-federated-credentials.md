@@ -532,6 +532,52 @@ Every phase is safe across rolling deploys and rollbacks:
      Cloud config in `useConnectorViews.ts`, `SessionProfileEditor.tsx`,
      `IntegrationsPanel.tsx`, and `profileIntegrations.ts`.
    - Add the issuer migration action for an existing connection.
+   - Divergences from the plan, recorded after implementation:
+     - The extension (`connectors/extensions.ts`, `connectors/gcp-extension.ts`)
+       is larger than the estimate in section 5. The curated operation table,
+       the policy compiler for it, and the setup templates are content that
+       the connector JSON cannot express, so they moved into the extension
+       unchanged. The seam is one interface with one implementation.
+     - A stored Google Cloud connection keeps its flat config shape. The
+       extension maps it to and from setting values, so a rollback to the
+       previous release reads every row.
+     - On the wire, `config_json` is `{"settings": {"<name>": "<value>"}}` for
+       every named connector. The server still accepts and returns
+       `google_cloud` until Phase 4.
+     - A Google Cloud snapshot holds no resolved exchange, before and after
+       this phase. The broker resolves the exchange from the built-in
+       connector and the snapshot config. The snapshot shape does not change,
+       so the Phase 2 build mints for a session that this build created (it
+       uses its Google Cloud provider), during a roll and after a rollback.
+     - A custom connector with `connectionModel: "named"` reads as a connector
+       with one connection on the Phase 2 build. Do not roll back past this
+       phase with such a connector in use.
+     - The check that two integrations do not select different credentials
+       for the same requests keeps its Phase 2 scope: one of the two is
+       federated. Google Cloud entries are now compiled before the check. An
+       entry of an extension is checked against federated entries only, which
+       is the rule Google Cloud had: two Google Cloud connections, or a Google
+       Cloud connection and a federated connector. A wider check would refuse
+       profiles that start today, for example a Google Cloud grant beside a
+       connector that injects a stored secret on the same host.
+     - Startup makes no default connection for a named connector.
+     - The coordinator and the host agent need no change. The metadata
+       endpoint gives the guest a placeholder and the proxy injects the
+       header, as for every federated connector. A tunnel mints through the
+       refresh route, which accepts the variant since Phase 1.
+     - The provider catalog reports `credentialSource: "federated"` for Google
+       Cloud (before: `"mint"`).
+     - Two wire fields serve the generic web. `CatalogCapability.requires_setting`
+       names the setting an operation needs (the Cloud SQL operation needs the
+       instance), so the web does not test an operation name.
+       `GetConnectionSetupResponse.current_issuer` shows the issuer of a moved
+       connection before the move, so an operator can add the new identity
+       provider first.
+     - The generic form asks for the full provider resource name and a host
+       list. The Google form built the resource name from a project number
+       and ids, and offered a list of Google APIs.
+     - The extension refuses a credential purpose before the token exchange
+       (`checkMint`), so a refused request sends nothing to the provider.
 4. **Phase 4 — Contract (#1847)**
    - Remove the legacy `/api/v1/integrations/google-cloud/oidc` route,
      `generic_oidc_issuer`, `GoogleCloudConnectionConfig`, and

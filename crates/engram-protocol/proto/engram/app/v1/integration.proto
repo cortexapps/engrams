@@ -81,8 +81,16 @@ message IntegrationConnection {
   string tested_at = 6;
   string created_at = 7;
   string updated_at = 8;
+  // Set for a Google Cloud connection, for clients that predate `config_json`.
   GoogleCloudConnectionConfig google_cloud = 9;
   bool is_default = 10;
+  // The connection's setting values as JSON: {"settings": {"<name>": "<value>"}}.
+  // The names are the connector's `settings`.
+  string config_json = 11;
+  // False for a connection whose identity provider still trusts the issuer
+  // path that only Google Cloud connections had. Such a connection keeps that
+  // issuer until an administrator moves it (UpdateConnection.use_generic_issuer).
+  bool generic_oidc_issuer = 12;
 }
 
 message ListConnectionsRequest {}
@@ -92,7 +100,10 @@ message CreateConnectionRequest {
   string alias = 1;
   string provider = 2;
   string display_name = 3;
+  // Read only when `config_json` is empty.
   GoogleCloudConnectionConfig google_cloud = 4;
+  // The setting values, in the form of IntegrationConnection.config_json.
+  string config_json = 5;
 }
 message CreateConnectionResponse { IntegrationConnection connection = 1; }
 
@@ -100,14 +111,25 @@ message UpdateConnectionRequest {
   string id = 1;
   string alias = 2;
   string display_name = 3;
+  // Read only when `config_json` is empty.
   GoogleCloudConnectionConfig google_cloud = 4;
+  // The setting values, in the form of IntegrationConnection.config_json.
+  string config_json = 5;
+  // Move the connection to the deployment's issuer. The identity provider
+  // must trust that issuer before the next test. False keeps the current one.
+  bool use_generic_issuer = 6;
 }
 message UpdateConnectionResponse { IntegrationConnection connection = 1; }
 
 message DeleteConnectionRequest { string id = 1; }
 message DeleteConnectionResponse { bool deleted = 1; }
 
-message TestConnectionRequest { string id = 1; }
+message TestConnectionRequest {
+  string id = 1;
+  // The profile to mint as. Required when the connector's subject scope is
+  // "profile"; the profile must grant the connection.
+  string profile_id = 2;
+}
 message TestConnectionResponse { bool ok = 1; string message = 2; }
 
 message SetConnectionEnabledRequest { string id = 1; bool enabled = 2; }
@@ -143,6 +165,13 @@ message GetConnectionSetupResponse {
   // The form of the subject, with placeholders, for the scopes where `subject`
   // is empty.
   string subject_format = 6;
+  // A shell script that configures the provider side, when the connector has one.
+  string script = 7;
+  // The same configuration as Terraform, when the connector has one.
+  string terraform = 8;
+  // The issuer of a connection that the deployment creates now. It differs
+  // from `issuer` while the connection still uses an older issuer.
+  string current_issuer = 9;
 }
 
 message Connector {
@@ -225,6 +254,9 @@ message CatalogCapability {
   // For a host-less operation, the kind of endpoint that makes it usable:
   // "google-api" | "non-google-api". Empty for a curated operation.
   string endpoint_rule = 6;
+  // The connection setting that must have a value for the operation to be
+  // usable. Empty when the operation needs none.
+  string requires_setting = 7;
 }
 
 message ProviderCatalogEntry {

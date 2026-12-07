@@ -2,6 +2,10 @@ import { describe, expect, test } from "vitest";
 
 import {
   accessOf,
+  connectionAlias,
+  connectionConfigJson,
+  connectionHosts,
+  connectionSettingValues,
   powerAccess,
   credentialActions,
   defaultDisplayName,
@@ -587,6 +591,14 @@ describe("setting validation", () => {
     expect(settingProblem(string({ required: false }), "")).toBeNull();
   });
 
+  test("a cleared setting that has a default is a problem: the server refuses an empty value", () => {
+    expect(settingProblem(string({ required: false, default: "x" }), "")).toBe("Required.");
+  });
+
+  test("a hosts value names each host once", () => {
+    expect(settingProblem(hosts, "a.example.com, A.example.com")).toMatch(/more than once/);
+  });
+
   test("a string value must match the pattern", () => {
     const tenant = string({ pattern: "^[0-9a-fA-F-]{36}$" });
     expect(settingProblem(tenant, "00000000-0000-0000-0000-000000000000")).toBeNull();
@@ -618,5 +630,58 @@ describe("setting validation", () => {
     expect(isExactHostname("*.example.com")).toBe(false);
     expect(isExactHostname("-a.example.com")).toBe(false);
     expect(isExactHostname("a..example.com")).toBe(false);
+  });
+});
+
+describe("named connection config", () => {
+  const settings: ParsedSetting[] = [
+    { name: "account", label: "Account", kind: "string", options: [], required: true },
+    { name: "endpoints", label: "Endpoints", kind: "hosts", options: [], required: true },
+    {
+      name: "region_host",
+      label: "Region",
+      kind: "host",
+      options: [],
+      default: "eu.example.com",
+      required: false,
+    },
+    { name: "note", label: "Note", kind: "string", options: [], required: false },
+  ];
+
+  test("config_json round trip keeps every value and drops empty ones", () => {
+    const json = connectionConfigJson({
+      account: " reader ",
+      endpoints: "a.example.com,b.example.com",
+      note: "",
+    });
+    expect(JSON.parse(json)).toEqual({
+      settings: { account: "reader", endpoints: "a.example.com,b.example.com" },
+    });
+    expect(connectionSettingValues(json)).toEqual({
+      account: "reader",
+      endpoints: "a.example.com,b.example.com",
+    });
+  });
+
+  test("a malformed config_json reads as no values", () => {
+    expect(connectionSettingValues("")).toEqual({});
+    expect(connectionSettingValues("[]")).toEqual({});
+    expect(connectionSettingValues('{"settings": ["x"]}')).toEqual({});
+    expect(connectionSettingValues('{"settings": {"a": "x", "b": 1}}')).toEqual({ a: "x" });
+  });
+
+  test("the hosts of a connection come from its host and hosts settings", () => {
+    expect(
+      connectionHosts(settings, {
+        account: "not.a.host",
+        endpoints: "a.example.com,b.example.com,a.example.com",
+      }),
+    ).toEqual(["a.example.com", "b.example.com", "eu.example.com"]);
+  });
+
+  test("an alias made from a name starts with a letter", () => {
+    expect(connectionAlias("Production read only")).toBe("production-read-only");
+    expect(connectionAlias("2026 staging")).toBe("connection-2026-staging");
+    expect(connectionAlias("")).toBe("connection");
   });
 });

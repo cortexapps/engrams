@@ -42,7 +42,15 @@ export interface IntegrationConnectionStore {
   getMany(ids: readonly string[]): Promise<IntegrationConnectionRow[]>;
   getDefault(provider: string): Promise<IntegrationConnectionRow | null>;
   create(input: IntegrationConnectionInput): Promise<IntegrationConnectionRow>;
-  update(id: string, input: Omit<IntegrationConnectionInput, "provider">): Promise<IntegrationConnectionRow | null>;
+  /**
+   * Replace the editable fields. The connection is disabled and must pass its
+   * test again. `genericOidcIssuer: true` moves it to the deployment's issuer;
+   * without it the issuer does not change.
+   */
+  update(
+    id: string,
+    input: Omit<IntegrationConnectionInput, "provider"> & { genericOidcIssuer?: true },
+  ): Promise<IntegrationConnectionRow | null>;
   delete(id: string): Promise<boolean>;
   markTested(id: string, testedAt: Date): Promise<IntegrationConnectionRow | null>;
   setEnabled(id: string, enabled: boolean): Promise<IntegrationConnectionRow | null>;

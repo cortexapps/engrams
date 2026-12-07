@@ -49,8 +49,8 @@ import { OidcFederationSetupCard } from "./OidcFederationSetupCard";
 import { ProviderTile } from "./ProviderTile";
 import { AccessTag, HostChip, StatusDot } from "./chips";
 import { ReplaceCredentialSheet } from "./ReplaceCredentialSheet";
+import { NamedConnectionsPanel } from "./NamedConnectionsPanel";
 import { useConnectorViews, type ConnectorView } from "./useConnectorViews";
-import { GoogleCloudConnections } from "./GoogleCloudConnections";
 
 export function IntegrationDetail() {
   const { provider } = useParams({ strict: false }) as { provider?: string };
@@ -80,13 +80,13 @@ export function IntegrationDetail() {
       </div>
     );
   }
-  // A named-connection provider lists its connections instead of a single
-  // org-wide credential. The catalog says which model applies.
+  // A named connector lists its connections, each with its own settings and
+  // its own test, instead of one organization-wide credential.
   if (view.connectionModel === "named") {
     return (
       <div className="mx-auto flex max-w-3xl flex-col gap-4">
         <BackLink />
-        <GoogleCloudConnections />
+        <NamedConnectionsPanel view={view} />
       </div>
     );
   }

@@ -241,8 +241,10 @@ export function settingProblem(setting: ParsedSetting, value: string): string | 
     case "host":
       return null;
     case "hosts": {
-      const bad = splitHosts(v).find((h) => !isExactHostname(h));
-      return bad === undefined ? null : `"${bad}" is not an exact hostname.`;
+      const hosts = splitHosts(v);
+      const bad = hosts.find((h) => !isExactHostname(h));
+      if (bad !== undefined) return `"${bad}" is not an exact hostname.`;
+      return new Set(hosts).size === hosts.length ? null : "A host is in the list more than once.";
     }
     case "string": {
       if (setting.pattern === undefined) return null;
@@ -256,6 +258,72 @@ export function settingProblem(setting: ParsedSetting, value: string): string | 
       return re.test(v) ? null : "The value does not have the expected format.";
     }
   }
+}
+
+// --- named connections ------------------------------------------------------
+
+/** The setting values of a named connection, read from its `config_json`
+ * (`{"settings": {"<name>": "<value>"}}`). A malformed value reads as none. */
+export function connectionSettingValues(configJson: string): Record<string, string> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(configJson);
+  } catch {
+    return {};
+  }
+  const settings = (raw as { settings?: unknown } | null)?.settings;
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) return {};
+  return Object.fromEntries(
+    Object.entries(settings).filter((entry): entry is [string, string] => {
+      return typeof entry[1] === "string";
+    }),
+  );
+}
+
+/** The `config_json` a create or update request sends. An empty value is left
+ * out, so an optional setting that is cleared has no value. */
+export function connectionConfigJson(values: Record<string, string>): string {
+  const settings = Object.fromEntries(
+    Object.entries(values)
+      .map(([name, value]) => [name, value.trim()] as const)
+      .filter(([, value]) => value !== ""),
+  );
+  return JSON.stringify({ settings });
+}
+
+/** The hosts a connection's `host` and `hosts` settings name. */
+export function connectionHosts(
+  settings: readonly ParsedSetting[],
+  values: Record<string, string>,
+): string[] {
+  const hosts = settings.flatMap((setting) => {
+    const value = values[setting.name] ?? setting.default ?? "";
+    if (setting.kind === "host") return value ? [value] : [];
+    if (setting.kind === "hosts") return splitHosts(value);
+    return [];
+  });
+  return [...new Set(hosts)];
+}
+
+const ALIAS_PATTERN = /^[a-z][a-z0-9-]{1,62}$/;
+
+/** True when the server accepts `alias` as a connection alias. */
+export function isConnectionAlias(alias: string): boolean {
+  return ALIAS_PATTERN.test(alias);
+}
+
+/** A connection alias made from a display name: lowercase words joined by
+ * hyphens, starting with a letter. */
+export function connectionAlias(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 63)
+    .replace(/-+$/g, "");
+  if (isConnectionAlias(slug)) return slug;
+  return `connection-${slug}`.slice(0, 63).replace(/-+$/g, "");
 }
 
 /** The token exchange of a federated connector. `tokenUrl`, `clientId`, and

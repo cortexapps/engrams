@@ -48,6 +48,7 @@ import { useSkills, useUploadSkill } from "../../hooks/useSkills";
 import { useOrgSecretNames } from "../../hooks/useOrgSecrets";
 import { usePreviewBaseDomain } from "../../hooks/usePreviewBaseDomain";
 import { defaultCapabilitiesForGrants } from "../../lib/profileIntegrations";
+import { connectionHosts, connectionSettingValues } from "../../lib/connectorModel";
 import { useIntegrationConnections } from "../../hooks/useIntegrations";
 import {
   capabilityLabel,
@@ -182,30 +183,24 @@ function useFieldValue<K extends keyof ProfileFormValues>(
 }
 
 /**
- * A per-connection ConnectorView so the shared PowerSelector drives Google
- * grants exactly like every other connector's powers. `capabilities` carries
- * the operations the connection's endpoints enable, plus any orphaned grants
- * the caller wants to keep revocable.
+ * A per-connection ConnectorView, so the shared PowerSelector drives the grants
+ * of one named connection like the powers of any other connector.
+ * `capabilities` carries the operations the connection's hosts enable, plus
+ * any orphaned grants the caller keeps revocable.
  */
-function googleConnectionView(
+function namedConnectionView(
+  connector: ConnectorView,
   connection: IntegrationConnection,
+  hosts: string[],
   operations: readonly ConnectorCapabilityView[],
 ): ConnectorView {
   return {
-    provider: connection.provider,
+    ...connector,
     defaultConnectionId: connection.id,
     name: connection.displayName,
-    category: "Infrastructure",
-    blurb: "",
-    icon: { mono: "GC", color: "#4285f4" },
-    credentialSource: "mint",
-    hosts: connection.googleCloud?.endpoints ?? [],
+    hosts,
     capabilities: [...operations],
     status: "connected",
-    builtin: true,
-    usedBy: 0,
-    usedByProfiles: [],
-    connectionModel: "named",
   };
 }
 
@@ -401,20 +396,17 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   const connected = views.filter(
     (view) => view.status === "connected" && view.connectionModel !== "named",
   );
-  // Disabled connections stay visible: editing a connection's endpoints
-  // auto-disables it, and a hidden grant on a disabled connection blocked
-  // every unrelated save of the profile with no way to remove it (web-H1).
-  // Every provider the catalog reports as named-connection. The editor renders
-  // a block per connection for each of them, so a second provider needs no
-  // change here.
-  const namedProviders = views.filter((view) => view.connectionModel === "named");
-  const namedProviderKeys = new Set(namedProviders.map((view) => view.provider));
-  const googleConnections = (connectionData?.connections ?? []).filter((connection) =>
-    namedProviderKeys.has(connection.provider),
+  // The editor renders a block per connection of each named connector.
+  // Disabled connections stay visible: editing a connection's settings
+  // disables it, and a grant on a hidden connection could not be removed, so
+  // every save of the profile failed.
+  const namedConnectors = new Map(
+    views.filter((view) => view.connectionModel === "named").map((view) => [view.provider, view]),
   );
-  const capabilitiesByProvider = new Map(
-    namedProviders.map((view) => [view.provider, view.capabilities]),
-  );
+  const namedConnections = (connectionData?.connections ?? []).flatMap((connection) => {
+    const connector = namedConnectors.get(connection.provider);
+    return connector ? [{ connection, connector }] : [];
+  });
   const imageUri = images?.find((i) => i.id === imageId)?.image_uri;
 
   // --- capability helpers (enable→select) -----------------------------------
@@ -820,7 +812,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
             title="Integrations"
             sub="Enable an integration to bind its credential and open its egress — then choose exactly which powers sessions get."
           >
-            {connected.length === 0 && googleConnections.length === 0 ? (
+            {connected.length === 0 && namedConnections.length === 0 ? (
               <EmptyIntegrations />
             ) : (
               <div className="flex flex-col gap-3">
@@ -907,14 +899,14 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                     </div>
                   );
                 })}
-                {googleConnections.map((connection) => {
-                  const googleCapabilities: ConnectorCapabilityView[] =
-                    capabilitiesByProvider.get(connection.provider) ?? [];
-                  const endpoints = connection.googleCloud?.endpoints ?? [];
+                {namedConnections.map(({ connection, connector }) => {
+                  const connectorCapabilities = connector.capabilities;
+                  const settingValues = connectionSettingValues(connection.configJson);
+                  const hosts = connectionHosts(connector.settingDescriptors ?? [], settingValues);
                   const offered = operationsForEndpoints(
-                    googleCapabilities,
-                    endpoints,
-                    Boolean(connection.googleCloud?.cloudSqlPostgresInstance),
+                    connectorCapabilities,
+                    hosts,
+                    settingValues,
                   );
                   const offeredActions = new Set(offered.map(({ action }) => action));
                   const grantedActions = new Set(
@@ -922,28 +914,29 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                       .filter((grant) => grant.connectionId === connection.id)
                       .map((grant) => grant.operation),
                   );
-                  // A grant can outlive its endpoint (the connection's APIs
-                  // were edited): keep it visible so it can be removed.
-                  const orphaned = googleCapabilities.filter(
+                  // A grant can outlive its host (the connection's settings
+                  // changed): keep it visible so it can be removed.
+                  const orphaned = connectorCapabilities.filter(
                     ({ action }) => grantedActions.has(action) && !offeredActions.has(action),
                   );
-                  const view = googleConnectionView(connection, [...offered, ...orphaned]);
+                  const view = namedConnectionView(connector, connection, hosts, [
+                    ...offered,
+                    ...orphaned,
+                  ]);
                   return (
                     <div
                       key={connection.id}
                       className="overflow-hidden rounded-md border bg-background"
                     >
-                      <div className="flex items-center gap-3 bg-blue-600/[0.06] px-3.5 py-3">
-                        <span className="flex size-8 items-center justify-center rounded-md bg-blue-600 text-xs font-semibold text-white">
-                          GC
-                        </span>
+                      <div className="flex items-center gap-3 bg-muted/40 px-3.5 py-3">
+                        <ProviderTile {...connector.icon} name={connector.name} size={32} />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 text-base font-semibold">
                             {connection.displayName}
                             {!connection.enabled && <Badge variant="secondary">Disabled</Badge>}
                           </div>
                           <div className="truncate font-mono text-2xs text-muted-foreground">
-                            {connection.googleCloud?.serviceAccountEmail}
+                            {connector.name} · {connection.alias}
                           </div>
                         </div>
                         <Text variant="label" tone={grantedActions.size ? "inherit" : "muted"}>
@@ -969,11 +962,11 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           view={view}
                           isOn={(action) => capOn(connection.id, action)}
                           onToggle={(action, value) => toggleCap(connection.id, action, value)}
-                          labelFor={(action) => capabilityLabel(googleCapabilities, action)}
+                          labelFor={(action) => capabilityLabel(connectorCapabilities, action)}
                           noteFor={(action) =>
                             offeredActions.has(action)
                               ? undefined
-                              : "not in this connection's allowed APIs"
+                              : "not reachable with this connection's hosts"
                           }
                         />
                       </div>

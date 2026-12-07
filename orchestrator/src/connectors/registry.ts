@@ -29,7 +29,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { ConnectError, Code } from "@connectrpc/connect";
 
 import type { FederatedSpec } from "../integrations/federated-exchange.ts";
-import type { ConnectionProvider } from "../integrations/providers/provider.ts";
+import { connectorExtension, type ExtensionGrant } from "./extensions.ts";
 import {
   checkFederatedTemplates,
   parseFederatedSpec,
@@ -586,6 +586,12 @@ export interface Connector {
   webhook?: WebhookFacet;
   /** ADR 0119 D5: outbound action catalog (built-in seed connectors only). */
   actions?: ActionSpec[];
+  /**
+   * `named`: an administrator configures connections, and each one has its own
+   * setting values and identity. Absent: one connection, the provider's
+   * default. Only a `federated` connector can be named.
+   */
+  connectionModel?: "named";
 }
 
 /** A connector whose credential source is `federated`. */
@@ -711,9 +717,7 @@ export interface SessionTunnelJson {
   /** Connector-owned JSON that the host validates strictly. */
   config_json: string;
   /** Optional broker authority for connectors that need a short-lived credential. */
-  mint_source: {
-    connection: { connection_id: string; provider: string };
-  } | null;
+  mint_source: CredentialMintSourceJson | null;
 }
 
 /** Registered host compatibility-service kind. */
@@ -754,9 +758,11 @@ export interface IntegrationGrantSelection {
    * `userSubjectId` (human principals); programmatic sessions compile the
    * org credential regardless. */
   userScoped?: boolean;
-  /** The connection's stored connector settings (`config.settings`), which
+  /** The connection's setting values ({@link connectionSettings}), which
    * decide the connector's effective hosts for this grant. */
   settings?: Readonly<Record<string, string>>;
+  /** The connection row. A connector with an extension compiles from it. */
+  connection?: ExtensionGrant["connection"];
 }
 
 /** Whether a compiled policy carries anything worth shipping on CreateSession. */
@@ -1106,6 +1112,17 @@ export function resolveConnectorFederated(
   if (connector.credential.source !== "federated") return null;
   const values = resolveSettings(connector, stored);
   return resolveFederatedSpec(connector.credential.federated, values, effectiveHosts(connector, values));
+}
+
+/**
+ * The setting values of a connection: `config.settings`, or the values an
+ * extension reads from its own stored shape.
+ */
+export function connectionSettings(connection: {
+  provider: string;
+  config: Readonly<Record<string, unknown>>;
+}): Record<string, string> {
+  return connectorExtension(connection.provider)?.settingsOf(connection.config) ?? storedSettingsOf(connection.config);
 }
 
 /** The stored settings on a connection row (`config.settings`), or none. */
@@ -2648,6 +2665,14 @@ export function parseConnector(
         })
       : undefined;
 
+  if (o.connectionModel !== undefined && o.connectionModel !== "singleton" && o.connectionModel !== "named") {
+    fail(where, '"connectionModel" must be "singleton" or "named"');
+  }
+  const named = o.connectionModel === "named";
+  if (named && credential.source !== "federated") {
+    fail(where, 'a "named" connector must use "credential.source": "federated": another source has one credential for the provider');
+  }
+
   if (oauth?.grant === "service_account" && userCredential?.oauth === undefined) {
     fail(
       where,
@@ -2670,6 +2695,7 @@ export function parseConnector(
     ...(settings ? { settings } : {}),
     ...(webhook ? { webhook } : {}),
     ...(actions ? { actions } : {}),
+    ...(named ? { connectionModel: "named" as const } : {}),
   };
 }
 
@@ -2788,7 +2814,10 @@ export function grantsCapability(
 ): boolean {
   const c = registry.get(provider);
   if (!c) return false;
-  return c.operations.some((op) => op.grants.includes(action));
+  return (
+    c.operations.some((op) => op.grants.includes(action)) ||
+    connectorExtension(provider)?.operations.some((operation) => operation.action === action) === true
+  );
 }
 
 /**
@@ -2826,12 +2855,29 @@ export function compileIntegrationPolicy(
     injectOwners.push(connectionId);
     injectProviders.push(provider);
   };
+  const tunnels: SessionTunnelJson[] = [];
+  // Grants of a connector that compiles its own entries, by provider.
+  const extensionGrants = new Map<string, ExtensionGrant[]>();
   // ADR 0057: hosts opened by a granted power (folded into the egress allow-list
   // below — you must be able to REACH a host you inject a credential onto).
   const grantedHosts = new Set<string>();
   for (const grant of grants) {
     const connector = registry.get(grant.provider);
     if (!connector) continue;
+    if (connectorExtension(connector.provider)) {
+      if (!grant.connection) {
+        throw new Error(`a grant on "${connector.provider}" needs its connection to compile`);
+      }
+      const selected: ExtensionGrant = {
+        operation: grant.operation,
+        resourceConstraints: grant.resourceConstraints,
+        connection: grant.connection,
+      };
+      const bucket = extensionGrants.get(connector.provider);
+      if (bucket) bucket.push(selected);
+      else extensionGrants.set(connector.provider, [selected]);
+      continue;
+    }
     // The connection's stored settings (e.g. the API host) decide the reach:
     // a regional or self-hosted host is opened + injected onto, never a
     // hard-coded default the deployment does not use.
@@ -3007,15 +3053,26 @@ export function compileIntegrationPolicy(
       }
     }
   }
+  for (const [provider, selected] of extensionGrants) {
+    connectorExtension(provider)?.compilePolicy(
+      { inject: (entry, connectionId) => pushInject(entry, connectionId, provider), tunnels },
+      selected,
+    );
+  }
   // The proxy applies every entry that matches a request. A federated entry
   // that shares a request with an entry of another connection makes the proxy
   // refuse the request (same header) or send both credentials (two headers).
+  // An entry of an extension is checked against federated entries only.
+  const isFederated = (entry: IntegrationInjectJson): boolean =>
+    entry.mint_source !== null && "federated" in entry.mint_source;
   for (const [i, entry] of injects.entries()) {
     if (inputs?.skipCredentialConflictCheck) break;
-    if (entry.mint_source === null || !("federated" in entry.mint_source)) continue;
+    if (!isFederated(entry)) continue;
+    const federatedOnly = connectorExtension(injectProviders[i]!) !== undefined;
     const conflict = injects.findIndex(
       (other, j) =>
         injectOwners[j] !== injectOwners[i] &&
+        (!federatedOnly || isFederated(other)) &&
         entry.hosts.some((a) => other.hosts.some((b) => hostPatternsOverlap(a, b))) &&
         matchersOverlap(entry, other),
     );
@@ -3047,7 +3104,16 @@ export function compileIntegrationPolicy(
     allow_hosts: s.allowHosts ?? [],
     allow_host_patterns: s.allowHostPatterns ?? [],
   }));
-  return { injects, observes, network, secrets, guest_services: [], tunnels: [] };
+  return {
+    injects,
+    observes,
+    network,
+    secrets,
+    guest_services: [
+      ...new Set([...extensionGrants.keys()].flatMap((provider) => connectorExtension(provider)?.guestServices ?? [])),
+    ],
+    tunnels,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3221,6 +3287,8 @@ export interface CatalogCapability {
   host?: string;
   /** For a host-less operation, the endpoint kind that makes it usable. */
   endpointRule?: "google-api" | "non-google-api";
+  /** The connection setting that must have a value for the operation to be usable. */
+  requiresSetting?: string;
 }
 
 /** Member-safe view of one connector — display identity + the powers it grants +
@@ -3268,7 +3336,6 @@ export function powerAccess(action: string, operationAccess: CatalogAccess): Cat
  */
 export function buildProviderCatalog(
   registry: Map<string, Connector>,
-  providers: ReadonlyMap<string, ConnectionProvider>,
   settingsByProvider: Readonly<Record<string, Readonly<Record<string, string>>>> = {},
 ): ProviderCatalogEntry[] {
   const entries: ProviderCatalogEntry[] = [];
@@ -3297,13 +3364,27 @@ export function buildProviderCatalog(
         });
       }
     }
+    // An extension serves its own operations: their reach depends on each
+    // connection, so the catalog lists the hosts the operations name.
+    const extension = connectorExtension(connector.provider);
     entries.push({
       provider: connector.provider,
       display: connector.display,
       credentialSource: connector.credential.source,
-      hosts: effectiveHosts(connector, resolveSettings(connector, settingsByProvider[connector.provider])),
-      capabilities: [...byAction.values()],
-      connectionModel: "singleton",
+      hosts: extension
+        ? [...new Set(extension.operations.flatMap((operation) => (operation.host ? [operation.host] : [])))]
+        : effectiveHosts(connector, resolveSettings(connector, settingsByProvider[connector.provider])),
+      capabilities: extension
+        ? extension.operations.map((operation) => ({
+            action: operation.action,
+            access: operation.access,
+            label: operation.label,
+            ...(operation.host ? { host: operation.host } : {}),
+            ...(operation.endpointRule ? { endpointRule: operation.endpointRule } : {}),
+            ...(operation.requiresSetting ? { requiresSetting: operation.requiresSetting } : {}),
+          }))
+        : [...byAction.values()],
+      connectionModel: connector.connectionModel ?? "singleton",
       ...(connector.userCredential
         ? {
             userCredential: {
@@ -3315,37 +3396,6 @@ export function buildProviderCatalog(
             },
           }
         : {}),
-    });
-  }
-  // A named-connection provider is not a connector: it has no org-wide
-  // credential and its operations come from its own catalog. Serving it here
-  // means the web renders every integration from ONE response, instead of
-  // pushing in a hand-written entry for the provider it happens to know.
-  for (const provider of providers.values()) {
-    entries.push({
-      provider: provider.key,
-      display: {
-        name: provider.displayName,
-        blurb: provider.blurb,
-        category: provider.category,
-        icon: { mono: defaultIconMono(provider.key), color: defaultIconColor(provider.key) },
-      },
-      credentialSource: "mint",
-      hosts: [
-        ...new Set(
-          provider.operations.describe
-            .map((operation) => operation.host)
-            .filter((host): host is string => host !== null),
-        ),
-      ],
-      capabilities: provider.operations.describe.map((operation) => ({
-        action: operation.action,
-        access: operation.access,
-        label: operation.label,
-        ...(operation.host ? { host: operation.host } : {}),
-        ...(operation.endpointRule ? { endpointRule: operation.endpointRule } : {}),
-      })),
-      connectionModel: "named",
     });
   }
   entries.sort((a, b) => a.provider.localeCompare(b.provider));
