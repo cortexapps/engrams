@@ -5,6 +5,25 @@
  */
 
 import type { HttpsClient } from "./guarded-https.ts";
+import type { SubjectScope } from "./oidc.ts";
+
+/**
+ * How one connection turns an assertion into an access token. A connector
+ * declares it with `{settings.<name>}` placeholders; a session snapshot holds
+ * it with the placeholders resolved.
+ */
+export interface FederatedSpec {
+  exchange: "client_assertion" | "token_exchange";
+  tokenUrl: string;
+  /** The assertion's `aud`; also the `audience` parameter of a token exchange. */
+  audience: string;
+  /** Present for `client_assertion`. */
+  clientId?: string;
+  scopes: string[];
+  subjectScope: SubjectScope;
+  /** `token_exchange` only. Defaults to the access-token type. */
+  requestedTokenType?: string;
+}
 
 export interface FederatedToken {
   accessToken: string;
@@ -116,4 +135,36 @@ export function exchangeTokenExchange(
     requested_token_type: request.requestedTokenType ?? ACCESS_TOKEN_TYPE,
     ...scopeParam(request.scopes),
   }, now);
+}
+
+/** Run the exchange a resolved spec declares. */
+export function exchangeFederated(
+  https: HttpsClient,
+  spec: FederatedSpec,
+  assertion: string,
+  now: () => Date = () => new Date(),
+): Promise<FederatedToken> {
+  switch (spec.exchange) {
+    case "client_assertion":
+      if (spec.clientId === undefined) throw new Error("a client assertion exchange requires a client id");
+      return exchangeClientAssertion(
+        https,
+        { tokenUrl: spec.tokenUrl, clientId: spec.clientId, assertion, scopes: spec.scopes },
+        now,
+      );
+    case "token_exchange":
+      return exchangeTokenExchange(
+        https,
+        {
+          tokenUrl: spec.tokenUrl,
+          audience: spec.audience,
+          assertion,
+          scopes: spec.scopes,
+          ...(spec.requestedTokenType !== undefined
+            ? { requestedTokenType: spec.requestedTokenType }
+            : {}),
+        },
+        now,
+      );
+  }
 }

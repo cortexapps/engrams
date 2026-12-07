@@ -5,6 +5,8 @@
  *  - mint   → collect the mint kind's fields → SetMintCredential (seals
  *             `<kind>.<field>` org secrets).
  *  - inject → collect one secret → PutOrgSecret(secretRef).
+ *  - federated → no secret; collect the settings and show the identity
+ *             provider values (SetConnectorSettings only).
  * Test makes one real authenticated request (the just-entered draft) and gates
  * Continue; Review shows the powers this unlocks + the egress hosts it opens.
  */
@@ -37,11 +39,12 @@ import {
   useTestConnector,
 } from "@/hooks/useIntegrations";
 import { usePutOrgSecret } from "@/hooks/useOrgSecrets";
-import { humanizeAction, parseConnectorConfig } from "@/lib/connectorModel";
+import { humanizeAction, parseConnectorConfig, splitHosts } from "@/lib/connectorModel";
 import { ProviderTile } from "./ProviderTile";
 import { AccessTag, HostChip } from "./chips";
 import { SecretField } from "./SecretField";
-import { ConnectorSettingsFields, settingValue } from "./ConnectorSettingsFields";
+import { ConnectorSettingsFields, settingValue, settingsValid } from "./ConnectorSettingsFields";
+import { OidcFederationSetupCard } from "./OidcFederationSetupCard";
 import { GithubSetupPanel } from "./GithubSetupPanel";
 import { OAuthConnectSheet } from "./OAuthConnectSheet";
 import type { ConnectorView } from "./useConnectorViews";
@@ -63,6 +66,7 @@ export function ConnectSheet({
   const test = useTestConnector();
 
   const isMint = view.credentialSource === "mint";
+  const isFederated = view.credentialSource === "federated";
   const row = conns.data?.connectors.find((c) => c.provider === view.provider);
   const cfg = row ? parseConnectorConfig(row.configJson, view.provider) : undefined;
   const mintKind = isMint
@@ -70,16 +74,23 @@ export function ConnectSheet({
         (k) => k.provider === view.provider || k.kind === cfg?.mintKind,
       )
     : undefined;
-  const injects = cfg?.injects ?? [];
+  // A federated connector's headers carry an exchanged token, not a secret to enter.
+  const injects = isFederated ? [] : (cfg?.injects ?? []);
+  const federated = cfg?.federated;
   // The connector's `settings` facet (e.g. the API host). Drafts sit over the
   // stored values, which sit over the connector's defaults.
   const settings = cfg?.settings ?? [];
   const [settingDrafts, setSettingDrafts] = useState<Record<string, string>>({});
   const settingOf = (s: (typeof settings)[number]) =>
     settingValue(s, settingDrafts, row?.settings).trim();
-  const settingValues = () => Object.fromEntries(settings.map((s) => [s.name, settingOf(s)]));
-  const settingsFilled = settings.every((s) => settingOf(s) !== "");
+  // An optional setting with no value is left out: the server refuses an empty value.
+  const settingValues = () =>
+    Object.fromEntries(
+      settings.map((s) => [s.name, settingOf(s)] as const).filter(([, value]) => value !== ""),
+    );
+  const settingsFilled = settingsValid(settings, settingOf);
   const hostSetting = settings.find((s) => s.kind === "host");
+  const hostsSetting = settings.find((s) => s.kind === "hosts");
   // The host the test will reach and the review lists: a host setting decides
   // it; a static connector reads its first declared host.
   const probeHost = hostSetting ? settingOf(hostSetting) : view.hosts[0];
@@ -94,7 +105,9 @@ export function ConnectSheet({
           ),
         ]),
       ].filter((h) => h !== "")
-    : view.hosts;
+    : hostsSetting
+      ? [...new Set([...view.hosts, ...splitHosts(settingOf(hostsSetting))])]
+      : view.hosts;
 
   const [step, setStep] = useState(0);
   const [values, setValues] = useState<Record<string, string>>({});
@@ -102,6 +115,8 @@ export function ConnectSheet({
   const [injectSecrets, setInjectSecrets] = useState<Record<string, string>>({});
   const [testState, setTestState] = useState<"idle" | "ok" | "fail">("idle");
   const [testMessage, setTestMessage] = useState("");
+  // The profile a federated connector with the "profile" subject scope mints as.
+  const [testProfileId, setTestProfileId] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   // OAuth connectors (e.g. Slack) take a dedicated "Add to {provider}" flow: the
@@ -117,10 +132,14 @@ export function ConnectSheet({
     );
   }
 
-  const credentialFilled = isMint
-    ? (mintKind?.fields ?? []).filter((f) => f.required).every((f) => (values[f.name] ?? "").trim())
-    : injects.length > 0 &&
-      injects.every((i) => (injectSecrets[i.secretRef] ?? "").trim().length > 0);
+  const credentialFilled = isFederated
+    ? true
+    : isMint
+      ? (mintKind?.fields ?? [])
+          .filter((f) => f.required)
+          .every((f) => (values[f.name] ?? "").trim())
+      : injects.length > 0 &&
+        injects.every((i) => (injectSecrets[i.secretRef] ?? "").trim().length > 0);
   const filled = credentialFilled && settingsFilled;
   const pending = setMint.isPending || putSecret.isPending || setSettings.isPending;
 
@@ -128,12 +147,13 @@ export function ConnectSheet({
     setTestState("idle");
     // ADR 0058: send every entered secret keyed by its org-secret ref, so the
     // test probes ALL the connector's headers (the orchestrator maps each by ref).
-    const draftValues = isMint ? values : injectSecrets;
+    const draftValues = isFederated ? {} : isMint ? values : injectSecrets;
     try {
       const r = await test.mutateAsync({
         provider: view.provider,
         draftValues,
         draftSettings: settingValues(),
+        profileId: testProfileId,
       });
       setTestState(r.ok ? "ok" : "fail");
       setTestMessage(r.message);
@@ -143,14 +163,37 @@ export function ConnectSheet({
     }
   };
 
+  // A federated connector stores its settings when it leaves the first step:
+  // the identity provider values on the next step come from the stored
+  // settings. Its test does not gate the last step, because the identity
+  // provider, or a profile that grants the connector, can come after.
+  const advance = async () => {
+    if (step === 0) {
+      setTestState("idle"); // re-test after any cred edit
+      if (isFederated && settings.length > 0) {
+        setError(null);
+        try {
+          await setSettings.mutateAsync({ provider: view.provider, settings: settingValues() });
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+          return;
+        }
+      }
+    }
+    setStep(step + 1);
+  };
+
   const finish = async () => {
     setError(null);
     try {
       // Settings first: the credential is only useful on the host they select.
-      if (settings.length > 0) {
+      // A federated connector stored them when it left the first step.
+      if (settings.length > 0 && !isFederated) {
         await setSettings.mutateAsync({ provider: view.provider, settings: settingValues() });
       }
-      if (isMint) {
+      if (isFederated) {
+        // No secret to store: the settings are the whole configuration.
+      } else if (isMint) {
         if (!mintKind) throw new Error("no mint kind for this provider");
         await setMint.mutateAsync({ provider: view.provider, kind: mintKind.kind, values });
       } else {
@@ -208,21 +251,25 @@ export function ConnectSheet({
             <div className="flex flex-col gap-4">
               {view.provider === "github" && <GithubSetupPanel view={view} />}
               <div className="flex gap-3 rounded-lg border bg-secondary p-3">
-                {isMint ? (
+                {isMint || isFederated ? (
                   <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-instrument-nominal" />
                 ) : (
                   <LockIcon className="mt-0.5 size-4 shrink-0 text-instrument-nominal" />
                 )}
                 <div>
                   <div className="text-sm font-semibold">
-                    {isMint
-                      ? "Engram mints credentials per session"
-                      : "Brokered credential — never in the sandbox"}
+                    {isFederated
+                      ? "Federated identity — no stored secret"
+                      : isMint
+                        ? "Engram mints credentials per session"
+                        : "Brokered credential — never in the sandbox"}
                   </div>
                   <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                    {isMint
-                      ? "Your credentials are exchanged for a short-lived, scoped token at session start — nothing is stored in the sandbox."
-                      : "Stored once as an org secret, brokered into the request at the egress proxy — the value never enters the sandbox."}
+                    {isFederated
+                      ? "This deployment signs a short-lived identity token, and the provider exchanges it for an access token. The egress proxy adds that token to requests; it never enters the sandbox."
+                      : isMint
+                        ? "Your credentials are exchanged for a short-lived, scoped token at session start — nothing is stored in the sandbox."
+                        : "Stored once as an org secret, brokered into the request at the egress proxy — the value never enters the sandbox."}
                   </div>
                 </div>
               </div>
@@ -278,7 +325,9 @@ export function ConnectSheet({
 
               <p className="flex gap-2 text-xs text-muted-foreground">
                 <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
-                {isMint ? (
+                {isFederated ? (
+                  "Only the settings are stored. Set up the identity provider in the next step, then test."
+                ) : isMint ? (
                   "Stored as org secrets; the platform exchanges them for a short-lived token at session start."
                 ) : (
                   <span>
@@ -298,9 +347,24 @@ export function ConnectSheet({
 
           {step === 1 && (
             <div className="flex flex-col gap-4">
+              {federated && (
+                <OidcFederationSetupCard
+                  connectionId={view.defaultConnectionId}
+                  subjectScope={federated.subjectScope}
+                  profileId={testProfileId}
+                  onProfileIdChange={setTestProfileId}
+                />
+              )}
               <p className="text-sm leading-relaxed text-muted-foreground">
-                We'll make one real request to <code className="font-mono">{probeHost}</code> with
-                the credential you entered — just an authenticated ping, no scopes exercised.
+                {isFederated ? (
+                  "We'll sign an identity token, exchange it at the token endpoint, and make one request with the access token — just an authenticated ping, no scopes exercised."
+                ) : (
+                  <>
+                    We'll make one real request to <code className="font-mono">{probeHost}</code>{" "}
+                    with the credential you entered — just an authenticated ping, no scopes
+                    exercised.
+                  </>
+                )}
               </p>
               <div className="flex justify-center py-1">
                 <Button onClick={runTest} disabled={test.isPending}>
@@ -381,11 +445,10 @@ export function ConnectSheet({
           </Button>
           {step < steps.length - 1 ? (
             <Button
-              onClick={() => {
-                if (step === 0) setTestState("idle"); // re-test after any cred edit
-                setStep(step + 1);
-              }}
-              disabled={step === 0 ? !filled : testState !== "ok"}
+              onClick={() => void advance()}
+              disabled={
+                setSettings.isPending || (step === 0 ? !filled : !isFederated && testState !== "ok")
+              }
             >
               Continue
               <ArrowRightIcon className="size-3.5" />

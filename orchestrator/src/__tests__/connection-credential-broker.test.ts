@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
+import type { FederatedSpec } from "../integrations/federated-exchange.ts";
+import type { FederatedConnection } from "../integrations/federated-mint.ts";
 import type { GoogleAccessToken } from "../integrations/google-wif.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
 import type { MintIdentity } from "../integrations/oidc.ts";
@@ -268,6 +270,99 @@ describe("named-connection credential broker", () => {
     // 502 (retryable), never a mint on unverified session state.
     expect((await app.request(path, post(body))).status).toBe(502);
     expect(exchanges).toBe(0);
+  });
+});
+
+describe("federated connection minting", () => {
+  const spec: FederatedSpec = {
+    exchange: "client_assertion",
+    tokenUrl: "https://login.example.com/tenant-1/oauth2/v2.0/token",
+    audience: "api://AzureADTokenExchange",
+    clientId: "client-1",
+    scopes: ["https://graph.example.com/.default"],
+    subjectScope: "connection",
+  };
+  const federatedConnection = {
+    id: "connection-1",
+    alias: "entra_graph",
+    provider: "entra_graph",
+    displayName: "Microsoft Graph",
+    config: { settings: { tenant_id: "tenant-1" } },
+    genericOidcIssuer: true,
+    federated: spec,
+  };
+
+  function harness(profileId: string | null = "profile-1", federated: FederatedSpec = spec) {
+    const minted: Array<{ connection: FederatedConnection; identity: MintIdentity }> = [];
+    const app = makeConnectionCredentialBrokerRoute({
+      db: {} as never,
+      bearer: "broker-secret",
+      sessions: {
+        async get() {
+          return {
+            userId: "user-1",
+            principalId: "user-1",
+            profileId,
+            integrationGrants: [{
+              connectionId: "connection-1",
+              operation: "graph.read",
+              resourceConstraints: [],
+            }],
+            integrationConnections: [{ ...structuredClone(federatedConnection), federated }],
+          };
+        },
+      },
+      sessionStatus: async () => "active",
+      now: () => new Date("2026-07-31T12:00:00Z"),
+      providers: new Map(),
+      federated: {
+        async mint(connection, identity) {
+          // The real minter derives the subject, so a profile scope with no
+          // profile fails here.
+          if (connection.federated.subjectScope === "profile" && identity.profileId === null) {
+            throw new Error("the subject needs a profile");
+          }
+          minted.push({ connection, identity });
+          return { token: `federated-${minted.length}`, expiresAt: new Date("2026-07-31T12:30:00Z") };
+        },
+      },
+    });
+    return { app, minted };
+  }
+
+  test("mints through the exchange in the session snapshot and caches the token", async () => {
+    const { app, minted } = harness();
+    const first = await app.request(path, post(body));
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({
+      kind: "bearer",
+      token: "federated-1",
+      expiresAt: "2026-07-31T12:30:00.000Z",
+    });
+    expect((await app.request(path, post(body))).status).toBe(200);
+    expect(minted).toHaveLength(1);
+    expect(minted[0]?.connection.federated).toEqual(spec);
+    expect(minted[0]?.connection.genericOidcIssuer).toBe(true);
+    expect(minted[0]?.identity).toMatchObject({
+      sessionId: "session-1",
+      connectionId: "connection-1",
+      provider: "entra_graph",
+      profileId: "profile-1",
+    });
+  });
+
+  test("has the api purpose only", async () => {
+    const { app, minted } = harness();
+    const response = await app.request(path, post({ ...body, purpose: "cloud_sql_login" }));
+    expect(response.status).toBe(400);
+    expect(minted).toHaveLength(0);
+  });
+
+  test("a profile subject with no profile on the session mints nothing", async () => {
+    const { app, minted } = harness(null, { ...spec, subjectScope: "profile" });
+    const response = await app.request(path, post(body));
+    expect(response.status).toBe(502);
+    expect(minted).toHaveLength(0);
   });
 });
 

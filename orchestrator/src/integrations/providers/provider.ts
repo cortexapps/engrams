@@ -40,7 +40,9 @@ export interface ProviderConnection {
   displayName: string;
   config: Record<string, unknown>;
   genericOidcIssuer?: boolean;
+  federated?: FederatedSpec;
 }
+import type { FederatedSpec } from "../federated-exchange.ts";
 import type { IntegrationPolicyJson } from "../../connectors/registry.ts";
 import type { ResolvedIntegrationGrant } from "../grants.ts";
 import type { MintIdentity } from "../oidc.ts";

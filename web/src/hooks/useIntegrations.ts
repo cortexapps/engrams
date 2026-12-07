@@ -27,6 +27,7 @@ import {
   testConnection,
   setConnectionEnabled,
   getGoogleCloudSetup,
+  getConnectionSetup,
 } from "../gen/engram/app/v1/integration-IntegrationService_connectquery";
 import { listMintKinds } from "../gen/engram/app/v1/mint-MintService_connectquery";
 import { fallbackIdentity, type ProviderIdentity } from "../lib/connectorModel";
@@ -102,18 +103,24 @@ export function useUploadConnectorLogo() {
 /** Store a connector's non-secret settings (e.g. its API host). Admin-only.
  * Refreshes the connector rows AND the catalog: the effective hosts move with it. */
 export function useSetConnectorSettings() {
+  const qc = useQueryClient();
   const invalidate = useInvalidateConnectors();
   const invalidateCatalog = useInvalidateCatalog();
   return useMutation(setConnectorSettings, {
     onSuccess: () => {
       invalidate();
       invalidateCatalog();
+      // A federated connector's audience can name a setting.
+      void qc.invalidateQueries({
+        queryKey: createConnectQueryKey({ schema: getConnectionSetup, cardinality: "finite" }),
+      });
     },
   });
 }
 
 /** Test a connector's credential (admin). Draft values test an about-to-be-saved
- * credential before sealing; empty tests the stored one. Returns {ok, message}. */
+ * credential before sealing; empty tests the stored one. A federated connector
+ * with the "profile" subject scope also needs `profileId`. Returns {ok, message}. */
 export function useTestConnector() {
   return useMutation(testConnector);
 }
@@ -197,6 +204,12 @@ export function useGoogleCloudSetup(id: string) {
     { id },
     { enabled: id.length > 0, staleTime: Number.POSITIVE_INFINITY },
   );
+}
+
+/** The values an identity provider needs to trust a federated connection's
+ * signed token. `profileId` matters only for the "profile" subject scope. */
+export function useConnectionSetup(id: string, profileId = "") {
+  return useQuery(getConnectionSetup, { id, profileId }, { enabled: id.length > 0 });
 }
 
 /**

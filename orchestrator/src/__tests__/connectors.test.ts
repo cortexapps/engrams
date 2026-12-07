@@ -1777,7 +1777,7 @@ describe("settings facet", () => {
   test("rejects malformed settings", () => {
     const withSetting = (over: Record<string, unknown>) =>
       parseConnector({ ...acmeRaw, settings: [{ ...acmeRaw.settings[0], ...over }] }, "acme");
-    expect(() => withSetting({ kind: "string" })).toThrow(/"kind" must be "host"/);
+    expect(() => withSetting({ kind: "text" })).toThrow(/"kind" must be "host", "hosts", or "string"/);
     expect(() => withSetting({ name: "Api-Host" })).toThrow(/"name" must be an identifier/);
     expect(() => withSetting({ options: [{ value: "*.acme.com", label: "any" }] })).toThrow(/exact hostname/);
     expect(() => withSetting({ options: [{ value: "https://api.acme.com", label: "url" }] })).toThrow(/bare hostname/);

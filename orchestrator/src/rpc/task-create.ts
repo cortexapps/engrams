@@ -22,7 +22,7 @@ import { ConnectError, Code } from "@connectrpc/connect";
 import { and, eq, isNull } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 
-import { log as rootLog } from "../log.ts";
+import { errorMessage, log as rootLog } from "../log.ts";
 import type { ProfileRow, ProfileStore } from "../db/profiles.ts";
 import { makeUserIdentityStore, type UserIdentityStore } from "../db/users.ts";
 import { isServiceAccountEmail } from "./api-key.ts";
@@ -48,10 +48,13 @@ import {
   compileCliIntegrations,
   policyHasContent,
   loadRegistry,
+  resolveConnectorFederated,
   storedSettingsOf,
+  type Connector,
   type CustomConnectorSource,
   type IntegrationSecretJson,
 } from "../connectors/registry.ts";
+import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import { compileToolManifest } from "../tools/manifest.ts";
 import { tools as productionTools, type ToolRegistry } from "../tools/registry.ts";
 import { systemPromptForTaskType } from "../prompts/base.ts";
@@ -63,6 +66,7 @@ import {
 } from "../control-plane/client.ts";
 import {
   makeIntegrationConnectionStore,
+  type IntegrationConnectionRow,
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import {
@@ -279,6 +283,12 @@ export interface SessionCompileOpts {
   /** Child sessions report blockers through output and cannot pause on a
    *  direct human interaction tool (ADR 0113). */
   excludeHumanInteractionTools?: boolean;
+  /**
+   * The caller replaces the compiled integration policy with the policy of a
+   * running session. A connector that changed since that session started must
+   * not stop the compile.
+   */
+  integrationPolicyReplaced?: boolean;
 }
 
 /** The deployment's fallback harness when neither the session nor the profile
@@ -680,6 +690,7 @@ export async function compileSessionCreateInput(
       network: opts.networkOverride ?? profile.network,
       secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
       ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
+      ...(opts.integrationPolicyReplaced ? { skipCredentialConflictCheck: true } : {}),
     },
   );
   const routeEgress = routerHost ? [routerHost] : (descriptor.nativeEgress?.allowHosts ?? []);
@@ -746,11 +757,33 @@ export async function compileSessionCreateInput(
       ...new Map(
         activeResolvedGrants.map(({ connection }) => [
           connection.id,
-          snapshotConnection(connection),
+          snapshotConnection(connection, launchFederated(registry, connection)),
         ]),
       ).values(),
     ],
   };
+}
+
+/**
+ * The exchange a federated connector's connection launches with. Undefined
+ * for another credential source, and for an exchange that does not resolve:
+ * the policy then holds no entry for the connection either.
+ */
+function launchFederated(
+  registry: Map<string, Connector>,
+  connection: IntegrationConnectionRow,
+): FederatedSpec | undefined {
+  const connector = registry.get(connection.provider);
+  if (!connector) return undefined;
+  try {
+    return resolveConnectorFederated(connector, storedSettingsOf(connection.config)) ?? undefined;
+  } catch (error) {
+    log.warn(
+      { provider: connection.provider, connectionId: connection.id, error: errorMessage(error) },
+      "task-create: federated connection is not configured; the session gets no credential for it",
+    );
+    return undefined;
+  }
 }
 
 function isHumanPrincipal(opts: SessionCompileOpts): boolean {

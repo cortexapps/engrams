@@ -163,8 +163,21 @@ export interface ParsedCapability {
   asset?: string;
 }
 
-/** One injected header backed by its own org secret (ADR 0058: a connector may
- * inject several, e.g. Datadog's DD-API-KEY + DD-APPLICATION-KEY). */
+/** How a connector gets its credential: `mint` (the platform mints a token from
+ * sealed fields), `inject` (an org secret or a brokered OAuth token is put into
+ * a header), or `federated` (the deployment signs an identity token and the
+ * provider exchanges it for an access token; no secret is stored). */
+export type CredentialSource = "mint" | "inject" | "federated";
+
+/** Narrow the wire's free-form credential source. An unknown value reads as
+ * `inject`, the source of every connector that predates the field. */
+export function asCredentialSource(value: string | undefined): CredentialSource {
+  return value === "mint" || value === "federated" ? value : "inject";
+}
+
+/** One injected header (ADR 0058: a connector may inject several, e.g.
+ * Datadog's DD-API-KEY + DD-APPLICATION-KEY). `secretRef` is empty when no org
+ * secret backs the header: a brokered OAuth token or a federated token. */
 export interface ParsedInject {
   header: string;
   secretRef: string;
@@ -179,17 +192,90 @@ export interface ParsedSettingOption {
 
 /**
  * One administrator-set, non-secret connector parameter (the `settings`
- * facet). `host` is the only kind: the API host a regional or self-hosted
- * provider is reached on, picked from `options` or typed when `custom` is set.
+ * facet).
+ *
+ *  - `host`: the API host a regional or self-hosted provider is reached on,
+ *    picked from `options` or typed when `custom` is set.
+ *  - `hosts`: a list of exact hostnames, stored joined by commas.
+ *  - `string`: free text, checked against `pattern` when one is set.
+ *
+ * `options` and `custom` apply to `host` only; `pattern` to `string` only.
  */
 export interface ParsedSetting {
   name: string;
   label: string;
-  kind: "host";
+  kind: "host" | "hosts" | "string";
   options: ParsedSettingOption[];
   custom?: { label: string; hint?: string };
   default?: string;
   hint?: string;
+  /** A value must be set. Defaults to true when the setting has no default. */
+  required: boolean;
+  pattern?: string;
+}
+
+const HOSTNAME =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/** An exact DNS hostname: no scheme, port, path, or wildcard. */
+export function isExactHostname(host: string): boolean {
+  return HOSTNAME.test(host);
+}
+
+/** Split typed hostnames on commas and whitespace, lowercased, blanks dropped. */
+export function splitHosts(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** What is wrong with a setting value, or null when the value can be saved.
+ * The orchestrator validates again; this only gives early feedback. */
+export function settingProblem(setting: ParsedSetting, value: string): string | null {
+  const v = value.trim();
+  // The editor shows a setting's default until the administrator clears it,
+  // so an empty value with a default is a cleared one, which the server refuses.
+  if (v === "") return setting.required || setting.default !== undefined ? "Required." : null;
+  switch (setting.kind) {
+    case "host":
+      return null;
+    case "hosts": {
+      const bad = splitHosts(v).find((h) => !isExactHostname(h));
+      return bad === undefined ? null : `"${bad}" is not an exact hostname.`;
+    }
+    case "string": {
+      if (setting.pattern === undefined) return null;
+      let re: RegExp;
+      try {
+        re = new RegExp(setting.pattern);
+      } catch {
+        // The server rejects a connector with an invalid pattern; nothing to check here.
+        return null;
+      }
+      return re.test(v) ? null : "The value does not have the expected format.";
+    }
+  }
+}
+
+/** The token exchange of a federated connector. `tokenUrl`, `clientId`, and
+ * `audience` can hold `{settings.<name>}` placeholders. */
+export interface ParsedFederated {
+  exchange: "client_assertion" | "token_exchange";
+  tokenUrl: string;
+  audience: string;
+  clientId?: string;
+  scopes: string[];
+  /** What the `sub` claim of the signed token identifies. */
+  subjectScope: SubjectScope;
+  requestedTokenType?: string;
+}
+
+export type SubjectScope = "connection" | "profile" | "session";
+
+/** Narrow a free-form subject scope; an absent or unknown value is `connection`. */
+export function asSubjectScope(value: unknown): SubjectScope {
+  return value === "profile" || value === "session" ? value : "connection";
 }
 
 /** ADR 0058: the optional CLI facet a connector drives (display posture). */
@@ -225,7 +311,7 @@ export interface ParsedOauth {
 
 export interface ParsedConnectorConfig {
   provider: string;
-  credentialSource: "mint" | "inject";
+  credentialSource: CredentialSource;
   hosts: string[];
   display: {
     name: string;
@@ -237,10 +323,12 @@ export interface ParsedConnectorConfig {
   };
   /** Administrator-set non-secret parameters (e.g. the API host). */
   settings: ParsedSetting[];
-  /** inject only — one or more headers, each backed by an org secret. */
+  /** inject and federated — one or more headers. */
   injects?: ParsedInject[];
   /** mint only */
   mintKind?: string;
+  /** federated only */
+  federated?: ParsedFederated;
   /** present when the connector is connected via an OAuth flow (e.g. Slack). */
   oauth?: ParsedOauth;
   capabilities: ParsedCapability[];
@@ -253,7 +341,26 @@ export interface ParsedConnectorConfig {
 function parseSetting(raw: unknown): ParsedSetting[] {
   if (typeof raw !== "object" || raw === null) return [];
   const o = raw as Record<string, unknown>;
-  if (typeof o.name !== "string" || typeof o.label !== "string" || o.kind !== "host") return [];
+  if (typeof o.name !== "string" || typeof o.label !== "string") return [];
+  if (o.kind !== "host" && o.kind !== "hosts" && o.kind !== "string") return [];
+  const common = {
+    name: o.name,
+    label: o.label,
+    ...(typeof o.default === "string" ? { default: o.default } : {}),
+    ...(typeof o.hint === "string" ? { hint: o.hint } : {}),
+    required: typeof o.required === "boolean" ? o.required : typeof o.default !== "string",
+  };
+  if (o.kind === "string") {
+    return [
+      {
+        ...common,
+        kind: "string",
+        options: [],
+        ...(typeof o.pattern === "string" ? { pattern: o.pattern } : {}),
+      },
+    ];
+  }
+  if (o.kind === "hosts") return [{ ...common, kind: "hosts", options: [] }];
   const options: ParsedSettingOption[] = Array.isArray(o.options)
     ? (o.options as unknown[]).flatMap((opt) => {
         if (typeof opt !== "object" || opt === null) return [];
@@ -271,17 +378,28 @@ function parseSetting(raw: unknown): ParsedSetting[] {
           ...(typeof rawCustom.hint === "string" ? { hint: rawCustom.hint } : {}),
         }
       : undefined;
-  return [
-    {
-      name: o.name,
-      label: o.label,
-      kind: "host",
-      options,
-      ...(custom ? { custom } : {}),
-      ...(typeof o.default === "string" ? { default: o.default } : {}),
-      ...(typeof o.hint === "string" ? { hint: o.hint } : {}),
-    },
-  ];
+  return [{ ...common, kind: "host", options, ...(custom ? { custom } : {}) }];
+}
+
+/** The `credential.federated` block, or nothing when malformed. */
+function parseFederated(raw: unknown): ParsedFederated | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const f = raw as Record<string, unknown>;
+  if (f.exchange !== "client_assertion" && f.exchange !== "token_exchange") return undefined;
+  if (typeof f.tokenUrl !== "string" || typeof f.audience !== "string") return undefined;
+  return {
+    exchange: f.exchange,
+    tokenUrl: f.tokenUrl,
+    audience: f.audience,
+    ...(typeof f.clientId === "string" ? { clientId: f.clientId } : {}),
+    scopes: Array.isArray(f.scopes)
+      ? f.scopes.filter((s): s is string => typeof s === "string")
+      : [],
+    subjectScope: asSubjectScope(f.subjectScope),
+    ...(typeof f.requestedTokenType === "string"
+      ? { requestedTokenType: f.requestedTokenType }
+      : {}),
+  };
 }
 
 interface RawOp {
@@ -308,8 +426,10 @@ export function parseConnectorConfig(configJson: string, provider: string): Pars
     source?: string;
     injects?: Array<Record<string, string>>;
     mint?: { kind?: string };
+    federated?: unknown;
   };
-  const credentialSource: "mint" | "inject" = cred.source === "mint" ? "mint" : "inject";
+  const credentialSource = asCredentialSource(cred.source);
+  const federated = credentialSource === "federated" ? parseFederated(cred.federated) : undefined;
   const oauthRaw = raw.oauth as
     | {
         grant?: unknown;
@@ -428,7 +548,8 @@ export function parseConnectorConfig(configJson: string, provider: string): Pars
       ...(d.featured === true ? { featured: true as const } : {}),
     },
     settings,
-    ...(credentialSource === "inject" ? { injects } : { mintKind: cred.mint?.kind }),
+    ...(credentialSource === "mint" ? { mintKind: cred.mint?.kind } : { injects }),
+    ...(federated ? { federated } : {}),
     ...(oauth ? { oauth } : {}),
     capabilities,
     ...(cli ? { cli } : {}),
@@ -449,6 +570,7 @@ export function parseConnectorConfig(configJson: string, provider: string): Pars
  *     per organization *on authorize*, so an installation that predates the
  *     app's webhook settings silently never has one.
  *   - **Mint** fields and **org-secret** injects are hand-replaceable.
+ *   - A **federated** connector stores no credential, so it offers neither.
  *   - A connector may be mixed (a brokered token plus a static key), so these
  *     are independent booleans rather than a single mode.
  *
@@ -456,15 +578,22 @@ export function parseConnectorConfig(configJson: string, provider: string): Pars
  * credential card suppresses its own rather than showing the label twice.
  */
 export function credentialActions(input: {
-  credentialSource: "mint" | "inject";
+  credentialSource: CredentialSource;
   injects: readonly Pick<ParsedInject, "secretRef">[];
   hasOauth: boolean;
   status: "connected" | "available" | "needs_reconnect";
 }): { reconnect: boolean; replace: boolean } {
-  const isMint = input.credentialSource === "mint";
-  const brokeredOauth = !isMint && input.hasOauth && input.injects.some((i) => !i.secretRef);
-  return {
-    reconnect: brokeredOauth && input.status !== "needs_reconnect",
-    replace: isMint || input.injects.some((i) => Boolean(i.secretRef)),
-  };
+  switch (input.credentialSource) {
+    case "federated":
+      return { reconnect: false, replace: false };
+    case "mint":
+      return { reconnect: false, replace: true };
+    case "inject": {
+      const brokeredOauth = input.hasOauth && input.injects.some((i) => !i.secretRef);
+      return {
+        reconnect: brokeredOauth && input.status !== "needs_reconnect",
+        replace: input.injects.some((i) => Boolean(i.secretRef)),
+      };
+    }
+  }
 }

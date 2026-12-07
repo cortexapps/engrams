@@ -451,13 +451,26 @@ Every phase is safe across rolling deploys and rollbacks:
    path (same as `OauthConnector` and `OauthUser`), while existing live GCP
    sessions carrying `Connection` continue refreshing with pre-rendered
    `Authorization: Bearer` headers until they complete.
-4. **The orchestrator emits `federated` one release after the variant ships.**
+4. **A build without the variant cannot read a policy that contains it.**
    The session policy is stored as JSON in Postgres and in each host's egress
-   file. A coordinator or a host-agent without the variant cannot parse a
+   file. A coordinator or a host-agent without `Federated` cannot parse a
    policy that contains it: a resume fails, and a restarted host-agent skips
-   the file. Phase 2 therefore deploys only after the Phase 1 build runs on
-   every coordinator and host. The rollback floor for Phase 2 and later is the
-   Phase 1 build.
+   the file. The rule is stated per release, because an operator upgrades a
+   release at a time:
+   - Phase 1 and Phase 2 can ship in one release. No federated connector
+     exists before the upgrade, so no policy holds the variant until an
+     administrator adds one on the new build. During the roll, a session with
+     such a connector fails to start on a coordinator that is not yet
+     upgraded.
+   - Phase 3 changes an existing feature: a new Google Cloud session then
+     carries the variant. It ships one release after the variant, so that a
+     rollback of one release still reads every stored policy. A deployment
+     that takes Phases 1 to 3 in one upgrade accepts two costs: a Google Cloud
+     session created during the roll can fail to start on an old coordinator,
+     and after a rollback the Google Cloud sessions created on the new build
+     cannot resume.
+   - The rollback floor for a deployment with a federated connection is the
+     release that has the variant.
 5. **Contract in a tracked follow-up.** Legacy compatibility shims
    (`/api/v1/integrations/google-cloud/oidc`, `generic_oidc_issuer`,
    `GoogleCloudConnectionConfig` proto fields, and `GetGoogleCloudSetup`) are
@@ -489,6 +502,26 @@ Every phase is safe across rolling deploys and rollbacks:
      connector dialog (the form builds `inject` connectors only).
    - Add a sample Entra ID custom connector JSON in
      `orchestrator/src/connectors/examples/` (`samples/` holds event fixtures).
+   - Divergences from the plan, recorded after implementation:
+     - `connectionModel: "named"` and `profile_id` on `TestConnection` move to
+       Phase 3. A federated connector in Phase 2 has one connection, the
+       provider's default, and `TestConnector` takes the `profile_id`.
+     - The check that two integrations do not select different credentials for
+       the same requests applies when one of them is federated. It applies to
+       all connections in Phase 3, when Google Cloud joins the same compile
+       path. Applied to all in Phase 2, it rejects profiles that work today.
+       The check runs at session create. The entries of a Google Cloud
+       connection are added after it until Phase 3, so it does not see them.
+     - A `host` setting that is the whole host of `tokenUrl` names the token
+       endpoint. It is not one of the connector's hosts.
+     - A federated connection whose exchange does not resolve (a required
+       setting has no value) gets no policy entry and no exchange in the
+       session snapshot. The session starts without that credential.
+     - A server-side operation (`run-op.ts`) signs, exchanges, and sends the
+       request in the orchestrator, through the guarded client. The
+       coordinator holds no secret for a federated connector.
+     - A federated host is not added to the network allow list. The egress
+       proxy resolves a host that has an inject entry.
 3. **Phase 3 — Unify GCP onto `Connector` and retire one-off UI/provider code**
    - Add `gcp.json` + narrow GCP extension (impersonation, Cloud SQL tunnel,
      GCE metadata, denylist, setup templates); remove `integrations/providers/*`,

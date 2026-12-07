@@ -8,6 +8,7 @@ import type {
   IntegrationConnectionRow,
   IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
+import type { FederatedSpec } from "./federated-exchange.ts";
 import { connectionProvider } from "./providers/index.ts";
 
 const OPERATION_RE = /^[a-z][a-z0-9_.-]*(?::[a-z][a-z0-9_.-]*)*$/;
@@ -24,8 +25,14 @@ export interface IntegrationSnapshot {
   integrationConnections: readonly IntegrationConnectionSnapshot[];
 }
 
-/** The part of a connection row a session keeps for its whole life. */
-export function snapshotConnection(row: IntegrationConnectionRow): IntegrationConnectionSnapshot {
+/**
+ * The part of a connection a session keeps for its whole life. `federated` is
+ * the resolved exchange of a federated connector's connection.
+ */
+export function snapshotConnection(
+  row: IntegrationConnectionRow,
+  federated?: FederatedSpec,
+): IntegrationConnectionSnapshot {
   return {
     id: row.id,
     alias: row.alias,
@@ -35,6 +42,7 @@ export function snapshotConnection(row: IntegrationConnectionRow): IntegrationCo
     // Written only when set, so a row from an earlier build snapshots to the
     // shape that build wrote.
     ...(row.genericOidcIssuer ? { genericOidcIssuer: true } : {}),
+    ...(federated ? { federated } : {}),
   };
 }
 

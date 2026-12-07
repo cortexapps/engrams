@@ -3,7 +3,11 @@
 import { createPrivateKey, createSign, type KeyObject } from "node:crypto";
 
 import { config } from "../config.ts";
-import type { IntegrationOidcKeyStore } from "../db/integration-oidc-keys.ts";
+import { getDb } from "../db/client.ts";
+import {
+  makeIntegrationOidcKeyStore,
+  type IntegrationOidcKeyStore,
+} from "../db/integration-oidc-keys.ts";
 
 export const OIDC_ISSUER_PATH = "/api/v1/oidc";
 /** Google Cloud WIF pools created before ADR 0127 pin this issuer. */
@@ -49,6 +53,24 @@ export function connectionIssuer(
     : oidcIssuer(baseUrl);
 }
 
+/**
+ * Why an identity provider cannot fetch this issuer's discovery and JWKS
+ * documents, or null. A relying party fetches them itself, so the issuer must
+ * be an HTTPS URL with no credentials.
+ */
+export function issuerProblem(issuer: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(issuer);
+  } catch {
+    return "the deployment has no valid public URL";
+  }
+  if (url.protocol !== "https:" || url.username || url.password || !url.hostname) {
+    return "the deployment's public URL must use https and carry no credentials";
+  }
+  return null;
+}
+
 /** Who an assertion is minted for. Every field comes from a server record. */
 export interface MintIdentity {
   /** The session UUID. A test mint has no session and uses a fresh UUID. */
@@ -84,6 +106,19 @@ export function assertionSubject(scope: SubjectScope, identity: MintIdentity): s
     case "session":
       return identity.sessionId;
   }
+}
+
+/** The form of a scope's `sub`, with placeholders for the ids a mint supplies. */
+export function subjectFormat(scope: SubjectScope, connectionId: string): string {
+  return assertionSubject(scope, {
+    sessionId: "<session-id>",
+    organizationId: "",
+    connectionId,
+    provider: "",
+    userId: "",
+    profileId: "<profile-id>",
+    profileSnapshotId: null,
+  });
 }
 
 export const OIDC_CLAIMS_SUPPORTED = [
@@ -173,4 +208,12 @@ export function makeOidcSigner(deps: {
       return `${input}.${signer.sign(keyObjectFor(key.kid, key.privateKeyPem), "base64url")}`;
     },
   };
+}
+
+let deploymentSigner: OidcSigner | undefined;
+
+/** The process-wide signer over the deployment's key store. */
+export function deploymentOidcSigner(): OidcSigner {
+  deploymentSigner ??= makeOidcSigner({ keys: makeIntegrationOidcKeyStore(getDb()) });
+  return deploymentSigner;
 }

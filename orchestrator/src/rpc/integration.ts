@@ -28,6 +28,9 @@ import {
   connectorRegistry,
   parseConnector,
   invalidateRegistry,
+  renderInjectHeaders,
+  resolveConnectorFederated,
+  type FederatedConnector,
   loadRegistry,
   buildProviderCatalog,
   connectorStatus,
@@ -54,7 +57,16 @@ import {
 import { makeProfileStore, type ProfileStore } from "../db/profiles.ts";
 import { makeIntegrationOidcKeyStore } from "../db/integration-oidc-keys.ts";
 import { assertGoogleCloudConfig } from "../integrations/google-wif.ts";
-import { connectionIssuer, oidcIssuer } from "../integrations/oidc.ts";
+import { makeFederatedMinter, type FederatedMinter } from "../integrations/federated-mint.ts";
+import { makeGuardedHttps, type HttpsClient } from "../integrations/guarded-https.ts";
+import {
+  OIDC_JWKS_SUFFIX,
+  assertionSubject,
+  connectionIssuer,
+  issuerProblem,
+  oidcIssuer,
+  subjectFormat,
+} from "../integrations/oidc.ts";
 import {
   connectionProvider,
   connectionProviders,
@@ -141,6 +153,9 @@ export interface IntegrationDeps {
   deploymentId?: string;
   /** Override the whole provider registry (a suite with its own providers). */
   providers?: ReadonlyMap<string, ConnectionProvider>;
+  federated?: FederatedMinter;
+  /** The client for a federated connector's test probe. */
+  https?: HttpsClient;
 }
 
 
@@ -159,6 +174,7 @@ async function fetchStatusInputs(
   orgSecret: OrgSecretAccess,
   mint: MintAccess,
   oauthCredential: OauthCredentialAccess,
+  issuerReady: boolean,
 ): Promise<StatusInputs> {
   // Each input degrades INDEPENDENTLY: a failing leg reports only its own
   // connectors as "available" and never wipes the status the other legs
@@ -200,19 +216,52 @@ async function fetchStatusInputs(
       return byProvider;
     }),
   ]);
-  return { names, requiredByKind, oauthByProvider };
+  return { names, requiredByKind, oauthByProvider, issuerReady };
 }
 
 interface StatusInputs {
   names: Set<string>;
   requiredByKind: Map<string, string[]>;
   oauthByProvider: Map<string, OauthCredentialStatus>;
+  /** An identity provider can fetch the deployment's issuer documents. */
+  issuerReady: boolean;
 }
 
 /** Derive a connector's status from the prefetched inputs. */
 function statusOf(c: Connector, inputs: StatusInputs, storedSettings?: Record<string, string>): string {
   const required = c.credential.source === "mint" ? (inputs.requiredByKind.get(c.credential.mint.kind) ?? []) : [];
-  return connectorStatus(c, inputs.names, required, inputs.oauthByProvider.get(c.provider), storedSettings);
+  return connectorStatus(
+    c,
+    inputs.names,
+    required,
+    inputs.oauthByProvider.get(c.provider),
+    storedSettings,
+    inputs.issuerReady,
+  );
+}
+
+/**
+ * Judge a test probe's response. Body-auth providers (Slack) signal failure
+ * INSIDE a 200: `{"ok":false,"error":"invalid_auth"}`. So a JSON body with an
+ * explicit `ok: false` fails the test, whatever the status.
+ */
+function probeVerdict(host: string, status: number, body: string): { ok: boolean; message: string } {
+  if (status === 401 || status === 403) {
+    return { ok: false, message: `${host} rejected the credential (HTTP ${status})` };
+  }
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed === "object" && parsed !== null && (parsed as Record<string, unknown>).ok === false) {
+      const err = (parsed as Record<string, unknown>).error;
+      return {
+        ok: false,
+        message: `${host} rejected the credential (${typeof err === "string" ? err : "ok:false"})`,
+      };
+    }
+  } catch {
+    // Not JSON — the status verdict stands.
+  }
+  return { ok: true, message: `Reached ${host} · HTTP ${status} · credential accepted` };
 }
 
 /**
@@ -401,11 +450,75 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       : connectionProviders());
   const requireProvider = (key: string) => requireProviderIn(providers, key);
   const requireConnection = (id: string) => requireConnectionIn(providers, connections, id);
+  const issuerReady = issuerProblem(issuer) === null;
+  const federatedMinter = deps?.federated ?? makeFederatedMinter({ baseUrl });
+  // Built on first use, so a suite that never probes opens no resolver.
+  let probeHttps = deps?.https;
+
+  /** The profile a test mints as: it must exist and grant the connection. */
+  const requireGrantingProfile = async (profileId: string, connectionId: string): Promise<string | null> => {
+    const profile = await profiles.get(profileId);
+    return profile?.integrationGrants.some((grant) => grant.connectionId === connectionId)
+      ? null
+      : "The profile does not exist or does not grant this integration.";
+  };
+
+  /**
+   * Test a federated connector: one real token exchange, then the connector's
+   * probe when it declares one. The token is discarded.
+   */
+  const testFederated = async (
+    c: FederatedConnector,
+    settings: Readonly<Record<string, string>>,
+    host: string,
+    profileId: string,
+  ): Promise<{ ok: boolean; message: string }> => {
+    const problem = issuerProblem(issuer);
+    if (problem) return { ok: false, message: `An identity provider cannot trust this deployment: ${problem}.` };
+    try {
+      const federated = resolveConnectorFederated(c, settings);
+      if (federated.subjectScope === "profile" && !profileId) {
+        return { ok: false, message: "Select a profile: this integration has one identity for each profile." };
+      }
+      const connection = await connections.ensureDefault(c.provider, `${c.display.name} (default)`);
+      if (profileId) {
+        const refusal = await requireGrantingProfile(profileId, connection.id);
+        if (refusal) return { ok: false, message: refusal };
+      }
+      const { token } = await federatedMinter.mint(
+        { provider: c.provider, genericOidcIssuer: connection.genericOidcIssuer, federated },
+        {
+          sessionId: crypto.randomUUID(),
+          organizationId: deploymentId,
+          connectionId: connection.id,
+          provider: c.provider,
+          userId: "administrator",
+          profileId: profileId || null,
+          profileSnapshotId: null,
+        },
+      );
+      const tokenHost = new URL(federated.tokenUrl).host;
+      if (!c.test) return { ok: true, message: `${tokenHost} accepted the identity token and issued a credential` };
+      probeHttps ??= makeGuardedHttps();
+      const response = await probeHttps({
+        url: `https://${host}${c.test.path}`,
+        method: c.test.method ?? "GET",
+        headers: {
+          ...renderInjectHeaders(c.credential.injects, host, token),
+          ...(c.test.body ? { "content-type": "application/json" } : {}),
+        },
+        ...(c.test.body ? { body: c.test.body } : {}),
+      });
+      return probeVerdict(host, response.status, response.body);
+    } catch (error) {
+      return { ok: false, message: errorMessage(error) };
+    }
+  };
 
   router.service(IntegrationService, {
     async listConnectors(_req, ctx) {
       await requireAdmin(ctx, getSession);
-      const statusInputs = await fetchStatusInputs(orgSecret, mint, oauthCredential);
+      const statusInputs = await fetchStatusInputs(orgSecret, mint, oauthCredential, issuerReady);
       // Built-in file seeds (read-only) first; then admin-authored DB rows,
       // dropping any that collide with a seed (writes reject collisions, so this
       // is the defensive belt — built-in always wins).
@@ -451,7 +564,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       } catch (e) {
         throw new ConnectError((e as Error).message, Code.InvalidArgument);
       }
-      if (builtinProviders().has(parsed.provider)) {
+      if (builtinProviders().has(parsed.provider) || providers.has(parsed.provider)) {
         throw new ConnectError(
           `"${parsed.provider}" is a built-in connector and cannot be overridden`,
           Code.InvalidArgument,
@@ -624,6 +737,14 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       const storedSettings = storedSettingsOf((await connections.getDefault(c.provider))?.config);
       const host = effectiveHosts(c, resolveSettings(c, { ...storedSettings, ...draftSettings }))[0];
       if (!host) throw new ConnectError(`connector "${req.provider}" has no host`, Code.InvalidArgument);
+      if (c.credential.source === "federated") {
+        return testFederated(
+          { ...c, credential: c.credential },
+          { ...storedSettings, ...draftSettings },
+          host,
+          req.profileId,
+        );
+      }
       const draft = req.draftValues ?? {};
       // ADR 0058: an honest probe path (default `/`). Datadog's `/`
       // 307-redirects to a public page so any credential "passes" — it points
@@ -672,29 +793,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
           contentType: testBody ? "application/json" : "",
           credential,
         });
-        if (resp.status === 401 || resp.status === 403) {
-          return { ok: false, message: `${host} rejected the credential (HTTP ${resp.status})` };
-        }
-        // Body-auth providers (Slack) signal failure INSIDE a 200:
-        // {"ok":false,"error":"invalid_auth"}. Judge the body, not just the
-        // status, when the response parses as JSON with an explicit ok:false.
-        try {
-          const parsed: unknown = JSON.parse(new TextDecoder().decode(resp.body));
-          if (
-            typeof parsed === "object" &&
-            parsed !== null &&
-            (parsed as Record<string, unknown>).ok === false
-          ) {
-            const err = (parsed as Record<string, unknown>).error;
-            return {
-              ok: false,
-              message: `${host} rejected the credential (${typeof err === "string" ? err : "ok:false"})`,
-            };
-          }
-        } catch {
-          // Not JSON — the status verdict stands.
-        }
-        return { ok: true, message: `Reached ${host} · HTTP ${resp.status} · credential accepted` };
+        return probeVerdict(host, resp.status, new TextDecoder().decode(resp.body));
       } catch (err) {
         const message = err instanceof ConnectError ? err.rawMessage : String(err);
         return { ok: false, message };
@@ -718,7 +817,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       const row = await connections.ensureDefault(c.provider, `${c.display.name} (default)`);
       const updated = await connections.setConfig(row.id, { ...row.config, settings: values });
       if (!updated) throw new ConnectError("default integration connection vanished", Code.Internal);
-      const statusInputs = await fetchStatusInputs(orgSecret, mint, oauthCredential);
+      const statusInputs = await fetchStatusInputs(orgSecret, mint, oauthCredential, issuerReady);
       const customRow = builtinProviders().has(c.provider) ? undefined : await connectors.get(c.provider);
       return {
         connector: connectorRow(c, statusInputs, storedSettingsOf(updated.config), customRow ?? undefined),
@@ -830,6 +929,49 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         connectionAttribute: "attribute.engrams_connection=assertion.engrams_connection",
         gcloudScript: setup.gcloudScript,
         terraform: setup.terraform,
+      };
+    },
+
+    async getConnectionSetup(req, ctx) {
+      await requireAdmin(ctx, getSession);
+      const row = await connections.get(req.id);
+      if (!row) throw new ConnectError("connection not found", Code.NotFound);
+      const c = (await loadRegistry(connectors)).get(row.provider);
+      if (c?.credential.source !== "federated") {
+        throw new ConnectError("the connection does not use a federated credential", Code.FailedPrecondition);
+      }
+      const spec = c.credential.federated;
+      if (req.profileId && !(await profiles.get(req.profileId))) {
+        throw new ConnectError("profile not found", Code.NotFound);
+      }
+      // The audience is known when it is literal, or when the settings it
+      // refers to have values.
+      let audience = spec.audience.includes("{") ? "" : spec.audience;
+      try {
+        audience = resolveConnectorFederated(c, storedSettingsOf(row.config))?.audience ?? audience;
+      } catch {
+        // A setting has no value yet.
+      }
+      const exact =
+        spec.subjectScope === "connection" || (spec.subjectScope === "profile" && req.profileId !== "");
+      const connectionIss = connectionIssuer(row, baseUrl);
+      return {
+        issuer: connectionIss,
+        jwksUri: `${connectionIss}${OIDC_JWKS_SUFFIX}`,
+        audience,
+        subjectScope: spec.subjectScope,
+        subject: exact
+          ? assertionSubject(spec.subjectScope, {
+              sessionId: "",
+              organizationId: deploymentId,
+              connectionId: row.id,
+              provider: row.provider,
+              userId: "",
+              profileId: req.profileId || null,
+              profileSnapshotId: null,
+            })
+          : "",
+        subjectFormat: subjectFormat(spec.subjectScope, row.id),
       };
     },
   });

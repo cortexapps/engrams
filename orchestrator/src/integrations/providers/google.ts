@@ -29,7 +29,7 @@ import {
   googleSetupDoc,
   type GoogleExchangeOptions,
 } from "../google-wif.ts";
-import { connectionIssuer } from "../oidc.ts";
+import { connectionIssuer, issuerProblem } from "../oidc.ts";
 import type {
   ConnectionProvider,
   CredentialPurpose,
@@ -146,23 +146,10 @@ export function makeGoogleProvider(deps: GoogleProviderDeps): ConnectionProvider
     },
 
     assertDeploymentReady(context: ProviderSetupContext): void {
-      // Google fetches the issuer's discovery and JWKS documents itself, so a
-      // deployment behind a private or credentialed URL can never complete the
-      // exchange. Refuse at enable time rather than at first mint.
-      let url: URL;
-      try {
-        url = new URL(context.issuer);
-      } catch {
-        throw new ConnectError(
-          "Google Cloud requires a public HTTPS issuer",
-          Code.FailedPrecondition,
-        );
-      }
-      if (url.protocol !== "https:" || url.username || url.password || !url.hostname) {
-        throw new ConnectError(
-          "Google Cloud WIF requires a public issuer without URL credentials",
-          Code.FailedPrecondition,
-        );
+      // Refuse at enable time rather than at first mint.
+      const problem = issuerProblem(context.issuer);
+      if (problem) {
+        throw new ConnectError(`Google Cloud cannot trust this deployment: ${problem}`, Code.FailedPrecondition);
       }
     },
 

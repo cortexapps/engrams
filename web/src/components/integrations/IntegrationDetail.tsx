@@ -1,9 +1,9 @@
 /**
  * IntegrationDetail — per-provider manage page (/settings/integrations/$provider).
- * Credential posture + Replace, the powers it grants, the egress it opens, a
- * sample of how it appears in a session, the profiles that use it, and (custom
- * only) a remove control. A "Test" affordance lands with the coordinator
- * TestConnector RPC.
+ * Credential posture + Replace + Test, the identity provider values of a
+ * federated connector, its settings, the powers it grants, the egress it opens,
+ * a sample of how it appears in a session, the profiles that use it, and
+ * (custom only) a remove control.
  */
 
 import { useEffect, useState } from "react";
@@ -44,7 +44,8 @@ import {
   parseConnectorConfig,
   type ParsedSetting,
 } from "@/lib/connectorModel";
-import { ConnectorSettingsFields, settingValue } from "./ConnectorSettingsFields";
+import { ConnectorSettingsFields, settingValue, settingsValid } from "./ConnectorSettingsFields";
+import { OidcFederationSetupCard } from "./OidcFederationSetupCard";
 import { ProviderTile } from "./ProviderTile";
 import { AccessTag, HostChip, StatusDot } from "./chips";
 import { ReplaceCredentialSheet } from "./ReplaceCredentialSheet";
@@ -114,12 +115,18 @@ function DetailBody({ view }: { view: ConnectorView }) {
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [testState, setTestState] = useState<"idle" | "ok" | "fail">("idle");
   const [testMessage, setTestMessage] = useState("");
+  // The profile a federated connector with the "profile" subject scope mints as.
+  const [testProfileId, setTestProfileId] = useState("");
 
   const runTest = async () => {
     setTestState("idle");
     try {
       // Empty draft → the coordinator tests the stored credential.
-      const r = await test.mutateAsync({ provider: view.provider, draftValues: {} });
+      const r = await test.mutateAsync({
+        provider: view.provider,
+        draftValues: {},
+        profileId: testProfileId,
+      });
       setTestState(r.ok ? "ok" : "fail");
       setTestMessage(r.message);
     } catch (e) {
@@ -131,6 +138,7 @@ function DetailBody({ view }: { view: ConnectorView }) {
   const row = conns.data?.connectors.find((c) => c.provider === view.provider);
   const cfg = row ? parseConnectorConfig(row.configJson, view.provider) : undefined;
   const isMint = view.credentialSource === "mint";
+  const federated = cfg?.federated;
   const mintKind = isMint
     ? mintKinds.data?.mintKinds.find(
         (k) => k.provider === view.provider || k.kind === cfg?.mintKind,
@@ -144,7 +152,10 @@ function DetailBody({ view }: { view: ConnectorView }) {
   // (Linear mints an OAuth-app webhook per organization on authorize; an
   // install that predates the app's webhook settings never gets one).
   const injects = cfg?.injects ?? [];
-  const brokeredOauth = !isMint && cfg?.oauth !== undefined && injects.some((i) => !i.secretRef);
+  const brokeredOauth =
+    view.credentialSource === "inject" &&
+    cfg?.oauth !== undefined &&
+    injects.some((i) => !i.secretRef);
   const actions = credentialActions({
     credentialSource: view.credentialSource,
     injects,
@@ -247,16 +258,32 @@ function DetailBody({ view }: { view: ConnectorView }) {
       {/* credential */}
       <div className="rounded-lg border bg-card p-4">
         <div className="flex items-start gap-3">
-          {isMint ? (
-            <ShieldCheckIcon className="mt-0.5 size-4 text-instrument-nominal" />
-          ) : (
+          {view.credentialSource === "inject" ? (
             <LockIcon className="mt-0.5 size-4 text-instrument-nominal" />
+          ) : (
+            <ShieldCheckIcon className="mt-0.5 size-4 text-instrument-nominal" />
           )}
           <div className="flex-1">
             <div className="text-sm font-semibold">
-              {isMint ? "Minted per session" : "Brokered credential"}
+              {view.credentialSource === "mint"
+                ? "Minted per session"
+                : view.credentialSource === "federated"
+                  ? "Federated identity"
+                  : "Brokered credential"}
             </div>
-            {isMint ? (
+            {view.credentialSource === "federated" ? (
+              <div className="mt-1.5 flex flex-col gap-0.5 text-xs text-muted-foreground">
+                <div>
+                  Uses a short-lived identity token that this deployment signs. The provider
+                  exchanges it for an access token. No secret is stored.
+                </div>
+                {injects.map((inj) => (
+                  <div key={inj.header} className="font-mono">
+                    header {inj.header}: {inj.template}
+                  </div>
+                ))}
+              </div>
+            ) : isMint ? (
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {(mintKind?.fields ?? []).map((f) => (
                   <span
@@ -310,6 +337,15 @@ function DetailBody({ view }: { view: ConnectorView }) {
           </div>
         </div>
       </div>
+
+      {federated && (
+        <OidcFederationSetupCard
+          connectionId={view.defaultConnectionId}
+          subjectScope={federated.subjectScope}
+          profileId={testProfileId}
+          onProfileIdChange={setTestProfileId}
+        />
+      )}
 
       {(cfg?.settings ?? []).length > 0 && (
         <ConnectorSettingsCard
@@ -420,7 +456,9 @@ function DetailBody({ view }: { view: ConnectorView }) {
               <span className="flex-1 text-sm">
                 {view.usedBy > 0
                   ? `${view.usedBy} profile(s) grant ${view.provider} powers — they'll stop unlocking on the next session.`
-                  : "Remove this connector? The stored credential is kept."}
+                  : federated
+                    ? "Remove this connector?"
+                    : "Remove this connector? The stored credential is kept."}
               </span>
               <Button variant="ghost" size="sm" onClick={() => setConfirmRemove(false)}>
                 Cancel
@@ -462,7 +500,6 @@ interface SampleEvent {
   access: "read" | "write";
 }
 
-/** Representative in-session events derived from the connector's powers. */
 /**
  * The connector's `settings` facet on the manage page: the stored values with
  * an inline editor. Saving writes the whole map; the change reaches the next
@@ -485,7 +522,7 @@ function ConnectorSettingsCard({
     settings.map((s) => [s.name, settingValue(s, drafts, stored).trim()]),
   );
   const dirty = settings.some((s) => values[s.name] !== (stored[s.name] ?? s.default ?? ""));
-  const complete = settings.every((s) => values[s.name] !== "");
+  const complete = settingsValid(settings, (s) => values[s.name] ?? "");
 
   return (
     <div className="rounded-lg border bg-card p-4">
@@ -504,7 +541,14 @@ function ConnectorSettingsCard({
               disabled={!dirty || !complete || save.isPending}
               onClick={() =>
                 save.mutate(
-                  { provider, settings: values },
+                  {
+                    provider,
+                    // An optional setting with no value is left out: the server
+                    // refuses an empty value.
+                    settings: Object.fromEntries(
+                      Object.entries(values).filter(([, value]) => value !== ""),
+                    ),
+                  },
                   {
                     onSuccess: () => {
                       toast.success(`${name} settings saved`);
@@ -527,6 +571,7 @@ function ConnectorSettingsCard({
   );
 }
 
+/** Representative in-session events derived from the connector's powers. */
 function sampleEvents(view: ConnectorView): SampleEvent[] {
   const out: SampleEvent[] = [];
   const writeAssets = view.capabilities.filter((c) => c.access === "write" && c.asset).slice(0, 2);

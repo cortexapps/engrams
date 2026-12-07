@@ -209,6 +209,18 @@ function googleConnectionView(
   };
 }
 
+/** One line on how a granted integration's credential reaches the session. */
+function credentialPosture(view: ConnectorView): string {
+  switch (view.credentialSource) {
+    case "mint":
+      return `${view.name} token minted per session`;
+    case "federated":
+      return `${view.name} token from a signed identity token`;
+    case "inject":
+      return "brokered at proxy";
+  }
+}
+
 const EMPTY: ProfileFormValues = {
   name: "",
   description: "",
@@ -831,14 +843,12 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           {on ? (
                             <div className="flex flex-wrap items-center gap-2.5 text-xs text-muted-foreground">
                               <span className="inline-flex items-center gap-1">
-                                {v.credentialSource === "mint" ? (
-                                  <ShieldCheckIcon className="size-3 text-instrument-nominal" />
-                                ) : (
+                                {v.credentialSource === "inject" ? (
                                   <LockIcon className="size-3 text-instrument-nominal" />
+                                ) : (
+                                  <ShieldCheckIcon className="size-3 text-instrument-nominal" />
                                 )}
-                                {v.credentialSource === "mint"
-                                  ? `${v.name} token minted per session`
-                                  : "brokered at proxy"}
+                                {credentialPosture(v)}
                               </span>
                               <span className="inline-flex items-center gap-1">
                                 <GlobeIcon className="size-3" />

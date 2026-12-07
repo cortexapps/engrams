@@ -2,7 +2,7 @@
  * ADR 0056 (option B′): orchestrator-owned connector config + the compile step.
  *
  * A *connector* describes one provider as static JSON (`./<provider>.json`): its
- * protocol, where its credential comes from (mint vs inject), which egress hosts
+ * protocol, where its credential comes from (mint, inject, or federated), which egress hosts
  * it opens, and which operations a capability's `action` unlocks (the `grants`
  * tag). It is the single declarative source for *what a capability unlocks*.
  *
@@ -22,15 +22,21 @@
  * the *match shape* (`{operation, field}`) selects body-parsed GraphQL gating
  * (ADR 0059), so one connector mixes REST + GraphQL ops sharing powers. `grpc`
  * remains a designed-in shape (ADR 0056 §3) a later phase adds as a proxy parser.
- *
- * This phase compiles only Plane-B *injects* (credential source = inject). Mint
- * connectors (`source: "mint"`, e.g. GitHub) validate + gate capabilities now;
- * their mint scopes are compiled in Phase 5.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
 
+import { ConnectError, Code } from "@connectrpc/connect";
+
+import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import type { ConnectionProvider } from "../integrations/providers/provider.ts";
+import {
+  checkFederatedTemplates,
+  parseFederatedSpec,
+  resolveFederatedSpec,
+  tokenHostSetting,
+} from "./federated.ts";
+import { hostPatternsOverlap, matchersOverlap } from "./matchers.ts";
 import { BUILTIN_ACTION_IDS } from "./builtin-actions-allowlist.ts";
 import { join } from "node:path";
 
@@ -63,7 +69,17 @@ export interface MintCredential {
   source: "mint";
   mint: { kind: string };
 }
-export type Credential = InjectCredential | MintCredential;
+/**
+ * The value is an access token that the orchestrator gets in exchange for a
+ * deployment-signed OIDC assertion. The connector stores no secret, so no
+ * inject carries a `secretRef`.
+ */
+export interface FederatedCredential {
+  source: "federated";
+  federated: FederatedSpec;
+  injects: InjectHeader[];
+}
+export type Credential = InjectCredential | MintCredential | FederatedCredential;
 
 /** HTTP request match — the protocol-shaped field for a REST operation (ADR §3). */
 export interface HttpMatch {
@@ -376,15 +392,17 @@ export interface UserTokenFacet {
 /**
  * The `settings` facet: administrator-set, NON-SECRET connector parameters.
  *
- * The only kind today is `host`: the value is a bare hostname the provider's
- * API is reached on, picked from preset `options` (regional clouds) or typed
- * freely when `custom` is declared (a self-hosted instance). A host setting's
- * value joins the connector's *effective hosts* — the egress allow-list, the
- * credential-inject targets, the test probe — and, when `env` names a
- * variable, reaches the guest CLI as plain env. Values live on the provider's
+ * A `host` value is a bare hostname the provider's API is reached on, picked
+ * from preset `options` (regional clouds) or typed freely when `custom` is
+ * declared (a self-hosted instance). A `hosts` value is one or more exact
+ * hostnames joined by commas. Both join the connector's *effective hosts* —
+ * the egress allow-list, the credential-inject targets, the test probe. A
+ * `string` value is free text (a tenant id, a client id) that a federated
+ * exchange refers to as `{settings.<name>}`. When `env` names a variable, the
+ * value reaches the guest CLI as plain env. Values live on the provider's
  * default connection (`config.settings`), never in the connector JSON, so one
- * seed serves every deployment. A setting without a `default` must be set
- * before the connector reads as connected.
+ * seed serves every deployment. A required setting must have a value before
+ * the connector reads as connected.
  */
 export interface ConnectorSettingOption {
   value: string;
@@ -394,11 +412,15 @@ export interface ConnectorSetting {
   /** Identifier (`[a-z][a-z0-9_]*`); the key in the stored values map. */
   name: string;
   label: string;
-  kind: "host";
-  /** Preset choices. May be empty when `custom` is declared. */
+  kind: "host" | "hosts" | "string";
+  /** `host` only: preset choices. May be empty when `custom` is declared. */
   options: ConnectorSettingOption[];
-  /** When present, a free-text value is accepted (validated per `kind`). */
+  /** `host` only: when present, a free-text hostname is accepted. */
   custom?: { label: string; hint?: string };
+  /** `string` only: a regular expression the value must match. */
+  pattern?: string;
+  /** Defaults to true for a setting with no `default`. */
+  required?: boolean;
   /** Applies when the administrator has not set a value. */
   default?: string;
   /** Guest env var the resolved value is exported as (for the CLI facet). */
@@ -566,6 +588,9 @@ export interface Connector {
   actions?: ActionSpec[];
 }
 
+/** A connector whose credential source is `federated`. */
+export type FederatedConnector = Connector & { credential: FederatedCredential };
+
 // ---------------------------------------------------------------------------
 // Compiled policy (the wire artifact — mirrors engram_core::types::IntegrationPolicy)
 // ---------------------------------------------------------------------------
@@ -597,6 +622,14 @@ export type CredentialMintSourceJson =
        * `connection_id` rides for future per-connection user credentials. */
       oauth_user: {
         user_id: string;
+        connection_id: string;
+        provider: string;
+      };
+    }
+  | {
+      /** A token the orchestrator's connection broker gets in exchange for a
+       * signed assertion (wire v39). The entry keeps its header template. */
+      federated: {
         connection_id: string;
         provider: string;
       };
@@ -701,6 +734,12 @@ export interface SessionPolicyInputs {
    * absent (programmatic sessions), user-scoped grants compile the org
    * credential exactly like unscoped ones. */
   userSubjectId?: string;
+  /**
+   * Skip the check that two integrations do not select different credentials
+   * for the same requests. For a compile whose integration policy the caller
+   * replaces with one that passed the check.
+   */
+  skipCredentialConflictCheck?: boolean;
 }
 
 /** Connection-aware authority consumed by policy compilation. Keeping this
@@ -831,6 +870,8 @@ const MAX_SETTINGS = 8;
 const MAX_SETTING_OPTIONS = 20;
 const MAX_SETTING_LABEL = 80;
 const MAX_SETTING_HINT = 300;
+const MAX_SETTING_PATTERN = 200;
+const MAX_SETTING_VALUE = 512;
 const SETTING_NAME_RE = /^[a-z][a-z0-9_]*$/;
 
 function parseSettings(where: string, raw: unknown): ConnectorSetting[] {
@@ -852,7 +893,29 @@ function parseSettings(where: string, raw: unknown): ConnectorSetting[] {
     if (typeof o.label !== "string" || o.label.trim().length === 0 || o.label.length > MAX_SETTING_LABEL) {
       fail(sw, `"label" must be 1..${MAX_SETTING_LABEL} characters`);
     }
-    if (o.kind !== "host") fail(sw, `"kind" must be "host" (got ${JSON.stringify(o.kind)})`);
+    if (o.kind !== "host" && o.kind !== "hosts" && o.kind !== "string") {
+      fail(sw, `"kind" must be "host", "hosts", or "string" (got ${JSON.stringify(o.kind)})`);
+    }
+    const kind = o.kind;
+    if (kind !== "host" && (o.options !== undefined || o.custom !== undefined)) {
+      fail(sw, '"options" and "custom" apply to a "host" setting only');
+    }
+    let pattern: string | undefined;
+    if (o.pattern !== undefined) {
+      if (kind !== "string") fail(sw, '"pattern" applies to a "string" setting only');
+      if (typeof o.pattern !== "string" || o.pattern.length === 0 || o.pattern.length > MAX_SETTING_PATTERN) {
+        fail(sw, `"pattern" must be a string of 1..${MAX_SETTING_PATTERN} characters`);
+      }
+      try {
+        new RegExp(o.pattern);
+      } catch {
+        fail(sw, '"pattern" is not a valid regular expression');
+      }
+      pattern = o.pattern;
+    }
+    if (o.required !== undefined && typeof o.required !== "boolean") {
+      fail(sw, '"required" must be a boolean');
+    }
     const options: ConnectorSettingOption[] = [];
     if (o.options !== undefined) {
       if (!Array.isArray(o.options)) fail(sw, '"options" must be an array');
@@ -886,15 +949,17 @@ function parseSettings(where: string, raw: unknown): ConnectorSetting[] {
       }
       custom = { label: c.label.trim(), ...(typeof c.hint === "string" ? { hint: c.hint } : {}) };
     }
-    if (options.length === 0 && custom === undefined) {
-      fail(sw, 'a setting needs "options", "custom", or both');
+    if (kind === "host" && options.length === 0 && custom === undefined) {
+      fail(sw, 'a "host" setting needs "options", "custom", or both');
     }
     const setting: ConnectorSetting = {
       name: o.name,
       label: o.label.trim(),
-      kind: "host",
+      kind,
       options,
       ...(custom ? { custom } : {}),
+      ...(pattern !== undefined ? { pattern } : {}),
+      ...(typeof o.required === "boolean" ? { required: o.required } : {}),
     };
     if (o.default !== undefined) {
       if (typeof o.default !== "string") fail(sw, '"default" must be a string');
@@ -916,6 +981,21 @@ function parseSettings(where: string, raw: unknown): ConnectorSetting[] {
   });
 }
 
+function exactHostProblem(host: string): string | null {
+  try {
+    assertExactHost("setting", host);
+  } catch (e) {
+    return (e as Error).message.replace(/^connector setting: /, "");
+  }
+  return null;
+}
+
+/** The hostnames of a stored `hosts` value. Stored settings are a string map,
+ * so the value is the hostnames joined by commas. */
+export function splitHostsValue(value: string): string[] {
+  return value.split(",");
+}
+
 /**
  * Validate one stored/draft value against its setting. Returns the problem
  * (a clause, e.g. `must be an exact hostname`) or `null` when acceptable. A
@@ -924,15 +1004,30 @@ function parseSettings(where: string, raw: unknown): ConnectorSetting[] {
  */
 export function validateSettingValue(setting: ConnectorSetting, value: string): string | null {
   if (value.length === 0) return "must not be empty";
-  if (setting.custom === undefined && !setting.options.some((o) => o.value === value)) {
-    return `must be one of ${setting.options.map((o) => o.value).join(", ")}`;
+  switch (setting.kind) {
+    case "host":
+      if (setting.custom === undefined && !setting.options.some((o) => o.value === value)) {
+        return `must be one of ${setting.options.map((o) => o.value).join(", ")}`;
+      }
+      return exactHostProblem(value);
+    case "hosts": {
+      const hosts = splitHostsValue(value);
+      if (hosts.length > MAX_HOSTS) return `must name at most ${MAX_HOSTS} hosts`;
+      if (new Set(hosts).size !== hosts.length) return "must not repeat a host";
+      for (const host of hosts) {
+        const problem = exactHostProblem(host);
+        if (problem) return problem;
+      }
+      return null;
+    }
+    case "string":
+      if (value.length > MAX_SETTING_VALUE) return `must be at most ${MAX_SETTING_VALUE} characters`;
+      if (/[\u0000-\u001f\u007f]/.test(value)) return "must not contain control characters";
+      if (setting.pattern !== undefined && !new RegExp(setting.pattern).test(value)) {
+        return "does not have the expected form";
+      }
+      return null;
   }
-  try {
-    assertExactHost("setting", value);
-  } catch (e) {
-    return (e as Error).message.replace(/^connector setting: /, "");
-  }
-  return null;
 }
 
 /**
@@ -958,15 +1053,18 @@ export function resolveSettings(
   return out;
 }
 
-/** True when every declared setting has a value (stored or default). */
+/** True when every required setting has a value (stored or default). */
 export function settingsComplete(connector: Connector, stored: Readonly<Record<string, string>> | undefined): boolean {
   const resolved = resolveSettings(connector, stored);
-  return (connector.settings ?? []).every((setting) => resolved[setting.name] !== undefined);
+  return (connector.settings ?? []).every(
+    (setting) => setting.required === false || resolved[setting.name] !== undefined,
+  );
 }
 
 /**
  * The hosts a connector reaches once its settings apply: the static `hosts`
- * plus every resolved `host` setting value (deduped, static first). This is
+ * plus every resolved `host` and `hosts` setting value (deduped, static
+ * first), except a setting that is the host of a federated token URL. This is
  * the ONE derivation the egress allow-list, the inject targets, the test
  * probe, and the catalog all read — a connector's reach is never
  * `connector.hosts` alone once it declares a host setting.
@@ -976,12 +1074,38 @@ export function effectiveHosts(
   settings: Readonly<Record<string, string>> = resolveSettings(connector, undefined),
 ): string[] {
   const hosts = [...connector.hosts];
+  const tokenHost =
+    connector.credential.source === "federated" ? tokenHostSetting(connector.credential.federated) : undefined;
   for (const setting of connector.settings ?? []) {
-    if (setting.kind !== "host") continue;
     const value = settings[setting.name];
-    if (value !== undefined && !hosts.includes(value)) hosts.push(value);
+    if (value === undefined || setting.kind === "string" || setting.name === tokenHost) continue;
+    for (const host of setting.kind === "hosts" ? splitHostsValue(value) : [value]) {
+      if (!hosts.includes(host)) hosts.push(host);
+    }
   }
   return hosts;
+}
+
+/**
+ * A federated connector's exchange with the connection's settings applied, or
+ * null for another credential source. Throws when a setting it refers to has
+ * no value or the token URL is not one the exchange may call.
+ */
+export function resolveConnectorFederated(
+  connector: FederatedConnector,
+  stored: Readonly<Record<string, string>> | undefined,
+): FederatedSpec;
+export function resolveConnectorFederated(
+  connector: Connector,
+  stored: Readonly<Record<string, string>> | undefined,
+): FederatedSpec | null;
+export function resolveConnectorFederated(
+  connector: Connector,
+  stored: Readonly<Record<string, string>> | undefined,
+): FederatedSpec | null {
+  if (connector.credential.source !== "federated") return null;
+  const values = resolveSettings(connector, stored);
+  return resolveFederatedSpec(connector.credential.federated, values, effectiveHosts(connector, values));
 }
 
 /** The stored settings on a connection row (`config.settings`), or none. */
@@ -2027,6 +2151,70 @@ function parseActionIdempotency(where: string, raw: unknown): ActionIdempotency 
   }
 }
 
+/** Parse `credential.injects`. The caller checks the `secretRef` rule of its
+ * credential source. */
+/** {@link tokenHostSetting}, or undefined for a token URL that the template check rejects later. */
+function safeTokenHostSetting(spec: FederatedSpec): string | undefined {
+  try {
+    return tokenHostSetting(spec);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The request headers a connector's inject entries give `token` on `host`. */
+export function renderInjectHeaders(
+  injects: readonly InjectHeader[],
+  host: string,
+  token: string,
+): Record<string, string> {
+  return Object.fromEntries(
+    injects
+      .filter((inj) => inj.hosts === undefined || inj.hosts.includes(host))
+      // The proxy replaces every placeholder. A callback keeps `$` in a token literal.
+      .map((inj) => [inj.header, (inj.template ?? "{}").replaceAll("{}", () => token)]),
+  );
+}
+
+function parseInjectHeaders(where: string, rawInjects: unknown): InjectHeader[] {
+  if (!Array.isArray(rawInjects) || rawInjects.length === 0) {
+    fail(where, '"credential.injects" must be a non-empty array of {header, secretRef, template?}');
+  }
+  if (rawInjects.length > MAX_INJECTS) fail(where, `"credential.injects" has ${rawInjects.length} entries (max ${MAX_INJECTS})`);
+  return rawInjects.map((raw, i): InjectHeader => {
+    const iw = `${where} credential.injects[${i}]`;
+    if (typeof raw !== "object" || raw === null) fail(iw, "must be an object");
+    const inj = raw as Record<string, unknown>;
+    if (typeof inj.header !== "string" || !inj.header) fail(iw, '"header" must be a non-empty string');
+    if (!HEADER_NAME_RE.test(inj.header)) fail(iw, `"header" "${inj.header}" is not a valid HTTP header name`);
+    // Optional here; the oauth/static cross-check runs after the oauth
+    // facet parses (an oauth-facet connector must NOT carry one).
+    if (inj.secretRef !== undefined) {
+      if (typeof inj.secretRef !== "string" || !inj.secretRef) fail(iw, '"secretRef" must be a non-empty string');
+      if (/\s/.test(inj.secretRef)) fail(iw, '"secretRef" must not contain whitespace');
+    }
+    if (inj.template !== undefined) {
+      if (typeof inj.template !== "string") fail(iw, '"template" must be a string');
+      if (/[\r\n]/.test(inj.template)) fail(iw, '"template" must not contain newlines');
+      if (!inj.template.includes("{}")) fail(iw, '"template" must contain the "{}" value placeholder');
+    }
+    let injectHosts: string[] | undefined;
+    if (inj.hosts !== undefined) {
+      injectHosts = asStringArray(iw, "hosts", inj.hosts);
+      if (injectHosts.length === 0) fail(iw, '"hosts" must not be empty when present');
+      for (const host of injectHosts) {
+        assertHost(iw, host);
+      }
+    }
+    return {
+      header: inj.header,
+      ...(typeof inj.secretRef === "string" ? { secretRef: inj.secretRef } : {}),
+      ...(typeof inj.template === "string" ? { template: inj.template } : {}),
+      ...(injectHosts ? { hosts: injectHosts } : {}),
+    };
+  });
+}
+
 /** Validate + narrow one raw connector object. Throws Error on any malformation. */
 export function parseConnector(
   raw: unknown,
@@ -2044,43 +2232,21 @@ export function parseConnector(
   if (typeof cred !== "object" || cred === null) fail(where, '"credential" must be an object');
   let credential: Credential;
   if (cred.source === "inject") {
-    if (!Array.isArray(cred.injects) || cred.injects.length === 0) {
-      fail(where, '"credential.injects" must be a non-empty array of {header, secretRef, template?}');
-    }
-    if (cred.injects.length > MAX_INJECTS) fail(where, `"credential.injects" has ${cred.injects.length} entries (max ${MAX_INJECTS})`);
-    const injects: InjectHeader[] = cred.injects.map((raw, i): InjectHeader => {
-      const iw = `${where} credential.injects[${i}]`;
-      if (typeof raw !== "object" || raw === null) fail(iw, "must be an object");
-      const inj = raw as Record<string, unknown>;
-      if (typeof inj.header !== "string" || !inj.header) fail(iw, '"header" must be a non-empty string');
-      if (!HEADER_NAME_RE.test(inj.header)) fail(iw, `"header" "${inj.header}" is not a valid HTTP header name`);
-      // Optional here; the oauth/static cross-check runs after the oauth
-      // facet parses (an oauth-facet connector must NOT carry one).
+    credential = { source: "inject", injects: parseInjectHeaders(where, cred.injects) };
+  } else if (cred.source === "federated") {
+    const injects = parseInjectHeaders(where, cred.injects);
+    for (const [i, inj] of injects.entries()) {
       if (inj.secretRef !== undefined) {
-        if (typeof inj.secretRef !== "string" || !inj.secretRef) fail(iw, '"secretRef" must be a non-empty string');
-        if (/\s/.test(inj.secretRef)) fail(iw, '"secretRef" must not contain whitespace');
+        fail(`${where} credential.injects[${i}]`, 'a "federated" connector stores no secret: remove "secretRef"');
       }
-      if (inj.template !== undefined) {
-        if (typeof inj.template !== "string") fail(iw, '"template" must be a string');
-        if (/[\r\n]/.test(inj.template)) fail(iw, '"template" must not contain newlines');
-        if (!inj.template.includes("{}")) fail(iw, '"template" must contain the "{}" value placeholder');
-      }
-      let injectHosts: string[] | undefined;
-      if (inj.hosts !== undefined) {
-        injectHosts = asStringArray(iw, "hosts", inj.hosts);
-        if (injectHosts.length === 0) fail(iw, '"hosts" must not be empty when present');
-        for (const host of injectHosts) {
-          assertHost(iw, host);
-        }
-      }
-      return {
-        header: inj.header,
-        ...(typeof inj.secretRef === "string" ? { secretRef: inj.secretRef } : {}),
-        ...(typeof inj.template === "string" ? { template: inj.template } : {}),
-        ...(injectHosts ? { hosts: injectHosts } : {}),
-      };
-    });
-    credential = { source: "inject", injects };
+    }
+    let federated: FederatedSpec;
+    try {
+      federated = parseFederatedSpec(cred.federated);
+    } catch (e) {
+      fail(where, `"credential.federated" ${(e as Error).message}`);
+    }
+    credential = { source: "federated", federated, injects };
   } else if (cred.source === "mint") {
     const mint = cred.mint as Record<string, unknown> | undefined;
     if (typeof mint !== "object" || mint === null) fail(where, '"credential.mint" must be an object');
@@ -2088,21 +2254,23 @@ export function parseConnector(
     if (/\s/.test(mint.kind)) fail(where, '"credential.mint.kind" must not contain whitespace');
     credential = { source: "mint", mint: { kind: mint.kind } };
   } else {
-    fail(where, `"credential.source" must be "inject" or "mint" (got ${JSON.stringify(cred.source)})`);
+    fail(where, `"credential.source" must be "inject", "mint", or "federated" (got ${JSON.stringify(cred.source)})`);
   }
 
   const settings = o.settings !== undefined ? parseSettings(where, o.settings) : undefined;
-  // A connector reached on an administrator-chosen host (a `host` setting) may
-  // declare no static hosts — its reach comes from {@link effectiveHosts}.
-  // Every other connector needs at least one.
-  const hostSetting = settings?.some((setting) => setting.kind === "host") === true;
+  // A connector reached on administrator-chosen hosts (a `host` or `hosts`
+  // setting) may declare no static hosts — its reach comes from
+  // {@link effectiveHosts}. Every other connector needs at least one.
+  const tokenHost = credential.source === "federated" ? safeTokenHostSetting(credential.federated) : undefined;
+  const hostSetting =
+    settings?.some((setting) => setting.kind !== "string" && setting.name !== tokenHost) === true;
   const hosts =
     hostSetting && Array.isArray(o.hosts) && o.hosts.length === 0
       ? []
       : asStringArray(where, "hosts", o.hosts);
   if (hosts.length > MAX_HOSTS) fail(where, `"hosts" has ${hosts.length} entries (max ${MAX_HOSTS})`);
   for (const h of hosts) assertHost(where, h);
-  if (credential.source === "inject") {
+  if (credential.source !== "mint") {
     for (const [index, inj] of credential.injects.entries()) {
       for (const host of inj.hosts ?? []) {
         if (!hosts.includes(host)) {
@@ -2112,6 +2280,13 @@ export function parseConnector(
           );
         }
       }
+    }
+  }
+  if (credential.source === "federated") {
+    try {
+      checkFederatedTemplates(credential.federated, settings ?? [], hosts);
+    } catch (e) {
+      fail(where, `"credential.federated" ${(e as Error).message}`);
     }
   }
 
@@ -2265,6 +2440,9 @@ export function parseConnector(
     const uw = `${where} userCredential`;
     if (typeof o.userCredential !== "object" || o.userCredential === null) {
       fail(uw, "must be an object");
+    }
+    if (credential.source === "federated") {
+      fail(uw, 'a "federated" connector mints for the deployment and has no user-scoped credential');
     }
     const uc = o.userCredential as Record<string, unknown>;
     let userOauth: true | UserOauthOverrides | undefined;
@@ -2618,7 +2796,7 @@ export function grantsCapability(
  *
  * For each capability, activate the operations whose `grants` include its
  * `action`, and for each activated operation emit:
- *   - an **inject** (Plane B) if the connector's credential source is `inject`
+ *   - an **inject** (Plane B) for each header the credential declares
  *     (host-gated + method/path-gated from the op's `match`); and
  *   - an **observe** if the operation declares an `asset` spec — *regardless of
  *     credential source*, since observation is orthogonal to auth (a mint
@@ -2635,8 +2813,19 @@ export function compileIntegrationPolicy(
 ): IntegrationPolicyJson {
   const injects: IntegrationInjectJson[] = [];
   const observes: IntegrationObserveJson[] = [];
+  // The connection and the provider each inject belongs to, parallel to `injects`.
+  const injectOwners: string[] = [];
+  const injectProviders: string[] = [];
   const seenInject = new Set<string>();
   const seenObserve = new Set<string>();
+  const pushInject = (entry: IntegrationInjectJson, connectionId: string, provider: string): void => {
+    const key = JSON.stringify(entry);
+    if (seenInject.has(key)) return;
+    seenInject.add(key);
+    injects.push(entry);
+    injectOwners.push(connectionId);
+    injectProviders.push(provider);
+  };
   // ADR 0057: hosts opened by a granted power (folded into the egress allow-list
   // below — you must be able to REACH a host you inject a credential onto).
   const grantedHosts = new Set<string>();
@@ -2647,9 +2836,23 @@ export function compileIntegrationPolicy(
     // a regional or self-hosted host is opened + injected onto, never a
     // hard-coded default the deployment does not use.
     const hosts = effectiveHosts(connector, resolveSettings(connector, grant.settings));
+    const federated = connector.credential.source === "federated";
+    // A connection whose exchange cannot be resolved gets no entry, so its
+    // hosts stay unreachable.
+    let federatedReady = false;
+    if (federated) {
+      try {
+        federatedReady = resolveConnectorFederated(connector, grant.settings) !== null;
+      } catch {
+        federatedReady = false;
+      }
+    }
     for (const op of connector.operations) {
       if (!op.grants.includes(grant.operation)) continue;
-      for (const h of hosts) grantedHosts.add(h);
+      // A federated connector's hosts are reachable through its inject entries
+      // only. A failed mint then leaves the host unreachable, where an
+      // allow-list entry would let the request through with no credential.
+      if (!federated) for (const h of hosts) grantedHosts.add(h);
       // ADR 0059: a GraphQL op gates `POST <graphqlEndpoint>` and is body-matched
       // by (operation, field); a REST op gates by (method, path glob). The path
       // glob is emitted whole (the proxy globs `*` over the full request path —
@@ -2712,11 +2915,29 @@ export function compileIntegrationPolicy(
             graphql_operation,
             graphql_field,
           };
-          const key = JSON.stringify(entry);
-          if (!seenInject.has(key)) {
-            seenInject.add(key);
-            injects.push(entry);
-          }
+          pushInject(entry, grant.connectionId, connector.provider);
+        }
+      }
+
+      if (connector.credential.source === "federated" && federatedReady) {
+        for (const inj of connector.credential.injects) {
+          pushInject(
+            {
+              hosts: inj.hosts ?? hosts,
+              header_name: inj.header,
+              header_template: inj.template ?? "{}",
+              secret_ref: "",
+              mint_source: {
+                federated: { connection_id: grant.connectionId, provider: connector.provider },
+              },
+              methods,
+              path_globs,
+              graphql_operation,
+              graphql_field,
+            },
+            grant.connectionId,
+            connector.provider,
+          );
         }
       }
 
@@ -2748,11 +2969,7 @@ export function compileIntegrationPolicy(
           graphql_operation,
           graphql_field,
         };
-        const key = JSON.stringify(entry);
-        if (!seenInject.has(key)) {
-          seenInject.add(key);
-          injects.push(entry);
-        }
+        pushInject(entry, grant.connectionId, connector.provider);
       }
 
       if (op.asset) {
@@ -2788,6 +3005,25 @@ export function compileIntegrationPolicy(
           observes.push(entry);
         }
       }
+    }
+  }
+  // The proxy applies every entry that matches a request. A federated entry
+  // that shares a request with an entry of another connection makes the proxy
+  // refuse the request (same header) or send both credentials (two headers).
+  for (const [i, entry] of injects.entries()) {
+    if (inputs?.skipCredentialConflictCheck) break;
+    if (entry.mint_source === null || !("federated" in entry.mint_source)) continue;
+    const conflict = injects.findIndex(
+      (other, j) =>
+        injectOwners[j] !== injectOwners[i] &&
+        entry.hosts.some((a) => other.hosts.some((b) => hostPatternsOverlap(a, b))) &&
+        matchersOverlap(entry, other),
+    );
+    if (conflict !== -1) {
+      throw new ConnectError(
+        `the integrations "${injectProviders[i]}" and "${injectProviders[conflict]}" select different credentials for the same requests to ${entry.hosts.join(", ")}`,
+        Code.InvalidArgument,
+      );
     }
   }
   // ADR 0057: carry the profile's network + secrets in the same policy. The
@@ -2931,6 +3167,9 @@ export type OauthCredentialStatus = "connected" | "expired" | "broken" | "revoke
  *   - mint   → connected ⇔ every required mint field exists as an org secret
  *              (caller derives the names as `${kind}.${field}` from the
  *              coordinator's mint-kind registry). None given ⇒ available.
+ *   - federated → connected ⇔ an identity provider can fetch the deployment's
+ *              issuer documents (`issuerReady`) and the exchange resolves
+ *              with the stored settings. No secret exists to check.
  */
 export function connectorStatus(
   connector: Connector,
@@ -2938,6 +3177,7 @@ export function connectorStatus(
   requiredMintSecretNames: ReadonlyArray<string> = [],
   oauthStatus?: OauthCredentialStatus,
   storedSettings?: Readonly<Record<string, string>>,
+  issuerReady = false,
 ): ConnectorStatus {
   // A setting without a default (e.g. a self-hosted API host) is part of the
   // connection: until it is set there is no host to inject onto.
@@ -2951,6 +3191,15 @@ export function connectorStatus(
     return connector.credential.injects.every((i) => i.secretRef !== undefined && orgSecretNames.has(i.secretRef))
       ? "connected"
       : "available";
+  }
+  if (connector.credential.source === "federated") {
+    if (!issuerReady) return "available";
+    try {
+      resolveConnectorFederated(connector, storedSettings);
+      return "connected";
+    } catch {
+      return "available";
+    }
   }
   if (requiredMintSecretNames.length === 0) return "available";
   return requiredMintSecretNames.every((n) => orgSecretNames.has(n)) ? "connected" : "available";
@@ -2980,7 +3229,7 @@ export interface CatalogCapability {
 export interface ProviderCatalogEntry {
   provider: string;
   display: ConnectorDisplay;
-  credentialSource: "mint" | "inject";
+  credentialSource: Credential["source"];
   hosts: string[];
   capabilities: CatalogCapability[];
   /**

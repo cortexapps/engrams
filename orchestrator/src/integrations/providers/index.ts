@@ -13,10 +13,8 @@
  * catalog never opens a connection pool.
  */
 
-import { getDb } from "../../db/client.ts";
-import { makeIntegrationOidcKeyStore } from "../../db/integration-oidc-keys.ts";
 import { makeGoogleWifBroker } from "../google-wif.ts";
-import { makeOidcSigner } from "../oidc.ts";
+import { deploymentOidcSigner } from "../oidc.ts";
 import { makeGoogleProvider } from "./google.ts";
 import type { ConnectionProvider } from "./provider.ts";
 import type { ResolvedIntegrationGrant } from "../grants.ts";
@@ -48,9 +46,7 @@ export function makeConnectionProviders(
 /** The Google broker, built on first MINT rather than on first lookup. */
 let broker: ReturnType<typeof makeGoogleWifBroker> | undefined;
 function googleBroker(): ReturnType<typeof makeGoogleWifBroker> {
-  broker ??= makeGoogleWifBroker({
-    signer: makeOidcSigner({ keys: makeIntegrationOidcKeyStore(getDb()) }),
-  });
+  broker ??= makeGoogleWifBroker({ signer: deploymentOidcSigner() });
   return broker;
 }
 

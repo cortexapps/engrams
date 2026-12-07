@@ -16,6 +16,7 @@
  */
 
 import { relations, sql } from "drizzle-orm";
+import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import type {
   GapFindingKind,
   GapFindingSeverity,
@@ -1182,6 +1183,9 @@ export interface IntegrationConnectionSnapshot {
   config: Record<string, unknown>;
   /** Absent on a snapshot an earlier build wrote. See `connectionIssuer`. */
   genericOidcIssuer?: boolean;
+  /** A federated connector's exchange, with the settings of launch time
+   * applied. The broker mints from this and never reads the connector again. */
+  federated?: FederatedSpec;
 }
 
 export const DEFAULT_PROFILE_NETWORK: ProfileNetwork = {

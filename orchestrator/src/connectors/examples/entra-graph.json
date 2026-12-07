@@ -1,0 +1,44 @@
+{
+  "provider": "entra_graph",
+  "protocol": "http",
+  "hosts": ["graph.microsoft.com"],
+  "display": {
+    "name": "Microsoft Graph (federated)",
+    "category": "Identity"
+  },
+  "credential": {
+    "source": "federated",
+    "federated": {
+      "exchange": "client_assertion",
+      "tokenUrl": "https://login.microsoftonline.com/{settings.tenant_id}/oauth2/v2.0/token",
+      "audience": "api://AzureADTokenExchange",
+      "clientId": "{settings.client_id}",
+      "scopes": ["https://graph.microsoft.com/.default"],
+      "subjectScope": "connection"
+    },
+    "injects": [{ "header": "Authorization", "template": "Bearer {}" }]
+  },
+  "settings": [
+    {
+      "name": "tenant_id",
+      "label": "Entra tenant ID",
+      "kind": "string",
+      "pattern": "^[0-9a-fA-F-]{36}$",
+      "required": true
+    },
+    {
+      "name": "client_id",
+      "label": "Application (client) ID",
+      "kind": "string",
+      "pattern": "^[0-9a-fA-F-]{36}$",
+      "required": true
+    }
+  ],
+  "test": { "path": "/v1.0/organization" },
+  "operations": [
+    {
+      "grants": ["users:read"],
+      "match": { "method": "GET", "path": "/v1.0/users*" }
+    }
+  ]
+}

@@ -23,7 +23,10 @@ import type {
   IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import type { ProfileStore } from "../db/profiles.ts";
+import type { FederatedConnection } from "../integrations/federated-mint.ts";
+import type { GuardedRequest } from "../integrations/guarded-https.ts";
 import type { MintIdentity } from "../integrations/oidc.ts";
+import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
 import { invalidateRegistry } from "../connectors/registry.ts";
 import { IntegrationService } from "../gen/engram/app/v1/integration_pb.ts";
 import type { MintKind } from "../gen/engram/app/v1/mint_pb.ts";
@@ -1052,6 +1055,234 @@ describe("SetConnectorSettings + the settings-aware probe (the `settings` facet)
       expect(bad.ok).toBe(false);
       expect(bad.message).toMatch(/API host/);
       expect(op.calls).toHaveLength(3);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+describe("federated connectors: Test and the trust setup", () => {
+  const TENANT = "11111111-1111-4111-8111-111111111111";
+  const CLIENT = "22222222-2222-4222-8222-222222222222";
+  const settings = { tenant_id: TENANT, client_id: CLIENT };
+  const entraRow = (config: unknown = entraGraph): ConnectorRow => ({
+    provider: "entra_graph",
+    config,
+    createdAt: new Date("2026-01-02T00:00:00Z"),
+    updatedAt: new Date("2026-01-02T00:00:00Z"),
+  });
+  const profileScoped = {
+    ...entraGraph,
+    credential: {
+      ...entraGraph.credential,
+      federated: { ...entraGraph.credential.federated, subjectScope: "profile" },
+    },
+  };
+  /** Profiles by id, each with the connection ids it grants. */
+  const profilesGranting = (byId: Record<string, string[]>) => ({
+    async list() {
+      return [];
+    },
+    async get(id: string) {
+      const granted = byId[id];
+      return granted
+        ? { id, integrationGrants: granted.map((connectionId) => ({ connectionId, operation: "users:read" })) }
+        : null;
+    },
+  }) as unknown as ProfileStore;
+
+  async function harness(over: Partial<IntegrationDeps> = {}, config: unknown = entraGraph) {
+    // The merged registry is cached for the process; each harness has its own connector rows.
+    invalidateRegistry();
+    const minted: Array<{ connection: FederatedConnection; identity: MintIdentity }> = [];
+    const probes: GuardedRequest[] = [];
+    const connections = fakeConnectionStore();
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore([entraRow(config)]).store,
+      connections,
+      baseUrl: "https://tenant.example",
+      deploymentId: "tenant.example",
+      federated: {
+        async mint(connection, identity) {
+          minted.push({ connection, identity });
+          return { token: "access-1", expiresAt: new Date("2026-07-31T12:30:00Z") };
+        },
+      },
+      https: async (request) => {
+        probes.push(request);
+        return { status: 200, body: "{}" };
+      },
+      ...over,
+    });
+    return { s, minted, probes, connections };
+  }
+
+  test("Test runs one exchange as the connection, then the probe with the token", async () => {
+    const { s, minted, probes } = await harness();
+    try {
+      const r = await s.client.testConnector({ provider: "entra_graph", draftValues: {}, draftSettings: settings });
+      expect(r).toMatchObject({ ok: true });
+      expect(minted).toHaveLength(1);
+      expect(minted[0]?.connection.federated).toMatchObject({
+        tokenUrl: `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/token`,
+        clientId: CLIENT,
+        subjectScope: "connection",
+      });
+      expect(minted[0]?.identity).toMatchObject({
+        connectionId: "default-entra_graph",
+        provider: "entra_graph",
+        profileId: null,
+      });
+      // The session id of a test mint is a fresh UUID.
+      expect(minted[0]?.identity.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(probes).toEqual([{
+        url: "https://graph.microsoft.com/v1.0/organization",
+        method: "GET",
+        headers: { Authorization: "Bearer access-1" },
+      }]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("Test reports a refused probe and a failed exchange as a failed test", async () => {
+    const refused = await harness({ https: async () => ({ status: 403, body: "no" }) });
+    try {
+      const r = await refused.s.client.testConnector({ provider: "entra_graph", draftValues: {}, draftSettings: settings });
+      expect(r.ok).toBe(false);
+    } finally {
+      await refused.s.close();
+    }
+    const failed = await harness({
+      federated: {
+        async mint() {
+          throw new Error("the token endpoint refused the assertion");
+        },
+      },
+    });
+    try {
+      const r = await failed.s.client.testConnector({ provider: "entra_graph", draftValues: {}, draftSettings: settings });
+      expect(r).toMatchObject({ ok: false, message: "the token endpoint refused the assertion" });
+      expect(failed.probes).toHaveLength(0);
+    } finally {
+      await failed.s.close();
+    }
+  });
+
+  test("Test mints nothing when a setting is absent", async () => {
+    const { s, minted } = await harness();
+    try {
+      const r = await s.client.testConnector({ provider: "entra_graph", draftValues: {}, draftSettings: {} });
+      expect(r.ok).toBe(false);
+      expect(minted).toHaveLength(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("Test mints nothing when the deployment URL is not one an identity provider can reach", async () => {
+    const { s, minted } = await harness({ baseUrl: "http://localhost:8080" });
+    try {
+      const r = await s.client.testConnector({ provider: "entra_graph", draftValues: {}, draftSettings: settings });
+      expect(r.ok).toBe(false);
+      expect(r.message).toMatch(/^An identity provider cannot trust this deployment/);
+      expect(minted).toHaveLength(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a profile subject needs a profile that exists and grants the connection", async () => {
+    const { s, minted } = await harness(
+      { profiles: profilesGranting({ "p-grants": ["default-entra_graph"], "p-other": ["connection-9"] }) },
+      profileScoped,
+    );
+    try {
+      const test = (profileId: string) =>
+        s.client.testConnector({ provider: "entra_graph", draftValues: {}, draftSettings: settings, profileId });
+      expect((await test("")).message).toMatch(/^Select a profile/);
+      expect((await test("p-absent")).ok).toBe(false);
+      expect((await test("p-other")).ok).toBe(false);
+      expect(minted).toHaveLength(0);
+      expect((await test("p-grants")).ok).toBe(true);
+      expect(minted[0]?.identity.profileId).toBe("p-grants");
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a profile given for a connection subject must also grant the connection", async () => {
+    const { s, minted } = await harness({ profiles: profilesGranting({ "p-other": ["connection-9"] }) });
+    try {
+      const r = await s.client.testConnector({
+        provider: "entra_graph",
+        draftValues: {},
+        draftSettings: settings,
+        profileId: "p-other",
+      });
+      expect(r.ok).toBe(false);
+      expect(minted).toHaveLength(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("GetConnectionSetup gives the values the identity provider must trust", async () => {
+    const { s, connections } = await harness();
+    try {
+      await s.client.setConnectorSettings({ provider: "entra_graph", settings });
+      const row = await connections.getDefault("entra_graph");
+      const setup = await s.client.getConnectionSetup({ id: row!.id });
+      expect(setup).toMatchObject({
+        issuer: "https://tenant.example/api/v1/oidc",
+        jwksUri: "https://tenant.example/api/v1/oidc/jwks",
+        audience: "api://AzureADTokenExchange",
+        subjectScope: "connection",
+        subject: `connection:${row!.id}`,
+        subjectFormat: `connection:${row!.id}`,
+      });
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("GetConnectionSetup gives an exact profile subject only when a profile is named", async () => {
+    const { s, connections } = await harness(
+      { profiles: profilesGranting({ "p-1": [] }) },
+      profileScoped,
+    );
+    try {
+      const row = await connections.ensureDefault("entra_graph", "Microsoft Graph");
+      const open = await s.client.getConnectionSetup({ id: row.id });
+      expect(open.subject).toBe("");
+      expect(open.subjectFormat).toBe(`profile:<profile-id>:connection:${row.id}`);
+      const exact = await s.client.getConnectionSetup({ id: row.id, profileId: "p-1" });
+      expect(exact.subject).toBe(`profile:p-1:connection:${row.id}`);
+      await expectErr(s.client.getConnectionSetup({ id: row.id, profileId: "p-absent" }), Code.NotFound);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a custom connector cannot take the key of a named-connection provider", async () => {
+    const { s } = await harness();
+    try {
+      await expectErr(
+        s.client.upsertConnector({ configJson: JSON.stringify({ ...entraGraph, provider: "gcp" }) }),
+        Code.InvalidArgument,
+      );
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("GetConnectionSetup refuses a connection with another credential source", async () => {
+    const { s, connections } = await harness();
+    try {
+      const row = await connections.ensureDefault("datadog", "Datadog");
+      await expectErr(s.client.getConnectionSetup({ id: row.id }), Code.FailedPrecondition);
+      await expectErr(s.client.getConnectionSetup({ id: "absent" }), Code.NotFound);
     } finally {
       await s.close();
     }
