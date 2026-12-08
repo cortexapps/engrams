@@ -8,8 +8,12 @@ import type {
   IntegrationConnectionRow,
   IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
+import {
+  connectorExtension,
+  type ConnectorExtension,
+  type ExtensionGrant,
+} from "../connectors/extensions.ts";
 import type { FederatedSpec } from "./federated-exchange.ts";
-import { connectionProvider } from "./providers/index.ts";
 
 const OPERATION_RE = /^[a-z][a-z0-9_.-]*(?::[a-z][a-z0-9_.-]*)*$/;
 
@@ -134,14 +138,12 @@ export async function resolveIntegrationGrants(
         Code.InvalidArgument,
       );
     }
-    // A provider decides which of its own operations can mint a credential
-    // outliving the session. Those are refused here, before anything is
-    // stored; the egress proxy refuses the same surfaces again at request time
-    // from its own table.
-    const provider = connectionProvider(connection.provider);
-    if (provider?.operations.forbidden.has(grant.operation)) {
+    // An operation that can produce a credential that outlives the session is
+    // refused before a grant is stored. The egress proxy refuses the same
+    // requests again from its own table.
+    if (connectorExtension(connection.provider)?.forbiddenOperations.has(grant.operation)) {
       throw new ConnectError(
-        `${provider.displayName} operation "${grant.operation}" can produce credentials and is not allowed`,
+        `operation "${grant.operation}" can produce credentials and is not allowed`,
         Code.InvalidArgument,
       );
     }
@@ -150,6 +152,36 @@ export async function resolveIntegrationGrants(
     }
     return { grant, connection };
   });
+}
+
+/** The extensions of the providers in `resolved`, each with its grants. */
+export function extensionGrants(
+  resolved: readonly ResolvedIntegrationGrant[],
+): Array<{ provider: string; extension: ConnectorExtension; grants: ExtensionGrant[] }> {
+  const byProvider = new Map<string, { provider: string; extension: ConnectorExtension; grants: ExtensionGrant[] }>();
+  for (const { grant, connection } of resolved) {
+    const extension = connectorExtension(connection.provider);
+    if (!extension) continue;
+    let entry = byProvider.get(connection.provider);
+    if (!entry) {
+      entry = { provider: connection.provider, extension, grants: [] };
+      byProvider.set(connection.provider, entry);
+    }
+    entry.grants.push({
+      operation: grant.operation,
+      resourceConstraints: grant.resourceConstraints,
+      connection,
+    });
+  }
+  return [...byProvider.values()];
+}
+
+/**
+ * Check the shape of every grant an extension owns. It reads no connection
+ * state: a disabled connection must not block the save of a profile.
+ */
+export function validateExtensionGrants(resolved: readonly ResolvedIntegrationGrant[]): void {
+  for (const { extension, grants } of extensionGrants(resolved)) extension.validateGrants(grants);
 }
 
 /**

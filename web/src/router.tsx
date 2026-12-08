@@ -117,9 +117,9 @@ const IntegrationDetail = lazyRouteComponent(
   () => import("./components/integrations/IntegrationDetail"),
   "IntegrationDetail",
 );
-const GoogleCloudSetupPage = lazyRouteComponent(
-  () => import("./components/integrations/GoogleCloudSetupPage"),
-  "GoogleCloudSetupPage",
+const ConnectionSetupPage = lazyRouteComponent(
+  () => import("./components/integrations/ConnectionSetupPage"),
+  "ConnectionSetupPage",
 );
 const TokensPanel = lazyRouteComponent(
   () => import("./components/settings/TokensPanel"),
@@ -544,14 +544,12 @@ const integrationDetailRoute = createRoute({
   beforeLoad: requireAdmin,
   component: IntegrationDetail,
 });
-// ADR 0109 seam: the setup page is per PROVIDER connection, not per Google
-// connection. The provider key rides the path so a second named-connection
-// provider needs no new route.
+// The setup page of one connection of a named connector.
 const connectionSetupRoute = createRoute({
   getParentRoute: () => settingsLayoutRoute,
   path: "integrations/$provider/$connectionId/setup",
   beforeLoad: requireAdmin,
-  component: GoogleCloudSetupPage,
+  component: ConnectionSetupPage,
 });
 const profilesRoute = createRoute({
   getParentRoute: () => settingsLayoutRoute,

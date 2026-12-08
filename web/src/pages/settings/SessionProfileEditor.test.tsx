@@ -91,7 +91,7 @@ const GOOGLE_CATALOG_VIEW = {
   category: "cloud",
   blurb: "Call Google Cloud APIs with a short-lived, policy-bound credential.",
   icon: { mono: "GC", color: "#4285f4" },
-  credentialSource: "mint" as const,
+  credentialSource: "federated" as const,
   hosts: ["compute.googleapis.com", "logging.googleapis.com"],
   capabilities: [
     {
@@ -130,6 +130,16 @@ const GOOGLE_CATALOG_VIEW = {
   usedBy: 0,
   usedByProfiles: [],
   connectionModel: "named" as const,
+  settingDescriptors: [
+    {
+      name: "service_account_email",
+      label: "Service account email",
+      kind: "string" as const,
+      options: [],
+      required: true,
+    },
+    { name: "endpoints", label: "Endpoints", kind: "hosts" as const, options: [], required: true },
+  ],
 };
 vi.mock("../../components/integrations/useConnectorViews", async (orig) => ({
   ...(await orig<object>()),
@@ -386,8 +396,9 @@ describe("SessionProfileEditor (create)", () => {
   });
 });
 
-// ADR 0109: the Google Cloud block grants per-connection operations.
-describe("SessionProfileEditor (Google Cloud connections)", () => {
+// A named connector gets one block per connection; each grants the operations
+// that the connection's hosts enable.
+describe("SessionProfileEditor (named connections)", () => {
   const googleConnection = (overrides: Record<string, unknown> = {}) => ({
     id: "gcp-1",
     alias: "prod-observer",
@@ -397,12 +408,12 @@ describe("SessionProfileEditor (Google Cloud connections)", () => {
     testedAt: "2026-08-01T00:00:00Z",
     createdAt: "",
     updatedAt: "",
-    googleCloud: {
-      workloadIdentityProvider:
-        "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/engrams-prod",
-      serviceAccountEmail: "observer@customer.iam.gserviceaccount.com",
-      endpoints: ["logging.googleapis.com"],
-    },
+    configJson: JSON.stringify({
+      settings: {
+        service_account_email: "observer@customer.iam.gserviceaccount.com",
+        endpoints: "logging.googleapis.com",
+      },
+    }),
     ...overrides,
   });
 
@@ -511,7 +522,7 @@ describe("SessionProfileEditor (Google Cloud connections)", () => {
     };
     render(<SessionProfileEditor mode="edit" />);
     await screen.findByDisplayValue("Backend Agent");
-    expect(screen.getByText(/not in this connection's allowed APIs/i)).toBeTruthy();
+    expect(screen.getByText(/not reachable with this connection's hosts/i)).toBeTruthy();
     const pill = operationRow("Describe Compute Engine instances").getByRole("button", {
       name: /granted read/i,
     });

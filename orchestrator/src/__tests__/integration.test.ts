@@ -23,10 +23,11 @@ import type {
   IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import type { ProfileStore } from "../db/profiles.ts";
-import type { FederatedConnection } from "../integrations/federated-mint.ts";
+import type { FederatedConnection, FederatedMinter } from "../integrations/federated-mint.ts";
 import type { GuardedRequest } from "../integrations/guarded-https.ts";
-import type { MintIdentity } from "../integrations/oidc.ts";
+import { connectionIssuer, type MintIdentity } from "../integrations/oidc.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
+import { CURATED_GOOGLE_OPERATIONS, googleCloudExtension } from "../connectors/gcp-extension.ts";
 import { invalidateRegistry } from "../connectors/registry.ts";
 import { IntegrationService } from "../gen/engram/app/v1/integration_pb.ts";
 import type { MintKind } from "../gen/engram/app/v1/mint_pb.ts";
@@ -249,6 +250,40 @@ const noProfiles = {
   },
 } as unknown as ProfileStore;
 
+/** A Google Cloud connection's config, as the Google Cloud message carries it. */
+const GOOGLE_CLOUD = {
+  workloadIdentityProvider:
+    "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
+  serviceAccountEmail: "engrams-reader@example-project.iam.gserviceaccount.com",
+  endpoints: ["compute.googleapis.com", "tunnel.cloudproxy.app"],
+  cloudSqlPostgresInstance: "",
+};
+
+/** The same config as connector settings. */
+const GOOGLE_SETTINGS = {
+  workload_identity_provider: GOOGLE_CLOUD.workloadIdentityProvider,
+  service_account_email: GOOGLE_CLOUD.serviceAccountEmail,
+  endpoints: GOOGLE_CLOUD.endpoints.join(","),
+};
+
+interface MintCall {
+  connection: FederatedConnection;
+  identity: MintIdentity;
+  purpose: string | undefined;
+}
+
+/** A minter that records each call and returns a token. */
+function recordingMinter(): FederatedMinter & { calls: MintCall[] } {
+  const calls: MintCall[] = [];
+  return {
+    calls,
+    async mint(connection, identity, purpose) {
+      calls.push({ connection, identity, purpose });
+      return { token: "host-only-token", expiresAt: new Date("2026-07-31T12:07:00Z") };
+    },
+  };
+}
+
 const CUSTOM = JSON.stringify({
   provider: "customco",
   protocol: "http",
@@ -266,10 +301,7 @@ async function spawn(deps: IntegrationDeps) {
     connectorLogos: fakeLogoStore().store,
     connections: fakeConnectionStore(),
     profiles: noProfiles,
-    googleExchange: async () => ({
-      accessToken: "host-only-token",
-      expiresAt: new Date("2026-07-31T12:07:00Z"),
-    }),
+    federated: recordingMinter(),
     ...deps,
   };
   const srv = buildServer(app, (router) => registerIntegration(router, withDefaults));
@@ -314,11 +346,9 @@ describe("IntegrationService (native)", () => {
     }
   });
 
-  test("Google Cloud connection requires a successful WIF test before enable", async () => {
+  test("Google Cloud connection requires a successful test before enable", async () => {
     const connections = fakeConnectionStore();
-    const exchanged: string[] = [];
-    const exchangedIssuers: string[] = [];
-    const testIdentities: MintIdentity[] = [];
+    const minter = recordingMinter();
     const s = await spawn({
       getSession: makeGetSession("a", "admin"),
       connectors: fakeStore().store,
@@ -327,36 +357,24 @@ describe("IntegrationService (native)", () => {
       baseUrl: "https://tenant.example",
       deploymentId: "tenant.example",
       now: () => new Date("2026-07-31T12:02:00Z"),
-      googleExchange: async (_config, identity, options) => {
-        exchanged.push(identity.connectionId);
-        exchangedIssuers.push(options.issuer);
-        testIdentities.push(identity);
-        return { accessToken: "host-only-token", expiresAt: new Date("2026-07-31T12:07:00Z") };
-      },
+      federated: minter,
     });
     try {
       const created = await s.client.createConnection({
         alias: "prod-readonly",
         provider: "gcp",
         displayName: "Production read only",
-        googleCloud: {
-          workloadIdentityProvider:
-            "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
-          serviceAccountEmail: "engrams-reader@example-project.iam.gserviceaccount.com",
-          endpoints: ["compute.googleapis.com", "tunnel.cloudproxy.app"],
-        },
+        googleCloud: GOOGLE_CLOUD,
       });
       const id = created.connection!.id;
       expect(created.connection!.enabled).toBe(false);
       await expectErr(s.client.setConnectionEnabled({ id, enabled: true }), Code.FailedPrecondition);
 
       const setup = await s.client.getGoogleCloudSetup({ id });
-      expect(setup.audience).toBe(
-        "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
-      );
+      expect(setup.audience).toBe(GOOGLE_CLOUD.workloadIdentityProvider);
       expect(setup.terraform).toContain(`assertion.engrams_connection == '${id}'`);
-      // A-claims: the organization claim carries the DEPLOYMENT id, not the
-      // issuer URL (the URL already rides in issuer_uri).
+      // The organization claim carries the deployment id, not the issuer URL
+      // (the URL is already in issuer_uri).
       expect(setup.terraform).toContain(
         "assertion.engrams_organization == 'tenant.example'",
       );
@@ -367,18 +385,17 @@ describe("IntegrationService (native)", () => {
       expect(setup.terraform).not.toContain("private_key");
 
       // An operator pastes this into a shell. Without `set -euo pipefail` a
-      // failed pool creation is invisible — the next command runs anyway and
+      // failed pool creation is invisible: the next command runs anyway and
       // the script "succeeds" with a half-built pool.
       expect(setup.gcloudScript.startsWith("#!/usr/bin/env bash\nset -euo pipefail\n")).toBe(true);
-      // Re-running the setup is the normal thing to do after editing
-      // endpoints, so creation is describe-then-create rather than an
-      // ALREADY_EXISTS error.
+      // The operator runs the setup again after an edit of the endpoints, so
+      // creation is describe-then-create, not an ALREADY_EXISTS error.
       expect(setup.gcloudScript).toContain("workload-identity-pools describe engrams");
       expect(setup.gcloudScript).toContain("workload-identity-pools providers describe prod");
 
-      // Terraform resource names are ADDRESSES. Two connections in one project
-      // both emitted `...engrams`, so applying the second setup silently
-      // redefined the first. The address is derived from the provider id.
+      // Terraform resource names are addresses. The address comes from the
+      // provider id, so two connections in one project do not define the same
+      // resource.
       expect(setup.terraform).toContain('resource "google_iam_workload_identity_pool" "engrams_prod"');
       expect(setup.terraform).toContain(
         'workload_identity_pool_id          = google_iam_workload_identity_pool.engrams_prod.workload_identity_pool_id',
@@ -386,16 +403,41 @@ describe("IntegrationService (native)", () => {
       expect(setup.terraform).not.toContain('"google_iam_workload_identity_pool" "engrams"\n');
 
       expect((await s.client.testConnection({ id })).ok).toBe(true);
-      expect(exchanged).toEqual([id]);
-      expect(exchangedIssuers).toEqual(["https://tenant.example/api/v1/oidc"]);
+      expect(minter.calls).toHaveLength(1);
+      const [testMint] = minter.calls;
+      // The test mints with the stored config, the exchange the connector
+      // resolves from it, and the connection's issuer.
+      expect(testMint?.connection).toEqual({
+        provider: "gcp",
+        genericOidcIssuer: true,
+        federated: {
+          exchange: "token_exchange",
+          tokenUrl: "https://sts.googleapis.com/v1/token",
+          audience: GOOGLE_CLOUD.workloadIdentityProvider,
+          scopes: ["https://www.googleapis.com/auth/cloud-platform"],
+          subjectScope: "session",
+        },
+        config: {
+          workloadIdentityProvider: GOOGLE_CLOUD.workloadIdentityProvider,
+          serviceAccountEmail: GOOGLE_CLOUD.serviceAccountEmail,
+          endpoints: GOOGLE_CLOUD.endpoints,
+        },
+      });
+      expect(connectionIssuer(testMint!.connection, "https://tenant.example")).toBe(
+        "https://tenant.example/api/v1/oidc",
+      );
+      // The test mints the ordinary API credential.
+      expect(testMint?.purpose ?? "api").toBe("api");
       // A test mint has no session: a fresh UUID stands in for the subject,
       // and no profile or snapshot is claimed.
-      expect(testIdentities[0]).toMatchObject({
+      expect(testMint?.identity).toMatchObject({
+        organizationId: "tenant.example",
+        connectionId: id,
         provider: "gcp",
         profileId: null,
         profileSnapshotId: null,
       });
-      expect(testIdentities[0]!.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(testMint!.identity.sessionId).toMatch(/^[0-9a-f-]{36}$/);
       expect((await s.client.setConnectionEnabled({ id, enabled: true })).connection!.enabled).toBe(true);
 
       const updated = await s.client.updateConnection({
@@ -406,9 +448,10 @@ describe("IntegrationService (native)", () => {
       });
       expect(updated.connection!.enabled).toBe(false);
       expect(updated.connection!.testedAt).toBe("");
+      await expectErr(s.client.setConnectionEnabled({ id, enabled: true }), Code.FailedPrecondition);
 
-      // A connection from an earlier build keeps the issuer its WIF pool
-      // pins, in the setup document and in a mint, across an update.
+      // A connection from an earlier build keeps the issuer its pool trusts,
+      // in the setup document and in a mint, across an update.
       (await connections.get(id))!.genericOidcIssuer = false;
       await s.client.updateConnection({
         id,
@@ -421,7 +464,8 @@ describe("IntegrationService (native)", () => {
       expect(legacySetup.issuer).toBe(legacyIssuer);
       expect(legacySetup.terraform).toContain(`issuer_uri        = "${legacyIssuer}"`);
       expect((await s.client.testConnection({ id })).ok).toBe(true);
-      expect(exchangedIssuers.at(-1)).toBe(legacyIssuer);
+      expect(minter.calls.at(-1)?.connection.genericOidcIssuer).toBe(false);
+      expect(connectionIssuer(minter.calls.at(-1)!.connection, "https://tenant.example")).toBe(legacyIssuer);
 
       expect((await s.client.deleteConnection({ id })).deleted).toBe(true);
     } finally {
@@ -429,24 +473,362 @@ describe("IntegrationService (native)", () => {
     }
   });
 
-  test("Google Cloud connections require a public HTTPS issuer", async () => {
+  test("a failed Google Cloud test reports the error and leaves the connection untested", async () => {
+    const connections = fakeConnectionStore();
     const s = await spawn({
       getSession: makeGetSession("a", "admin"),
       connectors: fakeStore().store,
-      baseUrl: "http://127.0.0.1:8787",
+      connections,
+      baseUrl: "https://tenant.example",
+      federated: {
+        async mint() {
+          throw new Error("Google service account impersonation failed with status 403");
+        },
+      },
     });
     try {
-      await expectErr(s.client.createConnection({
+      const { connection } = await s.client.createConnection({
         alias: "prod-readonly",
         provider: "gcp",
         displayName: "Production read only",
-        googleCloud: {
-          workloadIdentityProvider:
-            "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
-          serviceAccountEmail: "engrams-reader@example-project.iam.gserviceaccount.com",
-          endpoints: ["compute.googleapis.com"],
+        googleCloud: GOOGLE_CLOUD,
+      });
+      const result = await s.client.testConnection({ id: connection!.id });
+      expect(result).toMatchObject({
+        ok: false,
+        message: "Google service account impersonation failed with status 403",
+      });
+      expect((await connections.get(connection!.id))?.testedAt).toBeNull();
+      await expectErr(s.client.setConnectionEnabled({ id: connection!.id, enabled: true }), Code.FailedPrecondition);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("Google Cloud connections require a public HTTPS issuer", async () => {
+    const connections = fakeConnectionStore();
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore().store,
+      connections,
+      baseUrl: "http://127.0.0.1:8787",
+      federated: {
+        async mint() {
+          throw new Error("must not mint");
         },
-      }), Code.FailedPrecondition);
+      },
+    });
+    try {
+      const create = s.client.createConnection({
+        alias: "prod-readonly",
+        provider: "gcp",
+        displayName: "Production read only",
+        googleCloud: GOOGLE_CLOUD,
+      });
+      await expectErr(create, Code.FailedPrecondition);
+      await expect(create).rejects.toThrow(/An identity provider cannot trust this deployment/);
+      expect(await connections.list()).toEqual([]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("create and update take the settings as config_json or as the Google Cloud message", async () => {
+    const connections = fakeConnectionStore();
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore().store,
+      connections,
+      baseUrl: "https://tenant.example",
+    });
+    try {
+      const fromMessage = await s.client.createConnection({
+        alias: "from-message",
+        provider: "gcp",
+        displayName: "From the message",
+        googleCloud: { ...GOOGLE_CLOUD, cloudSqlPostgresInstance: "example-project:us-central1:prod" },
+      });
+      const fromJson = await s.client.createConnection({
+        alias: "from-json",
+        provider: "gcp",
+        displayName: "From config_json",
+        configJson: JSON.stringify({ settings: { ...GOOGLE_SETTINGS, cloud_sql_postgres_instance: "example-project:us-central1:prod" } }),
+      });
+      const stored = {
+        workloadIdentityProvider: GOOGLE_CLOUD.workloadIdentityProvider,
+        serviceAccountEmail: GOOGLE_CLOUD.serviceAccountEmail,
+        endpoints: GOOGLE_CLOUD.endpoints,
+        cloudSqlPostgresInstance: "example-project:us-central1:prod",
+      };
+      // Both store the config in the one shape that sessions, the broker and
+      // the setup read.
+      expect((await connections.get(fromMessage.connection!.id))?.config).toEqual(stored);
+      expect((await connections.get(fromJson.connection!.id))?.config).toEqual(stored);
+
+      // Both forms come back, for new and for older clients.
+      for (const { connection } of [fromMessage, fromJson]) {
+        expect(JSON.parse(connection!.configJson)).toEqual({
+          settings: { ...GOOGLE_SETTINGS, cloud_sql_postgres_instance: "example-project:us-central1:prod" },
+        });
+        expect(connection!.googleCloud).toMatchObject({
+          ...GOOGLE_CLOUD,
+          cloudSqlPostgresInstance: "example-project:us-central1:prod",
+        });
+        expect(connection!.genericOidcIssuer).toBe(true);
+      }
+
+      // An update takes either form too, and the last one wins.
+      const id = fromMessage.connection!.id;
+      await s.client.updateConnection({
+        id,
+        alias: "from-message",
+        displayName: "From the message",
+        configJson: JSON.stringify({ settings: { ...GOOGLE_SETTINGS, endpoints: "logging.googleapis.com" } }),
+      });
+      expect((await connections.get(id))?.config).toEqual({
+        workloadIdentityProvider: GOOGLE_CLOUD.workloadIdentityProvider,
+        serviceAccountEmail: GOOGLE_CLOUD.serviceAccountEmail,
+        endpoints: ["logging.googleapis.com"],
+      });
+      await s.client.updateConnection({
+        id,
+        alias: "from-message",
+        displayName: "From the message",
+        googleCloud: GOOGLE_CLOUD,
+      });
+      expect((await connections.get(id))?.config).toEqual({
+        workloadIdentityProvider: GOOGLE_CLOUD.workloadIdentityProvider,
+        serviceAccountEmail: GOOGLE_CLOUD.serviceAccountEmail,
+        endpoints: GOOGLE_CLOUD.endpoints,
+      });
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a Cloud SQL connection with no API endpoints can be created", async () => {
+    const connections = fakeConnectionStore();
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore().store,
+      connections,
+      baseUrl: "https://tenant.example",
+    });
+    try {
+      // The stored config allows an empty endpoint list: a connection used
+      // only for the Cloud SQL tunnel reaches no API host.
+      const { connection } = await s.client.createConnection({
+        alias: "sql-only",
+        provider: "gcp",
+        displayName: "Cloud SQL only",
+        googleCloud: { ...GOOGLE_CLOUD, endpoints: [], cloudSqlPostgresInstance: "example-project:us-central1:prod" },
+      });
+      expect((await connections.get(connection!.id))?.config).toEqual({
+        workloadIdentityProvider: GOOGLE_CLOUD.workloadIdentityProvider,
+        serviceAccountEmail: GOOGLE_CLOUD.serviceAccountEmail,
+        endpoints: [],
+        cloudSqlPostgresInstance: "example-project:us-central1:prod",
+      });
+      // An older client sends this list back in an update.
+      expect(connection!.googleCloud?.endpoints).toEqual([]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("create and update refuse a config that is not valid", async () => {
+    const connections = fakeConnectionStore();
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore().store,
+      connections,
+      baseUrl: "https://tenant.example",
+    });
+    const create = (over: { configJson?: string; googleCloud?: typeof GOOGLE_CLOUD }) =>
+      s.client.createConnection({ alias: "prod-readonly", provider: "gcp", displayName: "Production", ...over });
+    try {
+      for (const configJson of [
+        "{",
+        JSON.stringify({ settings: [] }),
+        JSON.stringify({ settings: { ...GOOGLE_SETTINGS, endpoints: ["compute.googleapis.com"] } }),
+        JSON.stringify({ settings: { ...GOOGLE_SETTINGS, private_key: "x" } }),
+        JSON.stringify({ settings: { ...GOOGLE_SETTINGS, endpoints: "iamcredentials.googleapis.com" } }),
+        JSON.stringify({ settings: { ...GOOGLE_SETTINGS, service_account_email: "reader@gmail.com" } }),
+        JSON.stringify({ settings: { endpoints: "compute.googleapis.com" } }),
+      ]) {
+        await expectErr(create({ configJson }), Code.InvalidArgument);
+      }
+      for (const googleCloud of [
+        { ...GOOGLE_CLOUD, endpoints: ["sts.mtls.googleapis.com"] },
+        { ...GOOGLE_CLOUD, workloadIdentityProvider: "projects/123/providers/prod" },
+        { ...GOOGLE_CLOUD, cloudSqlPostgresInstance: "https://sqladmin.googleapis.com" },
+      ]) {
+        await expectErr(create({ googleCloud }), Code.InvalidArgument);
+      }
+      // A request with no config at all is refused.
+      await expectErr(create({}), Code.InvalidArgument);
+      // A provider that is not a named connector has no connections to create.
+      await expectErr(
+        s.client.createConnection({ alias: "x", provider: "github", displayName: "x", googleCloud: GOOGLE_CLOUD }),
+        Code.InvalidArgument,
+      );
+      await expectErr(
+        s.client.createConnection({ alias: "x", provider: "nope", displayName: "x", googleCloud: GOOGLE_CLOUD }),
+        Code.InvalidArgument,
+      );
+      expect(await connections.list()).toEqual([]);
+
+      const { connection } = await create({ googleCloud: GOOGLE_CLOUD });
+      await expectErr(
+        s.client.updateConnection({
+          id: connection!.id,
+          alias: "prod-readonly",
+          displayName: "Production",
+          googleCloud: { ...GOOGLE_CLOUD, endpoints: ["iamcredentials.googleapis.com"] },
+        }),
+        Code.InvalidArgument,
+      );
+      expect((await connections.get(connection!.id))?.config.endpoints).toEqual(GOOGLE_CLOUD.endpoints);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("useGenericIssuer moves a connection to the generic issuer, and an ordinary update keeps the issuer", async () => {
+    const connections = fakeConnectionStore();
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore().store,
+      connections,
+      baseUrl: "https://tenant.example",
+    });
+    const update = (id: string, useGenericIssuer: boolean) =>
+      s.client.updateConnection({
+        id,
+        alias: "prod-readonly",
+        displayName: "Production",
+        googleCloud: GOOGLE_CLOUD,
+        useGenericIssuer,
+      });
+    try {
+      const { connection } = await s.client.createConnection({
+        alias: "prod-readonly",
+        provider: "gcp",
+        displayName: "Production",
+        googleCloud: GOOGLE_CLOUD,
+      });
+      const id = connection!.id;
+      // A connection from an earlier build.
+      (await connections.get(id))!.genericOidcIssuer = false;
+
+      const kept = await update(id, false);
+      expect(kept.connection!.genericOidcIssuer).toBe(false);
+      expect((await connections.get(id))?.genericOidcIssuer).toBe(false);
+      expect((await s.client.getGoogleCloudSetup({ id })).issuer)
+        .toBe("https://tenant.example/api/v1/integrations/google-cloud/oidc");
+
+      const moved = await update(id, true);
+      expect(moved.connection!.genericOidcIssuer).toBe(true);
+      expect((await connections.get(id))?.genericOidcIssuer).toBe(true);
+      expect((await s.client.getGoogleCloudSetup({ id })).issuer).toBe("https://tenant.example/api/v1/oidc");
+      // The move needs a new test before the connection can be enabled.
+      expect(moved.connection!.testedAt).toBe("");
+
+      // An ordinary update does not move it back.
+      expect((await update(id, false)).connection!.genericOidcIssuer).toBe(true);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("GetConnectionSetup gives a Google Cloud connection the same script and Terraform as GetGoogleCloudSetup", async () => {
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore().store,
+      connections: fakeConnectionStore(),
+      baseUrl: "https://tenant.example",
+      deploymentId: "tenant.example",
+    });
+    try {
+      const { connection } = await s.client.createConnection({
+        alias: "prod-readonly",
+        provider: "gcp",
+        displayName: "Production",
+        googleCloud: { ...GOOGLE_CLOUD, cloudSqlPostgresInstance: "example-project:us-central1:prod" },
+      });
+      const id = connection!.id;
+      const setup = await s.client.getConnectionSetup({ id });
+      const google = await s.client.getGoogleCloudSetup({ id });
+      expect(setup.script).toBe(google.gcloudScript);
+      expect(setup.terraform).toBe(google.terraform);
+      expect(setup.script).toContain("roles/cloudsql.instanceUser");
+      expect(setup.terraform).toContain(`assertion.engrams_connection == '${id}'`);
+      expect(setup).toMatchObject({
+        issuer: "https://tenant.example/api/v1/oidc",
+        currentIssuer: "https://tenant.example/api/v1/oidc",
+        jwksUri: "https://tenant.example/api/v1/oidc/jwks",
+        audience: GOOGLE_CLOUD.workloadIdentityProvider,
+        subjectScope: "session",
+      });
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("the Google Cloud connector has its settings on each connection", async () => {
+    const minter = recordingMinter();
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore().store,
+      connections: fakeConnectionStore(),
+      baseUrl: "https://tenant.example",
+      federated: minter,
+    });
+    try {
+      await expectErr(
+        s.client.setConnectorSettings({ provider: "gcp", settings: GOOGLE_SETTINGS }),
+        Code.InvalidArgument,
+      );
+      const tested = await s.client.testConnector({ provider: "gcp", draftValues: {}, draftSettings: GOOGLE_SETTINGS });
+      expect(tested.ok).toBe(false);
+      expect(minter.calls).toHaveLength(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("the catalog serves Google Cloud as a named federated provider with the extension's operations", async () => {
+    invalidateRegistry();
+    const s = await spawn({ getSession: makeGetSession("m"), connectors: fakeStore().store });
+    try {
+      const gcp = (await s.client.getIntegrationCatalog({})).providers.find((p) => p.provider === "gcp");
+      expect(gcp).toMatchObject({
+        credentialSource: "federated",
+        connectionModel: "named",
+        defaultConnectionId: "",
+      });
+      expect(gcp?.display?.name).toBe("Google Cloud");
+      expect(gcp?.hosts).toContain("compute.googleapis.com");
+      expect(gcp?.hosts).not.toContain("sts.googleapis.com");
+      const capabilities = new Map(gcp!.capabilities.map((c) => [c.action, c]));
+      expect(capabilities.size).toBe(googleCloudExtension.operations.length);
+      for (const operation of googleCloudExtension.operations) {
+        expect(capabilities.get(operation.action)).toMatchObject({
+          access: operation.access,
+          label: operation.label,
+          host: operation.host ?? "",
+          endpointRule: operation.endpointRule ?? "",
+          requiresSetting: operation.requiresSetting ?? "",
+        });
+      }
+      expect(capabilities.get("cloudsql.postgres.connect")?.requiresSetting)
+        .toBe("cloud_sql_postgres_instance");
+      // The access of a curated operation follows its REST verbs.
+      for (const [action, policy] of Object.entries(CURATED_GOOGLE_OPERATIONS)) {
+        const writes = policy.rest.methods.some((method) => method !== "GET");
+        if (action === "logging.entries.list") continue; // a read that the API sends as POST
+        expect(capabilities.get(action)?.access).toBe(writes ? "write" : "read");
+      }
     } finally {
       await s.close();
     }
@@ -1262,6 +1644,67 @@ describe("federated connectors: Test and the trust setup", () => {
       await expectErr(s.client.getConnectionSetup({ id: row.id, profileId: "p-absent" }), Code.NotFound);
     } finally {
       await s.close();
+    }
+  });
+
+  test("a custom named connector has no default connection, and its connections carry their own settings", async () => {
+    invalidateRegistry();
+    const minted: FederatedConnection[] = [];
+    const connections = fakeConnectionStore();
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore().store,
+      connections,
+      baseUrl: "https://tenant.example",
+      federated: {
+        async mint(connection) {
+          minted.push(connection);
+          return { token: "access-1", expiresAt: new Date("2026-07-31T12:30:00Z") };
+        },
+      },
+    });
+    try {
+      await s.client.upsertConnector({
+        configJson: JSON.stringify({ ...entraGraph, provider: "entra_named", connectionModel: "named" }),
+      });
+      expect(await connections.list()).toEqual([]);
+      // Settings belong to each connection, not to the connector.
+      await expectErr(s.client.setConnectorSettings({ provider: "entra_named", settings }), Code.InvalidArgument);
+
+      const { connection } = await s.client.createConnection({
+        alias: "tenant-one",
+        provider: "entra_named",
+        displayName: "Tenant one",
+        configJson: JSON.stringify({ settings }),
+      });
+      expect((await connections.get(connection!.id))?.config).toEqual({ settings });
+      expect(JSON.parse(connection!.configJson)).toEqual({ settings });
+      expect(connection!.googleCloud).toBeUndefined();
+      // The legacy Google Cloud message is not a config for this provider.
+      await expectErr(
+        s.client.createConnection({
+          alias: "tenant-two",
+          provider: "entra_named",
+          displayName: "Tenant two",
+          googleCloud: {
+            workloadIdentityProvider:
+              "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
+            serviceAccountEmail: "reader@customer.iam.gserviceaccount.com",
+            endpoints: ["compute.googleapis.com"],
+            cloudSqlPostgresInstance: "",
+          },
+        }),
+        Code.InvalidArgument,
+      );
+
+      expect((await s.client.testConnection({ id: connection!.id })).ok).toBe(true);
+      expect(minted[0]?.federated).toMatchObject({
+        tokenUrl: `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/token`,
+        clientId: CLIENT,
+      });
+    } finally {
+      await s.close();
+      invalidateRegistry();
     }
   });
 

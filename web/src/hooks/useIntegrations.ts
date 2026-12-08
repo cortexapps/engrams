@@ -26,7 +26,6 @@ import {
   deleteConnection,
   testConnection,
   setConnectionEnabled,
-  getGoogleCloudSetup,
   getConnectionSetup,
 } from "../gen/engram/app/v1/integration-IntegrationService_connectquery";
 import { listMintKinds } from "../gen/engram/app/v1/mint-MintService_connectquery";
@@ -178,9 +177,19 @@ export function useCreateConnection() {
   return useMutation(createConnection, { onSuccess: invalidate });
 }
 
+/** Update a named connection. The setup values follow its settings and its
+ * issuer, so they are read again. */
 export function useUpdateConnection() {
+  const qc = useQueryClient();
   const invalidate = useInvalidateConnections();
-  return useMutation(updateConnection, { onSuccess: invalidate });
+  return useMutation(updateConnection, {
+    onSuccess: () => {
+      void invalidate();
+      void qc.invalidateQueries({
+        queryKey: createConnectQueryKey({ schema: getConnectionSetup, cardinality: "finite" }),
+      });
+    },
+  });
 }
 
 export function useDeleteConnection() {
@@ -196,14 +205,6 @@ export function useTestConnection() {
 export function useSetConnectionEnabled() {
   const invalidate = useInvalidateConnections();
   return useMutation(setConnectionEnabled, { onSuccess: invalidate });
-}
-
-export function useGoogleCloudSetup(id: string) {
-  return useQuery(
-    getGoogleCloudSetup,
-    { id },
-    { enabled: id.length > 0, staleTime: Number.POSITIVE_INFINITY },
-  );
 }
 
 /** The values an identity provider needs to trust a federated connection's

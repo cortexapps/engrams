@@ -1202,11 +1202,34 @@ describe("compileSessionCreateInput", () => {
         alias: "dev-vm",
         provider: "gcp",
         displayName: "Dev VM",
-        config: expect.any(Object),
-        // The session keeps the issuer its connection had at launch.
+        config: {
+          workloadIdentityProvider:
+            "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/engrams-dev",
+          serviceAccountEmail: "dev-vm@example-project.iam.gserviceaccount.com",
+          endpoints: ["compute.googleapis.com", "tunnel.cloudproxy.app"],
+        },
+        // The session keeps the issuer its connection had at launch. It holds
+        // no exchange: the broker resolves that from this config.
         genericOidcIssuer: true,
       },
     ]);
+    const policy = JSON.parse(input.integrationPolicyJson ?? "{}") as {
+      injects?: Array<Record<string, unknown>>;
+      guest_services?: string[];
+      network?: { allow_hosts?: string[] };
+    };
+    expect(policy.injects).toEqual([
+      expect.objectContaining({
+        hosts: ["compute.googleapis.com"],
+        header_name: "Authorization",
+        header_template: "Bearer {}",
+        mint_source: { federated: { connection_id: "connection-gcp", provider: "gcp" } },
+        methods: ["GET"],
+      }),
+    ]);
+    expect(policy.guest_services).toEqual(["gcp.gce_metadata"]);
+    // The host is reachable through the inject entry only.
+    expect(policy.network?.allow_hosts ?? []).not.toContain("compute.googleapis.com");
   });
 
   test("a disabled connection cannot be stamped into a new session", async () => {

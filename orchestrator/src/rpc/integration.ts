@@ -37,6 +37,9 @@ import {
   effectiveHosts,
   resolveSettings,
   storedSettingsOf,
+  connectionSettings,
+  settingsComplete,
+  splitHostsValue,
   validateSettingValue,
   type Connector,
   type OauthCredentialStatus,
@@ -50,13 +53,12 @@ import {
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import {
   makeIntegrationConnectionStore,
-  type GoogleCloudConnectionConfig,
   type IntegrationConnectionRow,
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import { makeProfileStore, type ProfileStore } from "../db/profiles.ts";
 import { makeIntegrationOidcKeyStore } from "../db/integration-oidc-keys.ts";
-import { assertGoogleCloudConfig } from "../integrations/google-wif.ts";
+import { connectorExtension } from "../connectors/extensions.ts";
 import { makeFederatedMinter, type FederatedMinter } from "../integrations/federated-mint.ts";
 import { makeGuardedHttps, type HttpsClient } from "../integrations/guarded-https.ts";
 import {
@@ -67,13 +69,6 @@ import {
   oidcIssuer,
   subjectFormat,
 } from "../integrations/oidc.ts";
-import {
-  connectionProvider,
-  connectionProviders,
-  makeConnectionProviders,
-  type ConnectionProvider,
-} from "../integrations/providers/index.ts";
-import { makeGoogleProvider, type GoogleProviderDeps } from "../integrations/providers/google.ts";
 
 /** Logo upload cap — comfortably fits an SVG (KBs) or a square PNG at icon size. */
 const LOGO_MAX_BYTES = 512 * 1024;
@@ -146,13 +141,10 @@ export interface IntegrationDeps {
   connections?: IntegrationConnectionStore;
   profiles?: ProfileStore;
   now?: () => Date;
-  googleExchange?: GoogleProviderDeps["exchange"];
   /** The deployment's public URL. Defaults to the configured one. */
   baseUrl?: string;
   /** Deployment identity emitted as the `engrams_organization` claim. */
   deploymentId?: string;
-  /** Override the whole provider registry (a suite with its own providers). */
-  providers?: ReadonlyMap<string, ConnectionProvider>;
   federated?: FederatedMinter;
   /** The client for a federated connector's test probe. */
   https?: HttpsClient;
@@ -280,42 +272,7 @@ function settingsProblem(c: Connector, values: Readonly<Record<string, string>>)
   return null;
 }
 
-/**
- * Where each provider's configuration sits on the wire.
- *
- * The proto carries a TYPED message per provider, not an opaque struct, so
- * some mapping from a provider key to a wire field is unavoidable. This table
- * is deliberately the ONLY place it exists: everything downstream — validation,
- * policy compilation, minting, setup — goes through the provider itself.
- */
-const PROTO_CONFIG_BY_PROVIDER: Record<string, ProtoConfigCodec> = {
-  gcp: {
-    read: (req) =>
-      req.googleCloud && {
-        workloadIdentityProvider: req.googleCloud.workloadIdentityProvider,
-        serviceAccountEmail: req.googleCloud.serviceAccountEmail,
-        endpoints: req.googleCloud.endpoints,
-        cloudSqlPostgresInstance: req.googleCloud.cloudSqlPostgresInstance || undefined,
-      },
-    write: (config) => {
-      const google = assertGoogleCloudConfig(config);
-      return {
-        googleCloud: {
-          workloadIdentityProvider: google.workloadIdentityProvider,
-          serviceAccountEmail: google.serviceAccountEmail,
-          endpoints: google.endpoints,
-          cloudSqlPostgresInstance: google.cloudSqlPostgresInstance ?? "",
-        },
-      };
-    },
-  },
-};
-
-interface ProtoConfigCodec {
-  read(req: { googleCloud?: GoogleCloudProtoConfig }): Record<string, unknown> | undefined;
-  write(config: Record<string, unknown>): { googleCloud?: GoogleCloudProtoConfig };
-}
-
+/** The Google Cloud config message, which clients older than `config_json` read and send. */
 interface GoogleCloudProtoConfig {
   workloadIdentityProvider: string;
   serviceAccountEmail: string;
@@ -323,26 +280,63 @@ interface GoogleCloudProtoConfig {
   cloudSqlPostgresInstance: string;
 }
 
-/** Read a request's provider config off the wire and validate it. */
-function configFromProto(
-  provider: ConnectionProvider,
-  req: { googleCloud?: GoogleCloudProtoConfig },
-): Record<string, unknown> {
-  const raw = PROTO_CONFIG_BY_PROVIDER[provider.key]?.read(req);
-  if (!raw) {
-    throw new ConnectError(`${provider.key} config is required`, Code.InvalidArgument);
+/** The provider whose connections the `google_cloud` field describes. */
+const GOOGLE_CLOUD_PROVIDER = "gcp";
+
+/** The setting values a create or update request carries. */
+function requestSettings(req: { configJson: string; googleCloud?: GoogleCloudProtoConfig }): Record<string, string> {
+  if (req.configJson) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(req.configJson);
+    } catch (error) {
+      throw new ConnectError(`config_json is not valid JSON: ${errorMessage(error)}`, Code.InvalidArgument);
+    }
+    const settings = (parsed as { settings?: unknown } | null)?.settings;
+    if (
+      typeof settings !== "object" || settings === null || Array.isArray(settings) ||
+      !Object.values(settings).every((value) => typeof value === "string")
+    ) {
+      throw new ConnectError('config_json must be {"settings": {"<name>": "<value>"}}', Code.InvalidArgument);
+    }
+    return { ...(settings as Record<string, string>) };
   }
+  const google = req.googleCloud;
+  const settings = google && connectorExtension(GOOGLE_CLOUD_PROVIDER)?.settingsOf({
+    workloadIdentityProvider: google.workloadIdentityProvider,
+    serviceAccountEmail: google.serviceAccountEmail,
+    // The message accepts any case and repeated hosts.
+    endpoints: [...new Set(google.endpoints.map((endpoint) => endpoint.toLowerCase()))],
+    cloudSqlPostgresInstance: google.cloudSqlPostgresInstance || undefined,
+  });
+  if (!settings) throw new ConnectError("the connection config is required", Code.InvalidArgument);
+  return settings;
+}
+
+/** Validate a request's setting values and give the config to store. */
+function configFromRequest(
+  connector: FederatedConnector,
+  req: { configJson: string; googleCloud?: GoogleCloudProtoConfig },
+): Record<string, unknown> {
+  const settings = Object.fromEntries(
+    Object.entries(requestSettings(req)).filter(([, value]) => value !== ""),
+  );
+  const problem = settingsProblem(connector, settings);
+  if (problem) throw new ConnectError(problem, Code.InvalidArgument);
+  if (!settingsComplete(connector, settings)) {
+    throw new ConnectError("a required setting has no value", Code.InvalidArgument);
+  }
+  const extension = connectorExtension(connector.provider);
+  if (!extension) return { settings };
   try {
-    return provider.validateConfig(raw);
+    return extension.configOf(settings);
   } catch (error) {
     throw new ConnectError(errorMessage(error), Code.InvalidArgument);
   }
 }
 
 function connectionToProto(row: IntegrationConnectionRow) {
-  // A row whose provider is no longer registered still has to serialize — an
-  // operator must be able to SEE it in order to delete it.
-  const config = PROTO_CONFIG_BY_PROVIDER[row.provider]?.write(row.config) ?? {};
+  const settings = connectionSettings(row);
   return {
     id: row.id,
     alias: row.alias,
@@ -353,7 +347,18 @@ function connectionToProto(row: IntegrationConnectionRow) {
     testedAt: row.testedAt?.toISOString() ?? "",
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
-    ...config,
+    configJson: JSON.stringify({ settings }),
+    genericOidcIssuer: row.genericOidcIssuer,
+    ...(row.provider === GOOGLE_CLOUD_PROVIDER
+      ? {
+          googleCloud: {
+            workloadIdentityProvider: settings.workload_identity_provider ?? "",
+            serviceAccountEmail: settings.service_account_email ?? "",
+            endpoints: settings.endpoints ? splitHostsValue(settings.endpoints) : [],
+            cloudSqlPostgresInstance: settings.cloud_sql_postgres_instance ?? "",
+          },
+        }
+      : {}),
   };
 }
 
@@ -365,37 +370,9 @@ function assertConnectionNames(alias: string, displayName: string): void {
 }
 
 
-/**
- * The provider a request names, or a clear rejection.
- *
- * These RPCs used to hard-code `"gcp"`. A provider key that is not registered
- * is an unknown provider, not a malformed request, so it reads as NotFound on
- * a lookup and InvalidArgument on a create.
- */
-function requireProviderIn(
-  providers: ReadonlyMap<string, ConnectionProvider>,
-  key: string,
-): ConnectionProvider {
-  const provider = providers.get(key);
-  if (!provider) {
-    throw new ConnectError(
-      `unknown connection provider "${key}"`,
-      Code.InvalidArgument,
-    );
-  }
-  return provider;
-}
-
-/** Load a connection row along with its provider, or NotFound. */
-async function requireConnectionIn(
-  providers: ReadonlyMap<string, ConnectionProvider>,
-  connections: IntegrationConnectionStore,
-  id: string,
-): Promise<{ row: IntegrationConnectionRow; provider: ConnectionProvider }> {
-  const row = await connections.get(id);
-  const provider = row ? providers.get(row.provider) : undefined;
-  if (!row || !provider) throw new ConnectError("connection not found", Code.NotFound);
-  return { row, provider };
+/** A connector whose connections an administrator creates. */
+function isNamedConnector(connector: Connector | undefined): connector is FederatedConnector {
+  return connector?.connectionModel === "named" && connector.credential.source === "federated";
 }
 
 export function registerIntegration(router: ConnectRouter, deps?: IntegrationDeps): void {
@@ -443,13 +420,33 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
   // issuer shares.
   const issuer = oidcIssuer(baseUrl);
   const deploymentId = deps?.deploymentId ?? config.deploymentId;
-  // Tests inject a stub exchange; production takes the shared registry.
-  const providers = deps?.providers ??
-    (deps?.googleExchange
-      ? makeConnectionProviders([makeGoogleProvider({ exchange: deps.googleExchange, baseUrl })])
-      : connectionProviders());
-  const requireProvider = (key: string) => requireProviderIn(providers, key);
-  const requireConnection = (id: string) => requireConnectionIn(providers, connections, id);
+  /** The named connector a create request names. */
+  const requireNamedConnector = async (provider: string): Promise<FederatedConnector> => {
+    const connector = (await loadRegistry(connectors)).get(provider);
+    if (!isNamedConnector(connector)) {
+      throw new ConnectError(`unknown connection provider "${provider}"`, Code.InvalidArgument);
+    }
+    return connector;
+  };
+  /** A connection of a named connector, with the connector. */
+  const requireNamedConnection = async (
+    id: string,
+  ): Promise<{ row: IntegrationConnectionRow; connector: FederatedConnector }> => {
+    const row = await connections.get(id);
+    const connector = row ? (await loadRegistry(connectors)).get(row.provider) : undefined;
+    if (!row || !isNamedConnector(connector)) throw new ConnectError("connection not found", Code.NotFound);
+    return { row, connector };
+  };
+  /** An identity provider must be able to read this deployment's issuer documents. */
+  const assertIssuerReady = (): void => {
+    const problem = issuerProblem(issuer);
+    if (problem) {
+      throw new ConnectError(
+        `An identity provider cannot trust this deployment: ${problem}`,
+        Code.FailedPrecondition,
+      );
+    }
+  };
   const issuerReady = issuerProblem(issuer) === null;
   const federatedMinter = deps?.federated ?? makeFederatedMinter({ baseUrl });
   // Built on first use, so a suite that never probes opens no resolver.
@@ -564,14 +561,16 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       } catch (e) {
         throw new ConnectError((e as Error).message, Code.InvalidArgument);
       }
-      if (builtinProviders().has(parsed.provider) || providers.has(parsed.provider)) {
+      if (builtinProviders().has(parsed.provider)) {
         throw new ConnectError(
           `"${parsed.provider}" is a built-in connector and cannot be overridden`,
           Code.InvalidArgument,
         );
       }
       const row = await connectors.upsert(parsed.provider, raw);
-      await connections.ensureDefault(parsed.provider, `${parsed.display.name} (default)`);
+      if (parsed.connectionModel !== "named") {
+        await connections.ensureDefault(parsed.provider, `${parsed.display.name} (default)`);
+      }
       // The next loadRegistry() must see the new connector.
       invalidateRegistry();
       return {
@@ -610,7 +609,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       const registry = await loadRegistry(connectors);
       const withLogo = new Set(await connectorLogos.listProviders());
       const stored = await settingsByProvider();
-      const entries = await Promise.all(buildProviderCatalog(registry, providers, stored).map(async (e) => {
+      const entries = await Promise.all(buildProviderCatalog(registry, stored).map(async (e) => {
         // A NAMED provider has no singleton credential slot — an administrator
         // creates its connections, and `ListConnections` returns them. Only a
         // singleton provider must have a default.
@@ -645,6 +644,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
             label: c.label ?? "",
             host: c.host ?? "",
             endpointRule: c.endpointRule ?? "",
+            requiresSetting: c.requiresSetting ?? "",
           })),
           defaultConnectionId: defaultConnection?.id ?? "",
           connectionModel: e.connectionModel,
@@ -729,6 +729,9 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       const registry = await loadRegistry(connectors);
       const c = registry.get(req.provider);
       if (!c) throw new ConnectError(`unknown connector "${req.provider}"`, Code.InvalidArgument);
+      if (c.connectionModel === "named") {
+        return { ok: false, message: "Test one of this integration's connections." };
+      }
       // The probe reaches the host the settings select: an about-to-be-saved
       // draft first, else the stored value, else the connector's default.
       const draftSettings = req.draftSettings ?? {};
@@ -805,6 +808,12 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       const registry = await loadRegistry(connectors);
       const c = registry.get(req.provider);
       if (!c) throw new ConnectError(`unknown connector "${req.provider}"`, Code.InvalidArgument);
+      if (c.connectionModel === "named") {
+        throw new ConnectError(
+          `"${req.provider}" has its settings on each connection`,
+          Code.InvalidArgument,
+        );
+      }
       if ((c.settings ?? []).length === 0) {
         throw new ConnectError(`connector "${req.provider}" declares no settings`, Code.InvalidArgument);
       }
@@ -831,15 +840,14 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
 
     async createConnection(req, ctx) {
       await requireAdmin(ctx, getSession);
-      const provider = requireProvider(req.provider);
-      provider.assertDeploymentReady?.({ issuer, deploymentId });
+      const connector = await requireNamedConnector(req.provider);
+      assertIssuerReady();
       assertConnectionNames(req.alias, req.displayName);
-      const config = configFromProto(provider, req);
       const row = await connections.create({
         alias: req.alias,
-        provider: provider.key,
+        provider: connector.provider,
         displayName: req.displayName.trim(),
-        config,
+        config: configFromRequest(connector, req),
       });
       return { connection: connectionToProto(row) };
     },
@@ -847,13 +855,13 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     async updateConnection(req, ctx) {
       await requireAdmin(ctx, getSession);
       assertConnectionNames(req.alias, req.displayName);
-      const { provider } = await requireConnection(req.id);
-      provider.assertDeploymentReady?.({ issuer, deploymentId });
-      const config = configFromProto(provider, req);
+      const { connector } = await requireNamedConnection(req.id);
+      assertIssuerReady();
       const row = await connections.update(req.id, {
         alias: req.alias,
         displayName: req.displayName.trim(),
-        config,
+        config: configFromRequest(connector, req),
+        ...(req.useGenericIssuer ? { genericOidcIssuer: true as const } : {}),
       });
       return { connection: connectionToProto(row!) };
     },
@@ -878,22 +886,33 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
 
     async testConnection(req, ctx) {
       await requireAdmin(ctx, getSession);
-      const { row, provider } = await requireConnection(req.id);
-      provider.assertDeploymentReady?.({ issuer, deploymentId });
+      const { row, connector } = await requireNamedConnection(req.id);
+      assertIssuerReady();
       try {
-        // A real mint, discarded. Anything short of one leaves the operator to
-        // discover a broken trust policy when a session boots.
-        await provider.mint(row, {
-          sessionId: crypto.randomUUID(),
-          organizationId: deploymentId,
-          connectionId: row.id,
-          provider: row.provider,
-          userId: "administrator",
-          profileId: null,
-          profileSnapshotId: null,
-        });
+        const federated = resolveConnectorFederated(connector, connectionSettings(row));
+        if (federated.subjectScope === "profile" && !req.profileId) {
+          return { ok: false, message: "Select a profile: this integration has one identity for each profile." };
+        }
+        if (req.profileId) {
+          const refusal = await requireGrantingProfile(req.profileId, row.id);
+          if (refusal) return { ok: false, message: refusal };
+        }
+        // A real mint, discarded. A lesser check leaves a broken trust policy
+        // to show when a session starts.
+        await federatedMinter.mint(
+          { provider: row.provider, genericOidcIssuer: row.genericOidcIssuer, federated, config: row.config },
+          {
+            sessionId: crypto.randomUUID(),
+            organizationId: deploymentId,
+            connectionId: row.id,
+            provider: row.provider,
+            userId: "administrator",
+            profileId: req.profileId || null,
+            profileSnapshotId: null,
+          },
+        );
         await connections.markTested(row.id, now());
-        return { ok: true, message: "credential exchange and impersonation succeeded" };
+        return { ok: true, message: "the identity provider accepted the identity token and issued a credential" };
       } catch (error) {
         return { ok: false, message: errorMessage(error) };
       }
@@ -903,12 +922,10 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       await requireAdmin(ctx, getSession);
       const current = await connections.get(req.id);
       if (!current) throw new ConnectError("connection not found", Code.NotFound);
-      if (req.enabled) {
-        providers.get(current.provider)?.assertDeploymentReady?.({ issuer, deploymentId });
-      }
+      if (req.enabled) assertIssuerReady();
       if (req.enabled && current.testedAt == null) {
         throw new ConnectError(
-          "the connection must pass STS and impersonation tests before it can be enabled",
+          "the connection must pass its test before it can be enabled",
           Code.FailedPrecondition,
         );
       }
@@ -918,16 +935,18 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
 
     async getGoogleCloudSetup(req, ctx) {
       await requireAdmin(ctx, getSession);
-      const { row, provider } = await requireConnection(req.id);
-      provider.assertDeploymentReady?.({ issuer, deploymentId });
+      const { row } = await requireNamedConnection(req.id);
+      const extension = row.provider === GOOGLE_CLOUD_PROVIDER ? connectorExtension(row.provider) : undefined;
+      if (!extension) throw new ConnectError("connection not found", Code.NotFound);
+      assertIssuerReady();
       const connectionIss = connectionIssuer(row, baseUrl);
-      const setup = provider.setupDoc(row, { issuer: connectionIss, deploymentId });
+      const setup = extension.setupDoc(row, { issuer: connectionIss, deploymentId });
       return {
         issuer: connectionIss,
-        audience: setup.audience,
+        audience: connectionSettings(row).workload_identity_provider ?? "",
         subjectAttribute: "google.subject=assertion.sub",
         connectionAttribute: "attribute.engrams_connection=assertion.engrams_connection",
-        gcloudScript: setup.gcloudScript,
+        gcloudScript: setup.script,
         terraform: setup.terraform,
       };
     },
@@ -948,15 +967,25 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       // refers to have values.
       let audience = spec.audience.includes("{") ? "" : spec.audience;
       try {
-        audience = resolveConnectorFederated(c, storedSettingsOf(row.config))?.audience ?? audience;
+        audience = resolveConnectorFederated(c, connectionSettings(row))?.audience ?? audience;
       } catch {
         // A setting has no value yet.
       }
       const exact =
         spec.subjectScope === "connection" || (spec.subjectScope === "profile" && req.profileId !== "");
       const connectionIss = connectionIssuer(row, baseUrl);
+      // The provider-side script exists once the stored config is complete.
+      let setup: { script: string; terraform: string } | undefined;
+      try {
+        setup = connectorExtension(row.provider)?.setupDoc(row, { issuer: connectionIss, deploymentId });
+      } catch {
+        setup = undefined;
+      }
       return {
+        script: setup?.script ?? "",
+        terraform: setup?.terraform ?? "",
         issuer: connectionIss,
+        currentIssuer: oidcIssuer(baseUrl),
         jwksUri: `${connectionIss}${OIDC_JWKS_SUFFIX}`,
         audience,
         subjectScope: spec.subjectScope,

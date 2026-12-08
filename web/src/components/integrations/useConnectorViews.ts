@@ -13,9 +13,13 @@ import {
 import { useProfiles } from "@/hooks/useProfiles";
 import {
   asCredentialSource,
+  connectionHosts,
+  connectionSettingValues,
   fallbackIdentity,
+  parseConnectorConfig,
   type Access,
   type CredentialSource,
+  type ParsedSetting,
 } from "@/lib/connectorModel";
 import { builtinLogo } from "@/lib/connectorLogos";
 import type { ProviderCatalogEntry } from "@/gen/engram/app/v1/integration_pb";
@@ -35,6 +39,8 @@ export interface ConnectorCapabilityView {
   host?: string;
   /** For a host-less operation, the endpoint kind that makes it usable. */
   endpointRule?: "google-api" | "non-google-api";
+  /** The connection setting that must have a value for the operation to be usable. */
+  requiresSetting?: string;
 }
 
 export interface ConnectorView {
@@ -54,12 +60,14 @@ export interface ConnectorView {
   /** Profile {id,name,icon} that grant this provider's powers. */
   usedByProfiles: { id: string; name: string; icon: string }[];
   /**
-   * "named" — an administrator configures connections, each its own authority
-   * (ADR 0109). Served by the catalog; the web used to hard-code the one
-   * provider it knew was named.
+   * "named": an administrator creates connections of this connector, each with
+   * its own setting values. Served by the catalog.
    */
   connectionModel?: "named";
   connectionCount?: number;
+  /** The settings each connection of a named connector holds (admin surfaces
+   * only). */
+  settingDescriptors?: ParsedSetting[];
   /** ADR 0115: user-scoped credential support, when the connector declares
    * it. `tokenHint` is the member-facing setup line for PAT mode. */
   userCredential?: { oauth: boolean; token: boolean; tokenHint?: string };
@@ -82,11 +90,20 @@ export function useConnectorViews(): ConnectorViewsResult {
   const profiles = useProfiles();
 
   const rowByProvider = new Map((conns.data?.connectors ?? []).map((c) => [c.provider, c]));
+  const descriptorsByProvider = new Map(
+    [...rowByProvider].map(([provider, row]) => [
+      provider,
+      parseConnectorConfig(row.configJson, provider).settings,
+    ]),
+  );
   const allProfiles = profiles.data?.profiles ?? [];
 
   const connectionsByProvider = new Map<string, { id: string; hosts: string[] }[]>();
   for (const connection of namedConnections.data?.connections ?? []) {
-    const hosts = connection.googleCloud?.endpoints ?? [];
+    const hosts = connectionHosts(
+      descriptorsByProvider.get(connection.provider) ?? [],
+      connectionSettingValues(connection.configJson),
+    );
     const bucket = connectionsByProvider.get(connection.provider);
     if (bucket) bucket.push({ id: connection.id, hosts });
     else connectionsByProvider.set(connection.provider, [{ id: connection.id, hosts }]);
@@ -136,6 +153,7 @@ export function useConnectorViews(): ConnectorViewsResult {
         ...(c.label ? { label: c.label } : {}),
         ...(c.host ? { host: c.host } : {}),
         ...(c.endpointRule ? { endpointRule: asEndpointRule(c.endpointRule) } : {}),
+        ...(c.requiresSetting ? { requiresSetting: c.requiresSetting } : {}),
       })),
       status: named
         ? connections.length > 0
@@ -146,12 +164,18 @@ export function useConnectorViews(): ConnectorViewsResult {
           : row?.status === "needs_reconnect"
             ? "needs_reconnect"
             : "available",
-      builtin: named ? true : (row?.builtin ?? false),
+      builtin: row?.builtin ?? false,
       ...(e.display?.featured ? { featured: true } : {}),
-      ...(row ? { settings: { ...row.settings } } : {}),
+      ...(row && !named ? { settings: { ...row.settings } } : {}),
       usedBy: used.length,
       usedByProfiles: used.map((p) => ({ id: p.id, name: p.name, icon: p.icon })),
-      ...(named ? { connectionModel: "named" as const, connectionCount: connections.length } : {}),
+      ...(named
+        ? {
+            connectionModel: "named" as const,
+            connectionCount: connections.length,
+            settingDescriptors: descriptorsByProvider.get(e.provider) ?? [],
+          }
+        : {}),
       ...(e.userCredential
         ? {
             userCredential: {
@@ -206,6 +230,7 @@ export function catalogToViews(providers: ProviderCatalogEntry[]): ConnectorView
         ...(c.label ? { label: c.label } : {}),
         ...(c.host ? { host: c.host } : {}),
         ...(c.endpointRule ? { endpointRule: asEndpointRule(c.endpointRule) } : {}),
+        ...(c.requiresSetting ? { requiresSetting: c.requiresSetting } : {}),
       })),
       status: "available" as const,
       builtin: false,
@@ -225,34 +250,33 @@ export function catalogToViews(providers: ProviderCatalogEntry[]): ConnectorView
     };
   });
   // A member cannot list named connections, but the catalog still names the
-  // powers a grant on one opens — so the launch receipt shows them rather than
-  // dropping them (web-M1). No hand-written entry is pushed in any more.
+  // powers a grant on one opens, so the launch receipt shows them.
   return views;
 }
 
 const isGoogleApiHost = (host: string) => host.endsWith(".googleapis.com");
 
 /**
- * The operations a named connection can actually exercise, given its allowed
- * endpoints.
+ * The operations a named connection can use, given its setting values and
+ * the hosts they name.
  *
- * Mirrors the orchestrator's compile-time gate: a curated operation needs its
- * exact `host` in the endpoint list; a host-less one needs an endpoint of the
- * kind its `endpointRule` names. The rules travel WITH the capability now, so
- * this no longer restates a table the orchestrator also keeps.
+ * Mirrors the orchestrator's compile-time gate: an operation with a
+ * `requiresSetting` needs a value for that setting; one with a `host` needs
+ * that exact host in the list; one with an `endpointRule` needs a host of the
+ * kind the rule names.
  */
 export function operationsForEndpoints(
   capabilities: readonly ConnectorCapabilityView[],
   endpoints: readonly string[],
-  cloudSqlPostgresEnabled = false,
+  settings: Readonly<Record<string, string>> = {},
 ): ConnectorCapabilityView[] {
   return capabilities.filter((capability) => {
-    if (capability.action === "cloudsql.postgres.connect") return cloudSqlPostgresEnabled;
+    if (capability.requiresSetting) return Boolean(settings[capability.requiresSetting]);
     if (capability.endpointRule === "google-api") return endpoints.some(isGoogleApiHost);
     if (capability.endpointRule === "non-google-api") {
       return endpoints.some((host) => !isGoogleApiHost(host));
     }
-    return capability.host !== undefined && endpoints.includes(capability.host);
+    return capability.host === undefined || endpoints.includes(capability.host);
   });
 }
 

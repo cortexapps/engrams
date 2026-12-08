@@ -9,6 +9,7 @@ import {
   buildProviderCatalog,
   buildRegistry,
   compileIntegrationPolicy,
+  connectorRegistry,
   connectorStatus,
   effectiveHosts,
   parseConnector,
@@ -122,6 +123,56 @@ describe("parse", () => {
         "t",
       ),
     ).toThrow(/must not be a host of the connector/);
+  });
+
+  test("only a federated connector can have named connections", () => {
+    const named = parseConnector({ ...entraRaw, connectionModel: "named" }, "t");
+    expect(named.connectionModel).toBe("named");
+    // A connector with one connection does not carry the field.
+    expect(parseConnector(entraRaw, "t").connectionModel).toBeUndefined();
+    expect(parseConnector({ ...entraRaw, connectionModel: "singleton" }, "t").connectionModel).toBeUndefined();
+
+    expect(() => parseConnector({ ...entraRaw, connectionModel: "many" }, "t")).toThrow(
+      /"connectionModel" must be "singleton" or "named"/,
+    );
+    for (const credential of [
+      { source: "inject", injects: [{ header: "Authorization", secretRef: "graph.token" }] },
+      { source: "mint", mint: { kind: "github_app" } },
+    ]) {
+      expect(() =>
+        parseConnector({ ...entraRaw, connectionModel: "named", credential }, "t"),
+      ).toThrow(/a "named" connector must use "credential.source": "federated"/);
+    }
+  });
+
+  test("the built-in gcp connector is named and resolves its exchange from a connection's settings", () => {
+    const gcp = connectorRegistry().get("gcp");
+    expect(gcp?.connectionModel).toBe("named");
+    if (gcp?.credential.source !== "federated") throw new Error("gcp is not a federated connector");
+    // The token endpoint is not a host of the connector: its reach is each
+    // connection's endpoint list.
+    expect(gcp.hosts).toEqual([]);
+    const provider =
+      "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod";
+    const settings = {
+      workload_identity_provider: provider,
+      service_account_email: "reader@customer.iam.gserviceaccount.com",
+      endpoints: "compute.googleapis.com",
+    };
+    expect(resolveConnectorFederated(gcp, settings)).toEqual({
+      exchange: "token_exchange",
+      tokenUrl: "https://sts.googleapis.com/v1/token",
+      audience: provider,
+      scopes: ["https://www.googleapis.com/auth/cloud-platform"],
+      subjectScope: "session",
+    });
+    // The setting patterns refuse what the stored config refuses.
+    const setting = (name: string) => gcp.settings?.find((entry) => entry.name === name);
+    expect(validateSettingValue(setting("workload_identity_provider")!, "projects/123/providers/prod")).not.toBeNull();
+    expect(validateSettingValue(setting("service_account_email")!, "reader@gmail.com")).not.toBeNull();
+    expect(validateSettingValue(setting("cloud_sql_postgres_instance")!, "https://sqladmin.googleapis.com"))
+      .not.toBeNull();
+    expect(setting("cloud_sql_postgres_instance")?.required).toBe(false);
   });
 
   test("a federated connector carries no secret, no oauth facet, and no user credential", () => {
@@ -460,8 +511,16 @@ describe("status and catalog", () => {
   });
 
   test("the catalog reports the federated source", () => {
-    const [entry] = buildProviderCatalog(buildRegistry([c]), new Map());
+    const [entry] = buildProviderCatalog(buildRegistry([c]));
     expect(entry?.credentialSource).toBe("federated");
     expect(entry?.hosts).toEqual(["graph.microsoft.com"]);
+    expect(entry?.connectionModel).toBe("singleton");
+  });
+
+  test("the catalog reports the connection model of a named connector", () => {
+    const named = parseConnector({ ...entraRaw, connectionModel: "named" }, "entra");
+    const [entry] = buildProviderCatalog(buildRegistry([named]));
+    expect(entry?.connectionModel).toBe("named");
+    expect(entry?.capabilities).toEqual([{ action: "users:read", access: "read" }]);
   });
 });

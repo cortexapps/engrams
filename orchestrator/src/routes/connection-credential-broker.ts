@@ -1,4 +1,4 @@
-/** Internal host-only named-connection credential broker (ADR 0109). */
+/** The internal credential broker: a host asks it for the token of a session's connection. */
 
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
@@ -14,38 +14,47 @@ import {
   type ProfileIntegrationGrant,
 } from "../db/schema.ts";
 import { errorMessage, log as rootLog } from "../log.ts";
-import { makeGoogleProvider, type GoogleProviderDeps } from "../integrations/providers/google.ts";
-import {
-  connectionProviders,
-  makeConnectionProviders,
-  type ConnectionProvider,
-  type CredentialPurpose,
-  type ProviderConnection,
-} from "../integrations/providers/index.ts";
+import { connectorExtension } from "../connectors/extensions.ts";
+import { connectionSettings, connectorRegistry, resolveConnectorFederated } from "../connectors/registry.ts";
+import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
 import { makeFederatedMinter, type FederatedMinter } from "../integrations/federated-mint.ts";
-import type { MintIdentity } from "../integrations/oidc.ts";
 import { sessions as controlPlaneSessions } from "../control-plane/client.ts";
 
 /**
- * The identity a credential acts as, for the audit record. A federated
- * connection acts as its client id, or as its audience when it has none. A
- * provider supplies its own: the broker must not know that Google calls it a
- * service account.
+ * The identity a credential acts as, for the audit record: the one the
+ * provider's extension names, else the client id, else the audience.
  */
 function auditIdentity(
-  providers: ReadonlyMap<string, ConnectionProvider>,
-  connection: ProviderConnection | null | undefined,
+  connection: IntegrationConnectionSnapshot | undefined,
+  federated: FederatedSpec | null,
 ): string | undefined {
   if (!connection) return undefined;
-  if (connection.federated) return connection.federated.clientId ?? connection.federated.audience;
-  return providers.get(connection.provider)?.auditIdentity(connection);
+  return (
+    connectorExtension(connection.provider)?.auditIdentity(connection.config) ??
+    federated?.clientId ??
+    federated?.audience
+  );
+}
+
+/**
+ * The exchange a connection mints with. A snapshot holds it, except for a
+ * built-in connector with an extension: that exchange comes from the
+ * connector and the snapshot's own config, so it also does not follow a later
+ * change of the connection row. Throws when that config does not resolve.
+ */
+function snapshotExchange(connection: IntegrationConnectionSnapshot): FederatedSpec | null {
+  if (connection.federated) return connection.federated;
+  if (!connectorExtension(connection.provider)) return null;
+  const connector = connectorRegistry().get(connection.provider);
+  if (!connector) return null;
+  return resolveConnectorFederated(connector, connectionSettings(connection));
 }
 
 interface BrokerRequest {
   sessionId: string;
   connectionId: string;
-  purpose?: CredentialPurpose;
+  purpose?: string;
 }
 
 const CREDENTIAL_PURPOSE_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
@@ -111,9 +120,6 @@ export function makeConnectionCredentialBrokerRoute(deps: {
   baseUrl?: string;
   /** Deployment identity emitted as the `engrams_organization` claim. */
   organizationId?: string;
-  exchange?: GoogleProviderDeps["exchange"];
-  /** Override the whole provider registry (a suite with its own providers). */
-  providers?: ReadonlyMap<string, ConnectionProvider>;
   federated?: FederatedMinter;
   sessions?: CredentialBrokerSessionStore;
   sessionStatus?: SessionStatusProbe;
@@ -124,14 +130,6 @@ export function makeConnectionCredentialBrokerRoute(deps: {
   const bearer = deps.bearer ?? config.connectionBrokerBearer;
   const now = deps.now ?? (() => new Date());
   const organizationId = deps.organizationId ?? config.deploymentId;
-  // Minting is the provider's job. The broker owns what is provider-NEUTRAL:
-  // authorization, session lifetime, the token cache, and the audit record.
-  const providers = deps.providers ??
-    (deps.exchange
-      ? makeConnectionProviders([
-          makeGoogleProvider({ exchange: deps.exchange, baseUrl: deps.baseUrl }),
-        ])
-      : connectionProviders());
   const sessions = deps.sessions ?? {
     async get(sessionId: string): Promise<CredentialBrokerSession | null> {
       const rows = await db.select({
@@ -179,6 +177,7 @@ export function makeConnectionCredentialBrokerRoute(deps: {
     const grants = (session?.integrationGrants ?? []) as ProfileIntegrationGrant[];
     const connections = (session?.integrationConnections ?? []) as IntegrationConnectionSnapshot[];
     const connection = connections.find((candidate) => candidate.id === request.connectionId);
+    let federated = connection?.federated ?? null;
     const principalId = session?.principalId ?? session?.userId ?? "automation";
     const profileSnapshotId = session === null ? "none" : integrationSnapshotHash({
       profileId: session.profileId,
@@ -191,22 +190,14 @@ export function makeConnectionCredentialBrokerRoute(deps: {
       if (!session || !connection) {
         return c.json({ error: "forbidden" }, 403);
       }
-      // A snapshot with a resolved exchange mints through it. Any other
-      // connection needs a registered provider.
-      const federated = connection.federated;
-      const provider = federated ? undefined : providers.get(connection.provider);
-      const mint = federated
-        ? (identity: MintIdentity) => federatedMinter.mint({ ...connection, federated }, identity)
-        : provider
-          ? (identity: MintIdentity) => provider.mint(connection, identity, purpose)
-          : null;
-      if (!mint) {
+      federated = snapshotExchange(connection);
+      if (!federated) {
         return c.json({ error: "connection provider does not support remote minting" }, 400);
       }
-      // A federated connection has the "api" purpose only.
+      // An extension names every purpose other than "api".
       const authorizingOperations = purpose === "api"
         ? null
-        : provider?.credentialPurposes?.[purpose];
+        : connectorExtension(connection.provider)?.credentialPurposes[purpose];
       if (purpose !== "api" && !authorizingOperations) {
         return c.json({ error: "connection provider does not support credential purpose" }, 400);
       }
@@ -241,7 +232,7 @@ export function makeConnectionCredentialBrokerRoute(deps: {
         token = undefined;
       }
       if (!token || token.expiresAt.getTime() - requestTime.getTime() < 60_000) {
-        const minted = await mint({
+        const minted = await federatedMinter.mint({ ...connection, federated }, {
           sessionId: request.sessionId,
           organizationId,
           connectionId: request.connectionId,
@@ -249,7 +240,7 @@ export function makeConnectionCredentialBrokerRoute(deps: {
           userId: principalId,
           profileId: session.profileId,
           profileSnapshotId,
-        });
+        }, purpose);
         token = { accessToken: minted.token, expiresAt: minted.expiresAt };
         cache.set(cacheKey, token);
       }
@@ -266,7 +257,7 @@ export function makeConnectionCredentialBrokerRoute(deps: {
         sessionId: request.sessionId,
         profileSnapshotId,
         connectionId: request.connectionId,
-        identity: auditIdentity(providers, connection),
+        identity: auditIdentity(connection, federated),
         purpose,
         outcome,
         error: errorMessage(error),
@@ -279,7 +270,7 @@ export function makeConnectionCredentialBrokerRoute(deps: {
           sessionId: request.sessionId,
           profileSnapshotId,
           connectionId: request.connectionId,
-          identity: auditIdentity(providers, connection),
+          identity: auditIdentity(connection, federated),
           purpose,
           outcome,
         }, "connection credential mint");
