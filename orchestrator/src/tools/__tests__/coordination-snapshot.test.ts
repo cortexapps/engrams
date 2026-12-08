@@ -42,4 +42,25 @@ describe("a spawned child's connection snapshot", () => {
     expect(child).toEqual(parent);
     expect(connectionIssuer(child, BASE)).toBe(issuer);
   });
+
+  // The child's stored snapshot is a copy of the parent's, so it keeps the
+  // exchange the parent launched with. The store gives the recompile the
+  // settings that exchange came from.
+  test("a parent with a federated connection gives the child the same settings", async () => {
+    const parent = parentConnection({
+      provider: "entra_graph",
+      genericOidcIssuer: true,
+      config: { settings: { tenant_id: "tenant-1" } },
+      federated: {
+        exchange: "client_assertion",
+        tokenUrl: "https://login.example.com/tenant-1/oauth2/v2.0/token",
+        audience: "api://AzureADTokenExchange",
+        scopes: [],
+        subjectScope: "connection",
+      },
+    });
+    const row = await snapshotConnectionStore({ integrationConnections: [parent] }).get(parent.id);
+    expect(row).toMatchObject({ provider: "entra_graph", genericOidcIssuer: true, config: parent.config });
+    expect(snapshotConnection(row!, parent.federated)).toEqual(parent);
+  });
 });

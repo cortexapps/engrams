@@ -15,13 +15,16 @@ export class GuardedHttpsError extends Error {}
 
 export interface GuardedRequest {
   url: string;
-  method: "GET" | "POST";
+  method: string;
   headers?: Record<string, string>;
   body?: string;
 }
 
 export interface GuardedResponse {
   status: number;
+  /** The `content-type` header, when the server sent one. */
+  contentType?: string;
+  /** Decoded as UTF-8. */
   body: string;
 }
 
@@ -151,6 +154,9 @@ export function assertGuardedUrl(raw: string): URL {
   if (url.username || url.password) throw new GuardedHttpsError("URL must not carry credentials");
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (!host) throw new GuardedHttpsError("URL has no host");
+  // `example.com.` is `example.com` to a resolver, and a different string to a
+  // host comparison.
+  if (host.endsWith(".")) throw new GuardedHttpsError("host must not end with a dot");
   if (isIP(host) !== 0 && !isPublicAddress(host)) {
     throw new GuardedHttpsError(`host "${host}" is not a public address`);
   }
@@ -229,6 +235,9 @@ export function makeGuardedHttps(deps: {
             clearTimeout(deadline);
             resolve({
               status: response.statusCode ?? 0,
+              ...(response.headers["content-type"] !== undefined
+                ? { contentType: response.headers["content-type"] }
+                : {}),
               body: Buffer.concat(chunks).toString("utf8"),
             });
           });

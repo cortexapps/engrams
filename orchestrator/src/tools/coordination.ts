@@ -323,6 +323,7 @@ async function compileChildInput(
       ...(identity ? { owner: identity } : {}),
       ...(ownerId ? {} : { programmatic: true }),
       excludeHumanInteractionTools: true,
+      integrationPolicyReplaced: true,
     },
   );
   return {

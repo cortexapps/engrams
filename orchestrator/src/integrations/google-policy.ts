@@ -2,6 +2,7 @@
 
 import { ConnectError, Code } from "@connectrpc/connect";
 
+import { matchersOverlap } from "../connectors/matchers.ts";
 import type { IntegrationInjectJson, IntegrationPolicyJson } from "../connectors/registry.ts";
 import { assertGoogleCloudConfig } from "./google-wif.ts";
 import type { ResolvedIntegrationGrant } from "./grants.ts";
@@ -203,68 +204,6 @@ function constrainedPaths(operation: string, defaults: string[], constraints: re
     }
   }
   return [...new Set(constraints)];
-}
-
-/**
- * Can two single-segment `*` globs match a common string? `*` stands for any
- * run of non-`/` characters (the proxy's `segment-path:` semantics).
- * Memoized product walk over both patterns.
- */
-function segmentGlobsIntersect(a: string, b: string): boolean {
-  const memo = new Map<number, boolean>();
-  function walk(i: number, j: number): boolean {
-    const key = i * (b.length + 1) + j;
-    const cached = memo.get(key);
-    if (cached !== undefined) return cached;
-    let result: boolean;
-    if (i === a.length && j === b.length) {
-      result = true;
-    } else if (i === a.length) {
-      result = b.slice(j).split("").every((ch) => ch === "*");
-    } else if (j === b.length) {
-      result = a.slice(i).split("").every((ch) => ch === "*");
-    } else if (a[i] === "*") {
-      // The star matches empty, or it produces the character `b` needs next.
-      result = walk(i + 1, j) || walk(i, j + 1);
-    } else if (b[j] === "*") {
-      result = walk(i, j + 1) || walk(i + 1, j);
-    } else {
-      result = a[i] === b[j] && walk(i + 1, j + 1);
-    }
-    memo.set(key, result);
-    return result;
-  }
-  return walk(0, 0);
-}
-
-/**
- * Can two compiled path globs match a common request path? Google policy
- * emits `segment-path:` globs, where `*` never crosses `/`; two such globs
- * intersect only segment-by-segment. Any other pattern form is treated as
- * overlapping (fail closed).
- */
-function pathGlobsIntersect(a: string, b: string): boolean {
-  const pa = a.startsWith("segment-path:") ? a.slice("segment-path:".length) : null;
-  const pb = b.startsWith("segment-path:") ? b.slice("segment-path:".length) : null;
-  if (pa == null || pb == null) return true;
-  const segmentsA = pa.split("/");
-  const segmentsB = pb.split("/");
-  if (segmentsA.length !== segmentsB.length) return false;
-  return segmentsA.every((segment, index) => segmentGlobsIntersect(segment, segmentsB[index]!));
-}
-
-// STRUCTURAL overlap between two inject matchers: true when some request
-// (method, path) satisfies both. Exact string equality is not enough — a
-// glob (`/v3/projects/*/timeSeries`) and a constrained exact path
-// (`/v3/projects/prod/timeSeries`) both match the same request, and the
-// proxy would then credential it with whichever entry it finds first.
-function matchersOverlap(a: IntegrationInjectJson, b: IntegrationInjectJson): boolean {
-  const methodsOverlap = a.methods.length === 0 || b.methods.length === 0 ||
-    a.methods.some((method) => b.methods.includes(method));
-  if (!methodsOverlap) return false;
-  // Empty means every path.
-  if (a.path_globs.length === 0 || b.path_globs.length === 0) return true;
-  return a.path_globs.some((pathA) => b.path_globs.some((pathB) => pathGlobsIntersect(pathA, pathB)));
 }
 
 /**

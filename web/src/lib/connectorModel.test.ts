@@ -10,9 +10,14 @@ import {
   fallbackIdentity,
   humanizeAction,
   parseConnectorConfig,
+  isExactHostname,
   resourceLabel,
   resourceOf,
+  settingProblem,
+  splitHosts,
+  type ParsedSetting,
 } from "./connectorModel";
+import { ENTRA_GRAPH_CONNECTOR } from "./entra-graph-connector.fixture";
 
 describe("identity defaults (mirror of the orchestrator)", () => {
   test("monogram = first two alphanumerics, uppercased", () => {
@@ -430,6 +435,7 @@ describe("parseConnectorConfig — settings facet + featured pin", () => {
         custom: { label: "Self-hosted", hint: "h" },
         default: "api.getcortexapp.com",
         hint: "which cortex",
+        required: false,
       },
     ]);
   });
@@ -441,5 +447,176 @@ describe("parseConnectorConfig — settings facet + featured pin", () => {
     );
     expect(cfg.settings).toEqual([]);
     expect("featured" in cfg.display).toBe(false);
+  });
+});
+
+describe("parseConnectorConfig — federated credential", () => {
+  test("parses the example Entra ID connector", () => {
+    const cfg = parseConnectorConfig(JSON.stringify(ENTRA_GRAPH_CONNECTOR), "entra_graph");
+    expect(cfg.credentialSource).toBe("federated");
+    expect(cfg.federated).toEqual({
+      exchange: "client_assertion",
+      tokenUrl: "https://login.microsoftonline.com/{settings.tenant_id}/oauth2/v2.0/token",
+      audience: "api://AzureADTokenExchange",
+      clientId: "{settings.client_id}",
+      scopes: ["https://graph.microsoft.com/.default"],
+      subjectScope: "connection",
+    });
+    expect(cfg.injects).toEqual([
+      { header: "Authorization", secretRef: "", template: "Bearer {}" },
+    ]);
+    expect(cfg.mintKind).toBeUndefined();
+    expect(cfg.display.name).toBe("Microsoft Graph (federated)");
+    expect(cfg.settings.map((s) => [s.name, s.kind, s.required, s.pattern])).toEqual([
+      ["tenant_id", "string", true, "^[0-9a-fA-F-]{36}$"],
+      ["client_id", "string", true, "^[0-9a-fA-F-]{36}$"],
+    ]);
+    expect(cfg.capabilities).toEqual([{ action: "users:read", access: "read" }]);
+  });
+
+  test("an absent or unknown subject scope reads as connection", () => {
+    const withScope = (subjectScope?: string) =>
+      parseConnectorConfig(
+        JSON.stringify({
+          credential: {
+            source: "federated",
+            federated: {
+              exchange: "token_exchange",
+              tokenUrl: "https://sts.example.com/token",
+              audience: "aud",
+              ...(subjectScope ? { subjectScope } : {}),
+            },
+          },
+        }),
+        "p",
+      ).federated?.subjectScope;
+    expect(withScope()).toBe("connection");
+    expect(withScope("bogus")).toBe("connection");
+    expect(withScope("profile")).toBe("profile");
+    expect(withScope("session")).toBe("session");
+  });
+
+  test("a federated connector is never read as inject", () => {
+    const cfg = parseConnectorConfig(JSON.stringify({ credential: { source: "federated" } }), "p");
+    expect(cfg.credentialSource).toBe("federated");
+    // A malformed block has no federated details, but the source stays.
+    expect(cfg.federated).toBeUndefined();
+  });
+
+  test("a federated connector offers neither Replace nor Reconnect", () => {
+    expect(
+      credentialActions({
+        credentialSource: "federated",
+        injects: [{ secretRef: "" }],
+        hasOauth: false,
+        status: "connected",
+      }),
+    ).toEqual({ reconnect: false, replace: false });
+  });
+});
+
+describe("parseConnectorConfig — setting kinds", () => {
+  const parse = (setting: Record<string, unknown>) =>
+    parseConnectorConfig(JSON.stringify({ settings: [setting] }), "p").settings;
+
+  test("string: keeps the pattern and is required when it has no default", () => {
+    expect(parse({ name: "t", label: "Tenant", kind: "string", pattern: "^a+$" })).toEqual([
+      { name: "t", label: "Tenant", kind: "string", options: [], pattern: "^a+$", required: true },
+    ]);
+  });
+
+  test("string: a default makes it optional unless required says otherwise", () => {
+    expect(parse({ name: "t", label: "T", kind: "string", default: "x" })[0]?.required).toBe(false);
+    expect(
+      parse({ name: "t", label: "T", kind: "string", default: "x", required: true })[0]?.required,
+    ).toBe(true);
+    expect(parse({ name: "t", label: "T", kind: "string", required: false })[0]?.required).toBe(
+      false,
+    );
+  });
+
+  test("hosts: no options, custom, or pattern", () => {
+    expect(
+      parse({
+        name: "h",
+        label: "Hosts",
+        kind: "hosts",
+        options: [{ value: "a", label: "A" }],
+        pattern: "x",
+      }),
+    ).toEqual([{ name: "h", label: "Hosts", kind: "hosts", options: [], required: true }]);
+  });
+
+  test("host: unchanged, and required when it has no default", () => {
+    expect(parse({ name: "h", label: "Host", kind: "host", custom: { label: "Other" } })).toEqual([
+      {
+        name: "h",
+        label: "Host",
+        kind: "host",
+        options: [],
+        custom: { label: "Other" },
+        required: true,
+      },
+    ]);
+  });
+
+  test("an unknown kind is dropped", () => {
+    expect(parse({ name: "x", label: "X", kind: "number" })).toEqual([]);
+  });
+});
+
+describe("setting validation", () => {
+  const string = (over: Partial<ParsedSetting> = {}): ParsedSetting => ({
+    name: "s",
+    label: "S",
+    kind: "string",
+    options: [],
+    required: true,
+    ...over,
+  });
+  const hosts: ParsedSetting = {
+    name: "h",
+    label: "H",
+    kind: "hosts",
+    options: [],
+    required: true,
+  };
+
+  test("a required empty value is a problem; an optional one is not", () => {
+    expect(settingProblem(string(), "  ")).toBe("Required.");
+    expect(settingProblem(string({ required: false }), "")).toBeNull();
+  });
+
+  test("a string value must match the pattern", () => {
+    const tenant = string({ pattern: "^[0-9a-fA-F-]{36}$" });
+    expect(settingProblem(tenant, "00000000-0000-0000-0000-000000000000")).toBeNull();
+    expect(settingProblem(tenant, "not-a-tenant")).toMatch(/expected format/);
+  });
+
+  test("an invalid pattern does not block the value (the server validates it)", () => {
+    expect(settingProblem(string({ pattern: "(" }), "x")).toBeNull();
+  });
+
+  test("each host of a hosts value must be an exact hostname", () => {
+    expect(settingProblem(hosts, "a.example.com,b.example.com")).toBeNull();
+    expect(settingProblem(hosts, "a.example.com,*.example.com")).toMatch(/\*\.example\.com/);
+    expect(settingProblem(hosts, "https://a.example.com")).not.toBeNull();
+  });
+
+  test("splitHosts takes commas and whitespace and lowercases", () => {
+    expect(splitHosts(" A.example.com, b.example.com\nc.example.com ,, ")).toEqual([
+      "a.example.com",
+      "b.example.com",
+      "c.example.com",
+    ]);
+  });
+
+  test("isExactHostname rejects ports, wildcards, and bad labels", () => {
+    expect(isExactHostname("graph.microsoft.com")).toBe(true);
+    expect(isExactHostname("localhost")).toBe(true);
+    expect(isExactHostname("a.example.com:443")).toBe(false);
+    expect(isExactHostname("*.example.com")).toBe(false);
+    expect(isExactHostname("-a.example.com")).toBe(false);
+    expect(isExactHostname("a..example.com")).toBe(false);
   });
 });

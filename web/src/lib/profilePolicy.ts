@@ -18,7 +18,7 @@ export interface DerivedProvider {
 
 export interface DerivedCredential {
   provider: string | null;
-  kind: "mint" | "inject" | "broker" | "literal";
+  kind: "mint" | "inject" | "federated" | "broker" | "literal";
   label: string;
   detail: string;
 }
@@ -91,21 +91,31 @@ export function derivePolicy(
       ? [...harnessEgress.allowHosts, ...harnessEgress.allowHostPatterns]
       : [];
 
-  const credentials: DerivedCredential[] = providers.map((p) =>
-    p.view.credentialSource === "mint"
-      ? {
+  const credentials: DerivedCredential[] = providers.map((p): DerivedCredential => {
+    switch (p.view.credentialSource) {
+      case "mint":
+        return {
           provider: p.view.provider,
           kind: "mint",
           label: `${p.view.name} token`,
           detail: "minted per session",
-        }
-      : {
+        };
+      case "federated":
+        return {
+          provider: p.view.provider,
+          kind: "federated",
+          label: `${p.view.name} token`,
+          detail: "exchanged for a signed identity token · no stored secret",
+        };
+      case "inject":
+        return {
           provider: p.view.provider,
           kind: "inject",
           label: `${p.view.name} credential`,
           detail: "brokered · never in sandbox",
-        },
-  );
+        };
+    }
+  });
   for (const s of draft.secrets) {
     if (!s.envVar) continue;
     credentials.push({

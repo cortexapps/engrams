@@ -11,7 +11,12 @@ import {
   useIntegrationConnections,
 } from "@/hooks/useIntegrations";
 import { useProfiles } from "@/hooks/useProfiles";
-import { fallbackIdentity, type Access } from "@/lib/connectorModel";
+import {
+  asCredentialSource,
+  fallbackIdentity,
+  type Access,
+  type CredentialSource,
+} from "@/lib/connectorModel";
 import { builtinLogo } from "@/lib/connectorLogos";
 import type { ProviderCatalogEntry } from "@/gen/engram/app/v1/integration_pb";
 
@@ -39,7 +44,7 @@ export interface ConnectorView {
   category: string;
   blurb: string;
   icon: { mono: string; color: string; logo?: string };
-  credentialSource: "mint" | "inject";
+  credentialSource: CredentialSource;
   hosts: string[];
   capabilities: ConnectorCapabilityView[];
   status: "connected" | "available" | "needs_reconnect";
@@ -117,7 +122,7 @@ export function useConnectorViews(): ConnectorViewsResult {
         color: e.display?.icon?.color || fb.icon.color,
         ...(logo ? { logo } : {}),
       },
-      credentialSource: e.credentialSource === "mint" ? "mint" : "inject",
+      credentialSource: asCredentialSource(e.credentialSource),
       // A named provider's reachable hosts are whatever its connections allow;
       // the catalog's list is the curated superset it could offer.
       hosts:
@@ -192,7 +197,7 @@ export function catalogToViews(providers: ProviderCatalogEntry[]): ConnectorView
         color: e.display?.icon?.color || fb.icon.color,
         ...(logo ? { logo } : {}),
       },
-      credentialSource: e.credentialSource === "mint" ? "mint" : "inject",
+      credentialSource: asCredentialSource(e.credentialSource),
       hosts: e.hosts,
       capabilities: e.capabilities.map((c) => ({
         action: c.action,

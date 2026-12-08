@@ -39,6 +39,7 @@ import { SPEC_MODE_SYSTEM_PROMPT, type SpecPromptContext } from "../prompts/spec
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
+import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
 import { invalidateRegistry } from "../connectors/registry.ts";
 import type { ModelRouterStore, RouterModelRow } from "../db/model-routers.ts";
 
@@ -425,6 +426,75 @@ const inp = await compileSessionCreateInput(
     const policy = policyOf(inp);
     expect(policy.injects?.[0]?.secret_ref).toBe("acme.token");
     expect(policy.injects?.[0]?.mint_source).toBeNull();
+  });
+});
+
+describe("compileSessionCreateInput: federated connectors", () => {
+  beforeEach(() => invalidateRegistry());
+  afterAll(() => invalidateRegistry());
+
+  const TENANT = "11111111-1111-4111-8111-111111111111";
+  const CLIENT = "22222222-2222-4222-8222-222222222222";
+  const federatedProfile = () =>
+    profile({
+      integrationGrants: [
+        { connectionId: "default-entra_graph", operation: "users:read", resourceConstraints: [] },
+      ],
+    });
+  const federatedDeps = (settings: Record<string, string>): SessionCompileDeps => {
+    const connections = fakeConnections();
+    const get = connections.get;
+    connections.get = async (id) => ({ ...(await get(id))!, config: { settings } });
+    return {
+      ...deps(),
+      connectors: { list: async () => [{ provider: "entra_graph", config: entraGraph }] },
+      connections,
+    };
+  };
+
+  test("the session snapshot holds the resolved exchange and the policy names the connection", async () => {
+    const inp = await compileSessionCreateInput(
+      federatedProfile(),
+      federatedDeps({ tenant_id: TENANT, client_id: CLIENT }),
+    );
+    expect(inp.integrationConnections).toEqual([
+      {
+        id: "default-entra_graph",
+        alias: "default-entra_graph",
+        provider: "entra_graph",
+        displayName: "entra_graph",
+        config: { settings: { tenant_id: TENANT, client_id: CLIENT } },
+        genericOidcIssuer: true,
+        federated: {
+          exchange: "client_assertion",
+          tokenUrl: `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/token`,
+          audience: "api://AzureADTokenExchange",
+          clientId: CLIENT,
+          scopes: ["https://graph.microsoft.com/.default"],
+          subjectScope: "connection",
+        },
+      },
+    ]);
+    const policy = JSON.parse(inp.integrationPolicyJson ?? "{}") as {
+      injects?: Array<Record<string, unknown>>;
+    };
+    expect(policy.injects).toHaveLength(1);
+    expect(policy.injects?.[0]).toMatchObject({
+      hosts: ["graph.microsoft.com"],
+      methods: ["GET"],
+      path_globs: ["/v1.0/users*"],
+      header_name: "Authorization",
+      header_template: "Bearer {}",
+      secret_ref: "",
+      mint_source: { federated: { connection_id: "default-entra_graph", provider: "entra_graph" } },
+    });
+  });
+
+  test("a connection with no settings gets no exchange and no credential", async () => {
+    const inp = await compileSessionCreateInput(federatedProfile(), federatedDeps({}));
+    expect(inp.integrationConnections?.[0]).not.toHaveProperty("federated");
+    const policy = JSON.parse(inp.integrationPolicyJson ?? "{}") as { injects?: unknown[] };
+    expect(policy.injects ?? []).toEqual([]);
   });
 });
 

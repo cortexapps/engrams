@@ -12,22 +12,36 @@
  * The orchestrator owns the connector catalog; it compiles a connector's
  * `credential` block into a wire `CredentialSpec` and the coordinator (the only
  * tier that can unseal/mint) executes — mirroring `IntegrationService.testConnector`.
+ *
+ * A federated connector is the exception: it stores no secret and the
+ * orchestrator holds the signing keys, so both modes run in this process.
  */
 
+import { create } from "@bufbuild/protobuf";
+
+import { config } from "../config.ts";
 import {
   effectiveHosts,
   loadRegistry,
+  renderInjectHeaders,
+  resolveConnectorFederated,
   resolveSettings,
   storedSettingsOf,
   type Connector,
+  type FederatedConnector,
 } from "../connectors/registry.ts";
 import { makeConnectorStore } from "../db/connectors.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import { getDb } from "../db/client.ts";
 import { integrationOp as defaultIntegrationOp } from "../control-plane/client.ts";
-import { CredentialSpecSchema } from "../gen/engram/app/v1/integration_op_pb.ts";
+import {
+  CredentialSpecSchema,
+  ResolvedCredentialSchema,
+} from "../gen/engram/app/v1/integration_op_pb.ts";
 import type { ResolvedCredential } from "../gen/engram/app/v1/integration_op_pb.ts";
 import type { MessageInitShape } from "@bufbuild/protobuf";
+import { makeFederatedMinter, type FederatedMinter, type FederatedToken } from "./federated-mint.ts";
+import { makeGuardedHttps, type HttpsClient } from "./guarded-https.ts";
 
 /** The slice of the coordinator IntegrationOpService this module calls. */
 export type IntegrationOpClient = Pick<
@@ -44,6 +58,61 @@ export interface RunOpDeps {
   /** The provider's stored connector settings (its default connection's
    * `config.settings`), which pick the host. Overridable for tests. */
   settingsFor?: (provider: string) => Promise<Record<string, string>>;
+  federated?: FederatedMinter;
+  /** The client for a federated connector's request. */
+  https?: HttpsClient;
+  now?: () => Date;
+}
+
+let sharedMinter: FederatedMinter | undefined;
+let sharedHttps: HttpsClient | undefined;
+/** The server-side token of each connection, with the exchange it came from. */
+const federatedTokens = new Map<string, { exchange: string; token: FederatedToken }>();
+/** A cached token is not used in its last minute. */
+const TOKEN_REUSE_MARGIN_MS = 60_000;
+
+/**
+ * The access token of a federated connector for a call with no session. Only
+ * the `connection` subject scope has an identity without a session or a
+ * profile.
+ */
+async function federatedToken(
+  c: FederatedConnector,
+  stored: Readonly<Record<string, string>>,
+  deps?: RunOpDeps,
+): Promise<FederatedToken> {
+  const federated = resolveConnectorFederated(c, stored);
+  if (federated.subjectScope !== "connection") {
+    throw new Error(
+      `connector "${c.provider}" has one identity for each ${federated.subjectScope}; a server-side call has none`,
+    );
+  }
+  const connectionIdFor = deps?.connectionIdFor ?? defaultConnectionIdFor;
+  const connectionId = await connectionIdFor(c.provider, `${c.display.name} (default)`);
+  const now = (deps?.now ?? (() => new Date()))();
+  const exchange = JSON.stringify(federated);
+  const cached = federatedTokens.get(connectionId);
+  if (
+    cached?.exchange === exchange &&
+    cached.token.expiresAt.getTime() - now.getTime() > TOKEN_REUSE_MARGIN_MS
+  ) {
+    return cached.token;
+  }
+  const minter = deps?.federated ?? (sharedMinter ??= makeFederatedMinter());
+  const token = await minter.mint(
+    { provider: c.provider, federated },
+    {
+      sessionId: crypto.randomUUID(),
+      organizationId: config.deploymentId,
+      connectionId,
+      provider: c.provider,
+      userId: "automation",
+      profileId: null,
+      profileSnapshotId: null,
+    },
+  );
+  federatedTokens.set(connectionId, { exchange, token });
+  return token;
 }
 
 async function defaultConnectionIdFor(provider: string, displayName: string): Promise<string> {
@@ -64,7 +133,7 @@ export interface IntegrationOpRequest {
   path: string;
   /** Optional body; strings are UTF-8 encoded. */
   body?: Uint8Array | string;
-  /** Defaults to "application/json" coordinator-side when a body is present. */
+  /** Defaults to "application/json" when a body is present. */
   contentType?: string;
 }
 
@@ -85,6 +154,9 @@ async function credentialSpec(
   deps?: RunOpDeps,
   host?: string,
 ): Promise<MessageInitShape<typeof CredentialSpecSchema>> {
+  if (c.credential.source === "federated") {
+    throw new Error(`connector "${c.provider}" has no credential the coordinator can resolve`);
+  }
   if (c.credential.source === "mint") {
     // The coordinator resolves the mint engine by PROVIDER id (not the kind).
     return { source: "mint", mintProvider: c.provider, injects: [] };
@@ -114,15 +186,24 @@ async function resolveConnector(provider: string, deps?: RunOpDeps): Promise<Con
   return c;
 }
 
-/** Resolve the host from the same connection settings used by egress policy. */
-async function connectorHost(c: Connector, deps?: RunOpDeps): Promise<string> {
-  // Only a connector that declares settings has stored values to read; the
-  // rest resolve their static hosts without a connection lookup.
+/**
+ * The stored setting values of a connector. Only a connector that declares
+ * settings has values to read; the rest need no connection lookup.
+ */
+async function storedSettings(c: Connector, deps?: RunOpDeps): Promise<Record<string, string>> {
   const settingsFor = deps?.settingsFor ?? defaultSettingsFor;
-  const stored = (c.settings ?? []).length > 0 ? await settingsFor(c.provider) : {};
+  return (c.settings ?? []).length > 0 ? settingsFor(c.provider) : {};
+}
+
+/** The host from the same connection settings that the egress policy uses. */
+function hostOf(c: Connector, stored: Readonly<Record<string, string>>): string {
   const host = effectiveHosts(c, resolveSettings(c, stored))[0];
   if (!host) throw new Error(`connector "${c.provider}" has no host`);
   return host;
+}
+
+async function connectorHost(c: Connector, deps?: RunOpDeps): Promise<string> {
+  return hostOf(c, await storedSettings(c, deps));
 }
 
 export async function resolveIntegrationHost(provider: string, deps?: RunOpDeps): Promise<string> {
@@ -140,7 +221,32 @@ export async function runIntegrationOp(
 ): Promise<IntegrationOpResult> {
   const client = deps?.integrationOp ?? defaultIntegrationOp;
   const c = await resolveConnector(provider, deps);
-  const host = await connectorHost(c, deps);
+  // One read: the host and the exchange come from the same setting values.
+  const stored = await storedSettings(c, deps);
+  const host = hostOf(c, stored);
+  if (c.credential.source === "federated") {
+    // Without the slash, the path would extend the hostname.
+    if (!req.path.startsWith("/")) throw new Error('the request path must start with "/"');
+    const { token } = await federatedToken({ ...c, credential: c.credential }, stored, deps);
+    const https = deps?.https ?? (sharedHttps ??= makeGuardedHttps());
+    const requestBody = typeof req.body === "string" ? req.body : req.body && new TextDecoder().decode(req.body);
+    const response = await https({
+      url: `https://${host}${req.path}`,
+      method: req.method,
+      headers: {
+        ...renderInjectHeaders(c.credential.injects, host, token),
+        ...(requestBody ? { "content-type": req.contentType ?? "application/json" } : {}),
+      },
+      ...(requestBody ? { body: requestBody } : {}),
+    });
+    return {
+      status: response.status,
+      body: new TextEncoder().encode(response.body),
+      contentType: response.contentType ?? "",
+      // The client fails a response over its size limit; it never cuts one.
+      truncated: false,
+    };
+  }
   const body =
     typeof req.body === "string" ? new TextEncoder().encode(req.body) : (req.body ?? new Uint8Array());
   const resp = await client.runIntegrationOp({
@@ -170,6 +276,17 @@ export async function resolveIntegrationCredential(
 ): Promise<ResolvedCredential> {
   const client = deps?.integrationOp ?? defaultIntegrationOp;
   const c = await resolveConnector(provider, deps);
+  if (c.credential.source === "federated") {
+    const { token, expiresAt } = await federatedToken(
+      { ...c, credential: c.credential },
+      await storedSettings(c, deps),
+      deps,
+    );
+    return create(ResolvedCredentialSchema, {
+      cred: { case: "bearer", value: { token } },
+      expiresAt: expiresAt.toISOString(),
+    });
+  }
   const resp = await client.resolveIntegrationCredential({
     provider,
     credential: await credentialSpec(c, deps),
