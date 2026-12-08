@@ -69,7 +69,7 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   loses its Google Cloud access, so let such sessions end first. If your ingress lists the
   two older paths (the IAP example values did), remove them. The API no longer has
   `GetGoogleCloudSetup` (use `GetConnectionSetup`) or the `google_cloud` fields (use
-  `config_json`). ([#1847])
+  `config_json`). ([#1881])
 - **`ENGRAM_CHUNK_GC_SHARDS_PER_TICK` is gone.** The chunk sweep now sizes its pin set by
   memory: `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB` (default `512`) is the upper limit, and each
   sweep covers as many shards as fit in it. The old variable is ignored. If you set it to
@@ -513,3 +513,4 @@ The first tagged release. See the
 [#1860]: https://github.com/cortexapps/engrams/pull/1860
 [#1869]: https://github.com/cortexapps/engrams/pull/1869
 [#1874]: https://github.com/cortexapps/engrams/pull/1874
+[#1881]: https://github.com/cortexapps/engrams/pull/1881
