@@ -53,23 +53,9 @@ service IntegrationService {
   rpc DeleteConnection(DeleteConnectionRequest) returns (DeleteConnectionResponse);
   rpc TestConnection(TestConnectionRequest) returns (TestConnectionResponse);
   rpc SetConnectionEnabled(SetConnectionEnabledRequest) returns (SetConnectionEnabledResponse);
-  rpc GetGoogleCloudSetup(GetGoogleCloudSetupRequest) returns (GetGoogleCloudSetupResponse);
   // Admin-only: the values an identity provider needs to trust a federated
   // connection of this deployment.
   rpc GetConnectionSetup(GetConnectionSetupRequest) returns (GetConnectionSetupResponse);
-}
-
-message GoogleCloudConnectionConfig {
-  // Full provider resource:
-  // //iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
-  string workload_identity_provider = 1;
-  string service_account_email = 2;
-  // Exact Google API hosts and explicit non-googleapis targets such as GKE API
-  // servers. Wildcards and URLs are rejected.
-  repeated string endpoints = 3;
-  // Optional exact PostgreSQL instance connection name: project:region:instance.
-  // The guest can open only this target through the host Cloud SQL tunnel.
-  string cloud_sql_postgres_instance = 4;
 }
 
 message IntegrationConnection {
@@ -81,16 +67,12 @@ message IntegrationConnection {
   string tested_at = 6;
   string created_at = 7;
   string updated_at = 8;
-  // Set for a Google Cloud connection, for clients that predate `config_json`.
-  GoogleCloudConnectionConfig google_cloud = 9;
+  reserved 9, 12;
+  reserved "google_cloud", "generic_oidc_issuer";
   bool is_default = 10;
   // The connection's setting values as JSON: {"settings": {"<name>": "<value>"}}.
   // The names are the connector's `settings`.
   string config_json = 11;
-  // False for a connection whose identity provider still trusts the issuer
-  // path that only Google Cloud connections had. Such a connection keeps that
-  // issuer until an administrator moves it (UpdateConnection.use_generic_issuer).
-  bool generic_oidc_issuer = 12;
 }
 
 message ListConnectionsRequest {}
@@ -100,8 +82,8 @@ message CreateConnectionRequest {
   string alias = 1;
   string provider = 2;
   string display_name = 3;
-  // Read only when `config_json` is empty.
-  GoogleCloudConnectionConfig google_cloud = 4;
+  reserved 4;
+  reserved "google_cloud";
   // The setting values, in the form of IntegrationConnection.config_json.
   string config_json = 5;
 }
@@ -111,13 +93,10 @@ message UpdateConnectionRequest {
   string id = 1;
   string alias = 2;
   string display_name = 3;
-  // Read only when `config_json` is empty.
-  GoogleCloudConnectionConfig google_cloud = 4;
+  reserved 4, 6;
+  reserved "google_cloud", "use_generic_issuer";
   // The setting values, in the form of IntegrationConnection.config_json.
   string config_json = 5;
-  // Move the connection to the deployment's issuer. The identity provider
-  // must trust that issuer before the next test. False keeps the current one.
-  bool use_generic_issuer = 6;
 }
 message UpdateConnectionResponse { IntegrationConnection connection = 1; }
 
@@ -134,16 +113,6 @@ message TestConnectionResponse { bool ok = 1; string message = 2; }
 
 message SetConnectionEnabledRequest { string id = 1; bool enabled = 2; }
 message SetConnectionEnabledResponse { IntegrationConnection connection = 1; }
-
-message GetGoogleCloudSetupRequest { string id = 1; }
-message GetGoogleCloudSetupResponse {
-  string issuer = 1;
-  string audience = 2;
-  string subject_attribute = 3;
-  string connection_attribute = 4;
-  string gcloud_script = 5;
-  string terraform = 6;
-}
 
 message GetConnectionSetupRequest {
   // The connection id (for a singleton connector, its default connection).
@@ -169,9 +138,8 @@ message GetConnectionSetupResponse {
   string script = 7;
   // The same configuration as Terraform, when the connector has one.
   string terraform = 8;
-  // The issuer of a connection that the deployment creates now. It differs
-  // from `issuer` while the connection still uses an older issuer.
-  string current_issuer = 9;
+  reserved 9;
+  reserved "current_issuer";
 }
 
 message Connector {

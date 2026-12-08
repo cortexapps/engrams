@@ -113,9 +113,6 @@ export function NamedConnectionsPanel({ view }: { view: ConnectorView }) {
                       <StatusDot tone={connection.enabled ? "nominal" : "muted"} size={6} />
                       {connectionStatusLabel(connection)}
                     </span>
-                    {!connection.genericOidcIssuer && (
-                      <span className="text-xs text-instrument-caution-ink">Older issuer</span>
-                    )}
                   </div>
                   <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
                     {connection.alias}

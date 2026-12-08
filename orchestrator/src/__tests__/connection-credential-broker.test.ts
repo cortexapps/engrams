@@ -248,16 +248,15 @@ describe("named-connection credential broker", () => {
     const app = makeConnectionCredentialBrokerRoute({
       db: {} as never,
       bearer: "broker-secret",
-      sessions: sessionStore({ ...connection, genericOidcIssuer: true, federated: pinned }),
+      sessions: sessionStore({ ...connection, federated: pinned }),
       sessionStatus: async () => "active",
       federated: minter,
     });
     expect((await app.request(path, post(body))).status).toBe(200);
     expect(minter.calls[0]?.connection.federated).toEqual(pinned);
-    expect(minter.calls[0]?.connection.genericOidcIssuer).toBe(true);
   });
 
-  test("an older Google Cloud snapshot mints with the issuer its flag selects", async () => {
+  test("a Google Cloud snapshot mints with the deployment issuer", async () => {
     const mintFor = async (snapshot: IntegrationConnectionSnapshot) => {
       const calls: GuardedRequest[] = [];
       const app = makeConnectionCredentialBrokerRoute({
@@ -293,15 +292,12 @@ describe("named-connection credential broker", () => {
       return decodePart(sts.get("subject_token")!, 1);
     };
 
-    // A snapshot with no flag: its pool trusts the Google-only issuer.
     expect(await mintFor(connection)).toMatchObject({
-      iss: "https://tenant.example/api/v1/integrations/google-cloud/oidc",
+      iss: "https://tenant.example/api/v1/oidc",
       sub: "session-1",
       engrams_organization: "tenant-1",
       engrams_connection: "connection-1",
     });
-    expect((await mintFor({ ...connection, genericOidcIssuer: true })).iss)
-      .toBe("https://tenant.example/api/v1/oidc");
   });
 
   test("an older Google Cloud snapshot whose config does not resolve an exchange fails the mint", async () => {
@@ -418,7 +414,6 @@ describe("federated connection minting", () => {
     provider: "entra_graph",
     displayName: "Microsoft Graph",
     config: { settings: { tenant_id: "tenant-1" } },
-    genericOidcIssuer: true,
     federated: spec,
   };
 
@@ -471,7 +466,6 @@ describe("federated connection minting", () => {
     expect((await app.request(path, post(body))).status).toBe(200);
     expect(minted).toHaveLength(1);
     expect(minted[0]?.connection.federated).toEqual(spec);
-    expect(minted[0]?.connection.genericOidcIssuer).toBe(true);
     expect(minted[0]?.identity).toMatchObject({
       sessionId: "session-1",
       connectionId: "connection-1",

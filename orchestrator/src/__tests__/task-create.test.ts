@@ -163,7 +163,6 @@ const fakeConnections = (): IntegrationConnectionStore => {
         provider,
         displayName: provider,
         isDefault: id.startsWith("default-"),
-        genericOidcIssuer: true,
         config: {},
         enabled: true,
         testedAt: new Date(0),
@@ -1162,7 +1161,6 @@ describe("compileSessionCreateInput", () => {
       provider: "gcp",
       displayName: "Dev VM",
       isDefault: false,
-      genericOidcIssuer: true,
       config: {
         workloadIdentityProvider:
           "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/engrams-dev",
@@ -1208,8 +1206,8 @@ describe("compileSessionCreateInput", () => {
           serviceAccountEmail: "dev-vm@example-project.iam.gserviceaccount.com",
           endpoints: ["compute.googleapis.com", "tunnel.cloudproxy.app"],
         },
-        // The session keeps the issuer its connection had at launch. It holds
-        // no exchange: the broker resolves that from this config.
+        // The snapshot holds no exchange: the broker resolves that from this
+        // config.
         genericOidcIssuer: true,
       },
     ]);

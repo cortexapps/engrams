@@ -37,7 +37,7 @@ export interface ConnectionFormValues {
   configJson: string;
 }
 
-export function ConnectionFormDialog({
+function ConnectionFormDialog({
   open,
   onOpenChange,
   title,

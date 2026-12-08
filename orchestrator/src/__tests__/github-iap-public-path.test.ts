@@ -29,15 +29,19 @@ describe("GitHub webhook IAP exemption", () => {
     expect(isIapPublicPath("/api/v1/hooks/Bad_Slug", "POST")).toBe(false);
   });
 
-  test.each(["/api/v1/oidc", "/api/v1/integrations/google-cloud/oidc"])(
-    "publishes only the exact discovery and JWKS paths of issuer %s",
-    (issuerPath) => {
-      expect(isIapPublicPath(`${issuerPath}/.well-known/openid-configuration`)).toBe(true);
-      expect(isIapPublicPath(`${issuerPath}/jwks`)).toBe(true);
-      expect(isIapPublicPath(`${issuerPath}/jwks`, "POST")).toBe(false);
-      expect(isIapPublicPath(`${issuerPath}/token`)).toBe(false);
-      expect(isIapPublicPath(`${issuerPath}/jwks/extra`)).toBe(false);
-      expect(isIapPublicPath(issuerPath)).toBe(false);
-    },
-  );
+  test("publishes only the exact discovery and JWKS paths of the OIDC issuer", () => {
+    const issuerPath = "/api/v1/oidc";
+    expect(isIapPublicPath(`${issuerPath}/.well-known/openid-configuration`)).toBe(true);
+    expect(isIapPublicPath(`${issuerPath}/jwks`)).toBe(true);
+    expect(isIapPublicPath(`${issuerPath}/jwks`, "POST")).toBe(false);
+    expect(isIapPublicPath(`${issuerPath}/token`)).toBe(false);
+    expect(isIapPublicPath(`${issuerPath}/jwks/extra`)).toBe(false);
+    expect(isIapPublicPath(issuerPath)).toBe(false);
+  });
+
+  test("the old Google Cloud issuer paths are not public", () => {
+    const oldPath = "/api/v1/integrations/google-cloud/oidc";
+    expect(isIapPublicPath(`${oldPath}/.well-known/openid-configuration`)).toBe(false);
+    expect(isIapPublicPath(`${oldPath}/jwks`)).toBe(false);
+  });
 });

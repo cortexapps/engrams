@@ -189,7 +189,6 @@ export function snapshotConnectionStore(
 ): IntegrationConnectionStore {
   const rows: IntegrationConnectionRow[] = policy.integrationConnections.map((connection) => ({
     ...connection,
-    genericOidcIssuer: connection.genericOidcIssuer ?? false,
     isDefault: false,
     enabled: true,
     testedAt: null,

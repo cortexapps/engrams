@@ -70,15 +70,11 @@ function googleConfig(over: Record<string, unknown> = {}): Record<string, unknow
 }
 
 /** A Google Cloud connection with its exchange resolved from the built-in connector. */
-function googleConnection(
-  config: Record<string, unknown> = googleConfig(),
-  genericOidcIssuer?: boolean,
-): FederatedConnection {
+function googleConnection(config: Record<string, unknown> = googleConfig()): FederatedConnection {
   const connector = connectorRegistry().get("gcp");
   if (!connector) throw new Error("the built-in gcp connector is missing");
   return {
     provider: "gcp",
-    ...(genericOidcIssuer === undefined ? {} : { genericOidcIssuer }),
     federated: resolved(connector, connectionSettings({ provider: "gcp", config })),
     config,
   };
@@ -144,7 +140,7 @@ describe("Google Cloud mint", () => {
       baseUrl: "https://tenant.example",
     });
     const token = await minter.mint(
-      googleConnection(googleConfig({ cloudSqlPostgresInstance: "customer:us-central1:prod" }), true),
+      googleConnection(googleConfig({ cloudSqlPostgresInstance: "customer:us-central1:prod" })),
       IDENTITY,
       "cloud_sql_login",
     );
@@ -189,7 +185,7 @@ describe("Google Cloud mint", () => {
     for (const purpose of ["api", "cloud_sql_admin", "cloud_sql_login"]) {
       const google = fakeGoogle();
       const minter = makeFederatedMinter({ signer, https: google.https, now: () => NOW });
-      await minter.mint(googleConnection(config, true), IDENTITY, purpose);
+      await minter.mint(googleConnection(config), IDENTITY, purpose);
       scopes.push(JSON.parse(google.calls[1]!.body!).scope);
       expect(googleOAuthScope(purpose)).toBe(GOOGLE_OAUTH_SCOPES[purpose as keyof typeof GOOGLE_OAUTH_SCOPES]);
     }
@@ -203,33 +199,14 @@ describe("Google Cloud mint", () => {
   test("an unknown purpose and a Cloud SQL purpose with no instance mint nothing", async () => {
     const google = fakeGoogle();
     const minter = makeFederatedMinter({ signer, https: google.https, now: () => NOW });
-    await expect(minter.mint(googleConnection(googleConfig(), true), IDENTITY, "cloud_sql_login"))
+    await expect(minter.mint(googleConnection(), IDENTITY, "cloud_sql_login"))
       .rejects.toThrow("Cloud SQL credential requested without a configured instance");
     const withInstance = googleConfig({ cloudSqlPostgresInstance: "customer:us-central1:prod" });
-    await expect(minter.mint(googleConnection(withInstance, true), IDENTITY, "storage"))
+    await expect(minter.mint(googleConnection(withInstance), IDENTITY, "storage"))
       .rejects.toThrow('unsupported Google credential purpose "storage"');
     // Each is refused before a request leaves.
     expect(google.calls).toEqual([]);
     expect(() => googleOAuthScope("storage")).toThrow(/unsupported Google credential purpose/);
-  });
-
-  test("the issuer follows the connection's flag", async () => {
-    const issuerOf = async (genericOidcIssuer?: boolean) => {
-      const google = fakeGoogle();
-      const minter = makeFederatedMinter({
-        signer,
-        https: google.https,
-        now: () => NOW,
-        baseUrl: "https://tenant.example",
-      });
-      await minter.mint(googleConnection(googleConfig(), genericOidcIssuer), IDENTITY);
-      return decodePart(new URLSearchParams(google.calls[0]!.body).get("subject_token")!, 1).iss;
-    };
-    // A connection from an earlier build has no flag: its pool trusts the
-    // Google-only issuer.
-    expect(await issuerOf(undefined)).toBe("https://tenant.example/api/v1/integrations/google-cloud/oidc");
-    expect(await issuerOf(false)).toBe("https://tenant.example/api/v1/integrations/google-cloud/oidc");
-    expect(await issuerOf(true)).toBe("https://tenant.example/api/v1/oidc");
   });
 
   test("a failed exchange step reports its status and stops", async () => {

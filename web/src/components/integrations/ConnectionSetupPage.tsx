@@ -2,8 +2,6 @@
  * ConnectionSetupPage — the setup of one named connection: the values its
  * identity provider needs, the setup files the connector supplies (a shell
  * script and Terraform), its settings, and the test and enable controls.
- * A connection that still uses the older issuer URL gets the action that
- * moves it to the current one.
  */
 
 import { useState } from "react";
@@ -30,7 +28,6 @@ import {
   useConnectionSetup,
   useConnectors,
   useIntegrationConnections,
-  useUpdateConnection,
 } from "@/hooks/useIntegrations";
 import {
   connectionSettingValues,
@@ -44,7 +41,7 @@ import {
   ConnectionTestEnableControls,
   type ConnectionControlResult,
 } from "./ConnectionTestEnableControls";
-import { ConnectionFormDialog, EditConnectionDialog } from "./ConnectionFormDialog";
+import { EditConnectionDialog } from "./ConnectionFormDialog";
 import { connectionStatusLabel } from "./NamedConnectionsPanel";
 import { OidcFederationSetupCard } from "./OidcFederationSetupCard";
 import { ProviderTile } from "./ProviderTile";
@@ -167,15 +164,6 @@ export function ConnectionSetupWorkspace({
         </aside>
 
         <div className="flex min-w-0 flex-col gap-5">
-          {!connection.genericOidcIssuer && (
-            <IssuerMoveCard
-              connection={connection}
-              settings={settings}
-              currentIssuer={setup.data?.currentIssuer}
-              onMoved={() => onConfigChanged("Connection moved. Test it, then enable it.")}
-            />
-          )}
-
           <OidcFederationSetupCard
             connectionId={connection.id}
             subjectScope={subjectScope}
@@ -286,107 +274,6 @@ function SettingValues({
         );
       })}
     </dl>
-  );
-}
-
-/**
- * The move from the older issuer URL to the deployment's current one. The
- * request also carries the settings, so the administrator can name a new
- * identity provider in the same step.
- */
-function IssuerMoveCard({
-  connection,
-  settings,
-  currentIssuer,
-  onMoved,
-}: {
-  connection: IntegrationConnection;
-  settings: ParsedSetting[];
-  /** The issuer URL after the move. Absent while the setup values load. */
-  currentIssuer: string | undefined;
-  onMoved: () => void;
-}) {
-  const update = useUpdateConnection();
-  const [confirming, setConfirming] = useState(false);
-  const close = (open: boolean) => {
-    if (!open) update.reset();
-    setConfirming(open);
-  };
-
-  return (
-    <section className="rounded-lg border border-instrument-caution/40 bg-instrument-caution/[0.06] p-4">
-      <div className="flex items-start gap-3">
-        <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-instrument-caution-ink" />
-        <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <h2 className="text-sm font-semibold">This connection uses an older issuer URL</h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Its identity tokens use an issuer URL that only older connections use. Move it to the
-            current issuer URL of this deployment. First add an identity provider in your cloud
-            account that trusts the current issuer URL. Give it the same audience rule, attribute
-            mapping, and condition as the identity provider this connection uses now.
-          </p>
-          {currentIssuer && (
-            <p className="text-xs text-muted-foreground">
-              Current issuer URL: <code className="font-mono break-all">{currentIssuer}</code>
-            </p>
-          )}
-          <Button size="sm" variant="outline" className="w-fit" onClick={() => setConfirming(true)}>
-            Move to the current issuer
-          </Button>
-        </div>
-      </div>
-
-      <ConnectionFormDialog
-        open={confirming}
-        onOpenChange={close}
-        title="Move to the current issuer"
-        description="Read these points before you move the connection."
-        settings={settings}
-        connection={connection}
-        notice={<IssuerMoveNotice currentIssuer={currentIssuer} />}
-        submitLabel="Move connection"
-        pending={update.isPending}
-        error={update.error}
-        onSubmit={(values) =>
-          update.mutate(
-            { id: connection.id, ...values, useGenericIssuer: true },
-            {
-              onSuccess: () => {
-                close(false);
-                onMoved();
-              },
-            },
-          )
-        }
-      />
-    </section>
-  );
-}
-
-function IssuerMoveNotice({ currentIssuer }: { currentIssuer: string | undefined }) {
-  return (
-    <ul className="list-disc space-y-1.5 rounded-md border border-instrument-caution/30 bg-instrument-caution/[0.07] py-3 pr-3 pl-7 text-xs leading-relaxed text-muted-foreground">
-      <li>
-        After the move, the connection sends identity tokens with a new issuer URL
-        {currentIssuer ? (
-          <>
-            : <code className="font-mono break-all">{currentIssuer}</code>
-          </>
-        ) : (
-          "."
-        )}
-      </li>
-      <li>
-        Your cloud account must have an identity provider that trusts the new issuer URL. Add a new
-        identity provider before the move, and put its name in the settings above. Do not change the
-        identity provider that running sessions use.
-      </li>
-      <li>Sessions that are already running keep the old issuer.</li>
-      <li>
-        The connection becomes disabled. It must pass its test again before you can enable it.
-      </li>
-      <li className="font-medium text-foreground">You cannot undo this change.</li>
-    </ul>
   );
 }
 

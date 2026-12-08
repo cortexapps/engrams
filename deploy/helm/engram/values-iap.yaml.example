@@ -152,15 +152,6 @@ web:
           - path: /api/v1/oidc/jwks
             pathType: Exact
             service: '{{ include "engram.orchestrator.fullname" . }}-webhooks'
-          # The issuer of Google Cloud connections created before the
-          # /api/v1/oidc issuer existed. Keep both paths while such a
-          # connection exists.
-          - path: /api/v1/integrations/google-cloud/oidc/.well-known/openid-configuration
-            pathType: Exact
-            service: '{{ include "engram.orchestrator.fullname" . }}-webhooks'
-          - path: /api/v1/integrations/google-cloud/oidc/jwks
-            pathType: Exact
-            service: '{{ include "engram.orchestrator.fullname" . }}-webhooks'
           # Everything else on the app host → web nginx (IAP).
           - path: /
             pathType: Prefix

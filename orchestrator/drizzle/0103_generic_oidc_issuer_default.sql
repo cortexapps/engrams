@@ -1,0 +1,1 @@
+ALTER TABLE "integration_connection" ALTER COLUMN "generic_oidc_issuer" SET DEFAULT true;

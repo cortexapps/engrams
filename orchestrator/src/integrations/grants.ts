@@ -43,9 +43,7 @@ export function snapshotConnection(
     provider: row.provider,
     displayName: row.displayName,
     config: structuredClone(row.config),
-    // Written only when set, so a row from an earlier build snapshots to the
-    // shape that build wrote.
-    ...(row.genericOidcIssuer ? { genericOidcIssuer: true } : {}),
+    genericOidcIssuer: true,
     ...(federated ? { federated } : {}),
   };
 }

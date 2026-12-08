@@ -10,47 +10,23 @@ import {
 } from "../db/integration-oidc-keys.ts";
 
 export const OIDC_ISSUER_PATH = "/api/v1/oidc";
-/** Google Cloud WIF pools created before ADR 0127 pin this issuer. */
-export const LEGACY_GOOGLE_OIDC_ISSUER_PATH = "/api/v1/integrations/google-cloud/oidc";
 
 export const OIDC_DISCOVERY_SUFFIX = "/.well-known/openid-configuration";
 export const OIDC_JWKS_SUFFIX = "/jwks";
 
 /** Every path a relying party fetches without credentials. */
 export const OIDC_PUBLIC_PATHS: readonly string[] = [
-  OIDC_ISSUER_PATH,
-  LEGACY_GOOGLE_OIDC_ISSUER_PATH,
-].flatMap((path) => [`${path}${OIDC_DISCOVERY_SUFFIX}`, `${path}${OIDC_JWKS_SUFFIX}`]);
+  `${OIDC_ISSUER_PATH}${OIDC_DISCOVERY_SUFFIX}`,
+  `${OIDC_ISSUER_PATH}${OIDC_JWKS_SUFFIX}`,
+];
 
-function issuerAt(path: string, baseUrl: string): string {
+/** The `iss` of every assertion, and the URL a relying party fetches discovery from. */
+export function oidcIssuer(baseUrl: string = config.baseUrl): string {
   const issuer = new URL(baseUrl);
-  issuer.pathname = path;
+  issuer.pathname = OIDC_ISSUER_PATH;
   issuer.search = "";
   issuer.hash = "";
   return issuer.toString();
-}
-
-export function oidcIssuer(baseUrl: string = config.baseUrl): string {
-  return issuerAt(OIDC_ISSUER_PATH, baseUrl);
-}
-
-export function legacyGoogleOidcIssuer(baseUrl: string = config.baseUrl): string {
-  return issuerAt(LEGACY_GOOGLE_OIDC_ISSUER_PATH, baseUrl);
-}
-
-/**
- * The `iss` a connection's assertions carry. Only a Google Cloud connection
- * without the flag uses the legacy issuer: its WIF pool pins that URL. The
- * argument is a connection row or a session's snapshot of one; a snapshot from
- * an earlier build has no flag.
- */
-export function connectionIssuer(
-  connection: { provider: string; genericOidcIssuer?: boolean },
-  baseUrl: string = config.baseUrl,
-): string {
-  return connection.provider === "gcp" && !connection.genericOidcIssuer
-    ? legacyGoogleOidcIssuer(baseUrl)
-    : oidcIssuer(baseUrl);
 }
 
 /**

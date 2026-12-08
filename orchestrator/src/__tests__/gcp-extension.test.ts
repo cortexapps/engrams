@@ -59,7 +59,6 @@ function grant(
       provider: "gcp",
       displayName: "Production read only",
       isDefault: false,
-      genericOidcIssuer: true,
       config: {
         workloadIdentityProvider: PROVIDER,
         serviceAccountEmail: SERVICE_ACCOUNT,

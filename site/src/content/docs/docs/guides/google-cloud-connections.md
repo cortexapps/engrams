@@ -65,28 +65,6 @@ the connection snapshot it launched with and can refresh from it until it ends; 
 off, revoke the Google-side binding or end the session. Editing a connection disables it, so
 test again before you re-enable it.
 
-## Move a connection to the current issuer URL
-
-Each connection sends identity tokens with an issuer URL. A connection made on an earlier
-version uses an older issuer URL, and its list entry shows **Older issuer**. Such a
-connection continues to work. Move it when you can, because a later version removes the
-older URL.
-
-A Google provider trusts one issuer URL, so do not edit the provider that the connection
-uses now: sessions that are running depend on it.
-
-1. Open the setup page of the connection. It shows the current issuer URL.
-2. In the same pool, add a second OIDC provider. Give it the current issuer URL, its own
-   full resource name as the allowed audience, and the attribute mapping and attribute
-   condition of the first provider.
-3. Select **Move to the current issuer**, put the resource name of the new provider in
-   **Workload identity provider**, and confirm. You cannot undo the move.
-4. Test the connection, then enable it. The move disables the connection until its test
-   passes, so new sessions cannot use it during that time.
-
-Sessions that started before the move keep the older issuer URL and the first provider until
-they end. Delete the first provider after those sessions end.
-
 ## Resource constraints
 
 Google IAM on the target service account is the primary boundary. A profile can add a second,

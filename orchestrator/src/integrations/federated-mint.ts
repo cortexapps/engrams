@@ -3,7 +3,7 @@
 import { connectorExtension } from "../connectors/extensions.ts";
 import { exchangeFederated, type FederatedSpec } from "./federated-exchange.ts";
 import { makeGuardedHttps, type HttpsClient } from "./guarded-https.ts";
-import { connectionIssuer, deploymentOidcSigner, type MintIdentity, type OidcSigner } from "./oidc.ts";
+import { deploymentOidcSigner, oidcIssuer, type MintIdentity, type OidcSigner } from "./oidc.ts";
 
 /**
  * The lifetime given to a token whose endpoint sends no `expires_in`. It is
@@ -15,7 +15,6 @@ const UNSTATED_TOKEN_LIFETIME_MS = 10 * 60_000;
 /** A connection row or snapshot that holds a resolved exchange. */
 export interface FederatedConnection {
   provider: string;
-  genericOidcIssuer?: boolean;
   federated: FederatedSpec;
   /** The stored config. The provider's extension reads it; the exchange does not. */
   config?: Readonly<Record<string, unknown>>;
@@ -58,7 +57,7 @@ export function makeFederatedMinter(deps: {
       const https = deps.https ?? extension?.tokenClient ?? (guarded ??= makeGuardedHttps());
       const spec = connection.federated;
       const assertion = await signer.signAssertion({
-        issuer: connectionIssuer(connection, deps.baseUrl),
+        issuer: oidcIssuer(deps.baseUrl),
         audience: spec.audience,
         subjectScope: spec.subjectScope,
         identity,

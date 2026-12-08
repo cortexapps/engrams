@@ -39,7 +39,6 @@ import {
   storedSettingsOf,
   connectionSettings,
   settingsComplete,
-  splitHostsValue,
   validateSettingValue,
   type Connector,
   type OauthCredentialStatus,
@@ -64,7 +63,6 @@ import { makeGuardedHttps, type HttpsClient } from "../integrations/guarded-http
 import {
   OIDC_JWKS_SUFFIX,
   assertionSubject,
-  connectionIssuer,
   issuerProblem,
   oidcIssuer,
   subjectFormat,
@@ -272,51 +270,29 @@ function settingsProblem(c: Connector, values: Readonly<Record<string, string>>)
   return null;
 }
 
-/** The Google Cloud config message, which clients older than `config_json` read and send. */
-interface GoogleCloudProtoConfig {
-  workloadIdentityProvider: string;
-  serviceAccountEmail: string;
-  endpoints: string[];
-  cloudSqlPostgresInstance: string;
-}
-
-/** The provider whose connections the `google_cloud` field describes. */
-const GOOGLE_CLOUD_PROVIDER = "gcp";
-
 /** The setting values a create or update request carries. */
-function requestSettings(req: { configJson: string; googleCloud?: GoogleCloudProtoConfig }): Record<string, string> {
-  if (req.configJson) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(req.configJson);
-    } catch (error) {
-      throw new ConnectError(`config_json is not valid JSON: ${errorMessage(error)}`, Code.InvalidArgument);
-    }
-    const settings = (parsed as { settings?: unknown } | null)?.settings;
-    if (
-      typeof settings !== "object" || settings === null || Array.isArray(settings) ||
-      !Object.values(settings).every((value) => typeof value === "string")
-    ) {
-      throw new ConnectError('config_json must be {"settings": {"<name>": "<value>"}}', Code.InvalidArgument);
-    }
-    return { ...(settings as Record<string, string>) };
+function requestSettings(req: { configJson: string }): Record<string, string> {
+  if (!req.configJson) throw new ConnectError("the connection config is required", Code.InvalidArgument);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(req.configJson);
+  } catch (error) {
+    throw new ConnectError(`config_json is not valid JSON: ${errorMessage(error)}`, Code.InvalidArgument);
   }
-  const google = req.googleCloud;
-  const settings = google && connectorExtension(GOOGLE_CLOUD_PROVIDER)?.settingsOf({
-    workloadIdentityProvider: google.workloadIdentityProvider,
-    serviceAccountEmail: google.serviceAccountEmail,
-    // The message accepts any case and repeated hosts.
-    endpoints: [...new Set(google.endpoints.map((endpoint) => endpoint.toLowerCase()))],
-    cloudSqlPostgresInstance: google.cloudSqlPostgresInstance || undefined,
-  });
-  if (!settings) throw new ConnectError("the connection config is required", Code.InvalidArgument);
-  return settings;
+  const settings = (parsed as { settings?: unknown } | null)?.settings;
+  if (
+    typeof settings !== "object" || settings === null || Array.isArray(settings) ||
+    !Object.values(settings).every((value) => typeof value === "string")
+  ) {
+    throw new ConnectError('config_json must be {"settings": {"<name>": "<value>"}}', Code.InvalidArgument);
+  }
+  return { ...(settings as Record<string, string>) };
 }
 
 /** Validate a request's setting values and give the config to store. */
 function configFromRequest(
   connector: FederatedConnector,
-  req: { configJson: string; googleCloud?: GoogleCloudProtoConfig },
+  req: { configJson: string },
 ): Record<string, unknown> {
   const settings = Object.fromEntries(
     Object.entries(requestSettings(req)).filter(([, value]) => value !== ""),
@@ -348,17 +324,6 @@ function connectionToProto(row: IntegrationConnectionRow) {
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     configJson: JSON.stringify({ settings }),
-    genericOidcIssuer: row.genericOidcIssuer,
-    ...(row.provider === GOOGLE_CLOUD_PROVIDER
-      ? {
-          googleCloud: {
-            workloadIdentityProvider: settings.workload_identity_provider ?? "",
-            serviceAccountEmail: settings.service_account_email ?? "",
-            endpoints: settings.endpoints ? splitHostsValue(settings.endpoints) : [],
-            cloudSqlPostgresInstance: settings.cloud_sql_postgres_instance ?? "",
-          },
-        }
-      : {}),
   };
 }
 
@@ -416,8 +381,6 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
   const profiles = deps?.profiles ?? makeProfileStore(getDb());
   const now = deps?.now ?? (() => new Date());
   const baseUrl = deps?.baseUrl ?? config.baseUrl;
-  // Deployment readiness depends on the public origin only, which every
-  // issuer shares.
   const issuer = oidcIssuer(baseUrl);
   const deploymentId = deps?.deploymentId ?? config.deploymentId;
   /** The named connector a create request names. */
@@ -483,7 +446,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         if (refusal) return { ok: false, message: refusal };
       }
       const { token } = await federatedMinter.mint(
-        { provider: c.provider, genericOidcIssuer: connection.genericOidcIssuer, federated },
+        { provider: c.provider, federated },
         {
           sessionId: crypto.randomUUID(),
           organizationId: deploymentId,
@@ -861,7 +824,6 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         alias: req.alias,
         displayName: req.displayName.trim(),
         config: configFromRequest(connector, req),
-        ...(req.useGenericIssuer ? { genericOidcIssuer: true as const } : {}),
       });
       return { connection: connectionToProto(row!) };
     },
@@ -900,7 +862,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         // A real mint, discarded. A lesser check leaves a broken trust policy
         // to show when a session starts.
         await federatedMinter.mint(
-          { provider: row.provider, genericOidcIssuer: row.genericOidcIssuer, federated, config: row.config },
+          { provider: row.provider, federated, config: row.config },
           {
             sessionId: crypto.randomUUID(),
             organizationId: deploymentId,
@@ -933,24 +895,6 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       return { connection: connectionToProto(row!) };
     },
 
-    async getGoogleCloudSetup(req, ctx) {
-      await requireAdmin(ctx, getSession);
-      const { row } = await requireNamedConnection(req.id);
-      const extension = row.provider === GOOGLE_CLOUD_PROVIDER ? connectorExtension(row.provider) : undefined;
-      if (!extension) throw new ConnectError("connection not found", Code.NotFound);
-      assertIssuerReady();
-      const connectionIss = connectionIssuer(row, baseUrl);
-      const setup = extension.setupDoc(row, { issuer: connectionIss, deploymentId });
-      return {
-        issuer: connectionIss,
-        audience: connectionSettings(row).workload_identity_provider ?? "",
-        subjectAttribute: "google.subject=assertion.sub",
-        connectionAttribute: "attribute.engrams_connection=assertion.engrams_connection",
-        gcloudScript: setup.script,
-        terraform: setup.terraform,
-      };
-    },
-
     async getConnectionSetup(req, ctx) {
       await requireAdmin(ctx, getSession);
       const row = await connections.get(req.id);
@@ -973,20 +917,18 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       }
       const exact =
         spec.subjectScope === "connection" || (spec.subjectScope === "profile" && req.profileId !== "");
-      const connectionIss = connectionIssuer(row, baseUrl);
       // The provider-side script exists once the stored config is complete.
       let setup: { script: string; terraform: string } | undefined;
       try {
-        setup = connectorExtension(row.provider)?.setupDoc(row, { issuer: connectionIss, deploymentId });
+        setup = connectorExtension(row.provider)?.setupDoc(row, { issuer, deploymentId });
       } catch {
         setup = undefined;
       }
       return {
         script: setup?.script ?? "",
         terraform: setup?.terraform ?? "",
-        issuer: connectionIss,
-        currentIssuer: oidcIssuer(baseUrl),
-        jwksUri: `${connectionIss}${OIDC_JWKS_SUFFIX}`,
+        issuer,
+        jwksUri: `${issuer}${OIDC_JWKS_SUFFIX}`,
         audience,
         subjectScope: spec.subjectScope,
         subject: exact

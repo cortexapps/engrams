@@ -114,11 +114,6 @@ export const testConnection = IntegrationService.method.testConnection;
 export const setConnectionEnabled = IntegrationService.method.setConnectionEnabled;
 
 /**
- * @generated from rpc engram.app.v1.IntegrationService.GetGoogleCloudSetup
- */
-export const getGoogleCloudSetup = IntegrationService.method.getGoogleCloudSetup;
-
-/**
  * Admin-only: the values an identity provider needs to trust a federated
  * connection of this deployment.
  *

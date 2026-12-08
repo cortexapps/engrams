@@ -1,6 +1,6 @@
 # ADR 0127: Generic OIDC federated credentials and connector unification
 
-Status: Proposed (2026-12-01)
+Status: Accepted (2026-12-08)
 
 ## Summary
 
@@ -579,9 +579,32 @@ Every phase is safe across rolling deploys and rollbacks:
      - The extension refuses a credential purpose before the token exchange
        (`checkMint`), so a refused request sends nothing to the provider.
 4. **Phase 4 — Contract (#1847)**
-   - Remove the legacy `/api/v1/integrations/google-cloud/oidc` route,
-     `generic_oidc_issuer`, `GoogleCloudConnectionConfig`, and
-     `GetGoogleCloudSetup` after live deployments and GCP WIF pools migrate.
+   - Removed: the `/api/v1/integrations/google-cloud/oidc` issuer and its
+     routes, the per-connection issuer choice, the issuer move in the API and
+     the web, the `GoogleCloudConnectionConfig` message and the `google_cloud`
+     fields, `GetGoogleCloudSetup`, and the coordinator route that sent a
+     `Connection` entry of a provider with no local engine to the
+     orchestrator broker. The removed proto fields are `reserved`.
+   - Precondition for a deployment: each Google Cloud connection is moved to
+     the `/api/v1/oidc` issuer, and no session that can still run holds a
+     snapshot from before its move or an egress policy from before Phase 3.
+     Such a session loses its Google Cloud access when this phase deploys,
+     because its snapshot names the identity provider of the removed issuer.
+   - Divergences from the plan:
+     - The column `generic_oidc_issuer` and the snapshot field
+       `genericOidcIssuer` stay for one more release, and no code reads them.
+       The Phase 3 build reads both, and both builds run during a roll and
+       after a rollback. The column default is now `true` and each new
+       snapshot holds `true`, so the Phase 3 build uses the `/api/v1/oidc`
+       issuer for what this build writes. A row that was not moved keeps
+       `false`, so a rollback gives it its issuer back. The next release drops
+       the column and the field.
+     - The stored config of a Google Cloud connection keeps its flat shape.
+       It is the extension's own format, not a compatibility shape.
+
+## Commit chain
+
+- Phase 1: #1878. Phase 2: #1879. Phase 3: #1880. Phase 4: #1847.
 
 ## Testing Strategy
 

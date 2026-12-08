@@ -5,8 +5,6 @@ import type { IntegrationOidcKeyStore } from "../db/integration-oidc-keys.ts";
 import {
   OIDC_CLAIMS_SUPPORTED,
   assertionSubject,
-  connectionIssuer,
-  legacyGoogleOidcIssuer,
   makeOidcSigner,
   oidcIssuer,
   type MintIdentity,
@@ -14,7 +12,7 @@ import {
 import { makeOidcRoute } from "../routes/oidc.ts";
 
 const GENERIC = "https://tenant.example/api/v1/oidc";
-const LEGACY = "https://tenant.example/api/v1/integrations/google-cloud/oidc";
+const OLD_ALIAS = "/api/v1/integrations/google-cloud/oidc";
 
 const SESSION_IDENTITY: MintIdentity = {
   sessionId: "11111111-1111-4111-8111-111111111111",
@@ -50,24 +48,12 @@ function decodePart(token: string, index: number): Record<string, unknown> {
 }
 
 describe("deployment OIDC issuer", () => {
-  test("issuer URLs use the public origin and a fixed path", () => {
+  test("the issuer URL uses the public origin and a fixed path", () => {
     const base = "https://tenant.example/ignored?unsafe=value#fragment";
     expect(oidcIssuer(base)).toBe(GENERIC);
-    expect(legacyGoogleOidcIssuer(base)).toBe(LEGACY);
   });
 
-  test("only a Google Cloud connection without the flag uses the legacy issuer", () => {
-    const base = "https://tenant.example";
-    expect(connectionIssuer({ provider: "gcp" }, base)).toBe(LEGACY);
-    expect(connectionIssuer({ provider: "gcp", genericOidcIssuer: false }, base)).toBe(LEGACY);
-    expect(connectionIssuer({ provider: "gcp", genericOidcIssuer: true }, base)).toBe(GENERIC);
-    // No other provider can mint with the legacy issuer, flag or no flag.
-    for (const genericOidcIssuer of [undefined, false, true]) {
-      expect(connectionIssuer({ provider: "entra_graph", genericOidcIssuer }, base)).toBe(GENERIC);
-    }
-  });
-
-  test("each issuer path publishes its own discovery document and the same keys", async () => {
+  test("the issuer path publishes its discovery document and keys", async () => {
     const keys: IntegrationOidcKeyStore = {
       // The public GET is read-only: the startup rotation driver owns key
       // creation, so this store method must never run here.
@@ -87,22 +73,27 @@ describe("deployment OIDC issuer", () => {
       baseUrl: "https://tenant.example/",
     });
 
-    for (const issuer of [GENERIC, LEGACY]) {
-      const path = new URL(issuer).pathname;
-      const discovery = await app.request(`${path}/.well-known/openid-configuration`);
-      expect(await discovery.json()).toMatchObject({
-        issuer,
-        jwks_uri: `${issuer}/jwks`,
-        id_token_signing_alg_values_supported: ["RS256"],
-        claims_supported: [...OIDC_CLAIMS_SUPPORTED],
-      });
-      expect(discovery.headers.get("cache-control")).toBe("public, max-age=300");
+    const path = new URL(GENERIC).pathname;
+    const discovery = await app.request(`${path}/.well-known/openid-configuration`);
+    expect(await discovery.json()).toMatchObject({
+      issuer: GENERIC,
+      jwks_uri: `${GENERIC}/jwks`,
+      id_token_signing_alg_values_supported: ["RS256"],
+      claims_supported: [...OIDC_CLAIMS_SUPPORTED],
+    });
+    expect(discovery.headers.get("cache-control")).toBe("public, max-age=300");
 
-      const jwks = await app.request(`${path}/jwks`);
-      expect(await jwks.json()).toEqual({
-        keys: [{ kty: "RSA", kid: "new" }, { kty: "RSA", kid: "old" }],
-      });
-      expect(jwks.headers.get("cache-control")).toBe("public, max-age=300");
+    const jwks = await app.request(`${path}/jwks`);
+    expect(await jwks.json()).toEqual({
+      keys: [{ kty: "RSA", kid: "new" }, { kty: "RSA", kid: "old" }],
+    });
+    expect(jwks.headers.get("cache-control")).toBe("public, max-age=300");
+  });
+
+  test("the old Google Cloud issuer path serves nothing", async () => {
+    const app = makeOidcRoute({ keys: signingKeys().keys, baseUrl: "https://tenant.example/" });
+    for (const suffix of ["/.well-known/openid-configuration", "/jwks"]) {
+      expect((await app.request(`${OLD_ALIAS}${suffix}`)).status).toBe(404);
     }
   });
 });
@@ -176,13 +167,13 @@ describe("assertion signing", () => {
   test("a test mint claims no session, profile or snapshot", async () => {
     const signer = makeOidcSigner({ keys: signingKeys().keys });
     const claims = decodePart(await signer.signAssertion({
-      issuer: LEGACY,
+      issuer: GENERIC,
       audience: "aud",
       subjectScope: "session",
       identity: { ...SESSION_IDENTITY, profileId: null, profileSnapshotId: null },
     }), 1);
     expect(claims.sub).toBe(SESSION_IDENTITY.sessionId);
-    expect(claims.iss).toBe(LEGACY);
+    expect(claims.iss).toBe(GENERIC);
     for (const absent of ["engrams_session", "engrams_profile", "engrams_profile_snapshot"]) {
       expect(claims).not.toHaveProperty(absent);
     }
