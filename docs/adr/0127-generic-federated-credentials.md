@@ -599,6 +599,10 @@ Every phase is safe across rolling deploys and rollbacks:
        issuer for what this build writes. A row that was not moved keeps
        `false`, so a rollback gives it its issuer back. The next release drops
        the column and the field.
+     - The response field `IntegrationConnection.generic_oidc_issuer` stays
+       for the same release and is always `true`. A Phase 3 web client reads
+       an absent field as `false` and then offers the issuer move, and the
+       update it sends disables the connection.
      - The stored config of a Google Cloud connection keeps its flat shape.
        It is the extension's own format, not a compatibility shape.
 

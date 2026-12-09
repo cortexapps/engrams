@@ -378,6 +378,8 @@ describe("IntegrationService (native)", () => {
       });
       const id = created.connection!.id;
       expect(created.connection!.enabled).toBe(false);
+      // A client of the previous release offers an issuer change when this is false.
+      expect(created.connection!.genericOidcIssuer).toBe(true);
       await expectErr(s.client.setConnectionEnabled({ id, enabled: true }), Code.FailedPrecondition);
 
       const setup = await s.client.getConnectionSetup({ id });

@@ -324,6 +324,7 @@ function connectionToProto(row: IntegrationConnectionRow) {
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     configJson: JSON.stringify({ settings }),
+    genericOidcIssuer: true,
   };
 }
 

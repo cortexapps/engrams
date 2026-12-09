@@ -66,7 +66,8 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   URL `https://<your host>/api/v1/oidc`, then use **Move to the current issuer** on the
   setup page of the connection. A connection that is not moved fails its test and its
   token requests after the upgrade. A session that started before its connection was moved
-  loses its Google Cloud access, so let such sessions end first. If your ingress lists the
+  loses its Google Cloud access, and so does a session that started on a release before
+  this one, so let such sessions end first. If your ingress lists the
   two older paths (the IAP example values did), remove them. The API no longer has
   `GetGoogleCloudSetup` (use `GetConnectionSetup`) or the `google_cloud` fields (use
   `config_json`). ([#1881])

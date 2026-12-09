@@ -33,8 +33,8 @@ pub fn mint_kind_registry() -> Vec<MintKindDescriptor> {
 /// (a mismatch with the broker's current version triggers a rebuild).
 type CachedEngine = (u64, Arc<dyn Integration>);
 
-/// The orchestrator's connection credential broker. It mints for every
-/// provider that has no local engine. No `Debug`: it holds the bearer.
+/// The orchestrator's connection credential broker. It mints for a
+/// `Federated` source. No `Debug`: it holds the bearer.
 #[derive(Clone)]
 pub struct RemoteConnectionBroker {
     base_url: String,

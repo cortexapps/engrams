@@ -67,12 +67,15 @@ message IntegrationConnection {
   string tested_at = 6;
   string created_at = 7;
   string updated_at = 8;
-  reserved 9, 12;
-  reserved "google_cloud", "generic_oidc_issuer";
+  reserved 9;
+  reserved "google_cloud";
   bool is_default = 10;
   // The connection's setting values as JSON: {"settings": {"<name>": "<value>"}}.
   // The names are the connector's `settings`.
   string config_json = 11;
+  // Always true. A client of the previous release reads it: without it, that
+  // client offers an issuer change that the server no longer has.
+  bool generic_oidc_issuer = 12;
 }
 
 message ListConnectionsRequest {}
