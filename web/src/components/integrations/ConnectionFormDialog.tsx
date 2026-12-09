@@ -1,7 +1,7 @@
 /**
  * The form of one named connection: its display name, its alias, and the
- * setting values its connector declares. The create, edit, and issuer-move
- * dialogs wrap it with their own request.
+ * setting values its connector declares. The create and edit dialogs wrap
+ * it with their own request.
  */
 
 import { useState } from "react";
@@ -37,7 +37,7 @@ export interface ConnectionFormValues {
   configJson: string;
 }
 
-export function ConnectionFormDialog({
+function ConnectionFormDialog({
   open,
   onOpenChange,
   title,

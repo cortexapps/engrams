@@ -2,10 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { IntegrationConnectionSnapshot } from "../../db/schema.ts";
 import { snapshotConnection } from "../../integrations/grants.ts";
-import { connectionIssuer } from "../../integrations/oidc.ts";
 import { snapshotConnectionStore } from "../coordination.ts";
-
-const BASE = "https://tenant.example";
 
 function parentConnection(extra: Partial<IntegrationConnectionSnapshot>): IntegrationConnectionSnapshot {
   return {
@@ -19,28 +16,23 @@ function parentConnection(extra: Partial<IntegrationConnectionSnapshot>): Integr
 }
 
 // A child session compiles its input from the connections its parent launched
-// with, then snapshots them again. Each step must keep the issuer flag, or a
-// child of a migrated connection signs with an issuer its WIF pool rejects.
+// with, then snapshots them again. The previous release reads the issuer flag,
+// so every snapshot writes it.
 describe("a spawned child's connection snapshot", () => {
-  const cases: Array<[string, Partial<IntegrationConnectionSnapshot>, string]> = [
-    ["a parent on the generic issuer", { genericOidcIssuer: true }, `${BASE}/api/v1/oidc`],
-    [
-      "a parent launched by an earlier build",
-      {},
-      `${BASE}/api/v1/integrations/google-cloud/oidc`,
-    ],
+  const cases: Array<[string, Partial<IntegrationConnectionSnapshot>]> = [
+    ["a parent snapshot with the issuer flag", { genericOidcIssuer: true }],
+    ["a parent snapshot without the issuer flag", {}],
   ];
-  test.each(cases)("%s keeps its issuer", async (_label, extra, issuer) => {
+  test.each(cases)("%s gives the child the same connection and the flag", async (_label, extra) => {
     const parent = parentConnection(extra);
     const store = snapshotConnectionStore({ integrationConnections: [parent] });
 
     const row = await store.get(parent.id);
-    expect(row?.genericOidcIssuer).toBe(extra.genericOidcIssuer ?? false);
+    expect(row).toMatchObject({ id: parent.id, provider: "gcp", config: parent.config });
     expect(await store.getMany([parent.id])).toEqual([row!]);
 
     const child = snapshotConnection(row!);
-    expect(child).toEqual(parent);
-    expect(connectionIssuer(child, BASE)).toBe(issuer);
+    expect(child).toEqual({ ...parent, genericOidcIssuer: true });
   });
 
   // The child's stored snapshot is a copy of the parent's, so it keeps the
@@ -60,7 +52,7 @@ describe("a spawned child's connection snapshot", () => {
       },
     });
     const row = await snapshotConnectionStore({ integrationConnections: [parent] }).get(parent.id);
-    expect(row).toMatchObject({ provider: "entra_graph", genericOidcIssuer: true, config: parent.config });
+    expect(row).toMatchObject({ provider: "entra_graph", config: parent.config });
     expect(snapshotConnection(row!, parent.federated)).toEqual(parent);
   });
 });

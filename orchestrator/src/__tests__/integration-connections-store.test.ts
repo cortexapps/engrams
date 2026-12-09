@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { inArray } from "drizzle-orm";
 
 import { checkDb, getDb } from "../db/client.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
@@ -37,49 +38,12 @@ describe("IntegrationConnectionStore", () => {
         expect(named.isDefault).toBe(false);
         expect((await store.getDefault(provider))?.id).toBe(first.id);
 
-        expect(first.genericOidcIssuer).toBe(true);
-        expect(named.genericOidcIssuer).toBe(true);
-      } finally {
-        await Promise.all(createdIds.map((id) => store.delete(id)));
-      }
-    },
-  );
-
-  test.skipIf(!dbReachable)(
-    "an update keeps the issuer flag of the stored row",
-    async () => {
-      const provider = `test-provider-${crypto.randomUUID()}`;
-      const db = getDb();
-      const store = makeIntegrationConnectionStore(db);
-      const createdIds: string[] = [];
-      try {
-        // A row from an earlier build: the column default applies.
-        const legacyId = crypto.randomUUID();
-        createdIds.push(legacyId);
-        await db.insert(integrationConnection).values({
-          id: legacyId,
-          alias: `${provider}-legacy`,
-          provider,
-          displayName: "Legacy",
-          config: {},
-        });
-        const current = await store.create({
-          alias: `${provider}-current`,
-          provider,
-          displayName: "Current",
-          config: {},
-        });
-        createdIds.push(current.id);
-
-        for (const [id, expected] of [[legacyId, false], [current.id, true]] as const) {
-          const updated = await store.update(id, {
-            alias: `${provider}-${expected}`,
-            displayName: "Renamed",
-            config: { edited: true },
-          });
-          expect(updated?.genericOidcIssuer).toBe(expected);
-          expect((await store.setConfig(id, {}))?.genericOidcIssuer).toBe(expected);
-        }
+        // The previous release reads the issuer column; every new row holds true.
+        const flags = await getDb()
+          .select({ flag: integrationConnection.genericOidcIssuer })
+          .from(integrationConnection)
+          .where(inArray(integrationConnection.id, [first.id, named.id]));
+        expect(flags).toEqual([{ flag: true }, { flag: true }]);
       } finally {
         await Promise.all(createdIds.map((id) => store.delete(id)));
       }

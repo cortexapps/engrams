@@ -33,8 +33,8 @@ pub fn mint_kind_registry() -> Vec<MintKindDescriptor> {
 /// (a mismatch with the broker's current version triggers a rebuild).
 type CachedEngine = (u64, Arc<dyn Integration>);
 
-/// The orchestrator's connection credential broker. It mints for every
-/// provider that has no local engine. No `Debug`: it holds the bearer.
+/// The orchestrator's connection credential broker. It mints for a
+/// `Federated` source. No `Debug`: it holds the bearer.
 #[derive(Clone)]
 pub struct RemoteConnectionBroker {
     base_url: String,
@@ -123,13 +123,6 @@ impl IntegrationBroker {
 
     pub(crate) fn remote(&self) -> Option<&RemoteConnectionBroker> {
         self.remote.as_ref()
-    }
-
-    /// Whether this coordinator owns the mint for `provider`. True for a
-    /// provider with a mint kind even when its secrets are not configured, so
-    /// that provider never falls through to the remote broker.
-    pub fn has_local_provider(&self, provider: &str) -> bool {
-        self.eager.contains_key(provider) || self.by_provider.contains_key(provider)
     }
 
     /// Build a broker holding a single eager integration (no mint-kind registry).
@@ -274,20 +267,6 @@ mod tests {
                 }) as Arc<dyn Integration>)
             },
         }
-    }
-
-    #[test]
-    fn a_provider_is_local_when_it_has_an_engine_or_a_mint_kind() {
-        let registry = IntegrationBroker::with_registry(vec![fake_descriptor()]);
-        // The mint kind alone makes it local: no secret is configured here.
-        assert!(registry.has_local_provider("fake"));
-        assert!(!registry.has_local_provider("gcp"));
-
-        let eager = IntegrationBroker::with(Arc::new(FakeEngine { token: "t".into() }));
-        assert!(eager.has_local_provider("fake"));
-        assert!(!eager.has_local_provider("github"));
-
-        assert!(IntegrationBroker::new().has_local_provider("github"));
     }
 
     #[test]

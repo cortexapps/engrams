@@ -7,7 +7,6 @@
 
 import { ConnectError, Code } from "@connectrpc/connect";
 
-import type { GoogleCloudConnectionConfig } from "../db/integration-connections.ts";
 import { isDeniedGoogleHost } from "../integrations/google-credential-denylist.ts";
 import type { HttpsClient } from "../integrations/guarded-https.ts";
 import type { ConnectorExtension, ExtensionGrant, ExtensionPolicySink } from "./extensions.ts";
@@ -344,6 +343,15 @@ export function compileGooglePolicy(
  */
 const WIF_PROVIDER_RESOURCE =
   /^\/\/iam\.googleapis\.com\/projects\/[0-9]+\/locations\/global\/workloadIdentityPools\/[a-z][a-z0-9-]{3,31}\/providers\/[a-z][a-z0-9-]{3,31}$/;
+
+/** The stored config of a Google Cloud connection. */
+export interface GoogleCloudConnectionConfig {
+  workloadIdentityProvider: string;
+  serviceAccountEmail: string;
+  endpoints: string[];
+  /** Exact public-IP PostgreSQL instance exposed through the host tunnel. */
+  cloudSqlPostgresInstance?: string;
+}
 
 export function assertGoogleCloudConfig(value: Record<string, unknown>): GoogleCloudConnectionConfig {
   const allowedKeys = new Set([

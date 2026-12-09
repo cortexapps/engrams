@@ -1181,8 +1181,9 @@ export interface IntegrationConnectionSnapshot {
   provider: string;
   displayName: string;
   config: Record<string, unknown>;
-  /** Absent on a snapshot an earlier build wrote. See `connectionIssuer`. */
-  genericOidcIssuer?: boolean;
+  /** The previous release mints with another issuer when this is absent. No
+   * code reads it. */
+  genericOidcIssuer?: true;
   /** A federated connector's exchange, with the settings of launch time
    * applied. The broker mints from this and never reads the connector again. */
   federated?: FederatedSpec;
@@ -1756,9 +1757,8 @@ export const integrationConnection = pgTable(
     displayName: text("display_name").notNull(),
     isDefault: boolean("is_default").notNull().default(false),
     config: jsonb("config").$type<Record<string, unknown>>().notNull().default({}),
-    /** ADR 0127: false only on a row an earlier build created. See
-     * `connectionIssuer`. */
-    genericOidcIssuer: boolean("generic_oidc_issuer").notNull().default(false),
+    /** The previous release reads this column. No code of this release does. */
+    genericOidcIssuer: boolean("generic_oidc_issuer").notNull().default(true),
     enabled: boolean("enabled").notNull().default(false),
     testedAt: timestamp("tested_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

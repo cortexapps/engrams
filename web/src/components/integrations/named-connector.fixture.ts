@@ -94,7 +94,6 @@ export function namedConnection(
     alias: "prod-readonly",
     provider: "gcp",
     displayName: "Production read only",
-    genericOidcIssuer: true,
     configJson: JSON.stringify({
       settings: {
         workload_identity_provider: WIF_PROVIDER,

@@ -59,6 +59,18 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 - **To use the new GitHub powers,** the GitHub App needs the matching permission:
   Dependabot alerts (`vulnerability_alerts`) for `vulnerability_alerts:read` and `:write`.
   ([#1822])
+- **Google Cloud connections use one issuer URL.** The issuer URL
+  `/api/v1/integrations/google-cloud/oidc` and its two public documents are gone. Before
+  you upgrade, move each Google Cloud connection that shows **Older issuer** in the
+  previous release: add a second provider to its workload identity pool with the issuer
+  URL `https://<your host>/api/v1/oidc`, then use **Move to the current issuer** on the
+  setup page of the connection. A connection that is not moved fails its test and its
+  token requests after the upgrade. A session that started before its connection was moved
+  loses its Google Cloud access, and so does a session that started on a release before
+  this one, so let such sessions end first. If your ingress lists the
+  two older paths (the IAP example values did), remove them. The API no longer has
+  `GetGoogleCloudSetup` (use `GetConnectionSetup`) or the `google_cloud` fields (use
+  `config_json`). ([#1881])
 - **`ENGRAM_CHUNK_GC_SHARDS_PER_TICK` is gone.** The chunk sweep now sizes its pin set by
   memory: `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB` (default `512`) is the upper limit, and each
   sweep covers as many shards as fit in it. The old variable is ignored. If you set it to
@@ -502,3 +514,4 @@ The first tagged release. See the
 [#1860]: https://github.com/cortexapps/engrams/pull/1860
 [#1869]: https://github.com/cortexapps/engrams/pull/1869
 [#1874]: https://github.com/cortexapps/engrams/pull/1874
+[#1881]: https://github.com/cortexapps/engrams/pull/1881

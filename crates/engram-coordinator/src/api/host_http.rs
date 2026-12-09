@@ -1679,10 +1679,6 @@ pub async fn refresh_inject(
         use engram_core::types::integration::CredentialMintSource as Source;
         match &req.mint_source {
             Source::Federated { connection_id, .. } => Some(connection_id),
-            Source::Connection {
-                connection_id,
-                provider,
-            } if !state.integrations.has_local_provider(provider) => Some(connection_id),
             Source::Connection { .. }
             | Source::OauthConnector { .. }
             | Source::OauthUser { .. } => None,
@@ -1941,7 +1937,7 @@ mod tests {
         }
         let remote_request = || {
             Json(RefreshInjectRequest {
-                mint_source: CredentialMintSource::Connection {
+                mint_source: CredentialMintSource::Federated {
                     connection_id: "test-connection".into(),
                     provider: "gcp".into(),
                 },
@@ -1991,10 +1987,9 @@ mod tests {
     }
 
     /// A host-only purpose (a Cloud SQL tunnel login) returns the raw token
-    /// for both remote sources, and is refused for a source the orchestrator
-    /// does not mint.
+    /// for a federated source and is refused for every other source.
     #[tokio::test]
-    async fn a_host_only_purpose_mints_the_raw_token_for_remote_sources() {
+    async fn a_host_only_purpose_mints_the_raw_token_for_a_federated_source() {
         use crate::test_support::{FakeConnectionBroker, FAKE_BROKER_EXPIRY};
         use engram_core::traits::MetadataStore;
         use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
@@ -2026,43 +2021,29 @@ mod tests {
             )
         };
 
-        for (index, mint_source) in [
-            CredentialMintSource::Federated {
-                connection_id: "conn-new".into(),
-                provider: "gcp".into(),
-            },
-            CredentialMintSource::Connection {
-                connection_id: "conn-old".into(),
-                provider: "gcp".into(),
-            },
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let response = call(mint_source).await.unwrap();
-            assert_eq!(response.header_name, "");
-            assert_eq!(response.secret, format!("tok-{}", index + 1));
-            assert_eq!(
-                response.expires_at,
-                FAKE_BROKER_EXPIRY.parse::<DateTime<Utc>>().unwrap()
-            );
-        }
-        let requests = broker.requests();
+        let response = call(CredentialMintSource::Federated {
+            connection_id: "conn-gcp".into(),
+            provider: "gcp".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.header_name, "");
+        assert_eq!(response.secret, "tok-1");
         assert_eq!(
-            requests
-                .iter()
-                .map(|request| (
-                    request.body["connectionId"].as_str().unwrap(),
-                    request.body["purpose"].as_str().unwrap()
-                ))
-                .collect::<Vec<_>>(),
-            vec![
-                ("conn-new", "cloud_sql_login"),
-                ("conn-old", "cloud_sql_login")
-            ]
+            response.expires_at,
+            FAKE_BROKER_EXPIRY.parse::<DateTime<Utc>>().unwrap()
         );
+        let requests = broker.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body["connectionId"], "conn-gcp");
+        assert_eq!(requests[0].body["purpose"], "cloud_sql_login");
 
+        // Only a federated source has a host-only purpose.
         for local in [
+            CredentialMintSource::Connection {
+                connection_id: "conn-gcp".into(),
+                provider: "gcp".into(),
+            },
             CredentialMintSource::OauthConnector {
                 connection_id: "conn-linear".into(),
                 provider: "linear".into(),
@@ -2074,7 +2055,7 @@ mod tests {
         ] {
             assert!(matches!(call(local).await, Err(ApiError::BadRequest(_))));
         }
-        assert_eq!(broker.requests().len(), 2);
+        assert_eq!(broker.requests().len(), 1);
     }
 
     /// Heartbeats within one window share a read; the next window reads

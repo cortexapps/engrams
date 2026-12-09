@@ -10,48 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file engram/app/v1/integration.proto.
  */
 export const file_engram_app_v1_integration: GenFile = /*@__PURE__*/
-  fileDesc("Ch9lbmdyYW0vYXBwL3YxL2ludGVncmF0aW9uLnByb3RvEg1lbmdyYW0uYXBwLnYxIpgBChtHb29nbGVDbG91ZENvbm5lY3Rpb25Db25maWcSIgoad29ya2xvYWRfaWRlbnRpdHlfcHJvdmlkZXIYASABKAkSHQoVc2VydmljZV9hY2NvdW50X2VtYWlsGAIgASgJEhEKCWVuZHBvaW50cxgDIAMoCRIjChtjbG91ZF9zcWxfcG9zdGdyZXNfaW5zdGFuY2UYBCABKAkirgIKFUludGVncmF0aW9uQ29ubmVjdGlvbhIKCgJpZBgBIAEoCRINCgVhbGlhcxgCIAEoCRIQCghwcm92aWRlchgDIAEoCRIUCgxkaXNwbGF5X25hbWUYBCABKAkSDwoHZW5hYmxlZBgFIAEoCBIRCgl0ZXN0ZWRfYXQYBiABKAkSEgoKY3JlYXRlZF9hdBgHIAEoCRISCgp1cGRhdGVkX2F0GAggASgJEkAKDGdvb2dsZV9jbG91ZBgJIAEoCzIqLmVuZ3JhbS5hcHAudjEuR29vZ2xlQ2xvdWRDb25uZWN0aW9uQ29uZmlnEhIKCmlzX2RlZmF1bHQYCiABKAgSEwoLY29uZmlnX2pzb24YCyABKAkSGwoTZ2VuZXJpY19vaWRjX2lzc3VlchgMIAEoCCIYChZMaXN0Q29ubmVjdGlvbnNSZXF1ZXN0IlQKF0xpc3RDb25uZWN0aW9uc1Jlc3BvbnNlEjkKC2Nvbm5lY3Rpb25zGAEgAygLMiQuZW5ncmFtLmFwcC52MS5JbnRlZ3JhdGlvbkNvbm5lY3Rpb24ipwEKF0NyZWF0ZUNvbm5lY3Rpb25SZXF1ZXN0Eg0KBWFsaWFzGAEgASgJEhAKCHByb3ZpZGVyGAIgASgJEhQKDGRpc3BsYXlfbmFtZRgDIAEoCRJACgxnb29nbGVfY2xvdWQYBCABKAsyKi5lbmdyYW0uYXBwLnYxLkdvb2dsZUNsb3VkQ29ubmVjdGlvbkNvbmZpZxITCgtjb25maWdfanNvbhgFIAEoCSJUChhDcmVhdGVDb25uZWN0aW9uUmVzcG9uc2USOAoKY29ubmVjdGlvbhgBIAEoCzIkLmVuZ3JhbS5hcHAudjEuSW50ZWdyYXRpb25Db25uZWN0aW9uIr0BChdVcGRhdGVDb25uZWN0aW9uUmVxdWVzdBIKCgJpZBgBIAEoCRINCgVhbGlhcxgCIAEoCRIUCgxkaXNwbGF5X25hbWUYAyABKAkSQAoMZ29vZ2xlX2Nsb3VkGAQgASgLMiouZW5ncmFtLmFwcC52MS5Hb29nbGVDbG91ZENvbm5lY3Rpb25Db25maWcSEwoLY29uZmlnX2pzb24YBSABKAkSGgoSdXNlX2dlbmVyaWNfaXNzdWVyGAYgASgIIlQKGFVwZGF0ZUNvbm5lY3Rpb25SZXNwb25zZRI4Cgpjb25uZWN0aW9uGAEgASgLMiQuZW5ncmFtLmFwcC52MS5JbnRlZ3JhdGlvbkNvbm5lY3Rpb24iJQoXRGVsZXRlQ29ubmVjdGlvblJlcXVlc3QSCgoCaWQYASABKAkiKwoYRGVsZXRlQ29ubmVjdGlvblJlc3BvbnNlEg8KB2RlbGV0ZWQYASABKAgiNwoVVGVzdENvbm5lY3Rpb25SZXF1ZXN0EgoKAmlkGAEgASgJEhIKCnByb2ZpbGVfaWQYAiABKAkiNQoWVGVzdENvbm5lY3Rpb25SZXNwb25zZRIKCgJvaxgBIAEoCBIPCgdtZXNzYWdlGAIgASgJIjoKG1NldENvbm5lY3Rpb25FbmFibGVkUmVxdWVzdBIKCgJpZBgBIAEoCRIPCgdlbmFibGVkGAIgASgIIlgKHFNldENvbm5lY3Rpb25FbmFibGVkUmVzcG9uc2USOAoKY29ubmVjdGlvbhgBIAEoCzIkLmVuZ3JhbS5hcHAudjEuSW50ZWdyYXRpb25Db25uZWN0aW9uIigKGkdldEdvb2dsZUNsb3VkU2V0dXBSZXF1ZXN0EgoKAmlkGAEgASgJIqIBChtHZXRHb29nbGVDbG91ZFNldHVwUmVzcG9uc2USDgoGaXNzdWVyGAEgASgJEhAKCGF1ZGllbmNlGAIgASgJEhkKEXN1YmplY3RfYXR0cmlidXRlGAMgASgJEhwKFGNvbm5lY3Rpb25fYXR0cmlidXRlGAQgASgJEhUKDWdjbG91ZF9zY3JpcHQYBSABKAkSEQoJdGVycmFmb3JtGAYgASgJIjsKGUdldENvbm5lY3Rpb25TZXR1cFJlcXVlc3QSCgoCaWQYASABKAkSEgoKcHJvZmlsZV9pZBgCIAEoCSLLAQoaR2V0Q29ubmVjdGlvblNldHVwUmVzcG9uc2USDgoGaXNzdWVyGAEgASgJEhAKCGp3a3NfdXJpGAIgASgJEhAKCGF1ZGllbmNlGAMgASgJEhUKDXN1YmplY3Rfc2NvcGUYBCABKAkSDwoHc3ViamVjdBgFIAEoCRIWCg5zdWJqZWN0X2Zvcm1hdBgGIAEoCRIOCgZzY3JpcHQYByABKAkSEQoJdGVycmFmb3JtGAggASgJEhYKDmN1cnJlbnRfaXNzdWVyGAkgASgJIuYBCglDb25uZWN0b3ISEAoIcHJvdmlkZXIYASABKAkSEwoLY29uZmlnX2pzb24YAiABKAkSDwoHYnVpbHRpbhgDIAEoCBISCgpjcmVhdGVkX2F0GAQgASgJEhIKCnVwZGF0ZWRfYXQYBSABKAkSDgoGc3RhdHVzGAYgASgJEjgKCHNldHRpbmdzGAcgAygLMiYuZW5ncmFtLmFwcC52MS5Db25uZWN0b3IuU2V0dGluZ3NFbnRyeRovCg1TZXR0aW5nc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiFwoVTGlzdENvbm5lY3RvcnNSZXF1ZXN0IkYKFkxpc3RDb25uZWN0b3JzUmVzcG9uc2USLAoKY29ubmVjdG9ycxgBIAMoCzIYLmVuZ3JhbS5hcHAudjEuQ29ubmVjdG9yIi0KFlVwc2VydENvbm5lY3RvclJlcXVlc3QSEwoLY29uZmlnX2pzb24YASABKAkiRgoXVXBzZXJ0Q29ubmVjdG9yUmVzcG9uc2USKwoJY29ubmVjdG9yGAEgASgLMhguZW5ncmFtLmFwcC52MS5Db25uZWN0b3IiKgoWRGVsZXRlQ29ubmVjdG9yUmVxdWVzdBIQCghwcm92aWRlchgBIAEoCSIqChdEZWxldGVDb25uZWN0b3JSZXNwb25zZRIPCgdkZWxldGVkGAEgASgIIjoKDUNvbm5lY3Rvckljb24SDAoEbW9ubxgBIAEoCRINCgVjb2xvchgCIAEoCRIMCgRsb2dvGAMgASgJIn8KEENvbm5lY3RvckRpc3BsYXkSDAoEbmFtZRgBIAEoCRIQCghjYXRlZ29yeRgCIAEoCRINCgVibHVyYhgDIAEoCRIqCgRpY29uGAQgASgLMhwuZW5ncmFtLmFwcC52MS5Db25uZWN0b3JJY29uEhAKCGZlYXR1cmVkGAUgASgIIpABChFDYXRhbG9nQ2FwYWJpbGl0eRIOCgZhY3Rpb24YASABKAkSDgoGYWNjZXNzGAIgASgJEg0KBWFzc2V0GAMgASgJEg0KBWxhYmVsGAQgASgJEgwKBGhvc3QYBSABKAkSFQoNZW5kcG9pbnRfcnVsZRgGIAEoCRIYChByZXF1aXJlc19zZXR0aW5nGAcgASgJIrQCChRQcm92aWRlckNhdGFsb2dFbnRyeRIQCghwcm92aWRlchgBIAEoCRIwCgdkaXNwbGF5GAIgASgLMh8uZW5ncmFtLmFwcC52MS5Db25uZWN0b3JEaXNwbGF5EhkKEWNyZWRlbnRpYWxfc291cmNlGAMgASgJEg0KBWhvc3RzGAQgAygJEjYKDGNhcGFiaWxpdGllcxgFIAMoCzIgLmVuZ3JhbS5hcHAudjEuQ2F0YWxvZ0NhcGFiaWxpdHkSHQoVZGVmYXVsdF9jb25uZWN0aW9uX2lkGAYgASgJEhgKEGNvbm5lY3Rpb25fbW9kZWwYByABKAkSPQoPdXNlcl9jcmVkZW50aWFsGAggASgLMiQuZW5ncmFtLmFwcC52MS5Vc2VyQ3JlZGVudGlhbFN1cHBvcnQiSQoVVXNlckNyZWRlbnRpYWxTdXBwb3J0Eg0KBW9hdXRoGAEgASgIEg0KBXRva2VuGAIgASgIEhIKCnRva2VuX2hpbnQYAyABKAkiHgocR2V0SW50ZWdyYXRpb25DYXRhbG9nUmVxdWVzdCJXCh1HZXRJbnRlZ3JhdGlvbkNhdGFsb2dSZXNwb25zZRI2Cglwcm92aWRlcnMYASADKAsyIy5lbmdyYW0uYXBwLnYxLlByb3ZpZGVyQ2F0YWxvZ0VudHJ5Iq4BChhTZXRNaW50Q3JlZGVudGlhbFJlcXVlc3QSEAoIcHJvdmlkZXIYASABKAkSDAoEa2luZBgCIAEoCRJDCgZ2YWx1ZXMYAyADKAsyMy5lbmdyYW0uYXBwLnYxLlNldE1pbnRDcmVkZW50aWFsUmVxdWVzdC5WYWx1ZXNFbnRyeRotCgtWYWx1ZXNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIjEKGVNldE1pbnRDcmVkZW50aWFsUmVzcG9uc2USFAoMc2VjcmV0X25hbWVzGAEgAygJIlAKGlVwbG9hZENvbm5lY3RvckxvZ29SZXF1ZXN0EhAKCHByb3ZpZGVyGAEgASgJEgwKBGRhdGEYAiABKAwSEgoKbWVkaWFfdHlwZRgDIAEoCSIvChtVcGxvYWRDb25uZWN0b3JMb2dvUmVzcG9uc2USEAoIbG9nb191cmwYASABKAkiwgIKFFRlc3RDb25uZWN0b3JSZXF1ZXN0EhAKCHByb3ZpZGVyGAEgASgJEkoKDGRyYWZ0X3ZhbHVlcxgCIAMoCzI0LmVuZ3JhbS5hcHAudjEuVGVzdENvbm5lY3RvclJlcXVlc3QuRHJhZnRWYWx1ZXNFbnRyeRJOCg5kcmFmdF9zZXR0aW5ncxgDIAMoCzI2LmVuZ3JhbS5hcHAudjEuVGVzdENvbm5lY3RvclJlcXVlc3QuRHJhZnRTZXR0aW5nc0VudHJ5EhIKCnByb2ZpbGVfaWQYBCABKAkaMgoQRHJhZnRWYWx1ZXNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBGjQKEkRyYWZ0U2V0dGluZ3NFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIjQKFVRlc3RDb25uZWN0b3JSZXNwb25zZRIKCgJvaxgBIAEoCBIPCgdtZXNzYWdlGAIgASgJIqwBChtTZXRDb25uZWN0b3JTZXR0aW5nc1JlcXVlc3QSEAoIcHJvdmlkZXIYASABKAkSSgoIc2V0dGluZ3MYAiADKAsyOC5lbmdyYW0uYXBwLnYxLlNldENvbm5lY3RvclNldHRpbmdzUmVxdWVzdC5TZXR0aW5nc0VudHJ5Gi8KDVNldHRpbmdzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASJLChxTZXRDb25uZWN0b3JTZXR0aW5nc1Jlc3BvbnNlEisKCWNvbm5lY3RvchgBIAEoCzIYLmVuZ3JhbS5hcHAudjEuQ29ubmVjdG9yMogNChJJbnRlZ3JhdGlvblNlcnZpY2USXQoOTGlzdENvbm5lY3RvcnMSJC5lbmdyYW0uYXBwLnYxLkxpc3RDb25uZWN0b3JzUmVxdWVzdBolLmVuZ3JhbS5hcHAudjEuTGlzdENvbm5lY3RvcnNSZXNwb25zZRJgCg9VcHNlcnRDb25uZWN0b3ISJS5lbmdyYW0uYXBwLnYxLlVwc2VydENvbm5lY3RvclJlcXVlc3QaJi5lbmdyYW0uYXBwLnYxLlVwc2VydENvbm5lY3RvclJlc3BvbnNlEmAKD0RlbGV0ZUNvbm5lY3RvchIlLmVuZ3JhbS5hcHAudjEuRGVsZXRlQ29ubmVjdG9yUmVxdWVzdBomLmVuZ3JhbS5hcHAudjEuRGVsZXRlQ29ubmVjdG9yUmVzcG9uc2UScgoVR2V0SW50ZWdyYXRpb25DYXRhbG9nEisuZW5ncmFtLmFwcC52MS5HZXRJbnRlZ3JhdGlvbkNhdGFsb2dSZXF1ZXN0GiwuZW5ncmFtLmFwcC52MS5HZXRJbnRlZ3JhdGlvbkNhdGFsb2dSZXNwb25zZRJmChFTZXRNaW50Q3JlZGVudGlhbBInLmVuZ3JhbS5hcHAudjEuU2V0TWludENyZWRlbnRpYWxSZXF1ZXN0GiguZW5ncmFtLmFwcC52MS5TZXRNaW50Q3JlZGVudGlhbFJlc3BvbnNlEmwKE1VwbG9hZENvbm5lY3RvckxvZ28SKS5lbmdyYW0uYXBwLnYxLlVwbG9hZENvbm5lY3RvckxvZ29SZXF1ZXN0GiouZW5ncmFtLmFwcC52MS5VcGxvYWRDb25uZWN0b3JMb2dvUmVzcG9uc2USWgoNVGVzdENvbm5lY3RvchIjLmVuZ3JhbS5hcHAudjEuVGVzdENvbm5lY3RvclJlcXVlc3QaJC5lbmdyYW0uYXBwLnYxLlRlc3RDb25uZWN0b3JSZXNwb25zZRJvChRTZXRDb25uZWN0b3JTZXR0aW5ncxIqLmVuZ3JhbS5hcHAudjEuU2V0Q29ubmVjdG9yU2V0dGluZ3NSZXF1ZXN0GisuZW5ncmFtLmFwcC52MS5TZXRDb25uZWN0b3JTZXR0aW5nc1Jlc3BvbnNlEmAKD0xpc3RDb25uZWN0aW9ucxIlLmVuZ3JhbS5hcHAudjEuTGlzdENvbm5lY3Rpb25zUmVxdWVzdBomLmVuZ3JhbS5hcHAudjEuTGlzdENvbm5lY3Rpb25zUmVzcG9uc2USYwoQQ3JlYXRlQ29ubmVjdGlvbhImLmVuZ3JhbS5hcHAudjEuQ3JlYXRlQ29ubmVjdGlvblJlcXVlc3QaJy5lbmdyYW0uYXBwLnYxLkNyZWF0ZUNvbm5lY3Rpb25SZXNwb25zZRJjChBVcGRhdGVDb25uZWN0aW9uEiYuZW5ncmFtLmFwcC52MS5VcGRhdGVDb25uZWN0aW9uUmVxdWVzdBonLmVuZ3JhbS5hcHAudjEuVXBkYXRlQ29ubmVjdGlvblJlc3BvbnNlEmMKEERlbGV0ZUNvbm5lY3Rpb24SJi5lbmdyYW0uYXBwLnYxLkRlbGV0ZUNvbm5lY3Rpb25SZXF1ZXN0GicuZW5ncmFtLmFwcC52MS5EZWxldGVDb25uZWN0aW9uUmVzcG9uc2USXQoOVGVzdENvbm5lY3Rpb24SJC5lbmdyYW0uYXBwLnYxLlRlc3RDb25uZWN0aW9uUmVxdWVzdBolLmVuZ3JhbS5hcHAudjEuVGVzdENvbm5lY3Rpb25SZXNwb25zZRJvChRTZXRDb25uZWN0aW9uRW5hYmxlZBIqLmVuZ3JhbS5hcHAudjEuU2V0Q29ubmVjdGlvbkVuYWJsZWRSZXF1ZXN0GisuZW5ncmFtLmFwcC52MS5TZXRDb25uZWN0aW9uRW5hYmxlZFJlc3BvbnNlEmwKE0dldEdvb2dsZUNsb3VkU2V0dXASKS5lbmdyYW0uYXBwLnYxLkdldEdvb2dsZUNsb3VkU2V0dXBSZXF1ZXN0GiouZW5ncmFtLmFwcC52MS5HZXRHb29nbGVDbG91ZFNldHVwUmVzcG9uc2USaQoSR2V0Q29ubmVjdGlvblNldHVwEiguZW5ncmFtLmFwcC52MS5HZXRDb25uZWN0aW9uU2V0dXBSZXF1ZXN0GikuZW5ncmFtLmFwcC52MS5HZXRDb25uZWN0aW9uU2V0dXBSZXNwb25zZWIGcHJvdG8z");
-
-/**
- * @generated from message engram.app.v1.GoogleCloudConnectionConfig
- */
-export type GoogleCloudConnectionConfig = Message<"engram.app.v1.GoogleCloudConnectionConfig"> & {
-  /**
-   * Full provider resource:
-   * //iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
-   *
-   * @generated from field: string workload_identity_provider = 1;
-   */
-  workloadIdentityProvider: string;
-
-  /**
-   * @generated from field: string service_account_email = 2;
-   */
-  serviceAccountEmail: string;
-
-  /**
-   * Exact Google API hosts and explicit non-googleapis targets such as GKE API
-   * servers. Wildcards and URLs are rejected.
-   *
-   * @generated from field: repeated string endpoints = 3;
-   */
-  endpoints: string[];
-
-  /**
-   * Optional exact PostgreSQL instance connection name: project:region:instance.
-   * The guest can open only this target through the host Cloud SQL tunnel.
-   *
-   * @generated from field: string cloud_sql_postgres_instance = 4;
-   */
-  cloudSqlPostgresInstance: string;
-};
-
-/**
- * Describes the message engram.app.v1.GoogleCloudConnectionConfig.
- * Use `create(GoogleCloudConnectionConfigSchema)` to create a new message.
- */
-export const GoogleCloudConnectionConfigSchema: GenMessage<GoogleCloudConnectionConfig> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 0);
+  fileDesc("Ch9lbmdyYW0vYXBwL3YxL2ludGVncmF0aW9uLnByb3RvEg1lbmdyYW0uYXBwLnYxIoACChVJbnRlZ3JhdGlvbkNvbm5lY3Rpb24SCgoCaWQYASABKAkSDQoFYWxpYXMYAiABKAkSEAoIcHJvdmlkZXIYAyABKAkSFAoMZGlzcGxheV9uYW1lGAQgASgJEg8KB2VuYWJsZWQYBSABKAgSEQoJdGVzdGVkX2F0GAYgASgJEhIKCmNyZWF0ZWRfYXQYByABKAkSEgoKdXBkYXRlZF9hdBgIIAEoCRISCgppc19kZWZhdWx0GAogASgIEhMKC2NvbmZpZ19qc29uGAsgASgJEhsKE2dlbmVyaWNfb2lkY19pc3N1ZXIYDCABKAhKBAgJEApSDGdvb2dsZV9jbG91ZCIYChZMaXN0Q29ubmVjdGlvbnNSZXF1ZXN0IlQKF0xpc3RDb25uZWN0aW9uc1Jlc3BvbnNlEjkKC2Nvbm5lY3Rpb25zGAEgAygLMiQuZW5ncmFtLmFwcC52MS5JbnRlZ3JhdGlvbkNvbm5lY3Rpb24ieQoXQ3JlYXRlQ29ubmVjdGlvblJlcXVlc3QSDQoFYWxpYXMYASABKAkSEAoIcHJvdmlkZXIYAiABKAkSFAoMZGlzcGxheV9uYW1lGAMgASgJEhMKC2NvbmZpZ19qc29uGAUgASgJSgQIBBAFUgxnb29nbGVfY2xvdWQiVAoYQ3JlYXRlQ29ubmVjdGlvblJlc3BvbnNlEjgKCmNvbm5lY3Rpb24YASABKAsyJC5lbmdyYW0uYXBwLnYxLkludGVncmF0aW9uQ29ubmVjdGlvbiKNAQoXVXBkYXRlQ29ubmVjdGlvblJlcXVlc3QSCgoCaWQYASABKAkSDQoFYWxpYXMYAiABKAkSFAoMZGlzcGxheV9uYW1lGAMgASgJEhMKC2NvbmZpZ19qc29uGAUgASgJSgQIBBAFSgQIBhAHUgxnb29nbGVfY2xvdWRSEnVzZV9nZW5lcmljX2lzc3VlciJUChhVcGRhdGVDb25uZWN0aW9uUmVzcG9uc2USOAoKY29ubmVjdGlvbhgBIAEoCzIkLmVuZ3JhbS5hcHAudjEuSW50ZWdyYXRpb25Db25uZWN0aW9uIiUKF0RlbGV0ZUNvbm5lY3Rpb25SZXF1ZXN0EgoKAmlkGAEgASgJIisKGERlbGV0ZUNvbm5lY3Rpb25SZXNwb25zZRIPCgdkZWxldGVkGAEgASgIIjcKFVRlc3RDb25uZWN0aW9uUmVxdWVzdBIKCgJpZBgBIAEoCRISCgpwcm9maWxlX2lkGAIgASgJIjUKFlRlc3RDb25uZWN0aW9uUmVzcG9uc2USCgoCb2sYASABKAgSDwoHbWVzc2FnZRgCIAEoCSI6ChtTZXRDb25uZWN0aW9uRW5hYmxlZFJlcXVlc3QSCgoCaWQYASABKAkSDwoHZW5hYmxlZBgCIAEoCCJYChxTZXRDb25uZWN0aW9uRW5hYmxlZFJlc3BvbnNlEjgKCmNvbm5lY3Rpb24YASABKAsyJC5lbmdyYW0uYXBwLnYxLkludGVncmF0aW9uQ29ubmVjdGlvbiI7ChlHZXRDb25uZWN0aW9uU2V0dXBSZXF1ZXN0EgoKAmlkGAEgASgJEhIKCnByb2ZpbGVfaWQYAiABKAkiyQEKGkdldENvbm5lY3Rpb25TZXR1cFJlc3BvbnNlEg4KBmlzc3VlchgBIAEoCRIQCghqd2tzX3VyaRgCIAEoCRIQCghhdWRpZW5jZRgDIAEoCRIVCg1zdWJqZWN0X3Njb3BlGAQgASgJEg8KB3N1YmplY3QYBSABKAkSFgoOc3ViamVjdF9mb3JtYXQYBiABKAkSDgoGc2NyaXB0GAcgASgJEhEKCXRlcnJhZm9ybRgIIAEoCUoECAkQClIOY3VycmVudF9pc3N1ZXIi5gEKCUNvbm5lY3RvchIQCghwcm92aWRlchgBIAEoCRITCgtjb25maWdfanNvbhgCIAEoCRIPCgdidWlsdGluGAMgASgIEhIKCmNyZWF0ZWRfYXQYBCABKAkSEgoKdXBkYXRlZF9hdBgFIAEoCRIOCgZzdGF0dXMYBiABKAkSOAoIc2V0dGluZ3MYByADKAsyJi5lbmdyYW0uYXBwLnYxLkNvbm5lY3Rvci5TZXR0aW5nc0VudHJ5Gi8KDVNldHRpbmdzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASIXChVMaXN0Q29ubmVjdG9yc1JlcXVlc3QiRgoWTGlzdENvbm5lY3RvcnNSZXNwb25zZRIsCgpjb25uZWN0b3JzGAEgAygLMhguZW5ncmFtLmFwcC52MS5Db25uZWN0b3IiLQoWVXBzZXJ0Q29ubmVjdG9yUmVxdWVzdBITCgtjb25maWdfanNvbhgBIAEoCSJGChdVcHNlcnRDb25uZWN0b3JSZXNwb25zZRIrCgljb25uZWN0b3IYASABKAsyGC5lbmdyYW0uYXBwLnYxLkNvbm5lY3RvciIqChZEZWxldGVDb25uZWN0b3JSZXF1ZXN0EhAKCHByb3ZpZGVyGAEgASgJIioKF0RlbGV0ZUNvbm5lY3RvclJlc3BvbnNlEg8KB2RlbGV0ZWQYASABKAgiOgoNQ29ubmVjdG9ySWNvbhIMCgRtb25vGAEgASgJEg0KBWNvbG9yGAIgASgJEgwKBGxvZ28YAyABKAkifwoQQ29ubmVjdG9yRGlzcGxheRIMCgRuYW1lGAEgASgJEhAKCGNhdGVnb3J5GAIgASgJEg0KBWJsdXJiGAMgASgJEioKBGljb24YBCABKAsyHC5lbmdyYW0uYXBwLnYxLkNvbm5lY3Rvckljb24SEAoIZmVhdHVyZWQYBSABKAgikAEKEUNhdGFsb2dDYXBhYmlsaXR5Eg4KBmFjdGlvbhgBIAEoCRIOCgZhY2Nlc3MYAiABKAkSDQoFYXNzZXQYAyABKAkSDQoFbGFiZWwYBCABKAkSDAoEaG9zdBgFIAEoCRIVCg1lbmRwb2ludF9ydWxlGAYgASgJEhgKEHJlcXVpcmVzX3NldHRpbmcYByABKAkitAIKFFByb3ZpZGVyQ2F0YWxvZ0VudHJ5EhAKCHByb3ZpZGVyGAEgASgJEjAKB2Rpc3BsYXkYAiABKAsyHy5lbmdyYW0uYXBwLnYxLkNvbm5lY3RvckRpc3BsYXkSGQoRY3JlZGVudGlhbF9zb3VyY2UYAyABKAkSDQoFaG9zdHMYBCADKAkSNgoMY2FwYWJpbGl0aWVzGAUgAygLMiAuZW5ncmFtLmFwcC52MS5DYXRhbG9nQ2FwYWJpbGl0eRIdChVkZWZhdWx0X2Nvbm5lY3Rpb25faWQYBiABKAkSGAoQY29ubmVjdGlvbl9tb2RlbBgHIAEoCRI9Cg91c2VyX2NyZWRlbnRpYWwYCCABKAsyJC5lbmdyYW0uYXBwLnYxLlVzZXJDcmVkZW50aWFsU3VwcG9ydCJJChVVc2VyQ3JlZGVudGlhbFN1cHBvcnQSDQoFb2F1dGgYASABKAgSDQoFdG9rZW4YAiABKAgSEgoKdG9rZW5faGludBgDIAEoCSIeChxHZXRJbnRlZ3JhdGlvbkNhdGFsb2dSZXF1ZXN0IlcKHUdldEludGVncmF0aW9uQ2F0YWxvZ1Jlc3BvbnNlEjYKCXByb3ZpZGVycxgBIAMoCzIjLmVuZ3JhbS5hcHAudjEuUHJvdmlkZXJDYXRhbG9nRW50cnkirgEKGFNldE1pbnRDcmVkZW50aWFsUmVxdWVzdBIQCghwcm92aWRlchgBIAEoCRIMCgRraW5kGAIgASgJEkMKBnZhbHVlcxgDIAMoCzIzLmVuZ3JhbS5hcHAudjEuU2V0TWludENyZWRlbnRpYWxSZXF1ZXN0LlZhbHVlc0VudHJ5Gi0KC1ZhbHVlc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiMQoZU2V0TWludENyZWRlbnRpYWxSZXNwb25zZRIUCgxzZWNyZXRfbmFtZXMYASADKAkiUAoaVXBsb2FkQ29ubmVjdG9yTG9nb1JlcXVlc3QSEAoIcHJvdmlkZXIYASABKAkSDAoEZGF0YRgCIAEoDBISCgptZWRpYV90eXBlGAMgASgJIi8KG1VwbG9hZENvbm5lY3RvckxvZ29SZXNwb25zZRIQCghsb2dvX3VybBgBIAEoCSLCAgoUVGVzdENvbm5lY3RvclJlcXVlc3QSEAoIcHJvdmlkZXIYASABKAkSSgoMZHJhZnRfdmFsdWVzGAIgAygLMjQuZW5ncmFtLmFwcC52MS5UZXN0Q29ubmVjdG9yUmVxdWVzdC5EcmFmdFZhbHVlc0VudHJ5Ek4KDmRyYWZ0X3NldHRpbmdzGAMgAygLMjYuZW5ncmFtLmFwcC52MS5UZXN0Q29ubmVjdG9yUmVxdWVzdC5EcmFmdFNldHRpbmdzRW50cnkSEgoKcHJvZmlsZV9pZBgEIAEoCRoyChBEcmFmdFZhbHVlc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEaNAoSRHJhZnRTZXR0aW5nc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiNAoVVGVzdENvbm5lY3RvclJlc3BvbnNlEgoKAm9rGAEgASgIEg8KB21lc3NhZ2UYAiABKAkirAEKG1NldENvbm5lY3RvclNldHRpbmdzUmVxdWVzdBIQCghwcm92aWRlchgBIAEoCRJKCghzZXR0aW5ncxgCIAMoCzI4LmVuZ3JhbS5hcHAudjEuU2V0Q29ubmVjdG9yU2V0dGluZ3NSZXF1ZXN0LlNldHRpbmdzRW50cnkaLwoNU2V0dGluZ3NFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIksKHFNldENvbm5lY3RvclNldHRpbmdzUmVzcG9uc2USKwoJY29ubmVjdG9yGAEgASgLMhguZW5ncmFtLmFwcC52MS5Db25uZWN0b3IymgwKEkludGVncmF0aW9uU2VydmljZRJdCg5MaXN0Q29ubmVjdG9ycxIkLmVuZ3JhbS5hcHAudjEuTGlzdENvbm5lY3RvcnNSZXF1ZXN0GiUuZW5ncmFtLmFwcC52MS5MaXN0Q29ubmVjdG9yc1Jlc3BvbnNlEmAKD1Vwc2VydENvbm5lY3RvchIlLmVuZ3JhbS5hcHAudjEuVXBzZXJ0Q29ubmVjdG9yUmVxdWVzdBomLmVuZ3JhbS5hcHAudjEuVXBzZXJ0Q29ubmVjdG9yUmVzcG9uc2USYAoPRGVsZXRlQ29ubmVjdG9yEiUuZW5ncmFtLmFwcC52MS5EZWxldGVDb25uZWN0b3JSZXF1ZXN0GiYuZW5ncmFtLmFwcC52MS5EZWxldGVDb25uZWN0b3JSZXNwb25zZRJyChVHZXRJbnRlZ3JhdGlvbkNhdGFsb2cSKy5lbmdyYW0uYXBwLnYxLkdldEludGVncmF0aW9uQ2F0YWxvZ1JlcXVlc3QaLC5lbmdyYW0uYXBwLnYxLkdldEludGVncmF0aW9uQ2F0YWxvZ1Jlc3BvbnNlEmYKEVNldE1pbnRDcmVkZW50aWFsEicuZW5ncmFtLmFwcC52MS5TZXRNaW50Q3JlZGVudGlhbFJlcXVlc3QaKC5lbmdyYW0uYXBwLnYxLlNldE1pbnRDcmVkZW50aWFsUmVzcG9uc2USbAoTVXBsb2FkQ29ubmVjdG9yTG9nbxIpLmVuZ3JhbS5hcHAudjEuVXBsb2FkQ29ubmVjdG9yTG9nb1JlcXVlc3QaKi5lbmdyYW0uYXBwLnYxLlVwbG9hZENvbm5lY3RvckxvZ29SZXNwb25zZRJaCg1UZXN0Q29ubmVjdG9yEiMuZW5ncmFtLmFwcC52MS5UZXN0Q29ubmVjdG9yUmVxdWVzdBokLmVuZ3JhbS5hcHAudjEuVGVzdENvbm5lY3RvclJlc3BvbnNlEm8KFFNldENvbm5lY3RvclNldHRpbmdzEiouZW5ncmFtLmFwcC52MS5TZXRDb25uZWN0b3JTZXR0aW5nc1JlcXVlc3QaKy5lbmdyYW0uYXBwLnYxLlNldENvbm5lY3RvclNldHRpbmdzUmVzcG9uc2USYAoPTGlzdENvbm5lY3Rpb25zEiUuZW5ncmFtLmFwcC52MS5MaXN0Q29ubmVjdGlvbnNSZXF1ZXN0GiYuZW5ncmFtLmFwcC52MS5MaXN0Q29ubmVjdGlvbnNSZXNwb25zZRJjChBDcmVhdGVDb25uZWN0aW9uEiYuZW5ncmFtLmFwcC52MS5DcmVhdGVDb25uZWN0aW9uUmVxdWVzdBonLmVuZ3JhbS5hcHAudjEuQ3JlYXRlQ29ubmVjdGlvblJlc3BvbnNlEmMKEFVwZGF0ZUNvbm5lY3Rpb24SJi5lbmdyYW0uYXBwLnYxLlVwZGF0ZUNvbm5lY3Rpb25SZXF1ZXN0GicuZW5ncmFtLmFwcC52MS5VcGRhdGVDb25uZWN0aW9uUmVzcG9uc2USYwoQRGVsZXRlQ29ubmVjdGlvbhImLmVuZ3JhbS5hcHAudjEuRGVsZXRlQ29ubmVjdGlvblJlcXVlc3QaJy5lbmdyYW0uYXBwLnYxLkRlbGV0ZUNvbm5lY3Rpb25SZXNwb25zZRJdCg5UZXN0Q29ubmVjdGlvbhIkLmVuZ3JhbS5hcHAudjEuVGVzdENvbm5lY3Rpb25SZXF1ZXN0GiUuZW5ncmFtLmFwcC52MS5UZXN0Q29ubmVjdGlvblJlc3BvbnNlEm8KFFNldENvbm5lY3Rpb25FbmFibGVkEiouZW5ncmFtLmFwcC52MS5TZXRDb25uZWN0aW9uRW5hYmxlZFJlcXVlc3QaKy5lbmdyYW0uYXBwLnYxLlNldENvbm5lY3Rpb25FbmFibGVkUmVzcG9uc2USaQoSR2V0Q29ubmVjdGlvblNldHVwEiguZW5ncmFtLmFwcC52MS5HZXRDb25uZWN0aW9uU2V0dXBSZXF1ZXN0GikuZW5ncmFtLmFwcC52MS5HZXRDb25uZWN0aW9uU2V0dXBSZXNwb25zZWIGcHJvdG8z");
 
 /**
  * @generated from message engram.app.v1.IntegrationConnection
@@ -98,13 +57,6 @@ export type IntegrationConnection = Message<"engram.app.v1.IntegrationConnection
   updatedAt: string;
 
   /**
-   * Set for a Google Cloud connection, for clients that predate `config_json`.
-   *
-   * @generated from field: engram.app.v1.GoogleCloudConnectionConfig google_cloud = 9;
-   */
-  googleCloud?: GoogleCloudConnectionConfig;
-
-  /**
    * @generated from field: bool is_default = 10;
    */
   isDefault: boolean;
@@ -118,9 +70,8 @@ export type IntegrationConnection = Message<"engram.app.v1.IntegrationConnection
   configJson: string;
 
   /**
-   * False for a connection whose identity provider still trusts the issuer
-   * path that only Google Cloud connections had. Such a connection keeps that
-   * issuer until an administrator moves it (UpdateConnection.use_generic_issuer).
+   * Always true. A client of the previous release reads it: without it, that
+   * client offers an issuer change that the server no longer has.
    *
    * @generated from field: bool generic_oidc_issuer = 12;
    */
@@ -132,7 +83,7 @@ export type IntegrationConnection = Message<"engram.app.v1.IntegrationConnection
  * Use `create(IntegrationConnectionSchema)` to create a new message.
  */
 export const IntegrationConnectionSchema: GenMessage<IntegrationConnection> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 1);
+  messageDesc(file_engram_app_v1_integration, 0);
 
 /**
  * @generated from message engram.app.v1.ListConnectionsRequest
@@ -145,7 +96,7 @@ export type ListConnectionsRequest = Message<"engram.app.v1.ListConnectionsReque
  * Use `create(ListConnectionsRequestSchema)` to create a new message.
  */
 export const ListConnectionsRequestSchema: GenMessage<ListConnectionsRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 2);
+  messageDesc(file_engram_app_v1_integration, 1);
 
 /**
  * @generated from message engram.app.v1.ListConnectionsResponse
@@ -162,7 +113,7 @@ export type ListConnectionsResponse = Message<"engram.app.v1.ListConnectionsResp
  * Use `create(ListConnectionsResponseSchema)` to create a new message.
  */
 export const ListConnectionsResponseSchema: GenMessage<ListConnectionsResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 3);
+  messageDesc(file_engram_app_v1_integration, 2);
 
 /**
  * @generated from message engram.app.v1.CreateConnectionRequest
@@ -184,13 +135,6 @@ export type CreateConnectionRequest = Message<"engram.app.v1.CreateConnectionReq
   displayName: string;
 
   /**
-   * Read only when `config_json` is empty.
-   *
-   * @generated from field: engram.app.v1.GoogleCloudConnectionConfig google_cloud = 4;
-   */
-  googleCloud?: GoogleCloudConnectionConfig;
-
-  /**
    * The setting values, in the form of IntegrationConnection.config_json.
    *
    * @generated from field: string config_json = 5;
@@ -203,7 +147,7 @@ export type CreateConnectionRequest = Message<"engram.app.v1.CreateConnectionReq
  * Use `create(CreateConnectionRequestSchema)` to create a new message.
  */
 export const CreateConnectionRequestSchema: GenMessage<CreateConnectionRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 4);
+  messageDesc(file_engram_app_v1_integration, 3);
 
 /**
  * @generated from message engram.app.v1.CreateConnectionResponse
@@ -220,7 +164,7 @@ export type CreateConnectionResponse = Message<"engram.app.v1.CreateConnectionRe
  * Use `create(CreateConnectionResponseSchema)` to create a new message.
  */
 export const CreateConnectionResponseSchema: GenMessage<CreateConnectionResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 5);
+  messageDesc(file_engram_app_v1_integration, 4);
 
 /**
  * @generated from message engram.app.v1.UpdateConnectionRequest
@@ -242,26 +186,11 @@ export type UpdateConnectionRequest = Message<"engram.app.v1.UpdateConnectionReq
   displayName: string;
 
   /**
-   * Read only when `config_json` is empty.
-   *
-   * @generated from field: engram.app.v1.GoogleCloudConnectionConfig google_cloud = 4;
-   */
-  googleCloud?: GoogleCloudConnectionConfig;
-
-  /**
    * The setting values, in the form of IntegrationConnection.config_json.
    *
    * @generated from field: string config_json = 5;
    */
   configJson: string;
-
-  /**
-   * Move the connection to the deployment's issuer. The identity provider
-   * must trust that issuer before the next test. False keeps the current one.
-   *
-   * @generated from field: bool use_generic_issuer = 6;
-   */
-  useGenericIssuer: boolean;
 };
 
 /**
@@ -269,7 +198,7 @@ export type UpdateConnectionRequest = Message<"engram.app.v1.UpdateConnectionReq
  * Use `create(UpdateConnectionRequestSchema)` to create a new message.
  */
 export const UpdateConnectionRequestSchema: GenMessage<UpdateConnectionRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 6);
+  messageDesc(file_engram_app_v1_integration, 5);
 
 /**
  * @generated from message engram.app.v1.UpdateConnectionResponse
@@ -286,7 +215,7 @@ export type UpdateConnectionResponse = Message<"engram.app.v1.UpdateConnectionRe
  * Use `create(UpdateConnectionResponseSchema)` to create a new message.
  */
 export const UpdateConnectionResponseSchema: GenMessage<UpdateConnectionResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 7);
+  messageDesc(file_engram_app_v1_integration, 6);
 
 /**
  * @generated from message engram.app.v1.DeleteConnectionRequest
@@ -303,7 +232,7 @@ export type DeleteConnectionRequest = Message<"engram.app.v1.DeleteConnectionReq
  * Use `create(DeleteConnectionRequestSchema)` to create a new message.
  */
 export const DeleteConnectionRequestSchema: GenMessage<DeleteConnectionRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 8);
+  messageDesc(file_engram_app_v1_integration, 7);
 
 /**
  * @generated from message engram.app.v1.DeleteConnectionResponse
@@ -320,7 +249,7 @@ export type DeleteConnectionResponse = Message<"engram.app.v1.DeleteConnectionRe
  * Use `create(DeleteConnectionResponseSchema)` to create a new message.
  */
 export const DeleteConnectionResponseSchema: GenMessage<DeleteConnectionResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 9);
+  messageDesc(file_engram_app_v1_integration, 8);
 
 /**
  * @generated from message engram.app.v1.TestConnectionRequest
@@ -345,7 +274,7 @@ export type TestConnectionRequest = Message<"engram.app.v1.TestConnectionRequest
  * Use `create(TestConnectionRequestSchema)` to create a new message.
  */
 export const TestConnectionRequestSchema: GenMessage<TestConnectionRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 10);
+  messageDesc(file_engram_app_v1_integration, 9);
 
 /**
  * @generated from message engram.app.v1.TestConnectionResponse
@@ -367,7 +296,7 @@ export type TestConnectionResponse = Message<"engram.app.v1.TestConnectionRespon
  * Use `create(TestConnectionResponseSchema)` to create a new message.
  */
 export const TestConnectionResponseSchema: GenMessage<TestConnectionResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 11);
+  messageDesc(file_engram_app_v1_integration, 10);
 
 /**
  * @generated from message engram.app.v1.SetConnectionEnabledRequest
@@ -389,7 +318,7 @@ export type SetConnectionEnabledRequest = Message<"engram.app.v1.SetConnectionEn
  * Use `create(SetConnectionEnabledRequestSchema)` to create a new message.
  */
 export const SetConnectionEnabledRequestSchema: GenMessage<SetConnectionEnabledRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 12);
+  messageDesc(file_engram_app_v1_integration, 11);
 
 /**
  * @generated from message engram.app.v1.SetConnectionEnabledResponse
@@ -406,66 +335,7 @@ export type SetConnectionEnabledResponse = Message<"engram.app.v1.SetConnectionE
  * Use `create(SetConnectionEnabledResponseSchema)` to create a new message.
  */
 export const SetConnectionEnabledResponseSchema: GenMessage<SetConnectionEnabledResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 13);
-
-/**
- * @generated from message engram.app.v1.GetGoogleCloudSetupRequest
- */
-export type GetGoogleCloudSetupRequest = Message<"engram.app.v1.GetGoogleCloudSetupRequest"> & {
-  /**
-   * @generated from field: string id = 1;
-   */
-  id: string;
-};
-
-/**
- * Describes the message engram.app.v1.GetGoogleCloudSetupRequest.
- * Use `create(GetGoogleCloudSetupRequestSchema)` to create a new message.
- */
-export const GetGoogleCloudSetupRequestSchema: GenMessage<GetGoogleCloudSetupRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 14);
-
-/**
- * @generated from message engram.app.v1.GetGoogleCloudSetupResponse
- */
-export type GetGoogleCloudSetupResponse = Message<"engram.app.v1.GetGoogleCloudSetupResponse"> & {
-  /**
-   * @generated from field: string issuer = 1;
-   */
-  issuer: string;
-
-  /**
-   * @generated from field: string audience = 2;
-   */
-  audience: string;
-
-  /**
-   * @generated from field: string subject_attribute = 3;
-   */
-  subjectAttribute: string;
-
-  /**
-   * @generated from field: string connection_attribute = 4;
-   */
-  connectionAttribute: string;
-
-  /**
-   * @generated from field: string gcloud_script = 5;
-   */
-  gcloudScript: string;
-
-  /**
-   * @generated from field: string terraform = 6;
-   */
-  terraform: string;
-};
-
-/**
- * Describes the message engram.app.v1.GetGoogleCloudSetupResponse.
- * Use `create(GetGoogleCloudSetupResponseSchema)` to create a new message.
- */
-export const GetGoogleCloudSetupResponseSchema: GenMessage<GetGoogleCloudSetupResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 15);
+  messageDesc(file_engram_app_v1_integration, 12);
 
 /**
  * @generated from message engram.app.v1.GetConnectionSetupRequest
@@ -492,7 +362,7 @@ export type GetConnectionSetupRequest = Message<"engram.app.v1.GetConnectionSetu
  * Use `create(GetConnectionSetupRequestSchema)` to create a new message.
  */
 export const GetConnectionSetupRequestSchema: GenMessage<GetConnectionSetupRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 16);
+  messageDesc(file_engram_app_v1_integration, 13);
 
 /**
  * @generated from message engram.app.v1.GetConnectionSetupResponse
@@ -551,14 +421,6 @@ export type GetConnectionSetupResponse = Message<"engram.app.v1.GetConnectionSet
    * @generated from field: string terraform = 8;
    */
   terraform: string;
-
-  /**
-   * The issuer of a connection that the deployment creates now. It differs
-   * from `issuer` while the connection still uses an older issuer.
-   *
-   * @generated from field: string current_issuer = 9;
-   */
-  currentIssuer: string;
 };
 
 /**
@@ -566,7 +428,7 @@ export type GetConnectionSetupResponse = Message<"engram.app.v1.GetConnectionSet
  * Use `create(GetConnectionSetupResponseSchema)` to create a new message.
  */
 export const GetConnectionSetupResponseSchema: GenMessage<GetConnectionSetupResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 17);
+  messageDesc(file_engram_app_v1_integration, 14);
 
 /**
  * @generated from message engram.app.v1.Connector
@@ -627,7 +489,7 @@ export type Connector = Message<"engram.app.v1.Connector"> & {
  * Use `create(ConnectorSchema)` to create a new message.
  */
 export const ConnectorSchema: GenMessage<Connector> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 18);
+  messageDesc(file_engram_app_v1_integration, 15);
 
 /**
  * @generated from message engram.app.v1.ListConnectorsRequest
@@ -640,7 +502,7 @@ export type ListConnectorsRequest = Message<"engram.app.v1.ListConnectorsRequest
  * Use `create(ListConnectorsRequestSchema)` to create a new message.
  */
 export const ListConnectorsRequestSchema: GenMessage<ListConnectorsRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 19);
+  messageDesc(file_engram_app_v1_integration, 16);
 
 /**
  * @generated from message engram.app.v1.ListConnectorsResponse
@@ -657,7 +519,7 @@ export type ListConnectorsResponse = Message<"engram.app.v1.ListConnectorsRespon
  * Use `create(ListConnectorsResponseSchema)` to create a new message.
  */
 export const ListConnectorsResponseSchema: GenMessage<ListConnectorsResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 20);
+  messageDesc(file_engram_app_v1_integration, 17);
 
 /**
  * @generated from message engram.app.v1.UpsertConnectorRequest
@@ -676,7 +538,7 @@ export type UpsertConnectorRequest = Message<"engram.app.v1.UpsertConnectorReque
  * Use `create(UpsertConnectorRequestSchema)` to create a new message.
  */
 export const UpsertConnectorRequestSchema: GenMessage<UpsertConnectorRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 21);
+  messageDesc(file_engram_app_v1_integration, 18);
 
 /**
  * @generated from message engram.app.v1.UpsertConnectorResponse
@@ -693,7 +555,7 @@ export type UpsertConnectorResponse = Message<"engram.app.v1.UpsertConnectorResp
  * Use `create(UpsertConnectorResponseSchema)` to create a new message.
  */
 export const UpsertConnectorResponseSchema: GenMessage<UpsertConnectorResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 22);
+  messageDesc(file_engram_app_v1_integration, 19);
 
 /**
  * @generated from message engram.app.v1.DeleteConnectorRequest
@@ -710,7 +572,7 @@ export type DeleteConnectorRequest = Message<"engram.app.v1.DeleteConnectorReque
  * Use `create(DeleteConnectorRequestSchema)` to create a new message.
  */
 export const DeleteConnectorRequestSchema: GenMessage<DeleteConnectorRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 23);
+  messageDesc(file_engram_app_v1_integration, 20);
 
 /**
  * @generated from message engram.app.v1.DeleteConnectorResponse
@@ -727,7 +589,7 @@ export type DeleteConnectorResponse = Message<"engram.app.v1.DeleteConnectorResp
  * Use `create(DeleteConnectorResponseSchema)` to create a new message.
  */
 export const DeleteConnectorResponseSchema: GenMessage<DeleteConnectorResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 24);
+  messageDesc(file_engram_app_v1_integration, 21);
 
 /**
  * Per-connector visual identity. `mono` + `color` are always set; `logo` is a
@@ -759,7 +621,7 @@ export type ConnectorIcon = Message<"engram.app.v1.ConnectorIcon"> & {
  * Use `create(ConnectorIconSchema)` to create a new message.
  */
 export const ConnectorIconSchema: GenMessage<ConnectorIcon> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 25);
+  messageDesc(file_engram_app_v1_integration, 22);
 
 /**
  * @generated from message engram.app.v1.ConnectorDisplay
@@ -798,7 +660,7 @@ export type ConnectorDisplay = Message<"engram.app.v1.ConnectorDisplay"> & {
  * Use `create(ConnectorDisplaySchema)` to create a new message.
  */
 export const ConnectorDisplaySchema: GenMessage<ConnectorDisplay> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 26);
+  messageDesc(file_engram_app_v1_integration, 23);
 
 /**
  * One grantable power, derived for display (the slug stays canonical).
@@ -867,7 +729,7 @@ export type CatalogCapability = Message<"engram.app.v1.CatalogCapability"> & {
  * Use `create(CatalogCapabilitySchema)` to create a new message.
  */
 export const CatalogCapabilitySchema: GenMessage<CatalogCapability> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 27);
+  messageDesc(file_engram_app_v1_integration, 24);
 
 /**
  * @generated from message engram.app.v1.ProviderCatalogEntry
@@ -931,7 +793,7 @@ export type ProviderCatalogEntry = Message<"engram.app.v1.ProviderCatalogEntry">
  * Use `create(ProviderCatalogEntrySchema)` to create a new message.
  */
 export const ProviderCatalogEntrySchema: GenMessage<ProviderCatalogEntry> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 28);
+  messageDesc(file_engram_app_v1_integration, 25);
 
 /**
  * ADR 0115: which personal-credential modes a connector accepts, plus the
@@ -961,7 +823,7 @@ export type UserCredentialSupport = Message<"engram.app.v1.UserCredentialSupport
  * Use `create(UserCredentialSupportSchema)` to create a new message.
  */
 export const UserCredentialSupportSchema: GenMessage<UserCredentialSupport> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 29);
+  messageDesc(file_engram_app_v1_integration, 26);
 
 /**
  * @generated from message engram.app.v1.GetIntegrationCatalogRequest
@@ -974,7 +836,7 @@ export type GetIntegrationCatalogRequest = Message<"engram.app.v1.GetIntegration
  * Use `create(GetIntegrationCatalogRequestSchema)` to create a new message.
  */
 export const GetIntegrationCatalogRequestSchema: GenMessage<GetIntegrationCatalogRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 30);
+  messageDesc(file_engram_app_v1_integration, 27);
 
 /**
  * @generated from message engram.app.v1.GetIntegrationCatalogResponse
@@ -991,7 +853,7 @@ export type GetIntegrationCatalogResponse = Message<"engram.app.v1.GetIntegratio
  * Use `create(GetIntegrationCatalogResponseSchema)` to create a new message.
  */
 export const GetIntegrationCatalogResponseSchema: GenMessage<GetIntegrationCatalogResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 31);
+  messageDesc(file_engram_app_v1_integration, 28);
 
 /**
  * @generated from message engram.app.v1.SetMintCredentialRequest
@@ -1025,7 +887,7 @@ export type SetMintCredentialRequest = Message<"engram.app.v1.SetMintCredentialR
  * Use `create(SetMintCredentialRequestSchema)` to create a new message.
  */
 export const SetMintCredentialRequestSchema: GenMessage<SetMintCredentialRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 32);
+  messageDesc(file_engram_app_v1_integration, 29);
 
 /**
  * @generated from message engram.app.v1.SetMintCredentialResponse
@@ -1044,7 +906,7 @@ export type SetMintCredentialResponse = Message<"engram.app.v1.SetMintCredential
  * Use `create(SetMintCredentialResponseSchema)` to create a new message.
  */
 export const SetMintCredentialResponseSchema: GenMessage<SetMintCredentialResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 33);
+  messageDesc(file_engram_app_v1_integration, 30);
 
 /**
  * @generated from message engram.app.v1.UploadConnectorLogoRequest
@@ -1075,7 +937,7 @@ export type UploadConnectorLogoRequest = Message<"engram.app.v1.UploadConnectorL
  * Use `create(UploadConnectorLogoRequestSchema)` to create a new message.
  */
 export const UploadConnectorLogoRequestSchema: GenMessage<UploadConnectorLogoRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 34);
+  messageDesc(file_engram_app_v1_integration, 31);
 
 /**
  * @generated from message engram.app.v1.UploadConnectorLogoResponse
@@ -1094,7 +956,7 @@ export type UploadConnectorLogoResponse = Message<"engram.app.v1.UploadConnector
  * Use `create(UploadConnectorLogoResponseSchema)` to create a new message.
  */
 export const UploadConnectorLogoResponseSchema: GenMessage<UploadConnectorLogoResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 35);
+  messageDesc(file_engram_app_v1_integration, 32);
 
 /**
  * @generated from message engram.app.v1.TestConnectorRequest
@@ -1137,7 +999,7 @@ export type TestConnectorRequest = Message<"engram.app.v1.TestConnectorRequest">
  * Use `create(TestConnectorRequestSchema)` to create a new message.
  */
 export const TestConnectorRequestSchema: GenMessage<TestConnectorRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 36);
+  messageDesc(file_engram_app_v1_integration, 33);
 
 /**
  * @generated from message engram.app.v1.TestConnectorResponse
@@ -1159,7 +1021,7 @@ export type TestConnectorResponse = Message<"engram.app.v1.TestConnectorResponse
  * Use `create(TestConnectorResponseSchema)` to create a new message.
  */
 export const TestConnectorResponseSchema: GenMessage<TestConnectorResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 37);
+  messageDesc(file_engram_app_v1_integration, 34);
 
 /**
  * @generated from message engram.app.v1.SetConnectorSettingsRequest
@@ -1186,7 +1048,7 @@ export type SetConnectorSettingsRequest = Message<"engram.app.v1.SetConnectorSet
  * Use `create(SetConnectorSettingsRequestSchema)` to create a new message.
  */
 export const SetConnectorSettingsRequestSchema: GenMessage<SetConnectorSettingsRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 38);
+  messageDesc(file_engram_app_v1_integration, 35);
 
 /**
  * @generated from message engram.app.v1.SetConnectorSettingsResponse
@@ -1203,7 +1065,7 @@ export type SetConnectorSettingsResponse = Message<"engram.app.v1.SetConnectorSe
  * Use `create(SetConnectorSettingsResponseSchema)` to create a new message.
  */
 export const SetConnectorSettingsResponseSchema: GenMessage<SetConnectorSettingsResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_integration, 39);
+  messageDesc(file_engram_app_v1_integration, 36);
 
 /**
  * ADR 0057 C3: orchestrator-native connector catalog CRUD (Plane B). Connectors
@@ -1366,14 +1228,6 @@ export const IntegrationService: GenService<{
     methodKind: "unary";
     input: typeof SetConnectionEnabledRequestSchema;
     output: typeof SetConnectionEnabledResponseSchema;
-  },
-  /**
-   * @generated from rpc engram.app.v1.IntegrationService.GetGoogleCloudSetup
-   */
-  getGoogleCloudSetup: {
-    methodKind: "unary";
-    input: typeof GetGoogleCloudSetupRequestSchema;
-    output: typeof GetGoogleCloudSetupResponseSchema;
   },
   /**
    * Admin-only: the values an identity provider needs to trust a federated

@@ -977,11 +977,8 @@ async fn mint_inject_header(
     engram_core::traits::InjectHeader,
     chrono::DateTime<chrono::Utc>,
 )> {
-    let (connection_id, provider) = match source {
-        CredentialMintSource::Connection {
-            connection_id,
-            provider,
-        } => (connection_id, provider),
+    let provider = match source {
+        CredentialMintSource::Connection { provider, .. } => provider,
         // ADR 0106 addendum: connector OAuth — resolve the sealed, refreshed
         // access token. The raw token is the inject value; the entry's own
         // header template renders around it.
@@ -1072,12 +1069,6 @@ async fn mint_inject_header(
             ));
         }
     };
-    // The orchestrator mints a `Connection` entry of a provider with no local
-    // engine. The entry holds no header template, so the header is rendered
-    // here.
-    if !state.integrations.has_local_provider(provider) {
-        return mint_remote_connection_inject_header(state, session_id, connection_id).await;
-    }
     let engine = state
         .integrations
         .resolve(provider, &state.services.secrets)
@@ -1157,34 +1148,9 @@ fn connection_broker_client() -> &'static reqwest::Client {
     })
 }
 
-/// Ask the orchestrator's generic connection broker for a short-lived
-/// credential. Provider-specific exchange stays behind that broker. The
+/// Ask the orchestrator's connection broker for one raw short-lived
+/// credential. The provider's exchange stays behind that broker. The
 /// credential travels only between host-side processes.
-async fn mint_remote_connection_inject_header(
-    state: &SharedState,
-    session_id: SessionId,
-    connection_id: &str,
-) -> Option<(
-    engram_core::traits::InjectHeader,
-    chrono::DateTime<chrono::Utc>,
-)> {
-    let (token, expires_at) = mint_remote_connection_credential(
-        state,
-        session_id,
-        connection_id,
-        engram_core::types::integration::CredentialPurpose::api(),
-    )
-    .await?;
-    Some((
-        engram_core::traits::InjectHeader {
-            name: "Authorization".into(),
-            value: format!("Bearer {token}"),
-        },
-        expires_at,
-    ))
-}
-
-/// Mint one raw connection credential for a fixed host-only use.
 pub(crate) async fn mint_remote_connection_credential(
     state: &SharedState,
     session_id: SessionId,
@@ -1533,40 +1499,6 @@ mod credential_tests {
         );
     }
 
-    /// A `Connection` entry for a provider the orchestrator mints has no
-    /// template, so boot and refresh both give the rendered header.
-    #[tokio::test]
-    async fn connection_source_without_a_local_engine_gets_a_rendered_bearer_header() {
-        let broker = FakeConnectionBroker::start().await;
-        let state = state_with(broker.integrations());
-        let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
-        let source = CredentialMintSource::Connection {
-            connection_id: "conn-gcp".into(),
-            provider: "gcp".into(),
-        };
-        let policy = policy_with(&source, "", "");
-
-        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
-            .await
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].secret, "Bearer tok-1");
-        assert_eq!(entries[0].header_name, "Authorization");
-        assert_eq!(entries[0].header_template, "{}");
-
-        let (header, _) = refresh_inject_header(&state, session, &source)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(header.name, "Authorization");
-        assert_eq!(header.value, "Bearer tok-2");
-
-        assert_eq!(
-            broker.requests(),
-            vec![api_mint_request("conn-gcp"), api_mint_request("conn-gcp")]
-        );
-    }
-
     #[tokio::test]
     async fn a_provider_with_a_mint_kind_never_reaches_the_orchestrator_broker() {
         let broker = FakeConnectionBroker::start().await;
@@ -1594,28 +1526,21 @@ mod credential_tests {
     async fn a_remote_mint_without_a_configured_broker_gives_no_entry() {
         let state = state_with(crate::integrations::IntegrationBroker::new());
         let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
-        for source in [
-            CredentialMintSource::Federated {
-                connection_id: "conn-entra".into(),
-                provider: "entra_graph".into(),
-            },
-            CredentialMintSource::Connection {
-                connection_id: "conn-gcp".into(),
-                provider: "gcp".into(),
-            },
-        ] {
-            let policy = policy_with(&source, "Authorization", "Bearer {}");
-            // No entry means the upstream host stays unreachable.
-            assert!(
-                resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(refresh_inject_header(&state, session, &source)
+        let source = CredentialMintSource::Federated {
+            connection_id: "conn-entra".into(),
+            provider: "entra_graph".into(),
+        };
+        let policy = policy_with(&source, "Authorization", "Bearer {}");
+        // No entry means the upstream host stays unreachable.
+        assert!(
+            resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
                 .await
                 .unwrap()
-                .is_none());
-        }
+                .is_empty()
+        );
+        assert!(refresh_inject_header(&state, session, &source)
+            .await
+            .unwrap()
+            .is_none());
     }
 }
