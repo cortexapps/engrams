@@ -3437,33 +3437,19 @@ impl MetadataStore for SimMetadataStore {
         Ok(())
     }
 
-    /// Sticky first_seen_at.
+    /// `ON CONFLICT DO NOTHING`: an existing row is not touched.
     async fn upsert_chunk_gc_candidate(&self, hash: [u8; 32]) -> Result<(), MetaError> {
-        self.gate()?;
-        let now = self.now();
-        let mut db = self.db.lock();
-        db.chunk_gc
-            .entry(hash.to_vec())
-            .and_modify(|c| c.last_seen_at = now)
-            .or_insert(super::GcCandidate {
-                first_seen_at: now,
-                last_seen_at: now,
-            });
-        Ok(())
+        self.upsert_chunk_gc_candidates(&[hash]).await
     }
 
-    /// Batched form; same sticky `first_seen_at` as the singular.
+    /// Batched form of the singular, with the same semantics.
     async fn upsert_chunk_gc_candidates(&self, hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         self.gate()?;
-        if hashes.is_empty() {
-            return Ok(());
-        }
         let now = self.now();
         let mut db = self.db.lock();
         for hash in hashes {
             db.chunk_gc
                 .entry(hash.to_vec())
-                .and_modify(|c| c.last_seen_at = now)
                 .or_insert(super::GcCandidate {
                     first_seen_at: now,
                     last_seen_at: now,
@@ -3558,7 +3544,7 @@ impl MetadataStore for SimMetadataStore {
             .collect())
     }
 
-    /// Shard-scoped expiry read; unordered, exactly like the SQL.
+    /// Shard-scoped expiry read, in key order like the SQL.
     async fn list_expired_gc_candidates_in_range(
         &self,
         cutoff: DateTime<Utc>,
@@ -3584,6 +3570,31 @@ impl MetadataStore for SimMetadataStore {
             db.chunk_gc.remove(h.as_slice());
         }
         Ok(())
+    }
+
+    /// Oldest first; `before` filters on `first_seen_at`. The SQL orders
+    /// by `first_seen_at` only, so the key order of equal times here is
+    /// one of the orders Postgres can return.
+    async fn list_gc_candidates(
+        &self,
+        limit: i64,
+        before: Option<DateTime<Utc>>,
+    ) -> Result<Vec<GcCandidateRow>, MetaError> {
+        self.gate()?;
+        let db = self.db.lock();
+        let mut rows: Vec<GcCandidateRow> = db
+            .chunk_gc
+            .iter()
+            .filter(|(_, c)| before.is_none_or(|cutoff| c.first_seen_at < cutoff))
+            .map(|(h, c)| GcCandidateRow {
+                content_hash: <[u8; 32]>::try_from(h.as_slice()).expect("32-byte hash"),
+                first_seen_at: c.first_seen_at,
+                last_seen_at: c.last_seen_at,
+            })
+            .collect();
+        rows.sort_by_key(|r| r.first_seen_at);
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
     }
 
     async fn upsert_bundle_gc_candidate(&self, sha256: &str) -> Result<(), MetaError> {
@@ -4312,10 +4323,20 @@ impl MetadataStore for SimMetadataStore {
         panic!("SimMeta: cold_base_fc_version_changed not implemented — add it plus a conformance case (ADR 0098 D4)")
     }
 
+    /// `SELECT disk_manifest, memory_manifest FROM cold_bases`. A text
+    /// that does not parse as a ref is skipped, as the SQL reader does.
     async fn cold_base_manifest_refs(
         &self,
     ) -> Result<Vec<engram_core::types::manifest::ManifestRef>, MetaError> {
-        panic!("SimMeta: cold_base_manifest_refs not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        Ok(self
+            .db
+            .lock()
+            .cold_bases
+            .values()
+            .flat_map(|row| [&row.disk_manifest, &row.memory_manifest])
+            .filter_map(|text| text.parse().ok())
+            .collect())
     }
 
     /// `SELECT snapshot_id FROM cold_bases` — the GC pin source.
@@ -4703,28 +4724,43 @@ impl MetadataStore for SimMetadataStore {
         panic!("SimMeta: list_enable_jobs not implemented — add it plus a conformance case (ADR 0098 D4)")
     }
 
+    /// `SELECT DISTINCT base_snapshot_disk_manifest_* FROM enabled_images`:
+    /// soft-deleted rows pin too.
     async fn list_enabled_image_base_snapshot_disk_manifests(
         &self,
     ) -> Result<Vec<ManifestRef>, MetaError> {
-        panic!("SimMeta: list_enabled_image_base_snapshot_disk_manifests not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        let db = self.db.lock();
+        Ok(distinct_refs(
+            db.enabled_images
+                .values()
+                .map(|(image, _)| image.base_snapshot_disk_manifest),
+        ))
     }
 
+    /// The memory companion of the read above.
     async fn list_enabled_image_base_snapshot_memory_manifests(
         &self,
     ) -> Result<Vec<ManifestRef>, MetaError> {
-        panic!("SimMeta: list_enabled_image_base_snapshot_memory_manifests not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        let db = self.db.lock();
+        Ok(distinct_refs(
+            db.enabled_images
+                .values()
+                .map(|(image, _)| image.base_snapshot_memory_manifest),
+        ))
     }
 
+    /// `SELECT DISTINCT disk_manifest_* FROM enabled_images`: soft-deleted
+    /// rows pin too.
     async fn list_enabled_image_disk_manifest_ids(&self) -> Result<Vec<ManifestRef>, MetaError> {
-        panic!("SimMeta: list_enabled_image_disk_manifest_ids not implemented — add it plus a conformance case (ADR 0098 D4)")
-    }
-
-    async fn list_gc_candidates(
-        &self,
-        _limit: i64,
-        _before: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<Vec<GcCandidateRow>, MetaError> {
-        panic!("SimMeta: list_gc_candidates not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        let db = self.db.lock();
+        Ok(distinct_refs(
+            db.enabled_images
+                .values()
+                .map(|(image, _)| image.disk_manifest),
+        ))
     }
 
     async fn list_harnesses(&self) -> Result<Vec<engram_core::types::CatalogHarness>, MetaError> {
@@ -4762,10 +4798,18 @@ impl MetadataStore for SimMetadataStore {
         Ok(refs)
     }
 
+    /// `SELECT DISTINCT memory_manifest_* FROM snapshots WHERE recoverable`.
     async fn list_recoverable_snapshot_memory_manifests(
         &self,
     ) -> Result<Vec<ManifestRef>, MetaError> {
-        panic!("SimMeta: list_recoverable_snapshot_memory_manifests not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        let db = self.db.lock();
+        Ok(distinct_refs(
+            db.snapshots
+                .values()
+                .filter(|s| s.recoverable)
+                .map(|s| s.memory_manifest),
+        ))
     }
 
     async fn list_skills(&self) -> Result<Vec<engram_core::types::CatalogSkill>, MetaError> {
@@ -5766,6 +5810,17 @@ fn append_event_idempotent_locked(
         rewound_at: None,
     });
     Ok(Some(idx))
+}
+
+/// `SELECT DISTINCT` over a nullable manifest-ref column.
+fn distinct_refs(column: impl Iterator<Item = Option<ManifestRef>>) -> Vec<ManifestRef> {
+    let mut refs = Vec::new();
+    for r in column.flatten() {
+        if !refs.contains(&r) {
+            refs.push(r);
+        }
+    }
+    refs
 }
 
 /// The 0119 CHECK on `chunk_gc_sweep_state.next_shard`. Postgres checks

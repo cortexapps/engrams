@@ -31,7 +31,8 @@ use engram_core::types::{
 };
 use engram_core::{CaptureJobId, HostId, MetaError, SandboxId, SessionId, SnapshotId};
 use row::col_err;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::ConnectOptions as _;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -40,6 +41,11 @@ mod row;
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    /// Connections for the bulk statements on `chunk_gc_candidates`: the
+    /// mark pass's upserts and the promote pass's page reads and row
+    /// deletes. The chunk sweep runs many of them at once and each can
+    /// take seconds, so they do not use the request path's connections.
+    gc_pool: PgPool,
     /// Time source (ADR 0098 D3). Every SQL `now()` in this crate became a
     /// bind parameter fed from this clock, and every Rust-side wall-clock
     /// read (`Utc::now()`) reads it too — so no time decision originates
@@ -59,6 +65,20 @@ const MAX_CONNECTIONS: u32 = 8;
 /// warning in the caller's span: every query waits for a connection when
 /// all [`MAX_CONNECTIONS`] are in use.
 const ACQUIRE_SLOW_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Connections in the chunk-gc pool: the most `chunk_gc_candidates` bulk
+/// statements that run at once. The pool opens a connection when a sweep
+/// needs one and closes it after [`GC_IDLE_TIMEOUT`], so a replica that
+/// does not hold the sweep lease holds none.
+pub const GC_POOL_CONNECTIONS: u32 = 8;
+
+/// How long an idle chunk-gc connection stays open.
+const GC_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A chunk-gc statement that runs longer than this logs sqlx's slow
+/// statement warning. A page read of a large candidate table takes more
+/// than the 1 s default of the request path's pool, many times a minute.
+const GC_SLOW_STATEMENT_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl PostgresStore {
     pub async fn connect(url: &str) -> Result<Self, MetaError> {
@@ -97,8 +117,18 @@ impl PostgresStore {
                 Err(e) => return Err(MetaError::Db(Box::new(e))),
             }
         };
+        let gc_options = url
+            .parse::<PgConnectOptions>()
+            .map_err(|e| MetaError::Db(Box::new(e)))?
+            .log_slow_statements(log::LevelFilter::Warn, GC_SLOW_STATEMENT_THRESHOLD);
+        let gc_pool = PgPoolOptions::new()
+            .max_connections(GC_POOL_CONNECTIONS)
+            .min_connections(0)
+            .idle_timeout(GC_IDLE_TIMEOUT)
+            .connect_lazy_with(gc_options);
         Ok(Self {
             pool,
+            gc_pool,
             clock: Arc::new(SystemClock::new()),
             entropy: Arc::new(OsEntropy),
         })
@@ -318,6 +348,17 @@ fn notify_op_finished(update: &str) -> String {
         "WITH ended AS ({update})
          SELECT pg_notify('{OP_FINISHED_CHANNEL}', id::text) FROM ended"
     )
+}
+
+/// A `chunk_gc_candidates.content_hash` value as a sha256 digest. A value
+/// of any other length is corrupt data, so it is an error.
+fn candidate_hash(bytes: Vec<u8>) -> Result<[u8; 32], MetaError> {
+    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+        MetaError::Serialization(format!(
+            "chunk_gc_candidates.content_hash has {} bytes, expected 32",
+            bytes.len()
+        ))
+    })
 }
 
 fn db_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> MetaError {
@@ -8608,15 +8649,13 @@ impl MetadataStore for PostgresStore {
             .collect())
     }
 
-    /// ADR 0016 Phase C: idempotent candidate upsert. ON CONFLICT
-    /// refreshes `last_seen_at` only — `first_seen_at` is sticky so
-    /// the grace window starts when the candidate first appeared,
-    /// not when it was last re-seen.
+    /// Record a candidate. A hash that already has a row writes nothing,
+    /// so the grace window starts when the candidate first appeared.
     async fn upsert_chunk_gc_candidate(&self, hash: [u8; 32]) -> Result<(), MetaError> {
         sqlx::query(
             "INSERT INTO chunk_gc_candidates (content_hash, first_seen_at, last_seen_at)
              VALUES ($1, $2, $2)
-             ON CONFLICT (content_hash) DO UPDATE SET last_seen_at = $2",
+             ON CONFLICT (content_hash) DO NOTHING",
         )
         .bind(hash.as_slice())
         .bind(self.clock.now_utc())
@@ -8626,11 +8665,10 @@ impl MetadataStore for PostgresStore {
         Ok(())
     }
 
-    /// Batched candidate upsert — one round trip for a whole page of
-    /// the shard walk instead of one per chunk. `unnest` is the house
-    /// idiom for turning a Rust `Vec` into a set of rows (see
-    /// `delete_gc_candidates` below). Sticky `first_seen_at`, same as
-    /// the singular form.
+    /// Record a batch of candidates in one statement. `DO NOTHING`, not
+    /// an update of `last_seen_at`: the mark pass sees every candidate of
+    /// a shard again on each walk, and an update would write a new row
+    /// version, and new index entries, for each of them.
     async fn upsert_chunk_gc_candidates(&self, hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         if hashes.is_empty() {
             return Ok(());
@@ -8639,11 +8677,11 @@ impl MetadataStore for PostgresStore {
         sqlx::query(
             "INSERT INTO chunk_gc_candidates (content_hash, first_seen_at, last_seen_at)
              SELECT h, $2, $2 FROM unnest($1::bytea[]) AS t(h)
-             ON CONFLICT (content_hash) DO UPDATE SET last_seen_at = $2",
+             ON CONFLICT (content_hash) DO NOTHING",
         )
         .bind(&as_vecs)
         .bind(self.clock.now_utc())
-        .execute(&self.pool)
+        .execute(&self.gc_pool)
         .await
         .map_err(db_err)?;
         Ok(())
@@ -8740,21 +8778,7 @@ impl MetadataStore for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for bytes in rows {
-            if bytes.len() != 32 {
-                // A non-32-byte row is a data corruption — fail
-                // loud rather than silently truncate.
-                return Err(MetaError::Serialization(format!(
-                    "chunk_gc_candidates.content_hash has {} bytes, expected 32",
-                    bytes.len()
-                )));
-            }
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            out.push(arr);
-        }
-        Ok(out)
+        rows.into_iter().map(candidate_hash).collect()
     }
 
     /// ADR 0016 Phase C: paged read of the candidate table for the
@@ -8805,30 +8829,19 @@ impl MetadataStore for PostgresStore {
             .await
             .map_err(db_err)?
         };
-        let mut out = Vec::with_capacity(rows.len());
-        for (bytes, first_seen_at, last_seen_at) in rows {
-            if bytes.len() != 32 {
-                return Err(MetaError::Serialization(format!(
-                    "chunk_gc_candidates.content_hash has {} bytes, expected 32",
-                    bytes.len()
-                )));
-            }
-            let mut content_hash = [0u8; 32];
-            content_hash.copy_from_slice(&bytes);
-            out.push(engram_core::traits::GcCandidateRow {
-                content_hash,
-                first_seen_at,
-                last_seen_at,
-            });
-        }
-        Ok(out)
+        rows.into_iter()
+            .map(|(bytes, first_seen_at, last_seen_at)| {
+                Ok(engram_core::traits::GcCandidateRow {
+                    content_hash: candidate_hash(bytes)?,
+                    first_seen_at,
+                    last_seen_at,
+                })
+            })
+            .collect()
     }
 
-    /// ADR 0016 Phase C: batch-delete candidate rows. Empty input
-    /// is a no-op (skip the round-trip). PG handles the array via
-    /// `ANY($1::bytea[])`.
-    /// Shard-scoped expiry read. The `content_hash` range rides the PK,
-    /// and there is intentionally no ORDER BY — see the trait doc.
+    /// Shard-scoped expiry read. The range and the order are the primary
+    /// key's, so a page is one index range scan.
     async fn list_expired_gc_candidates_in_range(
         &self,
         cutoff: chrono::DateTime<chrono::Utc>,
@@ -8849,15 +8862,13 @@ impl MetadataStore for PostgresStore {
         .bind(lo)
         .bind(hi)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.gc_pool)
         .await
         .map_err(db_err)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
-            .collect())
+        rows.into_iter().map(candidate_hash).collect()
     }
 
+    /// Batch-delete candidate rows. Empty input skips the round trip.
     async fn delete_gc_candidates(&self, hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         if hashes.is_empty() {
             return Ok(());
@@ -8865,7 +8876,7 @@ impl MetadataStore for PostgresStore {
         let as_vecs: Vec<&[u8]> = hashes.iter().map(|h| h.as_slice()).collect();
         sqlx::query("DELETE FROM chunk_gc_candidates WHERE content_hash = ANY($1::bytea[])")
             .bind(&as_vecs)
-            .execute(&self.pool)
+            .execute(&self.gc_pool)
             .await
             .map_err(db_err)?;
         Ok(())

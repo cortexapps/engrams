@@ -3383,28 +3383,20 @@ pub trait MetadataStore: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// ADR 0016 Phase C: upsert a chunk into the GC candidate table.
-    /// Idempotent under `ON CONFLICT (content_hash) DO UPDATE SET
-    /// last_seen_at = now()` so re-seeing a candidate refreshes the
-    /// diagnostic timestamp without resetting `first_seen_at` (the
-    /// 24h grace window must not be extended by repeated sightings).
+    /// Record a chunk in the GC candidate table (ADR 0016 Phase C). A
+    /// hash that is already a candidate writes nothing: its
+    /// `first_seen_at` stays, so a later sighting does not extend the
+    /// grace window, and the row is not rewritten.
     ///
-    /// `hash` is the raw sha256 digest (`ChunkHash::as_bytes()`
-    /// from `engram-chunk-store`). Trait stays primitive at the
-    /// boundary to avoid an `engram-core` → `engram-chunk-store`
-    /// dep cycle.
+    /// `hash` is the raw sha256 digest (`ChunkHash::as_bytes()`). The
+    /// trait takes bytes because `engram-core` cannot depend on
+    /// `engram-chunk-store`.
     async fn upsert_chunk_gc_candidate(&self, _hash: [u8; 32]) -> Result<(), MetaError> {
         Ok(())
     }
 
-    /// Batched form of [`MetadataStore::upsert_chunk_gc_candidate`].
-    ///
-    /// The mark pass issued ONE round trip per unpinned chunk. That was
-    /// invisible while `list_prefix` failed first; once the paged walk
-    /// worked it metered the sweep at ~335 inserts/s, and the first
-    /// sweep had still not finished after 46 hours (2026-08-31). A
-    /// multi-row upsert is what makes the write side a non-factor.
-    /// Same sticky-`first_seen_at` semantics as the singular form.
+    /// Batched form of [`MetadataStore::upsert_chunk_gc_candidate`], with
+    /// the same semantics: one statement for the batch.
     async fn upsert_chunk_gc_candidates(&self, _hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         Ok(())
     }
@@ -3470,10 +3462,6 @@ pub trait MetadataStore: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// ADR 0016 Phase C: batch-delete candidate rows after the
-    /// BlobStorage delete succeeded. Order doesn't matter; missing
-    /// rows are silently skipped (idempotent so a re-run on a
-    /// partial promote pass is safe).
     /// Expired candidates whose `content_hash` falls in `[lo, hi)`.
     ///
     /// The shard-scoped form of [`Self::list_expired_gc_candidates`].
@@ -3492,6 +3480,9 @@ pub trait MetadataStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Delete candidate rows, after the promote pass resolved them: the
+    /// blob is deleted, or the chunk is pinned again. A hash with no row
+    /// is skipped, so a repeat of a partial promote pass is safe.
     async fn delete_gc_candidates(&self, _hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         Ok(())
     }
