@@ -12,32 +12,6 @@
 //! ENGRAM_TEST_DATABASE_URL=postgres://engram:engram@localhost:5435/engram \
 //!     cargo test -p engram-coordinator --test admin_chunk_gc_live_pg -- --ignored
 //! ```
-//!
-//! Coverage:
-//! - `pin_set_covers_every_source_and_dry_run_is_pure` —
-//!   enabled image (rootfs + base-snapshot disk/memory, ADR 0022
-//!   sources #5/#6) + live session manifest + recoverable snapshot
-//!   all pin their chunks; a planted orphan ends up in the
-//!   dry-run candidate count without any DB or blob mutation.
-//! - `full_sweep_with_zero_grace_promotes_orphan_and_keeps_pinned`
-//!   — promote-pass deletes the orphan but leaves pinned chunks
-//!   intact. Idempotent on a clean second sweep.
-//! - `nonzero_grace_protects_recent_candidates` — an orphan
-//!   ends up in the candidate table but does NOT get deleted on
-//!   the same sweep when grace>0.
-//! - `non_recoverable_snapshots_do_not_pin` — a snapshot with
-//!   `recoverable=false` does not protect its chunks from GC.
-//! - `base_snapshot_memfile_pinned_even_when_snapshot_not_recoverable`
-//!   — ADR 0022 sources #5/#6 pin the per-template memfile + rootfs
-//!   via the enabled_images row independent of the base snapshot
-//!   row's `recoverable` flag.
-//! - `mark_failure_still_promotes_already_expired_candidates` — a
-//!   failing `list_prefix` degrades the sweep instead of voiding it;
-//!   the promote pass still reaps candidates an earlier sweep marked.
-//! - `promote_drains_multiple_batches_in_one_sweep` — the promote
-//!   pass pages until the backlog clears, not one page per tick.
-//! - `promote_respects_the_per_sweep_cap` — `promote_max_per_sweep`
-//!   bounds one sweep and leaves the remainder queued.
 
 // tests drive a live system; wall clock/OS entropy here is input, not a decision source (ADR 0098 D1)
 #![allow(clippy::disallowed_methods)]

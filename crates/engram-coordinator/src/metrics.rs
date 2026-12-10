@@ -266,76 +266,45 @@ pub const PG_POOL_IDLE_CONNECTIONS: &str = "engram_pg_pool_idle_connections";
 pub const OUTBOX_DELIVERED_TOTAL: &str = "engram_outbox_delivered_total";
 /// Counter. One per GC sweep attempt. Labels: `sweep`
 /// (`chunk` / `bundle` / `snapshot_blob`) and `outcome`
-/// (`success` / `mark_failed` / `failed`).
+/// (`success` / `mark_failed` / `promote_failed` / `failed`).
 ///
-/// THE liveness signal for garbage collection. The chunk sweep failed
-/// on every tick from 2026-07-16 to 2026-08-28 and nothing noticed,
-/// because the GC had no metrics at all — a sweep that fails 100% of
-/// the time produced the same dashboard as one that works. Alert on
+/// The liveness signal for garbage collection. Alert on
 /// `increase(engram_gc_sweep_total{sweep="chunk",outcome="success"}[6h]) == 0`.
-///
 /// `mark_failed` and `promote_failed` are the partial outcomes: one pass
-/// errored while the other did real work. Neither is `success` — a pass
-/// has silently stopped doing anything — and neither is a dead sweep, so
-/// each gets its own value. Collapsing them is how a broken pass hides
-/// behind a healthy-looking sweep, which is the failure this whole
-/// subsystem keeps reproducing.
+/// failed while the other did real work.
 pub const GC_SWEEP_TOTAL: &str = "engram_gc_sweep_total";
 /// Gauge. Rows in the sweep's candidate table after the last sweep.
-/// Labels: `sweep`. This is the backlog: it should fall toward zero
-/// once the grace period elapses. Monotonic growth means the promote
-/// pass is not keeping up (or is not running). It reached 8.9M for the
-/// chunk sweep before anyone looked.
+/// Labels: `sweep`. This is the backlog. A value that only grows means
+/// the promote pass does not keep up, or does not run.
 pub const GC_CANDIDATE_BACKLOG: &str = "engram_gc_candidate_backlog";
-/// Counter. Blobs actually deleted by a promote pass. Labels: `sweep`.
-/// Zero-normally is WRONG here — a healthy steady state deletes
-/// continuously. Flat-at-zero next to a rising backlog is the stall.
+/// Counter. Blobs a promote pass deleted. Labels: `sweep`. A healthy
+/// system deletes continuously, so a flat value next to a rising backlog
+/// is a stall.
 pub const GC_PROMOTED_TOTAL: &str = "engram_gc_promoted_total";
-/// Counter. Promote-pass deletes that errored; the candidate row stays
-/// for the next sweep to retry. Labels: `sweep`. A sustained rate means
-/// the blob tier is rejecting deletes.
+/// Counter. Promote-pass deletes that failed; the candidate row stays
+/// for a later sweep. Labels: `sweep`. A sustained rate means the blob
+/// tier rejects deletes.
 pub const GC_PROMOTE_ERRORS_TOTAL: &str = "engram_gc_promote_errors_total";
-/// Counter. Promote passes that declined to delete because the pin set
-/// could not be collected at a stable `chunk_generation`. Labels:
-/// `sweep`, `reason`.
+/// Counter. Pin-set collects that reached the round limit before the ref
+/// set went quiet. Labels: `sweep`.
 ///
-/// Zero-normally, and the fail-SAFE direction: the sweep skipped a drain
-/// rather than delete against a set that might be missing a live re-pin.
-/// A sustained rate means reclamation has stalled — pair it with
-/// `engram_gc_candidate_backlog` (rising backlog + rising skips = the
-/// churn is outrunning the collect window; raise
-/// `ENGRAM_CHUNK_GC_PIN_SET_CONCURRENCY` to shorten it). Without this
-/// counter the stall is only a per-sweep warn log, which is exactly how
-/// the 43-day outage stayed invisible.
-/// Counter. Pin-set collects that hit the round cap without the ref set
-/// going quiet. Labels: `sweep`.
-///
-/// NOT a failure, and deliberately not a reason to skip a drain: every
-/// ref seen has been fetched, so the set is a valid superset as of the
-/// last read. It measures publish pressure — a sustained rate means the
-/// fleet writes manifests faster than the collect converges, and
-/// `pin_set_concurrency` wants raising.
-///
-/// This replaces `engram_gc_promote_skipped_total`, which counted drains
-/// abandoned because `chunk_generation` (a lossy proxy for "did the pin
-/// set change") kept moving. That cost 43% of sweeps in prod for no
-/// safety gain.
+/// Not a failure, and not a reason to skip a drain: every ref seen was
+/// fetched, so the set is a valid superset as of the last read. A
+/// sustained rate means the fleet writes manifests faster than a collect
+/// converges; raise `ENGRAM_CHUNK_GC_PIN_SET_CONCURRENCY`.
 pub const GC_PIN_SET_UNCONVERGED_TOTAL: &str = "engram_gc_pin_set_unconverged_total";
-/// Counter. Expired candidates found RE-PINNED at delete time and
-/// skipped. Labels: `sweep`. The durability guard firing. A low rate is
-/// healthy (content-addressed chunks legitimately re-enter manifests);
-/// a spike means pin churn is racing the sweep.
+/// Counter. Expired candidates found pinned again at delete time, and
+/// kept. Labels: `sweep`. A low rate is healthy, because
+/// content-addressed chunks do enter manifests again; a spike means pin
+/// churn races the sweep.
 pub const GC_REPINNED_SKIPS_TOTAL: &str = "engram_gc_repinned_skips_total";
-/// Gauge. Keys the last mark pass walked, and the size of the pin set
-/// it walked them against. Labels: `sweep`. `listed` minus `pinned`
-/// approximates the collectable set.
+/// Gauge. Keys the last mark pass listed. Labels: `sweep`.
 pub const GC_LISTED_KEYS: &str = "engram_gc_listed_keys";
-/// Gauge. Pin-set size at the end of the last mark pass. Labels:
-/// `sweep`. See [`GC_LISTED_KEYS`].
+/// Gauge. Size of the pin set at the end of the last mark pass. Labels:
+/// `sweep`. [`GC_LISTED_KEYS`] minus this is about the collectable set.
 pub const GC_PINNED_KEYS: &str = "engram_gc_pinned_keys";
 /// Histogram. Wall time of one sweep. Labels: `sweep`. A chunk sweep
-/// that walks ~110M keys is minutes-class, so this shares the eviction
-/// bucket spread rather than the default sub-30s one.
+/// takes minutes, so this uses the eviction buckets.
 pub const GC_SWEEP_SECONDS: &str = "engram_gc_sweep_seconds";
 /// Counter (ADR 0108 A6). Create-time prompts stamped into the spawn
 /// env by `boot_on_reserved_host` — the zero-round-trip delivery rail.

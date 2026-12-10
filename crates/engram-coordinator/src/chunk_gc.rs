@@ -1,49 +1,34 @@
-//! ADR 0016 Phase C: chunk-GC sweep orchestrator.
+//! The chunk-GC sweep (ADR 0016 Phase C).
 //!
 //! One tick, under the single-writer sweep lease:
 //!
 //! 1. Claim the lease and read the shard cursor
-//!    (`claim_chunk_gc_sweep`). A replica that loses the claim sits the
-//!    tick out — two pods advancing one cursor would skip shards.
+//!    (`claim_chunk_gc_sweep`). A replica that loses the claim skips the
+//!    tick: two pods that advance one cursor would skip shards.
 //! 2. **Mark pass**: collect the pin set for as many shards from the
 //!    cursor as fit `pin_set_budget_bytes`, then walk those hash-prefix
 //!    shards (`chunks/sha256/<2 hex>/`), `shard_concurrency` at a time,
-//!    paging each shard and batching the candidate upserts. Stops at a
-//!    shard boundary when `mark_budget` expires; the cursor persists so
-//!    the next tick resumes there.
+//!    and record each unpinned chunk as a candidate. The pass stops at a
+//!    shard boundary when `mark_budget` expires, and the next tick
+//!    resumes at the cursor.
 //! 3. Checkpoint the cursor under the lease
-//!    (`checkpoint_chunk_gc_sweep`), which also renews it. The promote
-//!    pass runs longest, and a sweep that dies in it must not hold the
-//!    walk on one slice.
-//! 4. **Promote pass**: delete candidates past `grace_period` in the
-//!    shards the mark pass covered, after re-verifying the live pin set,
-//!    until the backlog clears or `promote_budget` expires.
+//!    (`checkpoint_chunk_gc_sweep`), which also renews it, so a sweep
+//!    that dies in its promote pass still advances the walk.
+//! 4. **Promote pass**: delete the candidates past `grace_period` in the
+//!    shards the mark pass covered, after a check against the live pin
+//!    set, until the backlog clears or `promote_budget` expires.
 //! 5. Persist the cursor and release the lease.
 //!
-//! The two passes are INDEPENDENT: mark walks storage, promote only
-//! needs rows an earlier tick wrote, so a mark failure degrades the tick
-//! but never voids it.
+//! The two passes are independent. The mark pass walks storage, and the
+//! promote pass needs only the rows that an earlier tick wrote, so a
+//! failure of one pass degrades the tick and does not stop the other.
 //!
-//! **Why it is shaped this way** — three production failures, each of
-//! which the previous shape could not have survived:
+//! Sharding bounds the work of a tick. It stays correct because the pin
+//! set holds every pinned hash of each shard it covers: only the key
+//! space is partitioned.
 //!
-//! - Marking the whole key space at once is not BOUNDED work; it grows
-//!   with garbage. Sharding under a budget is what bounds it. Slicing
-//!   stays correct because every slice is classified against the
-//!   COMPLETE pin set — only the key space is partitioned.
-//! - The whole-listing `list_prefix` blew its 300s deadline on every
-//!   sweep from 2026-07-16; nothing was collected for 43 days while the
-//!   bucket grew 7.9 TB -> 120.7 TB. Hence the paged walk.
-//! - Chaining promote behind mark's `?` meant one failing list disabled
-//!   deletion entirely, stranding 8.9M expired candidates that needed no
-//!   listing to delete. Hence the split.
-//! - One round trip per unpinned chunk metered the mark pass at ~335
-//!   inserts/s, so the first sweep had not finished after 46 hours and
-//!   the promote pass never ran. Hence the batched upsert.
-//!
-//! Each sweep is its own task ([`spawn_gc_loops`]): bundle and
-//! snapshot-blob finish in ~2s and must never be hostage to the chunk
-//! sweep, which is exactly what happened for two days in 2026-08.
+//! Each GC sweep is its own task ([`spawn_gc_loops`]), so a long chunk
+//! sweep cannot delay the bundle and snapshot-blob sweeps.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,93 +47,48 @@ const MAX_FAILED_SHARDS_IN_A_ROW: usize = 2;
 /// Blob-storage prefix the chunk sweep walks.
 const CHUNK_PREFIX: &str = "chunks/sha256/";
 
-/// Sweep configuration. Defaults match the active-development
-/// posture: GC enabled, hourly cadence, 24h candidate grace.
+/// Sweep configuration, shared by the chunk, bundle and snapshot-blob
+/// sweeps. [`ChunkGcConfig::from_env`] names the variable for each field.
 #[derive(Clone, Debug)]
 pub struct ChunkGcConfig {
-    /// Whether `gc_sweep_loop` runs at all. `false` skips the
-    /// background loop entirely (admin endpoints still work).
-    /// Defaults to `true`. Override via `ENGRAM_CHUNK_GC_ENABLED`
-    /// (`0`/`false`/`off` → disable).
+    /// Whether the background loops run. The admin endpoints work in
+    /// both cases.
     pub enabled: bool,
-    /// Interval between background sweeps. Defaults to 3600s (1h).
-    /// Override via `ENGRAM_CHUNK_GC_INTERVAL_SECS`.
+    /// Interval between background sweeps.
     pub interval: Duration,
-    /// How long a candidate must live in the table before promote-
-    /// pass deletes it from BlobStorage. Defaults to 86400s (24h).
-    /// Override via `ENGRAM_CHUNK_GC_GRACE_SECS`.
+    /// How long a candidate stays in its table before the promote pass
+    /// deletes it from BlobStorage.
     pub grace_period: Duration,
-    /// Max barrier-restart attempts inside a single sweep, for the
-    /// bundle + snapshot-blob sweeps. Those walk key spaces of a few
-    /// hundred entries, so a restart is cheap and keeps their
-    /// classification exact. The chunk sweep does NOT restart — see
-    /// `run_mark_pass`. Defaults to 3.
+    /// Fetch rounds a pin-set collect or refresh runs while the ref set
+    /// keeps moving, and the restart limit of the bundle and
+    /// snapshot-blob sweeps.
     pub max_restart_attempts: u32,
-    /// Keys fetched per `list_prefix_page` call in the mark pass.
-    /// 1000 is the GCS per-page ceiling, so asking for more buys
-    /// nothing. Defaults to 1000. Override via
-    /// `ENGRAM_CHUNK_GC_LIST_PAGE_SIZE`.
+    /// Keys per `list_prefix_page` call in the mark pass. 1000 is the
+    /// per-page maximum of GCS and S3.
     pub list_page_size: usize,
-    /// Concurrent manifest fetches inside `PinSet::collect`.
-    ///
-    /// Every collect reads every pinned manifest, thousands of them at
-    /// hundreds of KiB each, so this sets how long a collect takes. A
-    /// shorter collect also makes a publish that races it less likely.
-    /// Defaults to 64. Override via `ENGRAM_CHUNK_GC_PIN_SET_CONCURRENCY`.
+    /// Concurrent manifest fetches inside a pin-set collect. A collect
+    /// reads every pinned manifest, so this sets how long it takes.
     pub pin_set_concurrency: usize,
-    /// Upper limit for the pin set's estimated table bytes.
-    ///
-    /// THE memory knob. The pin set covers shards from the cursor onward
-    /// until its tables reach this size, so the shards a tick covers fall
-    /// as the fleet pins more chunks, and coordinator heap does not grow.
-    /// A fixed shard count let the heap grow with the fleet until it
-    /// passed the container limit. Defaults to 512 MiB. Override via
-    /// `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB`.
+    /// Upper limit for the pin set's estimated table bytes. The pin set
+    /// covers shards from the cursor onward until its tables reach this
+    /// size, so the coordinator heap does not grow with the fleet: a tick
+    /// covers fewer shards instead.
     pub pin_set_budget_bytes: usize,
-    /// Hash-prefix shards walked CONCURRENTLY inside one mark pass.
-    ///
-    /// Chunk keys are `chunks/sha256/<2 hex>/<62 hex>`, so the space
-    /// splits 256 ways on the first byte and the shards are independent.
-    /// Listing is the mark pass's bottleneck — ~113M objects is ~113k
-    /// list round-trips, over an hour walked serially — and the shards
-    /// are the natural unit of parallelism. Defaults to 16. Override via
-    /// `ENGRAM_CHUNK_GC_SHARD_CONCURRENCY`.
+    /// Shards the mark pass walks at the same time. Listing dominates the
+    /// mark pass, and the shards are independent.
     pub shard_concurrency: usize,
-    /// Candidate rows per multi-row upsert statement.
-    ///
-    /// The mark pass used to issue ONE round-trip per unpinned chunk.
-    /// That was invisible while `list_prefix` failed first; once the
-    /// paged walk worked, it metered the sweep at ~335 inserts/s and the
-    /// first sweep had not finished after 46 hours (2026-08-31).
-    /// Batching is what makes the write side a non-factor. Defaults to
-    /// 1000. Override via `ENGRAM_CHUNK_GC_UPSERT_BATCH`.
+    /// Candidate rows per multi-row upsert statement in the mark pass.
     pub upsert_batch_size: usize,
-    /// Wall-clock budget for one mark pass's walk, from the end of its
-    /// pin-set collect. When it expires the pass stops at a shard boundary
-    /// and the cursor persists, so the next tick resumes where this one
-    /// stopped. THE guarantee that a sweep makes bounded progress and
-    /// always ends. Defaults to 300s.
-    /// Override via `ENGRAM_CHUNK_GC_MARK_BUDGET_SECS`.
+    /// Time budget for one mark pass's walk, from the end of its pin-set
+    /// collect. When it expires the pass stops at a shard boundary, so a
+    /// sweep always ends and always moves the cursor.
     pub mark_budget: Duration,
-    /// Wall-clock budget for one promote pass.
-    ///
-    /// Replaces a row cap. A cap makes deletion the binding constraint
-    /// and can leave a backlog stuck for weeks; a time budget makes
-    /// promote THROUGHPUT-bound, which is the property that actually
-    /// drains a backlog. Defaults to 900s. Override via
-    /// `ENGRAM_CHUNK_GC_PROMOTE_BUDGET_SECS`.
+    /// Time budget for one promote pass. A time budget, not a row limit,
+    /// so a backlog drains as fast as storage deletes.
     pub promote_budget: Duration,
-    /// Promote-pass batch size — candidates fetched from PG per
-    /// page. Defaults to 10_000.
+    /// Candidates the promote pass reads from PG per page.
     pub promote_batch_size: i64,
-    /// Max concurrent BlobStorage deletes inside a promote batch.
-    /// Sequential deletes cap the drain at ~20 chunks/s, which
-    /// cannot keep up with a backlog (the 2026-08-28 audit found
-    /// 8.9M expired candidates — 5 days of sequential deletes).
-    /// Concurrency also SHRINKS the pin-set staleness window: the
-    /// window is the batch's wall-clock, so draining a batch faster
-    /// is strictly safer per chunk deleted. Defaults to 64.
-    /// Override via `ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY`.
+    /// BlobStorage deletes in flight in the promote pass.
     pub promote_concurrency: usize,
 }
 
@@ -173,8 +113,8 @@ impl Default for ChunkGcConfig {
 }
 
 impl ChunkGcConfig {
-    /// Read overrides from env vars. Unset / unparseable values
-    /// fall back to defaults.
+    /// The defaults, with an override from each `ENGRAM_CHUNK_GC_*`
+    /// variable that is set and parses.
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_ENABLED") {
@@ -247,14 +187,13 @@ pub enum SweepMode {
 
 /// Outcome of a single sweep. Returned by the admin endpoints +
 /// logged at the end of each background-loop tick.
+/// Outcome of one chunk sweep. The admin endpoints return it and the
+/// background tick logs it.
 #[derive(Clone, Debug, Default)]
 pub struct SweepReport {
-    /// How many chunks `list_prefix` returned under
-    /// `chunks/sha256/`.
+    /// Keys the mark pass listed under `chunks/sha256/`.
     pub listed_chunks: usize,
-    /// Subset of `listed_chunks` whose parse-back to `ChunkHash`
-    /// failed. Indicates stray non-chunk keys at the prefix
-    /// (shouldn't happen; surfaced for diagnostic visibility).
+    /// Listed keys that do not parse as a chunk hash.
     pub malformed_keys: usize,
     /// Keys in the mark pass's pin set.
     pub pin_set_size: usize,
@@ -263,52 +202,39 @@ pub struct SweepReport {
     pub pin_set_shards: usize,
     /// Estimated table bytes of the mark pass's pin set.
     pub pin_set_bytes: usize,
-    /// Number of unpinned chunks observed. In `Full` mode each
-    /// was upserted as a candidate; in `DryRun` this is what
-    /// *would* be marked.
+    /// Unpinned chunks the mark pass saw. `Full` mode recorded each as a
+    /// candidate; `DryRun` only counted them.
     pub candidates_marked: usize,
-    /// Whether `chunk_generation` moved while the mark pass walked the
-    /// chunk space — a flush / enable_image / record_snapshot raced the
-    /// sweep. Benign: the mark pass only adds candidate rows, and the
-    /// promote pass re-verifies the live pin set before deleting. Kept
-    /// as a diagnostic for pin-churn pressure.
+    /// Whether `chunk_generation` moved during the mark pass. Harmless:
+    /// the mark pass only adds candidate rows, and the promote pass
+    /// checks the live pin set before it deletes. Shows pin churn.
     pub generation_moved: bool,
-    /// Promote-pass: candidates whose first_seen_at predated the
-    /// grace cutoff and were deleted from BlobStorage + the
-    /// candidate table. Always 0 in `DryRun`.
+    /// Expired candidates the promote pass deleted from BlobStorage and
+    /// from the candidate table. 0 in `DryRun`.
     pub promoted_deletes: usize,
-    /// Promote-pass: expired candidates found RE-PINNED at delete time
-    /// and skipped (blob kept, stale candidate row cleared). `first_seen_at`
-    /// is sticky and classification never clears a re-pinned candidate, so
-    /// without this re-check a chunk marked while transiently unpinned but
-    /// since re-referenced (e.g. an image refresh re-pinning a shared
-    /// base-memory chunk) would be wrongly deleted — 404ing the pinning
-    /// manifest. `>0` means the durability guard fired. Mirrors the
-    /// snapshot-blob-gc promote pass (ADR 0028 addendum).
+    /// Expired candidates the promote pass found pinned again. It kept
+    /// the blob and cleared the candidate row. `first_seen_at` never
+    /// resets, so a chunk that was marked and then referenced again (an
+    /// image refresh that pins a shared base chunk again, for example)
+    /// keeps its expired row until this check clears it.
     pub promote_repinned_skips: usize,
-    /// Promote-pass: BlobStorage delete attempts that errored.
-    /// The candidate row stays in the table so the next sweep
-    /// retries; surfaced for visibility.
+    /// BlobStorage deletes that failed in the promote pass. The candidate
+    /// row stays, and a later sweep tries again.
     pub promote_delete_errors: usize,
-    /// Shard the NEXT tick should resume at. The caller persists it as
-    /// the cursor; wrapping past 255 back to 0 is a completed cycle.
+    /// Shard the next tick resumes at. The caller persists it as the
+    /// cursor.
     pub next_shard: u32,
-    /// Shards walked by this mark pass. `SHARD_SPACE` means the walk
-    /// covered the whole key space in one tick.
+    /// Shards this mark pass walked.
     pub shards_scanned: usize,
-    /// Whether this mark pass finished a full cycle of the key space
-    /// (wrapped past every shard) rather than stopping on its budget.
+    /// Whether this mark pass walked past the last shard.
     pub full_cycle_completed: bool,
-    /// Set when the promote pass failed. Symmetric with `mark_error`:
-    /// the pass is recorded as degraded and the sweep still returns its
-    /// report, so the mark pass's cursor progress is never thrown away
-    /// by a promote-side fault.
+    /// Set when the promote pass failed. The mark pass's counters and
+    /// cursor still stand.
     pub promote_error: Option<String>,
-    /// Set when the mark pass failed. The promote pass still ran —
-    /// it deletes candidates recorded by EARLIER sweeps and needs no
-    /// listing — so a mark failure degrades the sweep instead of
-    /// voiding it. `Some` means `listed_chunks` / `candidates_marked`
-    /// are not authoritative for this sweep.
+    /// Set when the mark pass failed. The promote pass still ran, on the
+    /// candidates of earlier sweeps. `listed_chunks` and
+    /// `candidates_marked` then cover only the shards walked before the
+    /// failure.
     pub mark_error: Option<String>,
 }
 
@@ -325,22 +251,14 @@ pub async fn run_one_sweep(
     sweep(&SweepCtx::of(state, cfg, mode), start_shard, None).await
 }
 
-/// Run one sweep cycle against a given set of services. The
-/// SharedState-taking [`run_one_sweep`] above wraps this for the
-/// production callers; tests bypass the wrapper to build the
-/// services they need from a real PG pool + LocalBlobStorage.
+/// One sweep over the given services, outside the sweep lease. Tests call
+/// it with their own service handles.
 ///
-/// `clock` is the sweep's time source (ADR 0098 D1: time is an
-/// injected input). The promote pass reads it FRESH, after the mark
-/// pass: candidates are stamped `first_seen_at DEFAULT now()` by PG
-/// during this same call, so a cutoff captured at sweep start would
-/// never see a same-sweep candidate as expired under zero grace.
-/// (The host-vs-PG cross-clock comparison predates this seam; D3's
-/// bind-param `now()` unifies it.)
+/// The promote pass reads `clock` after the mark pass, so with zero grace
+/// a candidate that this sweep marked is already expired.
 ///
-/// `start_shard` is the hash-prefix shard the mark pass resumes at. The
-/// CALLER owns the cursor and the single-writer lease — this function
-/// stays pure so admin dry-runs and tests can drive it without either.
+/// `start_shard` is the shard the mark pass starts at. The caller owns
+/// the cursor and the lease.
 pub async fn run_one_sweep_inner(
     meta: Arc<dyn MetadataStore>,
     blob: Arc<dyn BlobStorage>,
@@ -378,17 +296,9 @@ async fn sweep(ctx: &SweepCtx<'_>, start_shard: u32, lease_holder: Option<&str>)
         ..Default::default()
     };
 
-    // The mark pass and the promote pass are INDEPENDENT. Mark needs a
-    // full `list_prefix` of the chunk space; promote only needs rows an
-    // earlier sweep already wrote. Chaining promote behind a `?` on the
-    // mark pass meant one failing list disabled deletion entirely: the
-    // 2026-08-28 audit found `list_prefix` had exceeded its 300s deadline
-    // on EVERY sweep since 2026-07-16, stranding 8.9M expired candidates
-    // (~9.5 TB) that needed no listing to delete, while the bucket grew
-    // 7.9 TB -> 120.7 TB. Degrade the sweep; never void it.
     // The promote pass drains the shards the mark pass's pin set covered.
-    // When the mark pass fails before it knows them, it tries every shard
-    // from the cursor, under the same memory budget.
+    // When the mark pass fails before it knows them, the promote pass
+    // tries every shard from the cursor, under the same memory budget.
     let mut promote_shards = shard_order(start_shard as u8);
     let mut pins = None;
     if let Err(e) = run_mark_pass(
@@ -415,15 +325,8 @@ async fn sweep(ctx: &SweepCtx<'_>, start_shard: u32, lease_holder: Option<&str>)
         }
     }
 
-    // -------- promote pass (Full only) --------
-    //
-    // Caught, not propagated — symmetric with the mark pass above. A `?`
-    // here discarded the whole report, so `chunk_gc_run_once` could not
-    // read the advanced cursor and wrote back the shard it started at,
-    // throwing away the mark pass's progress. Under a recurring promote
-    // fault with a budget-limited walk, the cursor would never advance
-    // and the unreached shards would never be scanned — the exact
-    // outcome the cursor exists to prevent.
+    // A promote failure goes into the report, like a mark failure, so the
+    // caller still reads the cursor the mark pass advanced.
     if mode == SweepMode::Full {
         match promote_expired(meta, blob, chunk_store, cfg, clock, &promote_shards, pins).await {
             Ok((deletes, repinned, errors)) => {
@@ -475,9 +378,8 @@ struct Pins {
 }
 
 /// Mark pass: classify the stored chunks of the covered shards against
-/// the live pin set and record the unpinned ones as candidates. Writes
-/// only to `chunk_gc_candidates` (never to BlobStorage), so a failure
-/// here is recoverable — the next sweep re-classifies from scratch.
+/// the live pin set and record the unpinned ones as candidates. It writes
+/// only to `chunk_gc_candidates`, never to BlobStorage.
 ///
 /// `shards` holds every shard from the cursor on entry; the pass cuts it
 /// to the shards its pin set covers, and leaves that set in `pins`, for
@@ -509,38 +411,20 @@ async fn run_mark_pass(
     report.pin_set_bytes = pin_set.estimated_bytes();
 
     // The budget is for the walk, so it starts after the collect, and it
-    // is checked AFTER each group: every pass walks at least one group,
-    // so the cursor always moves. A collect reads every pinned manifest,
-    // and when the budget covered it the pass could walk nothing.
-    // `now_mono`, not `now_utc`: this is an elapsed-time budget, and a
-    // monotonic Duration is what a fake clock can drive (ADR 0098 D1 —
-    // an opaque `Instant` cannot be minted by a simulated clock).
+    // is checked after each group: every pass walks at least one group,
+    // so the cursor always moves. Monotonic time, because a fake clock
+    // can advance a `Duration` but cannot make an `Instant`.
     let deadline = clock.now_mono() + cfg.mark_budget;
 
-    // Walk the key space in hash-prefix shards, resuming at the cursor.
-    //
-    // Slicing is what makes the sweep BOUNDED. Marking the whole space
-    // in one tick is not a bounded amount of work — it grows with
-    // accumulated garbage, and in 2026-08 it outgrew a tick entirely:
-    // the mark pass ran 46 hours without finishing, so the promote pass
-    // never ran and nothing was ever deleted.
-    //
-    // Slicing stays CORRECT because the pin set holds every pinned hash
-    // of each shard it covers, and the walk visits covered shards only,
-    // so "chunk X is unpinned" remains a sound conclusion from one shard.
+    // The walk visits covered shards only, and the pin set holds every
+    // pinned hash of a covered shard, so "not in the set" means unpinned.
     let mut scanned = 0usize;
     for group in shards.chunks(cfg.shard_concurrency.max(1)) {
-        // Shards are independent, so they are the natural unit of
-        // parallelism. Listing dominates the mark pass — ~113M objects
-        // is ~113k list round-trips, over an hour walked serially — and
-        // this is what turns a full cycle into minutes.
         let scans =
             futures::future::join_all(group.iter().map(|&sh| walk_shard(ctx, pin_set, sh))).await;
 
-        // Fold in whatever completed BEFORE surfacing an error, so a
-        // failed shard still leaves the cursor and counters reflecting
-        // real progress (`report` is `&mut`, so the caller sees it even
-        // on the error return).
+        // Count what completed before an error returns, so the cursor and
+        // the counters show the progress of a group with a failed shard.
         let mut failure = None;
         for scan in scans {
             match scan {
@@ -571,11 +455,8 @@ async fn run_mark_pass(
     // A full cycle is when the walk passes the last shard.
     report.full_cycle_completed = start_shard as usize % SHARD_SPACE + scanned >= SHARD_SPACE;
 
-    // The barrier is a DIAGNOSTIC, not a restart trigger. The mark pass
-    // only ever ADDS candidate rows, and the promote pass re-verifies
-    // the live pin set before it deletes anything — that is the actual
-    // durability guard. A chunk pinned mid-walk is marked, then rescued
-    // at promote time, exactly as a chunk pinned between sweeps was.
+    // A generation that moved needs no restart: a chunk pinned during
+    // the walk is marked here and kept by the promote pass's pin check.
     let gen_after = meta.chunk_generation().await?;
     if gen_after != gen_before {
         report.generation_moved = true;
@@ -589,8 +470,7 @@ async fn run_mark_pass(
     Ok(())
 }
 
-/// What one shard walk observed. Kept separate from `SweepReport` so
-/// shards can run concurrently without sharing a mutable borrow.
+/// What one shard walk saw.
 #[derive(Debug, Default)]
 struct ShardScan {
     listed: usize,
@@ -598,12 +478,8 @@ struct ShardScan {
     marked: usize,
 }
 
-/// Walk one hash-prefix shard, batching candidate upserts.
-///
-/// The batching is the other half of the 2026-08 failure: the mark pass
-/// issued ONE DB round trip per unpinned chunk, which metered the sweep
-/// at ~335 inserts/s. A page's worth per statement makes the write side
-/// a non-factor.
+/// Walk one hash-prefix shard and record its unpinned chunks, one upsert
+/// statement per `upsert_batch_size` candidates.
 async fn walk_shard(ctx: &SweepCtx<'_>, pin_set: &PinSet, shard: u8) -> Result<ShardScan, GcError> {
     let SweepCtx {
         meta,
@@ -814,12 +690,8 @@ async fn promote_expired(
 }
 
 /// Collect the pin set for `shards`, most wanted first, within
-/// `cfg.pin_set_budget_bytes`. See [`PinSet::collect`].
-///
-/// There is deliberately NO skip path. A non-converged collect has still
-/// fetched every ref it saw, so the set remains valid as of the last
-/// read — declining to drain would forfeit reclamation for no safety
-/// gain.
+/// `cfg.pin_set_budget_bytes`. A collect that did not converge still
+/// returns a valid set (see [`PinSet::refresh`]), so the sweep goes on.
 async fn collect_pin_set(
     meta: &dyn MetadataStore,
     chunk_store: &ChunkStore,
@@ -956,10 +828,8 @@ async fn delete_one(
     (blob.delete(&key).await, hash_bytes)
 }
 
-/// What one sweep did, in the shape the metrics care about. The three
-/// sweeps have different report types but the same observable outcome,
-/// so they converge here rather than each growing its own emission
-/// block.
+/// What one sweep did, in the shape the metrics use. The three sweeps
+/// have different report types and share this one.
 pub(crate) struct SweepMetrics {
     /// `chunk` / `bundle` / `snapshot_blob`.
     pub sweep: &'static str,
@@ -973,14 +843,9 @@ pub(crate) struct SweepMetrics {
     pub elapsed: Duration,
 }
 
-/// The `outcome` label for a chunk sweep.
-///
-/// Four values, because the two passes fail independently and a sweep
-/// where one worked is genuinely different from one where neither did.
-/// `mark_failed` and `promote_failed` are each REAL work plus a real
-/// gap: collapsing either into `success` would hide exactly the class of
-/// outage this whole subsystem keeps producing — a pass that has
-/// silently stopped doing anything while the sweep still reports fine.
+/// The `outcome` label for a chunk sweep. The two passes fail
+/// independently, so a sweep with one failed pass is neither `success`
+/// nor `failed`: it did real work and it has a gap.
 pub(crate) fn chunk_sweep_outcome(report: &SweepReport) -> &'static str {
     match (report.mark_error.is_some(), report.promote_error.is_some()) {
         (false, false) => "success",
@@ -990,13 +855,8 @@ pub(crate) fn chunk_sweep_outcome(report: &SweepReport) -> &'static str {
     }
 }
 
-/// Emit one sweep's metrics.
-///
-/// Before this existed the GC had NO metric surface at all, which is why
-/// the chunk sweep could fail on every tick for 43 days unnoticed: a
-/// sweep that never succeeds produced exactly the same dashboard as one
-/// that works. `engram_gc_sweep_total{sweep,outcome}` is the liveness
-/// signal to alert on.
+/// Emit one sweep's metrics. `engram_gc_sweep_total{sweep,outcome}` is
+/// the liveness signal to alert on.
 pub(crate) fn record_sweep_metrics(m: &SweepMetrics) {
     ::metrics::counter!(
         crate::metrics::GC_SWEEP_TOTAL,
@@ -1020,17 +880,9 @@ pub(crate) fn record_sweep_metrics(m: &SweepMetrics) {
     }
 }
 
-/// Spawn the three GC drivers as INDEPENDENT tasks.
-///
-/// They used to share one loop body, run back to back on one tick. That
-/// coupling took the fleet down twice over: when the chunk sweep hung on
-/// its 46-hour mark pass (2026-08-29), the bundle and snapshot-blob
-/// sweeps — both healthy, both finishing in ~2s — ran ZERO times for two
-/// days because they sat behind it in the same body. A cheap sweep must
-/// never be hostage to an expensive one.
-///
-/// Each driver is a thin timer wrapper over its own `run_once` step
-/// (ADR 0098 D2), so tests and the simulator drive the step directly.
+/// Spawn the three GC drivers as independent tasks, so a long chunk
+/// sweep cannot delay the bundle and snapshot-blob sweeps. Each driver is
+/// a timer loop around its `run_once` step (ADR 0098 D2).
 pub fn spawn_gc_loops(state: SharedState, cfg: ChunkGcConfig) -> Vec<tokio::task::JoinHandle<()>> {
     if !cfg.enabled {
         tracing::info!("chunk-gc disabled by config; no sweep loop will run");
@@ -1043,11 +895,9 @@ pub fn spawn_gc_loops(state: SharedState, cfg: ChunkGcConfig) -> Vec<tokio::task
     ]
 }
 
-/// Thin timer wrapper. Errors log and the loop continues — a transient PG
-/// or BlobStorage hiccup must not take GC down permanently.
+/// The chunk sweep's timer loop.
 async fn chunk_gc_loop(state: SharedState, cfg: ChunkGcConfig) {
-    // Same claimant convention as the dead-host detector: the pod's
-    // HOSTNAME, minted once at spawn.
+    // The claimant is the pod's HOSTNAME, like the dead-host detector's.
     let claimant = std::env::var("HOSTNAME").unwrap_or_else(|_| "coord".into());
     tracing::info!(
         interval_secs = cfg.interval.as_secs(),
@@ -1058,8 +908,8 @@ async fn chunk_gc_loop(state: SharedState, cfg: ChunkGcConfig) {
         "chunk-gc sweep loop starting"
     );
     let mut ticker = engram_core::periodic(cfg.interval);
-    // Skip the immediate tick — let coord finish boot before the first
-    // sweep fires.
+    // Skip the immediate tick, so the coordinator finishes its boot
+    // before the first sweep.
     ticker.tick().await;
     loop {
         ticker.tick().await;
@@ -1067,16 +917,13 @@ async fn chunk_gc_loop(state: SharedState, cfg: ChunkGcConfig) {
     }
 }
 
-/// One chunk-gc tick, under the single-writer lease.
+/// One chunk-gc tick, under the single-writer lease. Both coordinator
+/// replicas run this loop, and the lease makes one of them skip the tick:
+/// two pods that advance one cursor would skip shards.
 ///
-/// The lease is what makes the shard cursor safe. Both coordinator
-/// replicas run this loop; two pods advancing one cursor would skip
-/// shards, and those shards would then silently never be scanned. A
-/// replica that loses the claim simply sits the tick out.
-///
-/// `stale_after` is the interval plus both budgets: long enough that a
-/// healthy holder is never taken over mid-sweep, short enough that a pod
-/// which dies mid-sweep does not wedge GC for long.
+/// `stale_after` is the interval plus both budgets: a healthy holder is
+/// never taken over during its sweep, and a holder that died is replaced
+/// after one missed tick.
 pub async fn chunk_gc_run_once(state: &SharedState, cfg: &ChunkGcConfig, claimant: &str) {
     let stale_after = cfg.interval + cfg.mark_budget + cfg.promote_budget;
     let start_shard = match state
@@ -1103,11 +950,8 @@ pub async fn chunk_gc_run_once(state: &SharedState, cfg: &ChunkGcConfig, claiman
         .to_std()
         .unwrap_or_default();
 
-    // Always persist the cursor. A sweep ALWAYS yields a report — both
-    // passes record their failure into it rather than discarding it — so
-    // whatever shards the mark pass did reach are never re-walked, no
-    // matter which pass degraded. The sweep already checkpointed it after
-    // the mark pass; this write also frees the lease.
+    // A sweep always returns a report, so this always persists the cursor
+    // the mark pass reached. It also frees the lease.
     if let Err(e) = state
         .services
         .meta
@@ -1148,10 +992,8 @@ pub async fn chunk_gc_run_once(state: &SharedState, cfg: &ChunkGcConfig, claiman
     );
 }
 
-/// The "is GC keeping up" gauge. It reached 8.9M before anyone looked,
-/// and 59M before anyone looked again. An estimate past the cap: a gauge
-/// at that scale does not need the last digit, and an exact count of
-/// 22.7M rows was a 30s scan every sweep.
+/// The "is GC keeping up" gauge. An estimate past the cap, because an
+/// exact count of a large backlog is a long scan.
 async fn record_backlog_gauge(state: &SharedState) {
     match state
         .services
@@ -1169,8 +1011,7 @@ async fn record_backlog_gauge(state: &SharedState) {
     }
 }
 
-/// ADR 0035 §5: bundle generations. A few hundred keys, ~2s a sweep — its
-/// own task so the chunk sweep can never starve it.
+/// The bundle-generation sweep's loop (ADR 0035 §5).
 async fn bundle_gc_loop(state: SharedState, cfg: ChunkGcConfig) {
     let mut ticker = engram_core::periodic(cfg.interval);
     ticker.tick().await;
@@ -1218,8 +1059,8 @@ async fn bundle_gc_loop(state: SharedState, cfg: ChunkGcConfig) {
     }
 }
 
-/// ADR 0028 addendum: portable snapshot blobs (`snapshots/<id>/`), pinned
-/// by a live `snapshots` row. Own task, same reason as bundle-gc.
+/// The loop of the portable snapshot-blob sweep (`snapshots/<id>/`,
+/// ADR 0028 addendum).
 async fn snapshot_blob_gc_loop(state: SharedState, cfg: ChunkGcConfig) {
     let mut ticker = engram_core::periodic(cfg.interval);
     ticker.tick().await;
@@ -1317,8 +1158,7 @@ mod tests {
         };
         assert_eq!(chunk_sweep_outcome(&healthy), "success");
 
-        // The shape that ran unnoticed in prod for 43 days: the mark
-        // pass is dead, but the promote pass still deletes.
+        // The mark pass is dead, but the promote pass still deletes.
         let mark_dead = SweepReport {
             promoted_deletes: 9000,
             mark_error: Some("attempt deadline 300s exceeded".into()),
@@ -1326,8 +1166,8 @@ mod tests {
         };
         assert_eq!(chunk_sweep_outcome(&mark_dead), "mark_failed");
 
-        // The mirror: marking advances the cursor, promote is broken.
-        // Must not report success, or a stalled reclaim hides.
+        // The mark pass advances the cursor, and the promote pass is
+        // broken. This must not report success.
         let promote_dead = SweepReport {
             candidates_marked: 5000,
             next_shard: 32,
