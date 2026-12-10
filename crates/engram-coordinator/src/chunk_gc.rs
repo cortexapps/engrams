@@ -113,65 +113,62 @@ impl Default for ChunkGcConfig {
 }
 
 impl ChunkGcConfig {
-    /// The defaults, with an override from each `ENGRAM_CHUNK_GC_*`
-    /// variable that is set and parses.
+    /// The defaults, with an override from each variable that is set and
+    /// parses:
+    ///
+    /// - `ENGRAM_CHUNK_GC_ENABLED` (`0` / `false` / `off` disables)
+    /// - `ENGRAM_CHUNK_GC_INTERVAL_SECS`, `ENGRAM_CHUNK_GC_GRACE_SECS`
+    /// - `ENGRAM_CHUNK_GC_PIN_SET_CONCURRENCY`,
+    ///   `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB`
+    /// - `ENGRAM_CHUNK_GC_LIST_PAGE_SIZE`, `ENGRAM_CHUNK_GC_SHARD_CONCURRENCY`,
+    ///   `ENGRAM_CHUNK_GC_UPSERT_BATCH`, `ENGRAM_CHUNK_GC_MARK_BUDGET_SECS`
+    /// - `ENGRAM_CHUNK_GC_PROMOTE_BUDGET_SECS`,
+    ///   `ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY`
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_ENABLED") {
             cfg.enabled = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "");
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_INTERVAL_SECS") {
-            if let Ok(secs) = v.parse::<u64>() {
-                cfg.interval = Duration::from_secs(secs);
-            }
+        let secs = |name| env_parse::<u64>(name).map(Duration::from_secs);
+        let count = env_parse::<usize>;
+        if let Some(d) = secs("ENGRAM_CHUNK_GC_INTERVAL_SECS") {
+            cfg.interval = d;
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_GRACE_SECS") {
-            if let Ok(secs) = v.parse::<u64>() {
-                cfg.grace_period = Duration::from_secs(secs);
-            }
+        if let Some(d) = secs("ENGRAM_CHUNK_GC_GRACE_SECS") {
+            cfg.grace_period = d;
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_PIN_SET_CONCURRENCY") {
-            if let Ok(n) = v.parse::<usize>() {
-                cfg.pin_set_concurrency = n.max(1);
-            }
+        if let Some(n) = count("ENGRAM_CHUNK_GC_PIN_SET_CONCURRENCY") {
+            cfg.pin_set_concurrency = n.max(1);
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_LIST_PAGE_SIZE") {
-            if let Ok(n) = v.parse::<usize>() {
-                cfg.list_page_size = n.clamp(1, 1000);
-            }
+        if let Some(n) = count("ENGRAM_CHUNK_GC_LIST_PAGE_SIZE") {
+            cfg.list_page_size = n.clamp(1, 1000);
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB") {
-            if let Ok(n) = v.parse::<usize>() {
-                cfg.pin_set_budget_bytes = n.saturating_mul(1 << 20);
-            }
+        if let Some(n) = count("ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB") {
+            cfg.pin_set_budget_bytes = n.saturating_mul(1 << 20);
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_SHARD_CONCURRENCY") {
-            if let Ok(n) = v.parse::<usize>() {
-                cfg.shard_concurrency = n.clamp(1, SHARD_SPACE);
-            }
+        if let Some(n) = count("ENGRAM_CHUNK_GC_SHARD_CONCURRENCY") {
+            cfg.shard_concurrency = n.clamp(1, SHARD_SPACE);
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_UPSERT_BATCH") {
-            if let Ok(n) = v.parse::<usize>() {
-                cfg.upsert_batch_size = n.max(1);
-            }
+        if let Some(n) = count("ENGRAM_CHUNK_GC_UPSERT_BATCH") {
+            cfg.upsert_batch_size = n.max(1);
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_MARK_BUDGET_SECS") {
-            if let Ok(n) = v.parse::<u64>() {
-                cfg.mark_budget = Duration::from_secs(n);
-            }
+        if let Some(d) = secs("ENGRAM_CHUNK_GC_MARK_BUDGET_SECS") {
+            cfg.mark_budget = d;
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_PROMOTE_BUDGET_SECS") {
-            if let Ok(n) = v.parse::<u64>() {
-                cfg.promote_budget = Duration::from_secs(n);
-            }
+        if let Some(d) = secs("ENGRAM_CHUNK_GC_PROMOTE_BUDGET_SECS") {
+            cfg.promote_budget = d;
         }
-        if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY") {
-            if let Ok(n) = v.parse::<usize>() {
-                cfg.promote_concurrency = n.max(1);
-            }
+        if let Some(n) = count("ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY") {
+            cfg.promote_concurrency = n.max(1);
         }
         cfg
     }
+}
+
+/// The value of the environment variable `name`, when it is set and
+/// parses.
+fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.parse().ok()
 }
 
 /// Whether [`run_one_sweep`] writes anything.
