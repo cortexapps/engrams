@@ -251,6 +251,8 @@ pub struct ProcessBackend {
     /// Tracked separately from `sandboxes` because `tokio::process::Child`
     /// isn't `Clone`. Populated at `start_agent()`; killed at `destroy()`.
     agent_children: DashMap<SandboxId, std::sync::Mutex<Option<tokio::process::Child>>>,
+    /// The sandboxes `pause` stopped and `resume` has not continued.
+    paused: dashmap::DashSet<SandboxId>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -302,6 +304,7 @@ impl ProcessBackend {
             work_dir,
             sandboxes: DashMap::new(),
             agent_children: DashMap::new(),
+            paused: dashmap::DashSet::new(),
         }
     }
 
@@ -808,11 +811,22 @@ impl SandboxBackend for ProcessBackend {
     }
 
     async fn pause(&self, id: SandboxId) -> Result<(), SandboxError> {
-        self.signal_sandbox(id, nix::sys::signal::Signal::SIGSTOP)
+        self.signal_sandbox(id, nix::sys::signal::Signal::SIGSTOP)?;
+        self.paused.insert(id);
+        Ok(())
     }
 
     async fn resume(&self, id: SandboxId) -> Result<(), SandboxError> {
-        self.signal_sandbox(id, nix::sys::signal::Signal::SIGCONT)
+        self.signal_sandbox(id, nix::sys::signal::Signal::SIGCONT)?;
+        self.paused.remove(&id);
+        Ok(())
+    }
+
+    async fn is_paused(&self, id: SandboxId) -> Result<bool, SandboxError> {
+        if !self.sandboxes.contains_key(&id) {
+            return Err(SandboxError::NotFound);
+        }
+        Ok(self.paused.contains(&id))
     }
 
     async fn snapshot_hold(
@@ -1063,6 +1077,7 @@ impl SandboxBackend for ProcessBackend {
                 let _ = child.wait().await;
             }
         }
+        self.paused.remove(&id);
         if let Some((_, state)) = self.sandboxes.remove(&id) {
             // Exec lifecycle tasks are detached from consumer streams, so
             // sandbox destruction explicitly kills every still-running

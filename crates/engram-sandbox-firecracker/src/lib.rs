@@ -4639,12 +4639,8 @@ impl SandboxBackend for FirecrackerBackend {
         }
     }
 
-    /// ADR 0018 commit 12m: symmetric companion to `pause`. Resume
-    /// the VM via PATCH /vm {state: Resumed}. Idempotent on FC's
-    /// side. Not currently invoked by PooledBackend (the
-    /// `snapshot` flow's internal resume returns the VM to running)
-    /// but exposed for orchestration paths that pause without
-    /// snapshotting.
+    /// Resume the VM via PATCH /vm {state: Resumed}. Idempotent on FC's
+    /// side.
     async fn resume(&self, id: SandboxId) -> Result<(), SandboxError> {
         let socket = self
             .sandboxes
@@ -4654,6 +4650,17 @@ impl SandboxBackend for FirecrackerBackend {
             .firecracker_socket
             .clone();
         FirecrackerClient::new(&socket).resume().await
+    }
+
+    async fn is_paused(&self, id: SandboxId) -> Result<bool, SandboxError> {
+        let socket = self
+            .sandboxes
+            .get(&id)
+            .ok_or(SandboxError::NotFound)?
+            .state
+            .firecracker_socket
+            .clone();
+        FirecrackerClient::new(&socket).is_paused().await
     }
 
     async fn restore(

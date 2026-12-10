@@ -536,16 +536,19 @@ pub trait SandboxBackend: Send + Sync {
         Ok(())
     }
 
-    /// ADR 0018 commit 12m: resume a paused VM. Symmetric companion
-    /// to [`Self::pause`]. Idempotent on an already-running VM.
-    ///
-    /// Most callers don't invoke `resume` directly — [`Self::snapshot`]'s
-    /// internal `create_snapshot` pause/capture/resume cycle resumes
-    /// the VM on return. `resume` is exposed for diagnostics +
-    /// orchestration paths that pause without taking a snapshot
-    /// (none today, but the symmetry keeps the trait surface honest).
+    /// Resume a paused VM. Idempotent on a running VM. The coordinator's
+    /// un-park and a held capture's owner call it; [`Self::snapshot`] and
+    /// [`Self::snapshot_diff`] resume the VM themselves.
     async fn resume(&self, _id: SandboxId) -> Result<(), SandboxError> {
         Ok(())
+    }
+
+    /// Whether the VM is paused now, read from the VMM. A capture reads
+    /// it before its own pause, to leave the guest in the run state it
+    /// found. A backend that overrides [`Self::pause`] overrides this;
+    /// the default is for a backend whose `pause` does nothing.
+    async fn is_paused(&self, _id: SandboxId) -> Result<bool, SandboxError> {
+        Ok(false)
     }
 
     /// Restore a sandbox from a snapshot. The backend looks up its own
