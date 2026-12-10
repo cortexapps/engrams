@@ -14,9 +14,10 @@
 //! 3. Checkpoint the cursor under the lease
 //!    (`checkpoint_chunk_gc_sweep`), which also renews it, so a sweep
 //!    that dies in its promote pass still advances the walk.
-//! 4. **Promote pass**: delete the candidates past `grace_period` in the
-//!    shards the mark pass covered, after a check against the live pin
-//!    set, until the backlog clears or `promote_budget` expires.
+//! 4. **Promote pass** ([`promote`]): delete the candidates past
+//!    `grace_period` in the shards the mark pass covered, after a check
+//!    against the live pin set, `promote_shard_concurrency` shards at a
+//!    time, until the backlog clears or `promote_budget` expires.
 //! 5. Persist the cursor and release the lease.
 //!
 //! The two passes are independent. The mark pass walks storage, and the
@@ -41,6 +42,12 @@ use engram_core::traits::{BlobStorage, MetadataStore};
 use crate::state::SharedState;
 
 mod promote;
+
+pub use promote::PromoteEnd;
+
+/// The most shards the promote pass drains at once: one connection of
+/// the chunk-gc pool for each.
+const MAX_PROMOTE_SHARD_CONCURRENCY: usize = engram_postgres::GC_POOL_CONNECTIONS as usize;
 
 /// Blob-storage prefix the chunk sweep walks.
 const CHUNK_PREFIX: &str = "chunks/sha256/";
@@ -86,8 +93,18 @@ pub struct ChunkGcConfig {
     pub promote_budget: Duration,
     /// Candidates the promote pass reads from PG per page.
     pub promote_batch_size: i64,
-    /// BlobStorage deletes in flight in the promote pass.
+    /// BlobStorage deletes in flight in the promote pass, over all the
+    /// shards it drains.
     pub promote_concurrency: usize,
+    /// Shards the promote pass drains at the same time. Each drain holds
+    /// at most one connection of the chunk-gc pool, so
+    /// [`Self::from_env`] limits the value to
+    /// [`engram_postgres::GC_POOL_CONNECTIONS`].
+    ///
+    /// Not `shard_concurrency`: the mark pass's width is limited by the
+    /// list calls a store accepts, and this one by PG connections and by
+    /// the delete rate a store accepts, which it raises slowly.
+    pub promote_shard_concurrency: usize,
 }
 
 impl Default for ChunkGcConfig {
@@ -106,6 +123,7 @@ impl Default for ChunkGcConfig {
             promote_budget: Duration::from_secs(900),
             promote_batch_size: 10_000,
             promote_concurrency: 64,
+            promote_shard_concurrency: 4,
         }
     }
 }
@@ -121,7 +139,8 @@ impl ChunkGcConfig {
     /// - `ENGRAM_CHUNK_GC_LIST_PAGE_SIZE`, `ENGRAM_CHUNK_GC_SHARD_CONCURRENCY`,
     ///   `ENGRAM_CHUNK_GC_UPSERT_BATCH`, `ENGRAM_CHUNK_GC_MARK_BUDGET_SECS`
     /// - `ENGRAM_CHUNK_GC_PROMOTE_BUDGET_SECS`,
-    ///   `ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY`
+    ///   `ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY`,
+    ///   `ENGRAM_CHUNK_GC_PROMOTE_SHARD_CONCURRENCY`
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(v) = std::env::var("ENGRAM_CHUNK_GC_ENABLED") {
@@ -158,6 +177,9 @@ impl ChunkGcConfig {
         }
         if let Some(n) = count("ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY") {
             cfg.promote_concurrency = n.max(1);
+        }
+        if let Some(n) = count("ENGRAM_CHUNK_GC_PROMOTE_SHARD_CONCURRENCY") {
+            cfg.promote_shard_concurrency = n.clamp(1, MAX_PROMOTE_SHARD_CONCURRENCY);
         }
         cfg
     }
@@ -216,6 +238,16 @@ pub struct SweepReport {
     /// BlobStorage deletes that failed in the promote pass. The candidate
     /// row stays, and a later sweep tries again.
     pub promote_delete_errors: usize,
+    /// Shards the promote pass drained to their last expired candidate.
+    pub promote_shards_drained: usize,
+    /// Times the promote pass refreshed its pin set because
+    /// `chunk_generation` moved.
+    pub promote_pin_refreshes: usize,
+    /// How long the promote pass ran. `promoted_deletes` over this is the
+    /// delete rate.
+    pub promote_elapsed: Duration,
+    /// Why the promote pass ended.
+    pub promote_end: PromoteEnd,
     /// Shard the next tick resumes at. The caller persists it as the
     /// cursor.
     pub next_shard: u32,
@@ -224,7 +256,8 @@ pub struct SweepReport {
     /// Whether this mark pass walked past the last shard.
     pub full_cycle_completed: bool,
     /// Set when the promote pass failed. The mark pass's counters and
-    /// cursor still stand.
+    /// cursor still stand, and so do the promote counters: they count the
+    /// work before the failure.
     pub promote_error: Option<String>,
     /// Set when the mark pass failed. The promote pass still ran, on the
     /// candidates of earlier sweeps. `listed_chunks` and
@@ -264,12 +297,12 @@ pub async fn run_one_sweep_inner(
     start_shard: u32,
 ) -> SweepReport {
     let ctx = SweepCtx {
-        meta: meta.as_ref(),
-        blob: blob.as_ref(),
-        chunk_store,
-        cfg,
+        meta,
+        blob,
+        chunk_store: chunk_store.clone(),
+        cfg: cfg.clone(),
         mode,
-        clock,
+        clock: clock.clone(),
     };
     sweep(&ctx, start_shard, None).await
 }
@@ -277,15 +310,7 @@ pub async fn run_one_sweep_inner(
 /// One sweep. With `lease_holder`, the cursor is checkpointed under that
 /// claim as soon as the mark pass ends, so a sweep that dies in its
 /// promote pass still advances the walk.
-async fn sweep(ctx: &SweepCtx<'_>, start_shard: u32, lease_holder: Option<&str>) -> SweepReport {
-    let SweepCtx {
-        meta,
-        blob,
-        chunk_store,
-        cfg,
-        mode,
-        clock,
-    } = *ctx;
+async fn sweep(ctx: &SweepCtx, start_shard: u32, lease_holder: Option<&str>) -> SweepReport {
     let mut report = SweepReport {
         next_shard: start_shard,
         ..Default::default()
@@ -312,7 +337,8 @@ async fn sweep(ctx: &SweepCtx<'_>, start_shard: u32, lease_holder: Option<&str>)
         report.mark_error = Some(e.to_string());
     }
     if let Some(claimant) = lease_holder {
-        if let Err(e) = meta
+        if let Err(e) = ctx
+            .meta
             .checkpoint_chunk_gc_sweep(claimant, report.next_shard)
             .await
         {
@@ -322,56 +348,126 @@ async fn sweep(ctx: &SweepCtx<'_>, start_shard: u32, lease_holder: Option<&str>)
 
     // A promote failure goes into the report, like a mark failure, so the
     // caller still reads the cursor the mark pass advanced.
-    if mode == SweepMode::Full {
-        match promote::promote_expired(meta, blob, chunk_store, cfg, clock, &promote_shards, pins)
-            .await
-        {
-            Ok((deletes, repinned, errors)) => {
-                report.promoted_deletes = deletes;
-                report.promote_repinned_skips = repinned;
-                report.promote_delete_errors = errors;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "chunk-gc promote pass failed; the mark pass's cursor progress still stands"
-                );
-                report.promote_error = Some(e.to_string());
-            }
+    if ctx.mode == SweepMode::Full {
+        let promoted = promote::promote_expired(ctx, promote_shards, pins).await;
+        report.promoted_deletes = promoted.deleted;
+        report.promote_repinned_skips = promoted.repinned;
+        report.promote_delete_errors = promoted.delete_errors;
+        report.promote_shards_drained = promoted.shards_drained;
+        report.promote_pin_refreshes = promoted.pin_refreshes;
+        report.promote_elapsed = promoted.elapsed;
+        report.promote_end = promoted.end;
+        if let Some(e) = promoted.error {
+            tracing::warn!(
+                error = %e,
+                "chunk-gc promote pass failed; the mark pass's cursor progress still stands"
+            );
+            report.promote_error = Some(e.to_string());
         }
     }
 
     report
 }
 
-/// The immutable inputs a sweep, its mark pass and its shard walks
-/// share, so each takes one borrow instead of a long positional list.
-struct SweepCtx<'a> {
-    meta: &'a dyn MetadataStore,
-    blob: &'a dyn BlobStorage,
-    chunk_store: &'a ChunkStore,
-    cfg: &'a ChunkGcConfig,
+/// The inputs a sweep and its two passes share. It owns its handles, so
+/// the promote pass can move a copy into the tasks that drain shards.
+#[derive(Clone)]
+struct SweepCtx {
+    meta: Arc<dyn MetadataStore>,
+    blob: Arc<dyn BlobStorage>,
+    chunk_store: ChunkStore,
+    cfg: ChunkGcConfig,
     mode: SweepMode,
-    clock: &'a Arc<dyn engram_core::traits::Clock>,
+    clock: Arc<dyn engram_core::traits::Clock>,
 }
 
-impl<'a> SweepCtx<'a> {
-    fn of(state: &'a SharedState, cfg: &'a ChunkGcConfig, mode: SweepMode) -> Self {
+impl SweepCtx {
+    fn of(state: &SharedState, cfg: &ChunkGcConfig, mode: SweepMode) -> Self {
         Self {
-            meta: state.services.meta.as_ref(),
-            blob: state.services.blob.as_ref(),
-            chunk_store: &state.services.chunk_store,
-            cfg,
+            meta: state.services.meta.clone(),
+            blob: state.services.blob.clone(),
+            chunk_store: state.services.chunk_store.clone(),
+            cfg: cfg.clone(),
             mode,
-            clock: &state.services.clock,
+            clock: state.services.clock.clone(),
         }
     }
 }
 
-/// A pin set and the `chunk_generation` read before its last ref read.
+/// A pin set and the `chunk_generation` it is valid for: `set` holds
+/// every pin that a publish up to `generation` committed, for the shards
+/// it covers. Every publish (flush, enable, snapshot record) increments
+/// `chunk_generation` in its own transaction, so the generation orders
+/// the publishes.
+///
+/// [`Self::collect`] and [`Self::refresh`] keep that by reading the
+/// generation BEFORE the refs: every publish up to it is then in what the
+/// ref read returns, and a publish after it shows as a newer generation
+/// to a later check. Read after the refs, the generation could include a
+/// publish that the ref read did not see.
 struct Pins {
     set: PinSet,
     generation: u64,
+}
+
+impl Pins {
+    /// Collect the pin set for `shards`, most wanted first, within
+    /// `cfg.pin_set_budget_bytes`. A collect that did not converge still
+    /// returns a valid set (see [`PinSet::refresh`]), so the sweep goes
+    /// on.
+    async fn collect(ctx: &SweepCtx, shards: &[u8]) -> Result<Self, GcError> {
+        let SweepCtx {
+            meta,
+            chunk_store,
+            cfg,
+            ..
+        } = ctx;
+        let generation = meta.chunk_generation().await?;
+        let collected = PinSet::collect(
+            meta.as_ref(),
+            chunk_store,
+            &CollectSpec {
+                shards: shards.to_vec(),
+                budget_bytes: cfg.pin_set_budget_bytes,
+                concurrency: cfg.pin_set_concurrency,
+                max_rounds: cfg.max_restart_attempts as usize,
+            },
+        )
+        .await?;
+        note_convergence(collected.convergence);
+        Ok(Self {
+            set: collected.pin_set,
+            generation,
+        })
+    }
+
+    /// Fold in the manifest versions published since the last ref read,
+    /// and move to the generation read at the start. See
+    /// [`PinSet::refresh`].
+    ///
+    /// After an error the set is still valid for the old `generation`: a
+    /// refresh only adds hashes or stops covering a shard.
+    async fn refresh(&mut self, ctx: &SweepCtx) -> Result<(), GcError> {
+        let SweepCtx {
+            meta,
+            chunk_store,
+            cfg,
+            ..
+        } = ctx;
+        let generation = meta.chunk_generation().await?;
+        let convergence = self
+            .set
+            .refresh(
+                meta.as_ref(),
+                chunk_store,
+                cfg.pin_set_concurrency,
+                cfg.max_restart_attempts as usize,
+            )
+            .await?;
+        note_convergence(convergence);
+        self.generation = generation;
+        Ok(())
+    }
 }
 
 /// Mark pass: classify the stored chunks of the covered shards against
@@ -382,26 +478,19 @@ struct Pins {
 /// to the shards its pin set covers, and leaves that set in `pins`, for
 /// the promote pass.
 async fn run_mark_pass(
-    ctx: &SweepCtx<'_>,
+    ctx: &SweepCtx,
     start_shard: u32,
     shards: &mut Vec<u8>,
     pins: &mut Option<Pins>,
     report: &mut SweepReport,
 ) -> Result<(), GcError> {
     let SweepCtx {
-        meta,
-        chunk_store,
-        cfg,
-        clock,
-        ..
-    } = *ctx;
-    let gen_before = meta.chunk_generation().await?;
-    let pin_set = &pins
-        .insert(Pins {
-            set: collect_pin_set(meta, chunk_store, cfg, shards).await?,
-            generation: gen_before,
-        })
-        .set;
+        meta, cfg, clock, ..
+    } = ctx;
+    let Pins {
+        set: pin_set,
+        generation: gen_before,
+    } = &*pins.insert(Pins::collect(ctx, shards).await?);
     shards.truncate(pin_set.covered_shards().len());
     report.pin_set_size = pin_set.len();
     report.pin_set_shards = shards.len();
@@ -455,7 +544,7 @@ async fn run_mark_pass(
     // A generation that moved needs no restart: a chunk pinned during
     // the walk is marked here and kept by the promote pass's pin check.
     let gen_after = meta.chunk_generation().await?;
-    if gen_after != gen_before {
+    if gen_after != *gen_before {
         report.generation_moved = true;
         tracing::debug!(
             gen_before,
@@ -477,14 +566,15 @@ struct ShardScan {
 
 /// Walk one hash-prefix shard and record its unpinned chunks, one upsert
 /// statement per `upsert_batch_size` candidates.
-async fn walk_shard(ctx: &SweepCtx<'_>, pin_set: &PinSet, shard: u8) -> Result<ShardScan, GcError> {
+async fn walk_shard(ctx: &SweepCtx, pin_set: &PinSet, shard: u8) -> Result<ShardScan, GcError> {
     let SweepCtx {
         meta,
         blob,
         cfg,
         mode,
         ..
-    } = *ctx;
+    } = ctx;
+    let mode = *mode;
     let prefix = format!("{CHUNK_PREFIX}{shard:02x}/");
     let mut out = ShardScan::default();
     let mut cursor: Option<String> = None;
@@ -525,50 +615,6 @@ async fn walk_shard(ctx: &SweepCtx<'_>, pin_set: &PinSet, shard: u8) -> Result<S
         meta.upsert_chunk_gc_candidates(&batch).await?;
     }
     Ok(out)
-}
-
-/// Collect the pin set for `shards`, most wanted first, within
-/// `cfg.pin_set_budget_bytes`. A collect that did not converge still
-/// returns a valid set (see [`PinSet::refresh`]), so the sweep goes on.
-async fn collect_pin_set(
-    meta: &dyn MetadataStore,
-    chunk_store: &ChunkStore,
-    cfg: &ChunkGcConfig,
-    shards: &[u8],
-) -> Result<PinSet, GcError> {
-    let collected = PinSet::collect(
-        meta,
-        chunk_store,
-        &CollectSpec {
-            shards: shards.to_vec(),
-            budget_bytes: cfg.pin_set_budget_bytes,
-            concurrency: cfg.pin_set_concurrency,
-            max_rounds: cfg.max_restart_attempts as usize,
-        },
-    )
-    .await?;
-    note_convergence(collected.convergence);
-    Ok(collected.pin_set)
-}
-
-/// Fold the manifest versions published since `set`'s last ref read into
-/// it. See [`PinSet::refresh`].
-async fn refresh_pin_set(
-    meta: &dyn MetadataStore,
-    chunk_store: &ChunkStore,
-    cfg: &ChunkGcConfig,
-    set: &mut PinSet,
-) -> Result<(), GcError> {
-    let convergence = set
-        .refresh(
-            meta,
-            chunk_store,
-            cfg.pin_set_concurrency,
-            cfg.max_restart_attempts as usize,
-        )
-        .await?;
-    note_convergence(convergence);
-    Ok(())
 }
 
 fn note_convergence(convergence: Convergence) {
@@ -663,6 +709,8 @@ async fn chunk_gc_loop(state: SharedState, cfg: ChunkGcConfig) {
         mark_budget_secs = cfg.mark_budget.as_secs(),
         promote_budget_secs = cfg.promote_budget.as_secs(),
         shard_concurrency = cfg.shard_concurrency,
+        promote_concurrency = cfg.promote_concurrency,
+        promote_shard_concurrency = cfg.promote_shard_concurrency,
         "chunk-gc sweep loop starting"
     );
     let mut ticker = engram_core::periodic(cfg.interval);
@@ -729,7 +777,10 @@ pub async fn chunk_gc_run_once(state: &SharedState, cfg: &ChunkGcConfig, claiman
         promote_errors: report.promote_delete_errors,
         elapsed,
     });
-    record_backlog_gauge(state).await;
+    let promote_deletes_per_sec =
+        promote::per_second(report.promoted_deletes, report.promote_elapsed);
+    ::metrics::gauge!(crate::metrics::GC_PROMOTE_DELETES_PER_SECOND, "sweep" => "chunk")
+        .set(promote_deletes_per_sec);
     tracing::info!(
         listed = report.listed_chunks,
         malformed = report.malformed_keys,
@@ -743,11 +794,20 @@ pub async fn chunk_gc_run_once(state: &SharedState, cfg: &ChunkGcConfig, claiman
         promoted = report.promoted_deletes,
         repinned_skips = report.promote_repinned_skips,
         promote_errors = report.promote_delete_errors,
+        promote_secs = report.promote_elapsed.as_secs_f64(),
+        promote_deletes_per_sec,
+        promote_shard_concurrency = cfg.promote_shard_concurrency,
+        promote_shards_drained = report.promote_shards_drained,
+        promote_pin_refreshes = report.promote_pin_refreshes,
+        promote_end = report.promote_end.as_str(),
         generation_moved = report.generation_moved,
         mark_error = report.mark_error.as_deref().unwrap_or(""),
         promote_error = report.promote_error.as_deref().unwrap_or(""),
         "chunk-gc sweep done"
     );
+    // After the summary line: the count is one more query that can fail
+    // or take long.
+    record_backlog_gauge(state).await;
 }
 
 /// The "is GC keeping up" gauge. An estimate past the cap, because an

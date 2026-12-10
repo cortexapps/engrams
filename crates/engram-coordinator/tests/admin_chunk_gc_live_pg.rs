@@ -23,7 +23,9 @@ use chrono::Utc;
 use engram_chunk_store::{
     ChunkHash, ChunkRef, ChunkStore, Manifest, ManifestKind, ManifestRef, SHARD_SPACE,
 };
-use engram_coordinator::chunk_gc::{run_one_sweep_inner, ChunkGcConfig, SweepMode, SweepReport};
+use engram_coordinator::chunk_gc::{
+    run_one_sweep_inner, ChunkGcConfig, PromoteEnd, SweepMode, SweepReport,
+};
 use engram_core::traits::{BlobStorage, MetadataStore, GC_CANDIDATE_EXACT_CAP};
 use engram_core::types::registry::EnabledImage;
 use engram_core::types::session::SessionMode;
@@ -1618,8 +1620,11 @@ async fn deletes_failing_in_consecutive_shards_stop_the_promote_pass() {
         ),
     );
     let store = ChunkStore::new(faulty.clone());
+    // One drain, so the shards fail one after the other and the count of
+    // attempts is exact.
     let cfg = ChunkGcConfig {
         grace_period: Duration::from_secs(0),
+        promote_shard_concurrency: 1,
         ..Default::default()
     };
     let report = run_one_sweep_inner(
@@ -1634,6 +1639,7 @@ async fn deletes_failing_in_consecutive_shards_stop_the_promote_pass() {
     .await;
 
     assert_eq!(report.promoted_deletes, 0);
+    assert_eq!(report.promote_end, PromoteEnd::StorageFailing);
     assert_eq!(
         counters.deletes_attempted(),
         2,

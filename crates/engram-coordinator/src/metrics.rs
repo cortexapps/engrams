@@ -281,6 +281,11 @@ pub const GC_CANDIDATE_BACKLOG: &str = "engram_gc_candidate_backlog";
 /// system deletes continuously, so a flat value next to a rising backlog
 /// is a stall.
 pub const GC_PROMOTED_TOTAL: &str = "engram_gc_promoted_total";
+/// Gauge. Blobs deleted per second of the last promote pass. Labels:
+/// `sweep` (`chunk` only). The value to watch when
+/// `ENGRAM_CHUNK_GC_PROMOTE_SHARD_CONCURRENCY` or
+/// `ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY` changes.
+pub const GC_PROMOTE_DELETES_PER_SECOND: &str = "engram_gc_promote_deletes_per_second";
 /// Counter. Promote-pass deletes that failed; the candidate row stays
 /// for a later sweep. Labels: `sweep`. A sustained rate means the blob
 /// tier rejects deletes.
