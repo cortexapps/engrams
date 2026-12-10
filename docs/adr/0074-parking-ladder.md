@@ -326,3 +326,50 @@ misled readers into thinking the host still owned an idle policy.
 | 4 — evicted-remote | terminal rung | full rebuild, ~27s warm / minutes cold |
 
 Idle sessions now sit at rung 2 until the host actually needs their RAM.
+
+## Addendum (2026-12-10): the rung follows the status, and a capture keeps the run state
+
+Two defects showed that the ladder kept the same fact in more than one
+place.
+
+**The rung and the status were two writes.** A session became `parked`
+with rung 1: the idle detector's rung stamp, an unfenced write after its
+`Active → Evicting` transition, landed after the eviction scanner had
+enqueued an evict op for the same row and that op had parked it. The park
+reaper and the resume ascent both read the rung, so nothing woke or
+descended the session. Rows that left the ladder through host death or a
+delete kept their rung.
+
+Decision: the rung is a function of the status path, and every status
+write stamps it in the same statement.
+
+| status | arrived from | `park_rung` | `parked_at` |
+|---|---|---|---|
+| `evicting` | not `parked` | 1 | NULL |
+| `parked` | `evicting` | 2 | the park instant |
+| `evicting` | `parked` (a descent) | 2 | kept |
+| every other status | | 0 | NULL |
+
+Invariants: `status = 'parked'` ⇒ `park_rung = 2`, and `park_rung ≠ 0` ⇒
+`status IN ('evicting', 'parked')`. No method sets the rung alone. Readers
+take "the VM is paused" from the status; the rung only separates the two
+shapes of `evicting`. The park reaper repairs a `parked` row with another
+rung (ADR 0099 H6 site 10). A CHECK constraint is the contract step, after
+no deployed build writes the two apart.
+
+**The periodic checkpoint resumed a parked VM.** A capture pauses the
+guest and resumed it on exit, whatever state it found. The first
+checkpoint after a park un-parked the VM under a `parked` row. The guest
+then ran and dirtied memory, so the adaptive cadence (ADR 0101 B) stayed
+near its floor for as long as the session was parked.
+
+Decision:
+
+- The VMM is the source of the run state (`SandboxBackend::is_paused`;
+  Firecracker's `GET /`). The host-agent keeps no copy, so a host-agent
+  restart cannot lose it.
+- A capture leaves the guest in the run state it found. This holds for
+  every capture, not only the periodic one.
+- A paused guest is checkpointed once per pause. The pause is not a
+  capture, so the state since the last checkpoint must still become
+  durable; after that capture the guest has nothing new until it resumes.
