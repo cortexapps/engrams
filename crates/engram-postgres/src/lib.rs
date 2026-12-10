@@ -320,6 +320,17 @@ fn notify_op_finished(update: &str) -> String {
     )
 }
 
+/// A `chunk_gc_candidates.content_hash` value as a sha256 digest. A value
+/// of any other length is corrupt data, so it is an error.
+fn candidate_hash(bytes: Vec<u8>) -> Result<[u8; 32], MetaError> {
+    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+        MetaError::Serialization(format!(
+            "chunk_gc_candidates.content_hash has {} bytes, expected 32",
+            bytes.len()
+        ))
+    })
+}
+
 fn db_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> MetaError {
     MetaError::Db(Box::new(e))
 }
@@ -8740,21 +8751,7 @@ impl MetadataStore for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for bytes in rows {
-            if bytes.len() != 32 {
-                // A non-32-byte row is a data corruption — fail
-                // loud rather than silently truncate.
-                return Err(MetaError::Serialization(format!(
-                    "chunk_gc_candidates.content_hash has {} bytes, expected 32",
-                    bytes.len()
-                )));
-            }
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            out.push(arr);
-        }
-        Ok(out)
+        rows.into_iter().map(candidate_hash).collect()
     }
 
     /// ADR 0016 Phase C: paged read of the candidate table for the
@@ -8805,30 +8802,19 @@ impl MetadataStore for PostgresStore {
             .await
             .map_err(db_err)?
         };
-        let mut out = Vec::with_capacity(rows.len());
-        for (bytes, first_seen_at, last_seen_at) in rows {
-            if bytes.len() != 32 {
-                return Err(MetaError::Serialization(format!(
-                    "chunk_gc_candidates.content_hash has {} bytes, expected 32",
-                    bytes.len()
-                )));
-            }
-            let mut content_hash = [0u8; 32];
-            content_hash.copy_from_slice(&bytes);
-            out.push(engram_core::traits::GcCandidateRow {
-                content_hash,
-                first_seen_at,
-                last_seen_at,
-            });
-        }
-        Ok(out)
+        rows.into_iter()
+            .map(|(bytes, first_seen_at, last_seen_at)| {
+                Ok(engram_core::traits::GcCandidateRow {
+                    content_hash: candidate_hash(bytes)?,
+                    first_seen_at,
+                    last_seen_at,
+                })
+            })
+            .collect()
     }
 
-    /// ADR 0016 Phase C: batch-delete candidate rows. Empty input
-    /// is a no-op (skip the round-trip). PG handles the array via
-    /// `ANY($1::bytea[])`.
-    /// Shard-scoped expiry read. The `content_hash` range rides the PK,
-    /// and there is intentionally no ORDER BY — see the trait doc.
+    /// Shard-scoped expiry read. The range and the order are the primary
+    /// key's, so a page is one index range scan.
     async fn list_expired_gc_candidates_in_range(
         &self,
         cutoff: chrono::DateTime<chrono::Utc>,
@@ -8852,12 +8838,10 @@ impl MetadataStore for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
-            .collect())
+        rows.into_iter().map(candidate_hash).collect()
     }
 
+    /// Batch-delete candidate rows. Empty input skips the round trip.
     async fn delete_gc_candidates(&self, hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         if hashes.is_empty() {
             return Ok(());

@@ -3470,10 +3470,6 @@ pub trait MetadataStore: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// ADR 0016 Phase C: batch-delete candidate rows after the
-    /// BlobStorage delete succeeded. Order doesn't matter; missing
-    /// rows are silently skipped (idempotent so a re-run on a
-    /// partial promote pass is safe).
     /// Expired candidates whose `content_hash` falls in `[lo, hi)`.
     ///
     /// The shard-scoped form of [`Self::list_expired_gc_candidates`].
@@ -3492,6 +3488,9 @@ pub trait MetadataStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Delete candidate rows, after the promote pass resolved them: the
+    /// blob is deleted, or the chunk is pinned again. A hash with no row
+    /// is skipped, so a repeat of a partial promote pass is safe.
     async fn delete_gc_candidates(&self, _hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         Ok(())
     }

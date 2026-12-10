@@ -3558,7 +3558,7 @@ impl MetadataStore for SimMetadataStore {
             .collect())
     }
 
-    /// Shard-scoped expiry read; unordered, exactly like the SQL.
+    /// Shard-scoped expiry read, in key order like the SQL.
     async fn list_expired_gc_candidates_in_range(
         &self,
         cutoff: DateTime<Utc>,
