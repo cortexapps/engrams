@@ -90,7 +90,8 @@ lands where.
 | `ENGRAM_KEK_AWS_KEY_ID` | aws-kms provider: the KMS KeyId (ARN preferred) |
 | `ENGRAM_SECRETS_BACKEND` | `gcp` \| `aws` (\| `env` dev) |
 | `ENGRAM_GCP_PROJECT_ID` | gcp secrets backend: the Secret Manager project |
-| `ENGRAM_CHUNK_GC_INTERVAL_SECS` / `ENGRAM_CHUNK_GC_RETAIN_SECS` | chunk-GC cadence / unreferenced retention |
+| `ENGRAM_CHUNK_GC_INTERVAL_SECS` / `ENGRAM_CHUNK_GC_GRACE_SECS` | chunk-GC cadence / unreferenced retention |
+| `ENGRAM_CHUNK_GC_PROMOTE_BUDGET_SECS` / `ENGRAM_CHUNK_GC_PROMOTE_SHARD_CONCURRENCY` / `ENGRAM_CHUNK_GC_PROMOTE_CONCURRENCY` | chunk-GC delete pass: time budget of one pass (default 900) / shards drained at once (default 4, max 8) / blob deletes in flight over all shards (default 64) |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer (fail-closed when empty) |
 | `ENGRAM_CONNECTION_BROKER_BEARER` | The bearer for calls to the orchestrator's connection credential broker. Must match the orchestrator's `CONNECTION_BROKER_BEARER`. The chart reads both from `orchestrator.connectionBrokerSecret`; unset, both use `CONTROL_PLANE_BEARER` |
 
