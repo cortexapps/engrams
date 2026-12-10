@@ -591,18 +591,11 @@ async fn resume_inner(ctx: &OpCtx<'_>) -> OpOutcome {
                 Err(e) => outcome_from_api_error(e),
             }
         }
-        // Review finding #9: a direct /resume on a PARKED-PAUSED session
-        // (Evicting, park_rung=2, evict op already Done) must ascend — un-
-        // pause in ms — not Retry-forever behind a nonexistent evict.
-        // Because THIS resume op holds the one-running slot, no evict
-        // pipeline is mid-capture: Evicting is the nomination window, a
-        // parked-paused VM, or (ADR 0101 C) the post-capture SETTLE
-        // window — the ascent itself distinguishes them (it probes VM
-        // liveness and refuses the settle window, where the VM is
-        // already destroyed). Ascend under our fence; on `false` (mid-
-        // eviction we couldn't cancel, or awaiting the settle) fall to
-        // the Retry — the settle lands Idle within a heartbeat and the
-        // next attempt resumes from the snapshot.
+        // This resume op holds the one-running slot, so no evict
+        // pipeline is mid-capture: `Evicting` is the nomination window,
+        // a descent, or the post-capture settle window. The ascent
+        // tells them apart; on `false` the retry runs after the settle
+        // lands Idle, and resumes from the snapshot.
         SessionState::Evicting => {
             match crate::api::snapshot::ascend_evicting_to_active(state, id, ctx.fence()).await {
                 Ok(true) => OpOutcome::Done,
@@ -612,8 +605,7 @@ async fn resume_inner(ctx: &OpCtx<'_>) -> OpOutcome {
                 Err(e) => OpOutcome::Retry(format!("rung ascent: {e}")),
             }
         }
-        // ADR 0101 C: parked is a real state now — the VM is alive and
-        // paused in place; the same ascent machinery un-pauses it (~1s)
+        // The VM is alive and paused in place: the ascent resumes it
         // and flips `Parked → Active`.
         SessionState::Parked => {
             match crate::api::snapshot::ascend_evicting_to_active(state, id, ctx.fence()).await {
@@ -729,9 +721,8 @@ async fn evict(ctx: &OpCtx<'_>) -> OpOutcome {
             );
             OpOutcome::Done
         }
-        // Park: the op completes early at parked (session Evicting,
-        // park_rung = 2, VM paused in place). The rung reaper's descent
-        // is a FRESH evict op.
+        // Park: the op completes with the session `Parked` and the VM
+        // paused in place. The park reaper's descent is a new evict op.
         Ok(crate::idle_evictor::EvictOutcome::ParkedPaused) => OpOutcome::Done,
         // A re-entry guard fired (the session moved to a non-evictable
         // state before we ran): complete the op as a no-op.

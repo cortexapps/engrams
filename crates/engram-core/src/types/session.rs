@@ -54,10 +54,7 @@ pub enum SessionState {
     Unreachable,
     /// ADR 0101 C: the VM is PAUSED IN PLACE on its host — sandbox and
     /// host stay bound, guest RAM stays resident (rung-2 park, ADR
-    /// 0074). Un-park is ~1s (resume the paused VM, no restore). This
-    /// used to be spelled `Evicting && park_rung == 2`, which conflated
-    /// "intentionally retained, cheap to wake" with "a descent is
-    /// underway" — sessions read `evicting` for up to the 8h hard TTL.
+    /// 0074). Un-park is ~1s (resume the paused VM, no restore).
     /// Descent (pressure / hard TTL / operator) is an explicit
     /// `Parked → Evicting` nomination keyed by `parked_at`.
     Parked,
@@ -207,8 +204,7 @@ impl SessionState {
     /// Evicting    -> Active (ADR 0074 rung-1 cancel: the user came back
     ///                 before capture began; lease-guarded)
     /// Evicting    -> Parked (rung-2 park: VM paused in place instead of
-    ///                 captured — ADR 0101 C makes this a real state
-    ///                 instead of a park_rung stamp)
+    ///                 captured, ADR 0101 C)
     ///              | Idle (eviction pipeline success — ADR 0101 C: only
     ///                once the recoverable PG snapshot row exists)
     ///              | HostLost (scanner exhausted retries; host died
