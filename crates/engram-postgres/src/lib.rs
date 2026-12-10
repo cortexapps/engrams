@@ -31,7 +31,8 @@ use engram_core::types::{
 };
 use engram_core::{CaptureJobId, HostId, MetaError, SandboxId, SessionId, SnapshotId};
 use row::col_err;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::ConnectOptions as _;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -40,6 +41,11 @@ mod row;
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    /// Connections for the bulk statements on `chunk_gc_candidates`: the
+    /// mark pass's upserts and the promote pass's page reads and row
+    /// deletes. The chunk sweep runs many of them at once and each can
+    /// take seconds, so they do not use the request path's connections.
+    gc_pool: PgPool,
     /// Time source (ADR 0098 D3). Every SQL `now()` in this crate became a
     /// bind parameter fed from this clock, and every Rust-side wall-clock
     /// read (`Utc::now()`) reads it too — so no time decision originates
@@ -59,6 +65,20 @@ const MAX_CONNECTIONS: u32 = 8;
 /// warning in the caller's span: every query waits for a connection when
 /// all [`MAX_CONNECTIONS`] are in use.
 const ACQUIRE_SLOW_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Connections in the chunk-gc pool: the most `chunk_gc_candidates` bulk
+/// statements that run at once. The pool opens a connection when a sweep
+/// needs one and closes it after [`GC_IDLE_TIMEOUT`], so a replica that
+/// does not hold the sweep lease holds none.
+pub const GC_POOL_CONNECTIONS: u32 = 8;
+
+/// How long an idle chunk-gc connection stays open.
+const GC_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A chunk-gc statement that runs longer than this logs sqlx's slow
+/// statement warning. A page read of a large candidate table takes more
+/// than the 1 s default of the request path's pool, many times a minute.
+const GC_SLOW_STATEMENT_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl PostgresStore {
     pub async fn connect(url: &str) -> Result<Self, MetaError> {
@@ -97,8 +117,18 @@ impl PostgresStore {
                 Err(e) => return Err(MetaError::Db(Box::new(e))),
             }
         };
+        let gc_options = url
+            .parse::<PgConnectOptions>()
+            .map_err(|e| MetaError::Db(Box::new(e)))?
+            .log_slow_statements(log::LevelFilter::Warn, GC_SLOW_STATEMENT_THRESHOLD);
+        let gc_pool = PgPoolOptions::new()
+            .max_connections(GC_POOL_CONNECTIONS)
+            .min_connections(0)
+            .idle_timeout(GC_IDLE_TIMEOUT)
+            .connect_lazy_with(gc_options);
         Ok(Self {
             pool,
+            gc_pool,
             clock: Arc::new(SystemClock::new()),
             entropy: Arc::new(OsEntropy),
         })
@@ -8654,7 +8684,7 @@ impl MetadataStore for PostgresStore {
         )
         .bind(&as_vecs)
         .bind(self.clock.now_utc())
-        .execute(&self.pool)
+        .execute(&self.gc_pool)
         .await
         .map_err(db_err)?;
         Ok(())
@@ -8835,7 +8865,7 @@ impl MetadataStore for PostgresStore {
         .bind(lo)
         .bind(hi)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.gc_pool)
         .await
         .map_err(db_err)?;
         rows.into_iter().map(candidate_hash).collect()
@@ -8849,7 +8879,7 @@ impl MetadataStore for PostgresStore {
         let as_vecs: Vec<&[u8]> = hashes.iter().map(|h| h.as_slice()).collect();
         sqlx::query("DELETE FROM chunk_gc_candidates WHERE content_hash = ANY($1::bytea[])")
             .bind(&as_vecs)
-            .execute(&self.pool)
+            .execute(&self.gc_pool)
             .await
             .map_err(db_err)?;
         Ok(())
