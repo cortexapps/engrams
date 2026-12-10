@@ -123,7 +123,7 @@ fn driver_coverage_is_declared() {
     const EXCLUDED: &[(&str, &str)] = &[
         (
             "chunk_gc",
-            "pin-set mark pass spans the manifest/chunk data plane (7 unimplemented SimMeta list_* surfaces plus real manifest blobs); this is an open SimMeta deviation per ADR 0098, while bundle_gc and snapshot_blob_gc carry the GC row/lease semantics the sim can honestly drive",
+            "pin-set mark pass spans the manifest/chunk data plane: it needs real manifest blobs, which the sim world does not hold. The coordinator drives the sweep against SimMetadataStore in its own tests (chunk_gc::promote), while bundle_gc and snapshot_blob_gc carry the GC row/lease semantics the sim can honestly drive",
         ),
         (
             "harness_desync",

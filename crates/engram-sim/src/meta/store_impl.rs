@@ -4323,10 +4323,20 @@ impl MetadataStore for SimMetadataStore {
         panic!("SimMeta: cold_base_fc_version_changed not implemented — add it plus a conformance case (ADR 0098 D4)")
     }
 
+    /// `SELECT disk_manifest, memory_manifest FROM cold_bases`. A text
+    /// that does not parse as a ref is skipped, as the SQL reader does.
     async fn cold_base_manifest_refs(
         &self,
     ) -> Result<Vec<engram_core::types::manifest::ManifestRef>, MetaError> {
-        panic!("SimMeta: cold_base_manifest_refs not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        Ok(self
+            .db
+            .lock()
+            .cold_bases
+            .values()
+            .flat_map(|row| [&row.disk_manifest, &row.memory_manifest])
+            .filter_map(|text| text.parse().ok())
+            .collect())
     }
 
     /// `SELECT snapshot_id FROM cold_bases` — the GC pin source.
@@ -4714,20 +4724,43 @@ impl MetadataStore for SimMetadataStore {
         panic!("SimMeta: list_enable_jobs not implemented — add it plus a conformance case (ADR 0098 D4)")
     }
 
+    /// `SELECT DISTINCT base_snapshot_disk_manifest_* FROM enabled_images`:
+    /// soft-deleted rows pin too.
     async fn list_enabled_image_base_snapshot_disk_manifests(
         &self,
     ) -> Result<Vec<ManifestRef>, MetaError> {
-        panic!("SimMeta: list_enabled_image_base_snapshot_disk_manifests not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        let db = self.db.lock();
+        Ok(distinct_refs(
+            db.enabled_images
+                .values()
+                .map(|(image, _)| image.base_snapshot_disk_manifest),
+        ))
     }
 
+    /// The memory companion of the read above.
     async fn list_enabled_image_base_snapshot_memory_manifests(
         &self,
     ) -> Result<Vec<ManifestRef>, MetaError> {
-        panic!("SimMeta: list_enabled_image_base_snapshot_memory_manifests not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        let db = self.db.lock();
+        Ok(distinct_refs(
+            db.enabled_images
+                .values()
+                .map(|(image, _)| image.base_snapshot_memory_manifest),
+        ))
     }
 
+    /// `SELECT DISTINCT disk_manifest_* FROM enabled_images`: soft-deleted
+    /// rows pin too.
     async fn list_enabled_image_disk_manifest_ids(&self) -> Result<Vec<ManifestRef>, MetaError> {
-        panic!("SimMeta: list_enabled_image_disk_manifest_ids not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        let db = self.db.lock();
+        Ok(distinct_refs(
+            db.enabled_images
+                .values()
+                .map(|(image, _)| image.disk_manifest),
+        ))
     }
 
     async fn list_harnesses(&self) -> Result<Vec<engram_core::types::CatalogHarness>, MetaError> {
@@ -4765,10 +4798,18 @@ impl MetadataStore for SimMetadataStore {
         Ok(refs)
     }
 
+    /// `SELECT DISTINCT memory_manifest_* FROM snapshots WHERE recoverable`.
     async fn list_recoverable_snapshot_memory_manifests(
         &self,
     ) -> Result<Vec<ManifestRef>, MetaError> {
-        panic!("SimMeta: list_recoverable_snapshot_memory_manifests not implemented — add it plus a conformance case (ADR 0098 D4)")
+        self.gate()?;
+        let db = self.db.lock();
+        Ok(distinct_refs(
+            db.snapshots
+                .values()
+                .filter(|s| s.recoverable)
+                .map(|s| s.memory_manifest),
+        ))
     }
 
     async fn list_skills(&self) -> Result<Vec<engram_core::types::CatalogSkill>, MetaError> {
@@ -5769,6 +5810,17 @@ fn append_event_idempotent_locked(
         rewound_at: None,
     });
     Ok(Some(idx))
+}
+
+/// `SELECT DISTINCT` over a nullable manifest-ref column.
+fn distinct_refs(column: impl Iterator<Item = Option<ManifestRef>>) -> Vec<ManifestRef> {
+    let mut refs = Vec::new();
+    for r in column.flatten() {
+        if !refs.contains(&r) {
+            refs.push(r);
+        }
+    }
+    refs
 }
 
 /// The 0119 CHECK on `chunk_gc_sweep_state.next_shard`. Postgres checks

@@ -2632,6 +2632,124 @@ async fn gc_candidates_batched(ctx: &Ctx) {
     );
 }
 
+/// The chunk-GC pin-source reads. Each returns the distinct manifest refs
+/// of its column: an enabled image pins its three manifests when it is
+/// soft-deleted too, a snapshot pins its memory manifest only while it is
+/// recoverable, and a cold base pins the two refs that parse.
+async fn chunk_pin_sources(ctx: &Ctx) {
+    use engram_core::types::capture_job::ColdBaseRow;
+    use engram_core::types::manifest::ManifestRef;
+    use std::collections::HashSet;
+
+    let meta = &ctx.meta;
+    let at = ctx.clock.now_utc();
+    let set = |refs: Vec<ManifestRef>| -> HashSet<ManifestRef> {
+        let n = refs.len();
+        let set: HashSet<ManifestRef> = refs.into_iter().collect();
+        assert_eq!(set.len(), n, "a pin-source read returns distinct refs");
+        set
+    };
+
+    for refs in [
+        meta.list_enabled_image_disk_manifest_ids().await.unwrap(),
+        meta.list_enabled_image_base_snapshot_disk_manifests()
+            .await
+            .unwrap(),
+        meta.list_enabled_image_base_snapshot_memory_manifests()
+            .await
+            .unwrap(),
+        meta.list_recoverable_snapshot_memory_manifests()
+            .await
+            .unwrap(),
+        meta.cold_base_manifest_refs().await.unwrap(),
+    ] {
+        assert!(refs.is_empty(), "an empty store pins nothing");
+    }
+
+    // Two snapshots share one memory manifest; a third is not recoverable.
+    let (shared_mem, dropped_mem) = (ManifestRef::new(), ManifestRef::new());
+    let base_id = SnapshotId::new();
+    for (id, recoverable, memory) in [
+        (base_id, true, shared_mem),
+        (SnapshotId::new(), true, shared_mem),
+        (SnapshotId::new(), false, dropped_mem),
+    ] {
+        let mut snap = snapshot(id, SessionId::new(), at, recoverable);
+        snap.session_id = None;
+        snap.memory_manifest = Some(memory);
+        meta.record_snapshot(snap).await.unwrap();
+    }
+    assert_eq!(
+        set(meta
+            .list_recoverable_snapshot_memory_manifests()
+            .await
+            .unwrap()),
+        HashSet::from([shared_mem]),
+    );
+
+    // Two images: one live, one soft-deleted. Both pin. They share the
+    // base-snapshot manifests and have different rootfs manifests.
+    let (disk_a, disk_b) = (ManifestRef::new(), ManifestRef::new());
+    let (base_disk, base_mem) = (ManifestRef::new(), ManifestRef::new());
+    for (n, uri, disk) in [
+        (1, "conf.local/pin:a", disk_a),
+        (2, "conf.local/pin:b", disk_b),
+    ] {
+        let mut img = enabled_image(uri, "pin", at);
+        img.id = uuid::Uuid::from_u128(n);
+        img.disk_manifest = Some(disk);
+        img.base_snapshot_id = Some(base_id);
+        img.base_snapshot_disk_manifest = Some(base_disk);
+        img.base_snapshot_memory_manifest = Some(base_mem);
+        meta.upsert_enabled_image(img).await.unwrap();
+    }
+    meta.soft_delete_enabled_image("conf.local/pin:b")
+        .await
+        .unwrap();
+    assert_eq!(
+        set(meta.list_enabled_image_disk_manifest_ids().await.unwrap()),
+        HashSet::from([disk_a, disk_b]),
+        "a soft-deleted image still pins its rootfs manifest"
+    );
+    assert_eq!(
+        set(meta
+            .list_enabled_image_base_snapshot_disk_manifests()
+            .await
+            .unwrap()),
+        HashSet::from([base_disk]),
+    );
+    assert_eq!(
+        set(meta
+            .list_enabled_image_base_snapshot_memory_manifests()
+            .await
+            .unwrap()),
+        HashSet::from([base_mem]),
+    );
+
+    // A cold base pins both of its refs; a text that is not a ref is
+    // skipped, and the rest of the read still returns.
+    let (cold_disk, cold_mem) = (ManifestRef::new(), ManifestRef::new());
+    let cold = |key: &str, disk: String, memory: String| ColdBaseRow {
+        content_key: key.into(),
+        snapshot_id: base_id,
+        disk_manifest: disk,
+        memory_manifest: memory,
+        fc_snapshot_version: "fixture".into(),
+        captured_at: at,
+        snapshot_json: serde_json::json!({}),
+    };
+    meta.upsert_cold_base(cold("pin", cold_disk.to_string(), cold_mem.to_string()))
+        .await
+        .unwrap();
+    meta.upsert_cold_base(cold("not-a-ref", "root".into(), "memory".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        set(meta.cold_base_manifest_refs().await.unwrap()),
+        HashSet::from([cold_disk, cold_mem]),
+    );
+}
+
 /// A candidate that the mark pass sees again is not written: both of its
 /// timestamps stay at the first sighting, in the singular and the batched
 /// form. The mark pass sees every candidate of a shard again on each
@@ -4348,6 +4466,7 @@ conformance!(
     t_gc_candidates_shard_range,
     super::gc_candidates_shard_range
 );
+conformance!(t_chunk_pin_sources, super::chunk_pin_sources);
 conformance!(
     t_gc_candidates_resighting_writes_nothing,
     super::gc_candidates_resighting_writes_nothing
