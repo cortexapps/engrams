@@ -443,6 +443,235 @@ async fn session_exec_output_high_water(ctx: &Ctx) {
     );
 }
 
+/// The park columns are a function of the status path, written by the
+/// status write itself: no caller stamps them, so a `parked` row with a
+/// rung other than 2 (a session no reader could wake) cannot be written.
+async fn park_rung_is_written_with_the_status(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let t0 = ctx.clock.now_utc();
+    let host = HostId::new();
+    meta.upsert_host(host_record(host, "conf-rung-h1", t0))
+        .await
+        .unwrap();
+    let park_columns = |s: engram_core::types::Session| (s.status, s.park_rung, s.parked_at);
+
+    let sid = meta.create_session(spec("conf:rung")).await.unwrap();
+    meta.assign_session_host(sid, Some(host)).await.unwrap();
+    let sb = engram_core::SandboxId::new();
+    meta.transition_session_created(sid, sb).await.unwrap();
+    meta.transition_session(sid, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert_eq!(
+        park_columns(meta.get_session(sid).await.unwrap()),
+        (SessionState::Active, 0, None)
+    );
+
+    // Nomination: rung 1, VM untouched.
+    meta.transition_session(sid, SessionState::Evicting, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert_eq!(
+        park_columns(meta.get_session(sid).await.unwrap()),
+        (SessionState::Evicting, 1, None)
+    );
+
+    // Park, through the fenced flavor the evict op uses: rung 2 and the
+    // park instant land with the status.
+    let op = meta
+        .op_enqueue_and_claim(
+            sid,
+            engram_core::types::session_op::OpKind::Evict,
+            serde_json::json!({}),
+            None,
+            "conf-pod",
+        )
+        .await
+        .unwrap();
+    let engram_core::types::session_op::EnqueueOutcome::Claimed(op) = op else {
+        panic!("the evict op claims: {op:?}");
+    };
+    let epoch = op.epoch.expect("a claimed op has an epoch");
+    assert_eq!(
+        meta.fenced_transition_session(
+            sid,
+            epoch - 1,
+            SessionState::Parked,
+            BindingDisposition::Retain
+        )
+        .await
+        .unwrap(),
+        None,
+        "a stale fence writes nothing"
+    );
+    assert_eq!(
+        park_columns(meta.get_session(sid).await.unwrap()),
+        (SessionState::Evicting, 1, None),
+        "the fenced-out park left the rung as it was"
+    );
+    meta.fenced_transition_session(sid, epoch, SessionState::Parked, BindingDisposition::Retain)
+        .await
+        .unwrap()
+        .expect("the current fence parks");
+    assert_eq!(
+        park_columns(meta.get_session(sid).await.unwrap()),
+        (SessionState::Parked, 2, Some(t0))
+    );
+    assert!(
+        !meta.restamp_parked_rung(sid).await.unwrap(),
+        "a consistent parked row needs no repair"
+    );
+
+    // Descent keeps rung 2 and the park instant: the VM is still paused.
+    ctx.clock.advance(std::time::Duration::from_secs(30));
+    let t1 = ctx.clock.now_utc();
+    meta.fenced_transition_session_with_events(
+        sid,
+        epoch,
+        SessionState::Evicting,
+        BindingDisposition::Retain,
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("the current fence descends");
+    assert_eq!(
+        park_columns(meta.get_session(sid).await.unwrap()),
+        (SessionState::Evicting, 2, Some(t0))
+    );
+
+    // Ascent clears both.
+    meta.transition_session(sid, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert_eq!(
+        park_columns(meta.get_session(sid).await.unwrap()),
+        (SessionState::Active, 0, None)
+    );
+    assert!(
+        !meta.restamp_parked_rung(sid).await.unwrap(),
+        "the repair touches parked rows only"
+    );
+
+    // A second park takes the new instant.
+    for to in [SessionState::Evicting, SessionState::Parked] {
+        meta.transition_session(sid, to, BindingDisposition::Retain)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        park_columns(meta.get_session(sid).await.unwrap()),
+        (SessionState::Parked, 2, Some(t1))
+    );
+    assert_eq!(
+        meta.list_parked_sessions().await.unwrap()[0].parked_at,
+        Some(t1),
+        "the reaper's list carries the park instant"
+    );
+
+    // Host death is a status write outside `transition_session`: it
+    // clears the rung too.
+    let affected = meta.mark_host_dead_if_lease_expired(host).await.unwrap();
+    assert_eq!(affected, vec![(sid, SessionState::Parked)]);
+    assert_eq!(
+        park_columns(meta.get_session(sid).await.unwrap()),
+        (SessionState::HostLost, 0, None)
+    );
+
+    // Delete while parked: the terminal row carries no rung.
+    let sid2 = meta
+        .create_session(spec("conf:rung-deleted"))
+        .await
+        .unwrap();
+    meta.transition_session_created(sid2, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    for to in [
+        SessionState::Active,
+        SessionState::Evicting,
+        SessionState::Parked,
+    ] {
+        meta.transition_session(sid2, to, BindingDisposition::Retain)
+            .await
+            .unwrap();
+    }
+    meta.terminate_session(sid2).await.unwrap();
+    assert_eq!(
+        park_columns(meta.get_session(sid2).await.unwrap()),
+        (SessionState::Completed, 0, None)
+    );
+}
+
+/// `restamp_parked_rung` repairs the one row shape the status write can
+/// no longer produce: `parked` with a rung other than 2, left by a build
+/// that wrote the rung apart from the status.
+async fn restamp_repairs_a_parked_row_with_a_wrong_rung(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let sid = meta.create_session(spec("conf:restamp")).await.unwrap();
+    meta.transition_session_created(sid, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    for to in [
+        SessionState::Active,
+        SessionState::Evicting,
+        SessionState::Parked,
+    ] {
+        meta.transition_session(sid, to, BindingDisposition::Retain)
+            .await
+            .unwrap();
+    }
+    let parked_at = meta.get_session(sid).await.unwrap().parked_at;
+    assert!(parked_at.is_some());
+
+    // Rung 1 with the park instant kept: the late nomination stamp.
+    force_park_columns(ctx, sid, 1, parked_at).await;
+    assert_eq!(meta.get_session(sid).await.unwrap().park_rung, 1);
+    assert!(meta.restamp_parked_rung(sid).await.unwrap());
+    let s = meta.get_session(sid).await.unwrap();
+    assert_eq!((s.park_rung, s.parked_at), (2, parked_at));
+    assert!(
+        !meta.restamp_parked_rung(sid).await.unwrap(),
+        "the repair is idempotent"
+    );
+
+    // Rung 0 with no instant: the repair stamps the store clock.
+    ctx.clock.advance(std::time::Duration::from_secs(7));
+    force_park_columns(ctx, sid, 0, None).await;
+    assert!(meta.restamp_parked_rung(sid).await.unwrap());
+    let s = meta.get_session(sid).await.unwrap();
+    assert_eq!((s.park_rung, s.parked_at), (2, Some(ctx.clock.now_utc())));
+
+    assert!(
+        !meta.restamp_parked_rung(SessionId::new()).await.unwrap(),
+        "an unknown session is not an error"
+    );
+}
+
+/// Write park columns that no trait method can: the test's stand-in for
+/// a build that wrote them apart from the status.
+async fn force_park_columns(
+    ctx: &Ctx,
+    sid: SessionId,
+    rung: i16,
+    parked_at: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    if let Some(sim) = &ctx.sim {
+        sim.with_db_mut(|db| {
+            let row = db.sessions.get_mut(&sid).expect("session");
+            row.session.park_rung = rung;
+            row.session.parked_at = parked_at;
+        });
+    } else {
+        sqlx::query("UPDATE sessions SET park_rung = $2, parked_at = $3 WHERE id = $1")
+            .bind(sid.as_uuid())
+            .bind(rung)
+            .bind(parked_at)
+            .execute(ctx._pg.as_ref().unwrap().store.pool())
+            .await
+            .unwrap();
+    }
+}
+
 /// One scenario, two tests: `<name>::sim` (always) and `<name>::pg`
 /// (`#[ignore]`'d, live Postgres).
 macro_rules! conformance {
@@ -3438,6 +3667,11 @@ async fn parked_lifecycle_and_eviction_settle(ctx: &Ctx) {
     let s = meta.get_session(sid).await.unwrap();
     assert_eq!(s.status, SessionState::Idle);
     assert_eq!(s.sandbox_id, None, "the settle detaches the sandbox");
+    assert_eq!(
+        (s.park_rung, s.parked_at),
+        (0, None),
+        "the settle clears the descent's park columns"
+    );
     assert_eq!(s.host_id, Some(host), "host affinity preserved");
     // ADR 0116 A6: the settle entombs the released binding in the SAME
     // transaction — normally the next heartbeat acks it by absence
@@ -4243,6 +4477,14 @@ conformance!(
 conformance!(
     t_parked_lifecycle_and_eviction_settle,
     super::parked_lifecycle_and_eviction_settle
+);
+conformance!(
+    t_park_rung_is_written_with_the_status,
+    super::park_rung_is_written_with_the_status
+);
+conformance!(
+    t_restamp_repairs_a_parked_row_with_a_wrong_rung,
+    super::restamp_repairs_a_parked_row_with_a_wrong_rung
 );
 conformance!(
     t_resident_sandbox_assignments_state_matrix,

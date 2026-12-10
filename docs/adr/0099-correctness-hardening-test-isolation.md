@@ -332,6 +332,13 @@ the `soft_invariant` field). Per-site dispositions:
    site always intended: a connected device NOTHING accounts for — owner
    record, coord list, chain heads, or live FC — which after the one-roll
    owner-record migration window is corruption-class by construction.
+10. **Added** (`soft_invariant!`) — the park reaper
+    (`idle_evictor::park_reaper_advance_one`) fires `parked-row-rung-not-2`
+    when a `parked` row has a `park_rung` other than 2, and repairs the row
+    (`MetadataStore::restamp_parked_rung`). Every status write stamps the rung
+    with the status, so only a build that wrote the two apart (present during
+    one rolling deploy) can leave such a row. A companion
+    `engram_eviction_park_rung_repaired_total` counter carries the signal.
 
 ### H7 / H8 — Dispositions for the known flaky tests
 

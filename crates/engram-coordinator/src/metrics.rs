@@ -442,6 +442,10 @@ pub const EVICTION_UNPARKED_PAUSED_TOTAL: &str = "engram_eviction_unparked_pause
 /// A sustained `dwell`/`hard_ttl` rate with zero `pressure` means the
 /// fleet is rebuilding guests (~27s each) that it had the RAM to keep.
 pub const EVICTION_PARK_DESCEND_TOTAL: &str = "engram_eviction_park_descend_total";
+/// Counter. `parked` rows the park reaper found with a rung other than 2
+/// and repaired. Stays at zero unless a build that writes the rung apart
+/// from the status runs.
+pub const EVICTION_PARK_RUNG_REPAIRED_TOTAL: &str = "engram_eviction_park_rung_repaired_total";
 /// Counter (ADR 0073 phase 4). Heartbeats reporting a RUNNING sandbox
 /// for an Active session with NO attached harness — the demoted
 /// belt-and-braces liveness alarm (was the desync watchdog's job).

@@ -958,17 +958,6 @@ async fn deliver(ctx: &OpCtx<'_>) -> OpOutcome {
             continue;
         }
         let deliverable = match session.status {
-            // ADR 0074 rung-2 backstop (`ensure_active`'s Active arm):
-            // Active + park_rung == 2 is the pause-landed-but-park-
-            // bookkeeping-crashed window — un-pause under OUR fence
-            // before forwarding to a frozen harness. The ascent's
-            // Active→Active transition conflicts harmlessly; the
-            // un-pause + park-clear are what matter.
-            SessionState::Active if session.park_rung == 2 => {
-                let _ =
-                    crate::api::snapshot::ascend_evicting_to_active(state, id, ctx.fence()).await;
-                true
-            }
             SessionState::Active => true,
             // ADR 0074 rungs 1+2, under the op: we HOLD the session's
             // one-running slot, so no evict pipeline is mid-capture —
@@ -2728,12 +2717,10 @@ mod tests {
         );
     }
 
-    /// Review finding #6: a fenced-out predecessor's lifecycle emit and
-    /// park-rung write are no-ops — `emit_fenced` does NOT append after a
-    /// successor bumped the epoch, and `fenced_set_session_park_rung` at a
-    /// stale epoch can't wipe the successor's fresh rung.
+    /// A fenced-out predecessor's lifecycle emit is a no-op: `emit_fenced`
+    /// does not append after a successor bumped the epoch.
     #[tokio::test]
-    async fn fenced_emit_and_park_rung_are_noops_for_a_stale_epoch() {
+    async fn fenced_emit_is_a_noop_for_a_stale_epoch() {
         use engram_core::traits::SessionFence;
         let id = SessionId::new();
         let (state, mini, _local) = crate::state::tests::build_state_for_session(idle_session(id));
@@ -2798,29 +2785,5 @@ mod tests {
             .await
             .unwrap();
         assert!(current.is_some(), "a current-epoch emit lands");
-
-        // fenced_set_session_park_rung: stale epoch is a no-op; current
-        // applies. Seed rung=2 under epoch 2 first.
-        assert!(state
-            .services
-            .meta
-            .fenced_set_session_park_rung(id, 2, 2, Some(chrono::Utc::now()))
-            .await
-            .unwrap());
-        // A stale (epoch 1) compensation trying to clear the rung is a no-op.
-        assert!(
-            !state
-                .services
-                .meta
-                .fenced_set_session_park_rung(id, 1, 0, None)
-                .await
-                .unwrap(),
-            "a stale-epoch park-rung write must be a no-op",
-        );
-        assert_eq!(
-            mini.session.lock().park_rung,
-            2,
-            "the fenced-out compensation must NOT wipe the successor's park_rung=2",
-        );
     }
 }

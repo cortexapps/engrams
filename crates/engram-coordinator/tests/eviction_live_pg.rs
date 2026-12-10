@@ -237,10 +237,11 @@ async fn get_session_round_trips_park_rung() {
     let Some(meta) = pg().await else { return };
     let (id, _sandbox) = seed_active(&meta).await;
 
-    let parked_at = chrono::Utc::now();
-    meta.set_session_park_rung(id, 2, Some(parked_at))
-        .await
-        .expect("set park_rung");
+    for to in [SessionState::Evicting, SessionState::Parked] {
+        meta.transition_session(id, to, BindingDisposition::Retain)
+            .await
+            .expect("park");
+    }
 
     let s = meta.get_session(id).await.expect("get_session");
     assert_eq!(s.park_rung, 2, "park_rung must project under its own name");

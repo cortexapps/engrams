@@ -260,17 +260,6 @@ async fn nominate(
     {
         Ok(prev) => {
             let now = state.services.clock.now_utc();
-            // ADR 0074 rung 1: the nomination is rung 1 — VM untouched,
-            // cancellable (queued-op cancel + one CAS) until the evict
-            // op's pipeline claims the session.
-            if let Err(e) = state
-                .services
-                .meta
-                .set_session_park_rung(c.session_id, 1, Some(now))
-                .await
-            {
-                tracing::warn!(session_id = %c.session_id, error = %e, "park_rung stamp failed");
-            }
             // ADR 0079: the nomination ENQUEUES the evict op; the op
             // executor drives the pipeline. Plain enqueue (no
             // idempotency key) — the eviction scanner's keyed backstop
