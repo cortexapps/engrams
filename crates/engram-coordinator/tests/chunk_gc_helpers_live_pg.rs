@@ -75,11 +75,8 @@ async fn chunk_gc_candidate_upsert_list_delete_round_trip() {
         .await
         .expect("upsert 1");
 
-    // Re-upsert. Second call updates last_seen_at without
-    // resetting first_seen_at — exercise the idempotency, but
-    // we can't directly observe the column values from the trait
-    // surface. Indirect proof: query with cutoff in the future
-    // should return the row exactly once.
+    // A second upsert of the same hash writes nothing: a query with a
+    // cutoff in the future returns the row exactly once.
     meta.upsert_chunk_gc_candidate(hash)
         .await
         .expect("upsert 2");

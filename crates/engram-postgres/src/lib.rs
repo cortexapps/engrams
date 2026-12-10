@@ -8649,15 +8649,13 @@ impl MetadataStore for PostgresStore {
             .collect())
     }
 
-    /// ADR 0016 Phase C: idempotent candidate upsert. ON CONFLICT
-    /// refreshes `last_seen_at` only — `first_seen_at` is sticky so
-    /// the grace window starts when the candidate first appeared,
-    /// not when it was last re-seen.
+    /// Record a candidate. A hash that already has a row writes nothing,
+    /// so the grace window starts when the candidate first appeared.
     async fn upsert_chunk_gc_candidate(&self, hash: [u8; 32]) -> Result<(), MetaError> {
         sqlx::query(
             "INSERT INTO chunk_gc_candidates (content_hash, first_seen_at, last_seen_at)
              VALUES ($1, $2, $2)
-             ON CONFLICT (content_hash) DO UPDATE SET last_seen_at = $2",
+             ON CONFLICT (content_hash) DO NOTHING",
         )
         .bind(hash.as_slice())
         .bind(self.clock.now_utc())
@@ -8667,11 +8665,10 @@ impl MetadataStore for PostgresStore {
         Ok(())
     }
 
-    /// Batched candidate upsert — one round trip for a whole page of
-    /// the shard walk instead of one per chunk. `unnest` is the house
-    /// idiom for turning a Rust `Vec` into a set of rows (see
-    /// `delete_gc_candidates` below). Sticky `first_seen_at`, same as
-    /// the singular form.
+    /// Record a batch of candidates in one statement. `DO NOTHING`, not
+    /// an update of `last_seen_at`: the mark pass sees every candidate of
+    /// a shard again on each walk, and an update would write a new row
+    /// version, and new index entries, for each of them.
     async fn upsert_chunk_gc_candidates(&self, hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         if hashes.is_empty() {
             return Ok(());
@@ -8680,7 +8677,7 @@ impl MetadataStore for PostgresStore {
         sqlx::query(
             "INSERT INTO chunk_gc_candidates (content_hash, first_seen_at, last_seen_at)
              SELECT h, $2, $2 FROM unnest($1::bytea[]) AS t(h)
-             ON CONFLICT (content_hash) DO UPDATE SET last_seen_at = $2",
+             ON CONFLICT (content_hash) DO NOTHING",
         )
         .bind(&as_vecs)
         .bind(self.clock.now_utc())

@@ -3437,33 +3437,19 @@ impl MetadataStore for SimMetadataStore {
         Ok(())
     }
 
-    /// Sticky first_seen_at.
+    /// `ON CONFLICT DO NOTHING`: an existing row is not touched.
     async fn upsert_chunk_gc_candidate(&self, hash: [u8; 32]) -> Result<(), MetaError> {
-        self.gate()?;
-        let now = self.now();
-        let mut db = self.db.lock();
-        db.chunk_gc
-            .entry(hash.to_vec())
-            .and_modify(|c| c.last_seen_at = now)
-            .or_insert(super::GcCandidate {
-                first_seen_at: now,
-                last_seen_at: now,
-            });
-        Ok(())
+        self.upsert_chunk_gc_candidates(&[hash]).await
     }
 
-    /// Batched form; same sticky `first_seen_at` as the singular.
+    /// Batched form of the singular, with the same semantics.
     async fn upsert_chunk_gc_candidates(&self, hashes: &[[u8; 32]]) -> Result<(), MetaError> {
         self.gate()?;
-        if hashes.is_empty() {
-            return Ok(());
-        }
         let now = self.now();
         let mut db = self.db.lock();
         for hash in hashes {
             db.chunk_gc
                 .entry(hash.to_vec())
-                .and_modify(|c| c.last_seen_at = now)
                 .or_insert(super::GcCandidate {
                     first_seen_at: now,
                     last_seen_at: now,
@@ -3584,6 +3570,31 @@ impl MetadataStore for SimMetadataStore {
             db.chunk_gc.remove(h.as_slice());
         }
         Ok(())
+    }
+
+    /// Oldest first; `before` filters on `first_seen_at`. The SQL orders
+    /// by `first_seen_at` only, so the key order of equal times here is
+    /// one of the orders Postgres can return.
+    async fn list_gc_candidates(
+        &self,
+        limit: i64,
+        before: Option<DateTime<Utc>>,
+    ) -> Result<Vec<GcCandidateRow>, MetaError> {
+        self.gate()?;
+        let db = self.db.lock();
+        let mut rows: Vec<GcCandidateRow> = db
+            .chunk_gc
+            .iter()
+            .filter(|(_, c)| before.is_none_or(|cutoff| c.first_seen_at < cutoff))
+            .map(|(h, c)| GcCandidateRow {
+                content_hash: <[u8; 32]>::try_from(h.as_slice()).expect("32-byte hash"),
+                first_seen_at: c.first_seen_at,
+                last_seen_at: c.last_seen_at,
+            })
+            .collect();
+        rows.sort_by_key(|r| r.first_seen_at);
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
     }
 
     async fn upsert_bundle_gc_candidate(&self, sha256: &str) -> Result<(), MetaError> {
@@ -4717,14 +4728,6 @@ impl MetadataStore for SimMetadataStore {
 
     async fn list_enabled_image_disk_manifest_ids(&self) -> Result<Vec<ManifestRef>, MetaError> {
         panic!("SimMeta: list_enabled_image_disk_manifest_ids not implemented — add it plus a conformance case (ADR 0098 D4)")
-    }
-
-    async fn list_gc_candidates(
-        &self,
-        _limit: i64,
-        _before: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<Vec<GcCandidateRow>, MetaError> {
-        panic!("SimMeta: list_gc_candidates not implemented — add it plus a conformance case (ADR 0098 D4)")
     }
 
     async fn list_harnesses(&self) -> Result<Vec<engram_core::types::CatalogHarness>, MetaError> {

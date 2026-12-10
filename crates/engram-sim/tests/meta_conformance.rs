@@ -2632,6 +2632,39 @@ async fn gc_candidates_batched(ctx: &Ctx) {
     );
 }
 
+/// A candidate that the mark pass sees again is not written: both of its
+/// timestamps stay at the first sighting, in the singular and the batched
+/// form. The mark pass sees every candidate of a shard again on each
+/// walk, so a write here is a row version per candidate per walk.
+async fn gc_candidates_resighting_writes_nothing(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let (a, b) = ([1u8; 32], [2u8; 32]);
+    let first = ctx.clock.now_utc();
+    meta.upsert_chunk_gc_candidates(&[a]).await.unwrap();
+
+    ctx.clock.advance(Duration::from_secs(100));
+    let second = ctx.clock.now_utc();
+    meta.upsert_chunk_gc_candidates(&[a, b]).await.unwrap();
+    meta.upsert_chunk_gc_candidate(a).await.unwrap();
+
+    let rows = meta.list_gc_candidates(10, None).await.unwrap();
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r.content_hash, r.first_seen_at, r.last_seen_at))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![(a, first, first), (b, second, second)],
+        "oldest first; the second sighting of `a` changed nothing"
+    );
+
+    // `before` filters on first_seen_at, and the limit caps the page.
+    let rows = meta.list_gc_candidates(10, Some(second)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content_hash, a);
+    assert_eq!(meta.list_gc_candidates(1, None).await.unwrap().len(), 1);
+}
+
 /// The chunk-sweep lease: exclusive while live, stale takeover, guarded
 /// release, and the shard cursor round-tripping through it.
 async fn chunk_gc_sweep_lease(ctx: &Ctx) {
@@ -4314,6 +4347,10 @@ conformance!(
 conformance!(
     t_gc_candidates_shard_range,
     super::gc_candidates_shard_range
+);
+conformance!(
+    t_gc_candidates_resighting_writes_nothing,
+    super::gc_candidates_resighting_writes_nothing
 );
 conformance!(t_chunk_gc_sweep_lease, super::chunk_gc_sweep_lease);
 conformance!(
