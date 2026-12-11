@@ -20,6 +20,9 @@ pub enum ApiError {
     /// able to resume on another host once M4 ships re-pick".
     HostLost(String),
     Unsupported(String),
+    /// The request needs a Cargo feature that this coordinator build does
+    /// not include. 501 over HTTP, `FAILED_PRECONDITION` over app gRPC.
+    FeatureDisabled(String),
     /// 503 — request was rejected because the system is temporarily
     /// unable to satisfy it. Used for capacity-fit failures at
     /// session create: no host has free capacity, no row is written
@@ -86,7 +89,7 @@ impl ApiError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Gone(_) | Self::HostLost(_) => StatusCode::GONE,
-            Self::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+            Self::Unsupported(_) | Self::FeatureDisabled(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
@@ -107,6 +110,7 @@ impl ApiError {
             Self::Gone(_) => "snapshot_invalidated",
             Self::HostLost(_) => "host_lost",
             Self::Unsupported(_) => "unsupported",
+            Self::FeatureDisabled(_) => "feature_disabled",
             Self::Unavailable(_) => "unavailable",
             Self::Unauthorized(_) => "unauthorized",
             Self::Forbidden(_) => "forbidden",
@@ -130,6 +134,7 @@ impl ApiError {
             | Self::Gone(m)
             | Self::HostLost(m)
             | Self::Unsupported(m)
+            | Self::FeatureDisabled(m)
             | Self::Unavailable(m)
             | Self::Unauthorized(m)
             | Self::Forbidden(m)

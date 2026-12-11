@@ -16,6 +16,12 @@ path = "src/lib.rs"
 name = "engram-coordinator"
 path = "src/main.rs"
 
+[features]
+default = ["integrations"]
+# Connector credentials for sessions: minted inject credentials, the in-session
+# git forge, org secrets, and the mint and integration-op app services.
+integrations = ["dep:engram-git-github"]
+
 [dependencies]
 engram-heap-profile.workspace = true
 jsonwebtoken.workspace = true
@@ -35,7 +41,7 @@ engram-secrets-dev.workspace = true
 engram-secrets-gcp.workspace = true
 engram-secrets-aws.workspace = true
 # ADR 0023: GitHub App forge for the in-session credential + PR seam.
-engram-git-github.workspace = true
+engram-git-github = { workspace = true, optional = true }
 engram-egress-proxy.workspace = true
 engram-crypto.workspace = true
 engram-kms-aws.workspace = true

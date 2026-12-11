@@ -20,6 +20,7 @@
 //! interceptor can't header-inject (git speaks a credential-helper protocol,
 //! not a header-authed HTTP API).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -111,7 +112,14 @@ async fn op_fetch_credential(
         .map_err(|e| format!("mint git credential: {e}"))
 }
 
-use crate::api::session_auth::bearer;
+/// Extract a `Bearer <token>` value from the `Authorization` header.
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let v = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    crate::auth::extract_bearer_token(v).map(str::to_string)
+}
 
 // ---- HTTP transport ----------------------------------------------------
 
@@ -303,9 +311,83 @@ async fn process_request(state: &SharedState, req: ForgeRequest) -> ForgeRespons
     }
 }
 
+// ---- session env ------------------------------------------------------
+
+/// The env the in-guest git credential helper needs, when the session holds a
+/// capability for a git-forge provider. Nothing otherwise.
+pub(crate) async fn inject_env(
+    state: &SharedState,
+    session_id: SessionId,
+    env: &mut HashMap<String, String>,
+) -> Result<(), ApiError> {
+    // ADR 0056 P2: a git-forge provider is one that resolves a mint engine
+    // AND declares a git-forge host (`Integration::git_forge_host`).
+    let caps = state
+        .services
+        .meta
+        .get_session_capabilities(session_id)
+        .await?;
+    // The session's bound caps that belong to a git-forge provider.
+    let mut git_caps: Vec<&engram_core::types::Capability> = Vec::new();
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for provider in caps.iter().map(|c| c.provider.as_str()) {
+        if !seen.insert(provider) {
+            continue;
+        }
+        let is_git_forge = state
+            .integrations
+            .resolve(provider, &state.services.secrets)
+            .await
+            .and_then(|e| e.git_forge_host())
+            .is_some();
+        if is_git_forge {
+            git_caps.extend(caps.iter().filter(|c| c.provider == provider));
+        }
+    }
+    if git_caps.is_empty() {
+        return Ok(());
+    }
+    let token = crate::api::sessions::get_or_mint_broker_token(state, session_id)
+        .await
+        .ok_or_else(|| ApiError::Internal("session broker token resolution failed".into()))?;
+    env.insert("ENGRAM_FORGE_TOKEN".into(), token);
+    // Owner hint: the org segment of the first git-forge capability that scopes a
+    // resource (`github:contents:write@owner/repo` → `owner`). Omitted otherwise —
+    // the single-installation App resolves the installation without it.
+    if let Some(owner) = git_caps.iter().find_map(|c| {
+        c.resource
+            .as_deref()
+            .and_then(|r| r.split('/').next())
+            .filter(|o| !o.is_empty())
+    }) {
+        env.insert("ENGRAM_FORGE_OWNER".into(), owner.to_string());
+    }
+    // Where the in-guest helper reaches the forge endpoints. HostTcp
+    // (ProcessBackend / `--mode=all`): the guest shares host networking,
+    // so it hits the coord on loopback. Vsock (Firecracker): the helper
+    // uses the agentd forge-request bridge instead (ADR 0023 §5), so no
+    // HTTP URL is injected here.
+    if let Some(ep) = crate::api::sessions::loopback_endpoint(state) {
+        env.insert("ENGRAM_FORGE_ENDPOINT".into(), ep);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bearer_extracts_only_bearer_scheme() {
+        use axum::http::{header::AUTHORIZATION, HeaderValue};
+        let mut h = HeaderMap::new();
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok123"));
+        assert_eq!(bearer(&h).as_deref(), Some("tok123"));
+        assert!(bearer(&HeaderMap::new()).is_none());
+        let mut basic = HeaderMap::new();
+        basic.insert(AUTHORIZATION, HeaderValue::from_static("Basic tok123"));
+        assert!(bearer(&basic).is_none());
+    }
 
     #[tokio::test]
     async fn capability_read_failure_prevents_credential_minting() {

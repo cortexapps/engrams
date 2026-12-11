@@ -70,6 +70,7 @@ async fn run(
     listener.listen("session_event_deltas").await?;
     listener.listen("host_dead").await?;
     // ADR 0057 C2: org-secret writes/rotations invalidate the mint-engine cache.
+    #[cfg(feature = "integrations")]
     listener.listen("org_secret_changed").await?;
     // Issue #535 (a): boot-bundle cache invalidation. `enabled_image_changed`
     // fires on every enable/soft-delete/delete of an `enabled_images` row;
@@ -150,6 +151,7 @@ async fn run(
                 }
                 continue;
             }
+            #[cfg(feature = "integrations")]
             "org_secret_changed" => {
                 // ADR 0057 C2: an org secret was written or rotated (A1's write
                 // path NOTIFYs the secret name). Invalidate the broker's lazy

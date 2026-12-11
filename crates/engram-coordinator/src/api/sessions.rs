@@ -555,6 +555,7 @@ fn create_outcome(result: &Result<CreateSessionResponse, ApiError>) -> &'static 
     match result {
         Ok(_) => "success",
         Err(ApiError::BadRequest(_)) => "bad_request",
+        Err(ApiError::FeatureDisabled(_)) => "feature_disabled",
         Err(ApiError::NotFound(_)) => "image_not_enabled",
         Err(ApiError::Unavailable(_)) => "scheduling_rejected",
         Err(_) => "internal",
@@ -965,6 +966,7 @@ pub(crate) async fn prepare_from_grpc(
     identity_env: HashMap<String, String>,
     req: &CreateSessionRequest,
 ) -> Result<crate::session_boot::PreparedBoot, ApiError> {
+    crate::feature::check_create(req)?;
     // Issue #535 (a): the cache always resolves the soft-delete-TOLERANT
     // (`_any`) view — this, the strict live-create path, rejects a
     // soft-deleted row itself instead of forking the cache's fill logic
@@ -1769,7 +1771,7 @@ pub(crate) async fn load_broker_token(
         .map_err(|_| "broker token is not utf-8".to_string())
 }
 
-fn loopback_endpoint(state: &SharedState) -> Option<String> {
+pub(crate) fn loopback_endpoint(state: &SharedState) -> Option<String> {
     if matches!(
         state.services.host.harness_dial(),
         engram_core::traits::HarnessDial::HostTcp
@@ -1797,77 +1799,17 @@ pub(crate) async fn inject_harness_env(
     session_id: SessionId,
     env: &mut HashMap<String, String>,
 ) -> Result<(), ApiError> {
-    inject_forge_env(state, session_id, env).await?;
+    #[cfg(feature = "integrations")]
+    crate::api::forge::inject_env(state, session_id, env).await?;
     // ADR 0026: artifact-upload token, injected for every image
     // (not git-gated) so the baked `engram-share` skill always works.
     inject_upload_env(state, session_id, env).await?;
     Ok(())
 }
 
-pub(crate) async fn inject_forge_env(
-    state: &SharedState,
-    session_id: SessionId,
-    env: &mut HashMap<String, String>,
-) -> Result<(), ApiError> {
-    // ADR 0056 P2: forge env is injected when the session holds a capability for a
-    // provider that (a) resolves a mint engine AND (b) declares a git-forge host
-    // (`Integration::git_forge_host`). De-hardcodes the old `"github"` literal — any
-    // git-forge integration (github today; gitlab/gitea later) gets the askpass env.
-    // The manifest `[git]` block is retired — git binding rides the profile's caps.
-    let caps = state
-        .services
-        .meta
-        .get_session_capabilities(session_id)
-        .await?;
-    // The session's bound caps that belong to a git-forge provider.
-    let mut git_caps: Vec<&engram_core::types::Capability> = Vec::new();
-    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for provider in caps.iter().map(|c| c.provider.as_str()) {
-        if !seen.insert(provider) {
-            continue;
-        }
-        let is_git_forge = state
-            .integrations
-            .resolve(provider, &state.services.secrets)
-            .await
-            .and_then(|e| e.git_forge_host())
-            .is_some();
-        if is_git_forge {
-            git_caps.extend(caps.iter().filter(|c| c.provider == provider));
-        }
-    }
-    if git_caps.is_empty() {
-        return Ok(());
-    }
-    let token = get_or_mint_broker_token(state, session_id)
-        .await
-        .ok_or_else(|| ApiError::Internal("session broker token resolution failed".into()))?;
-    env.insert("ENGRAM_FORGE_TOKEN".into(), token);
-    // Owner hint: the org segment of the first git-forge capability that scopes a
-    // resource (`github:contents:write@owner/repo` → `owner`). Omitted otherwise —
-    // the single-installation App resolves the installation without it.
-    if let Some(owner) = git_caps.iter().find_map(|c| {
-        c.resource
-            .as_deref()
-            .and_then(|r| r.split('/').next())
-            .filter(|o| !o.is_empty())
-    }) {
-        env.insert("ENGRAM_FORGE_OWNER".into(), owner.to_string());
-    }
-    // Where the in-guest helper reaches the forge endpoints. HostTcp
-    // (ProcessBackend / `--mode=all`): the guest shares host networking,
-    // so it hits the coord on loopback. Vsock (Firecracker): the helper
-    // uses the agentd forge-request bridge instead (ADR 0023 §5), so no
-    // HTTP URL is injected here.
-    if let Some(ep) = loopback_endpoint(state) {
-        env.insert("ENGRAM_FORGE_ENDPOINT".into(), ep);
-    }
-    Ok(())
-}
-
 /// ADR 0026: inject the artifact-upload env so the in-guest
 /// `engram-share` helper can stream files out. Unlike
-/// [`inject_forge_env`] this is **NOT git-gated** — every image gets it
+/// `forge::inject_env` this is **NOT git-gated** — every image gets it
 /// (the skill is baked unconditionally). Reuses the same per-session
 /// broker token (a distinct env name, same secret value); the upload
 /// auth check (`session_auth::authorize_broker_token`) doesn't require a

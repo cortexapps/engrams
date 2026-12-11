@@ -15,10 +15,13 @@ mod convert;
 mod fleet;
 mod harness_catalog;
 mod image;
+#[cfg(feature = "integrations")]
 mod integration_op;
+#[cfg(feature = "integrations")]
 mod mint;
 mod mount_catalog;
 mod oauth;
+#[cfg(feature = "integrations")]
 mod org_secret;
 mod port_relay;
 mod session;
@@ -34,10 +37,13 @@ use tonic::Status;
 pub use fleet::AppFleetService;
 pub use harness_catalog::AppHarnessCatalogService;
 pub use image::AppImageService;
+#[cfg(feature = "integrations")]
 pub use integration_op::AppIntegrationOpService;
+#[cfg(feature = "integrations")]
 pub use mint::AppMintService;
 pub use mount_catalog::AppMountCatalogService;
 pub use oauth::AppOAuthCredentialService;
+#[cfg(feature = "integrations")]
 pub use org_secret::AppOrgSecretService;
 pub use port_relay::AppPortRelayService;
 pub use session::AppSessionService;
@@ -88,7 +94,7 @@ pub(crate) fn into_status(err: ApiError) -> Status {
         ApiError::Forbidden(_) => Code::PermissionDenied,
         ApiError::Unauthorized(_) => Code::Unauthenticated,
         ApiError::BadRequest(_) => Code::InvalidArgument,
-        ApiError::Conflict(_) => Code::FailedPrecondition,
+        ApiError::Conflict(_) | ApiError::FeatureDisabled(_) => Code::FailedPrecondition,
         ApiError::Gone(_) | ApiError::HostLost(_) => Code::FailedPrecondition,
         ApiError::Unavailable(_) => Code::Unavailable,
         ApiError::Unsupported(_) => Code::Unimplemented,
@@ -118,16 +124,17 @@ pub(crate) fn into_status(err: ApiError) -> Status {
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Build the tonic server for the app surface: all four services on
-/// one listener, HTTP/2 keepalives per [`KEEPALIVE_INTERVAL`] /
-/// [`KEEPALIVE_TIMEOUT`].
+/// Build the tonic server for the app surface: every service this build
+/// includes on one listener, HTTP/2 keepalives per [`KEEPALIVE_INTERVAL`] /
+/// [`KEEPALIVE_TIMEOUT`]. A service of a feature the build leaves out is not
+/// registered, so its calls get `UNIMPLEMENTED`.
 ///
 /// Returns the un-bound router; the caller binds the listener and
 /// picks the serve strategy (`serve_with_incoming_shutdown` over an
 /// eagerly bound listener in lib.rs, `serve_with_incoming` on an
 /// ephemeral port in tests).
 pub fn server(state: SharedState) -> tonic::transport::server::Router {
-    // One shared allow-list snapshot for all four services, taken from
+    // One shared allow-list snapshot for every service, taken from
     // config at construction time (no hot-reload; rotation = overlap
     // both tokens, restart, drop the old one).
     let auth = Arc::new(auth::BearerAuth::new(state.cfg.app_grpc_tokens.clone()));
@@ -145,7 +152,7 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
         .build_v1()
         .expect("app-gRPC reflection descriptor is malformed (engram-protocol build.rs)");
 
-    tonic::transport::Server::builder()
+    let router = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .add_service(reflection)
@@ -206,7 +213,9 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
                     auth: auth.clone(),
                 },
             ),
-        )
+        );
+    #[cfg(feature = "integrations")]
+    let router = router
         // ADR 0057 C3: the read-only mint-kind registry (Plane-A form metadata).
         .add_service(app::mint_service_server::MintServiceServer::new(
             AppMintService {
@@ -230,13 +239,13 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
                 state: state.clone(),
                 auth: auth.clone(),
             },
-        ))
-        .add_service(
-            app::o_auth_credential_service_server::OAuthCredentialServiceServer::new(
-                AppOAuthCredentialService { state, auth },
-            )
-            .max_decoding_message_size(MAX_OAUTH_CONTROL_MESSAGE_BYTES),
+        ));
+    router.add_service(
+        app::o_auth_credential_service_server::OAuthCredentialServiceServer::new(
+            AppOAuthCredentialService { state, auth },
         )
+        .max_decoding_message_size(MAX_OAUTH_CONTROL_MESSAGE_BYTES),
+    )
 }
 
 const MAX_OAUTH_CONTROL_MESSAGE_BYTES: usize = crate::oauth::MAX_OAUTH_BUNDLE_BYTES + 16 * 1024;

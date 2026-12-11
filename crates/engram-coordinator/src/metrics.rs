@@ -220,8 +220,8 @@ pub fn init(addr: SocketAddr) {
 ///     measurable target for the issue's "coordinator serial tail" claim;
 ///     `total` minus (`coord_prepare` + `coord_finalize`) is the actual
 ///     host-side restore RPC wall time.
-/// - `outcome`: `success` / `bad_request` / `image_not_enabled` /
-///   `scheduling_rejected` / `internal`.
+/// - `outcome`: `success` / `bad_request` / `feature_disabled` /
+///   `image_not_enabled` / `scheduling_rejected` / `internal`.
 /// - `kind`: `restored` (booted via base-snapshot restore — the
 ///   normal path, ADR 0020) or `queued` (no capacity, enqueued per
 ///   ADR 0048) or `unknown` (errored before the path was chosen).

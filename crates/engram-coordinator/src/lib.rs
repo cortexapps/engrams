@@ -19,9 +19,12 @@ pub mod bundle_gc;
 pub mod checkpoint_retention;
 pub mod chunk_gc;
 pub mod config;
+#[cfg(feature = "integrations")]
+mod credential_mint;
 pub mod dead_host;
 pub mod enable_scanner;
 pub mod error;
+pub mod feature;
 pub mod grpc_app;
 pub mod harness_catalog;
 pub mod harness_desync;
@@ -29,7 +32,9 @@ pub mod harness_paths;
 pub mod host_registry;
 pub mod idle_detector;
 pub mod idle_evictor;
+#[cfg(feature = "integrations")]
 pub mod integration_ops;
+#[cfg(feature = "integrations")]
 pub mod integrations;
 pub mod metrics;
 pub mod oauth;
@@ -37,6 +42,7 @@ pub mod oauth_client_credentials;
 pub mod oauth_redirect;
 pub mod oauth_refresh;
 pub mod oauth_service_account;
+#[cfg(feature = "integrations")]
 pub mod org_secrets;
 pub mod outbox_delivery;
 pub mod pg_listener;
@@ -123,13 +129,13 @@ pub struct Services {
     pub entropy: Arc<dyn engram_core::traits::Entropy>,
 }
 
-/// Variant of [`run_with_registry`] that also accepts a local VMM
-/// backend to register as an in-process host. Used by `--mode=all`:
-/// the backend is wrapped in a `LocalHostClient` that shares the
-/// AppState's `HarnessHub`, so harness ops routed through
-/// `services.host` land on the same hub that `lib.rs::set_harness_sink`
-/// plumbs vsock dials into. Without this, in-process harness routing
-/// would target a different hub than the FC backend's sink writes to.
+/// Serve the coordinator until a shutdown signal: the HTTP API, the app
+/// gRPC surface, and every background driver.
+///
+/// `in_proc_local` is the `--mode=all` in-process host. Its backend is
+/// wrapped in a `LocalHostClient` that shares the AppState's `HarnessHub`,
+/// so harness ops routed through `services.host` land on the same hub that
+/// `set_harness_sink` plumbs vsock dials into.
 pub async fn run_with_registry_and_local(
     cfg: CoordinatorConfig,
     services: Services,
@@ -138,12 +144,14 @@ pub async fn run_with_registry_and_local(
         engram_core::HostId,
         Arc<dyn engram_core::traits::SandboxBackend>,
     )>,
-    // ADR 0056: configured provider integrations (the GitHub App, etc), or
-    // empty. Set onto `AppState.integrations` for the in-session forge endpoints.
-    integrations: crate::integrations::IntegrationBroker,
 ) -> Result<(), CoordinatorError> {
-    let mut app = AppState::new_with_registry(cfg.clone(), services, host_registry);
-    app.integrations = integrations;
+    let app = AppState::new_with_registry(cfg.clone(), services, host_registry);
+    #[cfg(feature = "integrations")]
+    let app = {
+        let mut app = app;
+        app.integrations = crate::integrations::IntegrationBroker::from_env();
+        app
+    };
     let state = Arc::new(app);
     crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
     crate::oauth_refresh::spawn_connector_refresh(state.oauth.clone(), state.subscribe_shutdown());
@@ -339,6 +347,7 @@ pub async fn run_with_registry_and_local(
     // served by the coord's GitForge (Firecracker path). ProcessBackend's
     // default no-op is fine — its in-guest helper hits the HTTP forge
     // endpoint on loopback.
+    #[cfg(feature = "integrations")]
     {
         let forge_state = state.clone();
         let sink: engram_core::traits::ForgeSink = std::sync::Arc::new(move |stream| {

@@ -148,15 +148,18 @@ struct Cli {
     git_forge: String,
 
     /// GitHub App ID (numeric, as a string) for `--git-forge=github`.
+    #[cfg(feature = "integrations")]
     #[arg(long, env = "ENGRAM_GITHUB_APP_ID")]
     github_app_id: Option<String>,
 
     /// Path to the GitHub App private-key PEM for `--git-forge=github`.
+    #[cfg(feature = "integrations")]
     #[arg(long, env = "ENGRAM_GITHUB_APP_PRIVATE_KEY_PATH")]
     github_app_private_key_path: Option<PathBuf>,
 
     /// GitHub App private-key PEM inline (e.g. piped from a secret
     /// manager). Takes precedence over `--github-app-private-key-path`.
+    #[cfg(feature = "integrations")]
     #[arg(long, env = "ENGRAM_GITHUB_APP_PRIVATE_KEY")]
     github_app_private_key: Option<String>,
 
@@ -203,16 +206,70 @@ fn parse_secrets_choice(s: &str) -> Result<SecretsChoice, String> {
     }
 }
 
+/// The session secret store: with `integrations`, the admin-managed org-secret
+/// store and the boot-env GitHub App key are layered ahead of the deployment
+/// backend.
+#[cfg(feature = "integrations")]
+fn compose_secret_store(
+    cli: &Cli,
+    meta: Arc<dyn MetadataStore>,
+    kek: Arc<dyn engram_crypto::MasterKeyProvider>,
+    deployment_secrets: Arc<dyn SecretStore>,
+) -> Result<Arc<dyn SecretStore>, CoordinatorError> {
+    // ADR 0057: an admin-entered org secret (profile secret, integration
+    // inject cred, GitHub App mint key) resolves first; anything it doesn't
+    // hold falls through to the deployment backend (image/manifest env
+    // secrets, ops-provisioned refs). Resolution stays coordinator-side and
+    // PG-authoritative (ADR 0047) — resume re-resolves with no orchestrator hop.
+    let mut layers: Vec<Arc<dyn SecretStore>> = vec![Arc::new(
+        engram_coordinator::org_secrets::OrgSecretBackend::new(meta, kek),
+    )];
+    // ADR 0057 C2: the boot-env GitHub App key rides as a `StaticSecretStore`
+    // under canonical `github_app.*` names, AHEAD of the deployment backend.
+    // The order is load-bearing: the deployment backend (GCP SM) can't resolve
+    // the synthetic mint-key name — an empty repo + a `.` build an invalid
+    // Secret Manager id, which it maps to an `Err` that `LayeredSecretStore`
+    // PROPAGATES before reaching a later layer. The org store (first of all)
+    // still wins. The static layer holds ONLY `github_app.*`, so it can't
+    // shadow any real image/profile secret.
+    if let Some(fallback) = github_boot_fallback(cli)? {
+        layers.push(Arc::new(engram_core::traits::StaticSecretStore::new(
+            fallback,
+        )));
+    }
+    layers.push(deployment_secrets);
+    Ok(Arc::new(engram_core::traits::LayeredSecretStore::new(
+        layers,
+    )))
+}
+
+/// The session secret store: the deployment backend alone. A git forge needs
+/// the `integrations` feature, so `--git-forge` other than `none` fails boot.
+#[cfg(not(feature = "integrations"))]
+fn compose_secret_store(
+    cli: &Cli,
+    _meta: Arc<dyn MetadataStore>,
+    _kek: Arc<dyn engram_crypto::MasterKeyProvider>,
+    deployment_secrets: Arc<dyn SecretStore>,
+) -> Result<Arc<dyn SecretStore>, CoordinatorError> {
+    match cli.git_forge.as_str() {
+        "none" => Ok(deployment_secrets),
+        other => Err(CoordinatorError::Config(
+            engram_coordinator::feature::Feature::Integrations
+                .disabled_message(&format!("--git-forge={other}")),
+        )),
+    }
+}
+
 /// ADR 0057 C2: the boot-env GitHub App credential, surfaced as a **fallback
 /// secret layer** (canonical `github_app.*` names) behind the org-secret store
 /// rather than an eagerly-built engine. Returns `None` for `--git-forge=none`.
 ///
-/// The mint engine is built lazily by [`IntegrationBroker::resolve`] from the
+/// The mint engine is built lazily by `IntegrationBroker::resolve` from the
 /// composed `SecretStore`: an admin-entered org secret (`github_app.app_id` /
-/// `github_app.private_key_pem`) wins; otherwise these boot-env values keep
-/// minting working unchanged. Dropping the boot env (`ENGRAM_GITHUB_APP_*`) is
-/// the deliberate post-C4 cutover once the key is entered via the UI. The PEM is
-/// validated here so a bad key still fails boot (as before).
+/// `github_app.private_key_pem`) wins over these boot-env values. The PEM is
+/// validated here so a bad key fails boot.
+#[cfg(feature = "integrations")]
 fn github_boot_fallback(
     cli: &Cli,
 ) -> Result<Option<std::collections::HashMap<String, String>>, CoordinatorError> {
@@ -708,37 +765,7 @@ async fn main() -> Result<(), CoordinatorError> {
         ),
     };
 
-    // ADR 0057: layer the admin-managed org-secret store ahead of the
-    // deployment backend. An admin-entered org secret (profile secret,
-    // integration inject cred, GitHub App mint key) resolves first; anything it
-    // doesn't hold falls through to the deployment backend (image/manifest env
-    // secrets, ops-provisioned refs). Resolution stays coordinator-side and
-    // PG-authoritative (ADR 0047) — resume re-resolves with no orchestrator hop.
-    let org_secret_backend =
-        engram_coordinator::org_secrets::OrgSecretBackend::new(meta_arc.clone(), kek.clone());
-    let mut secret_backends: Vec<Arc<dyn SecretStore>> =
-        vec![Arc::new(org_secret_backend) as Arc<dyn SecretStore>];
-    // ADR 0057 C2: the boot-env GitHub App key (if `--git-forge=github`) rides as a
-    // `StaticSecretStore` under canonical `github_app.*` names, layered AHEAD of the
-    // deployment backend. The order is load-bearing: the deployment backend (GCP SM)
-    // can't resolve the synthetic mint-key name — an empty repo + a `.` build an invalid
-    // Secret Manager id, which it maps to a `400`/`Err` that `LayeredSecretStore`
-    // PROPAGATES before reaching a later layer. A fallback placed *after* it would never
-    // be consulted and git minting would break on the coord roll. Placed first, the
-    // `github_app.*` names resolve here and never touch the deployment backend. The org
-    // store (layered first of all) still wins, so an admin-entered key takes precedence;
-    // dropping the boot env is the post-C4 cutover. The static layer holds ONLY
-    // `github_app.*`, so it can't shadow any real image/profile secret (those fall
-    // through to the deployment backend below).
-    if let Some(fallback) = github_boot_fallback(&cli)? {
-        secret_backends.push(
-            Arc::new(engram_core::traits::StaticSecretStore::new(fallback)) as Arc<dyn SecretStore>,
-        );
-    }
-    secret_backends.push(deployment_secrets);
-    let secrets: Arc<dyn SecretStore> = Arc::new(engram_core::traits::LayeredSecretStore::new(
-        secret_backends,
-    ));
+    let secrets = compose_secret_store(&cli, meta_arc.clone(), kek.clone(), deployment_secrets)?;
 
     // KEK + meta_arc + blob were constructed up-front so the OCI
     // auth resolver / chunk store could reference them. They flow
@@ -772,12 +799,6 @@ async fn main() -> Result<(), CoordinatorError> {
         entropy,
     };
 
-    // ADR 0057 C2: the broker carries the static mint-kind registry; engines are
-    // built lazily from `services.secrets` (org store → deployment → the boot-env
-    // fallback layered above), so no eager GitHub App build at boot.
-    let integrations = engram_coordinator::integrations::IntegrationBroker::new()
-        .with_remote(engram_coordinator::integrations::RemoteConnectionBroker::from_env());
-
     // ADR 0051: the coordinator no longer assembles a human auth runtime.
     // The orchestrator owns auth/authz; the coordinator authenticates only
     // machine callers (the deployment bearer on the internal HTTP routes and
@@ -788,7 +809,6 @@ async fn main() -> Result<(), CoordinatorError> {
         services,
         host_registry,
         in_proc_local_backend.map(|b| (in_proc_host, b)),
-        integrations,
     )
     .await
 }

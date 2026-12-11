@@ -15,6 +15,7 @@ pub(crate) mod enabled_images;
 // persistence path with the real host/guest exec boundary.
 pub(crate) mod events;
 pub mod exec;
+#[cfg(feature = "integrations")]
 pub(crate) mod forge;
 // ADR 0021 P1.5a retired `mod harnesses;` — the harness_packs
 // registry doesn't exist anymore (the harness is an image property
@@ -26,6 +27,8 @@ mod health;
 // standing up a real host-agent.
 pub mod host_http;
 pub(crate) mod hosts;
+#[cfg(feature = "integrations")]
+pub(crate) mod inject_refresh;
 pub(crate) mod interrupt;
 pub(crate) mod prompt;
 pub(crate) mod registries;
@@ -63,7 +66,6 @@ pub fn router(state: SharedState) -> Router {
         // ADR 0116 A-D2: the host's SIGTERM-ladder handoff belt (the
         // operator's authoritative declaration rides app-gRPC instead).
         .route("/hosts/{id}/handoff", post(host_http::handoff))
-        .route("/hosts/forge", post(forge::forge_forward))
         .route("/hosts/upload", post(upload::upload_forward))
         .route(
             "/hosts/{id}/auth/resolve-registry",
@@ -82,11 +84,6 @@ pub fn router(state: SharedState) -> Router {
             "/hosts/{id}/sandboxes/{sandbox_id}/owner",
             get(host_http::sandbox_owner),
         )
-        // WS4: the egress proxy re-mints a near-expiry inject credential.
-        .route(
-            "/hosts/{id}/sessions/{session_id}/inject/refresh",
-            post(host_http::refresh_inject),
-        )
         .route(
             "/sessions/{id}/harness-events",
             post(host_http::harness_event_ingest),
@@ -94,28 +91,40 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/sessions/{id}/integration-asset",
             post(host_http::integration_asset_ingest),
-        )
-        .layer(middleware::from_fn_with_state(
-            auth_state,
-            auth::require_bearer,
-        ));
+        );
+    #[cfg(feature = "integrations")]
+    let internal = internal
+        .route("/hosts/forge", post(forge::forge_forward))
+        // WS4: the egress proxy re-mints a near-expiry inject credential.
+        .route(
+            "/hosts/{id}/sessions/{session_id}/inject/refresh",
+            post(inject_refresh::refresh_inject),
+        );
+    let internal = internal.layer(middleware::from_fn_with_state(
+        auth_state,
+        auth::require_bearer,
+    ));
 
     // ADR 0023 in-session forge seam. Authenticated in-handler by
     // the per-session credential-broker token (not the deployment
     // bearer), so these live OUTSIDE the `internal` bearer layer — the
     // in-guest helper holds only its session-scoped token.
-    let forge_seam = Router::new()
+    #[cfg(feature = "integrations")]
+    let api = Router::new()
         .route("/sessions/{id}/git-credential", get(forge::git_credential))
         .route(
             "/sessions/{id}/credential-control",
             post(forge::credential_control),
-        );
+        )
+        .merge(internal);
+    #[cfg(not(feature = "integrations"))]
+    let api = internal;
 
     // `/healthz` + `/readyz` stay at root so k8s + the GCP LB health
     // checks don't have to know the `/api/v1` prefix.
     Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
-        .nest("/api/v1", forge_seam.merge(internal))
+        .nest("/api/v1", api)
         .with_state(state)
 }
