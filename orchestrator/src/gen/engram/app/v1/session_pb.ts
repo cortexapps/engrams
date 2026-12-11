@@ -23,6 +23,13 @@ export type ListSessionsRequest = Message<"engram.app.v1.ListSessionsRequest"> &
    * Empty = every active session. Keys and values obey the same rules as
    * CreateSessionRequest.labels.
    *
+   * ListSessions returns active sessions only. A session that is still
+   * queued for capacity is not listed, even when its labels match.
+   *
+   * A server older than this field ignores it and returns every active
+   * session. Before a destructive action, check the labels of each
+   * returned session.
+   *
    * @generated from field: map<string, string> label_selector = 1;
    */
   labelSelector: { [key: string]: string };
@@ -327,9 +334,11 @@ export type CreateSessionRequest = Message<"engram.app.v1.CreateSessionRequest">
   /**
    * Operator metadata (for example team, job, or pull request), returned on
    * reads and usable as a ListSessions filter. Immutable after create; no
-   * effect on placement. The label count and the key and value lengths are
-   * bounded; a key uses only a-z, 0-9, '-', '_', '.' and '/'; a value has no
-   * control characters. A violation is INVALID_ARGUMENT.
+   * effect on placement. Limits:
+   *   - at most 32 labels;
+   *   - a key is 1 to 63 bytes and uses only a-z, 0-9, '-', '_', '.' and '/';
+   *   - a value is at most 255 bytes and has no control characters.
+   * A violation is INVALID_ARGUMENT.
    *
    * @generated from field: map<string, string> labels = 16;
    */
