@@ -731,11 +731,6 @@ impl MetadataStore for SimMetadataStore {
 
     /// `WHERE status IN (pending,created,active,unreachable,idle,
     /// evacuating,evicting)` — queued and host_lost excluded.
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
-        self.list_active_sessions_with_labels(&SessionLabels::default())
-            .await
-    }
-
     async fn list_active_sessions_with_labels(
         &self,
         selector: &SessionLabels,

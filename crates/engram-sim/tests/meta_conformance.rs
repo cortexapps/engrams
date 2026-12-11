@@ -750,7 +750,8 @@ async fn capture_job_scan_boundary(ctx: &Ctx) {
 /// Labels written at create come back on `get_session` and the active
 /// list, and the label selector keeps only sessions that hold every given
 /// pair. The selector narrows the active set; it does not widen it (a
-/// queued session stays out).
+/// queued session stays out). The queued, host-lost, evicting and parked
+/// lists return the same labels.
 async fn session_labels(ctx: &Ctx) {
     use engram_core::types::labels::SessionLabels;
     use std::collections::{BTreeMap, BTreeSet};
@@ -856,6 +857,62 @@ async fn session_labels(ctx: &Ctx) {
         .find(|s| s.id == a)
         .expect("a is active");
     assert_eq!(listed_a.labels.get("job").map(String::as_str), Some("j1"));
+
+    // Every other read that returns a `Session` carries the same labels.
+    let labels_of = |sessions: Vec<engram_core::types::Session>, sid: SessionId| {
+        sessions
+            .into_iter()
+            .find(|s| s.id == sid)
+            .unwrap_or_else(|| panic!("{sid} listed"))
+            .labels
+    };
+    let queued_row = meta
+        .list_queued_sessions_fifo()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.session.id == queued)
+        .expect("queued listed");
+    assert_eq!(
+        queued_row.session.labels,
+        labels(&[("team", "a")]).as_map().clone()
+    );
+
+    let (host_lost, evicting, parked) = (SessionId::new(), SessionId::new(), SessionId::new());
+    for (sid, path) in [
+        (host_lost, &[SessionState::HostLost][..]),
+        (evicting, &[SessionState::Evicting][..]),
+        (parked, &[SessionState::Evicting, SessionState::Parked][..]),
+    ] {
+        meta.reserve_and_persist_create(ws(sid, labels(&[("job", "j3")])), &[host], 0)
+            .await
+            .unwrap();
+        for target in [SessionState::Created, SessionState::Active]
+            .iter()
+            .chain(path)
+        {
+            meta.transition_session(sid, *target, BindingDisposition::Retain)
+                .await
+                .unwrap();
+        }
+    }
+    let j3 = labels(&[("job", "j3")]).as_map().clone();
+    assert_eq!(
+        labels_of(meta.list_host_lost_sessions().await.unwrap(), host_lost),
+        j3
+    );
+    let evicting_sessions = meta
+        .list_evicting_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(labels_of(evicting_sessions, evicting), j3);
+    assert_eq!(
+        labels_of(meta.list_parked_sessions().await.unwrap(), parked),
+        j3
+    );
 }
 
 /// Transition legality: illegal edges are Conflict, transitions return

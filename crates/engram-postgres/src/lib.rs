@@ -2452,10 +2452,9 @@ impl MetadataStore for PostgresStore {
     async fn list_queued_sessions_fifo(
         &self,
     ) -> Result<Vec<engram_core::types::session::QueuedSession>, MetaError> {
-        let rows = sqlx::query(
+        let sql = format!(
             r#"
-            SELECT id, status, host_id, sandbox_id, image_uri, mode,
-                   created_at, last_active_at,
+            SELECT {cols},
                    COALESCE(mem_budget_mib, 0)::BIGINT AS mem_budget_mib,
                    COALESCE(cpu_budget_vcpus, 0) AS cpu_budget_vcpus,
                    queue_origin, queued_at
@@ -2463,10 +2462,12 @@ impl MetadataStore for PostgresStore {
             WHERE status = 'queued'
             ORDER BY queued_at ASC
             "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+            cols = row::SESSION_COLUMNS,
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(row::queued_session_from_row).collect()
     }
 
@@ -2596,20 +2597,16 @@ impl MetadataStore for PostgresStore {
     }
 
     async fn get_session(&self, id: SessionId) -> Result<Session, MetaError> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at, last_event_at,
-                   park_rung, parked_at, suggested_title, labels
-            FROM sessions WHERE id = $1
-            "#,
-        )
-        .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?
-        .ok_or(MetaError::NotFound)?;
+        let sql = format!(
+            "SELECT {cols} FROM sessions WHERE id = $1",
+            cols = row::SESSION_COLUMNS
+        );
+        let row = sqlx::query(&sql)
+            .bind(id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+            .ok_or(MetaError::NotFound)?;
         row::session_from_row(&row)
     }
 
@@ -2677,11 +2674,6 @@ impl MetadataStore for PostgresStore {
         ))
     }
 
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
-        self.list_active_sessions_with_labels(&SessionLabels::default())
-            .await
-    }
-
     async fn list_active_sessions_with_labels(
         &self,
         selector: &SessionLabels,
@@ -2702,15 +2694,12 @@ impl MetadataStore for PostgresStore {
         // holds a paused-in-place VM with its sandbox bound (ADR 0101 C).
         let sql = format!(
             r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at, last_event_at,
-                   park_rung, parked_at,
-                   suggested_title, labels
+            SELECT {cols}
             FROM sessions
             WHERE status IN ({reserving},'idle')
               AND labels @> $1
             "#,
+            cols = row::SESSION_COLUMNS,
             reserving = reserving_states_sql(),
         );
         let rows = sqlx::query(&sql)
@@ -2950,18 +2939,14 @@ impl MetadataStore for PostgresStore {
     }
 
     async fn list_host_lost_sessions(&self) -> Result<Vec<Session>, MetaError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at
-            FROM sessions
-            WHERE status = 'host_lost'
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let sql = format!(
+            "SELECT {cols} FROM sessions WHERE status = 'host_lost'",
+            cols = row::SESSION_COLUMNS
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             out.push(row::session_from_row(r)?);
@@ -2973,20 +2958,14 @@ impl MetadataStore for PostgresStore {
     /// partial `idx_sessions_evicting` from migration 0050 so the
     /// cost stays flat as the global session row count grows.
     async fn list_evicting_sessions(&self) -> Result<Vec<(Session, u32)>, MetaError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at,
-                   park_rung, parked_at,
-                   evict_attempts
-            FROM sessions
-            WHERE status = 'evicting'
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let sql = format!(
+            "SELECT {cols}, evict_attempts FROM sessions WHERE status = 'evicting'",
+            cols = row::SESSION_COLUMNS
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let session = row::session_from_row(r)?;
@@ -3001,20 +2980,14 @@ impl MetadataStore for PostgresStore {
     /// ADR 0101 C: parked-session sweep, via the partial
     /// `idx_sessions_parked` (0107).
     async fn list_parked_sessions(&self) -> Result<Vec<Session>, MetaError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at,
-                   park_rung, parked_at,
-                   evict_attempts
-            FROM sessions
-            WHERE status = 'parked'
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let sql = format!(
+            "SELECT {cols} FROM sessions WHERE status = 'parked'",
+            cols = row::SESSION_COLUMNS
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(row::session_from_row).collect()
     }
 

@@ -79,8 +79,17 @@ impl MetadataStore for MiniMeta {
             .cloned()
             .ok_or(MetaError::NotFound)
     }
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
-        Ok(self.sessions.lock().values().cloned().collect())
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &engram_core::types::SessionLabels,
+    ) -> Result<Vec<Session>, MetaError> {
+        Ok(self
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| selector.matches(&s.labels))
+            .cloned()
+            .collect())
     }
     async fn transition_session(
         &self,

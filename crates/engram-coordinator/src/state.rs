@@ -2600,8 +2600,16 @@ pub(crate) mod tests {
                 Err(MetaError::NotFound)
             }
         }
-        async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
-            Ok(vec![self.session.lock().clone()])
+        async fn list_active_sessions_with_labels(
+            &self,
+            selector: &engram_core::types::SessionLabels,
+        ) -> Result<Vec<Session>, MetaError> {
+            let session = self.session.lock().clone();
+            Ok(selector
+                .matches(&session.labels)
+                .then_some(session)
+                .into_iter()
+                .collect())
         }
         async fn transition_session(
             &self,

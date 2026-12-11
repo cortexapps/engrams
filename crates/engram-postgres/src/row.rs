@@ -19,6 +19,11 @@ pub(crate) fn col_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> Met
     MetaError::Db(Box::new(e))
 }
 
+/// Every column [`session_from_row`] decodes. Each SELECT that returns a
+/// `Session` projects this list, so all reads of one row agree.
+pub(crate) const SESSION_COLUMNS: &str = "id, status, host_id, sandbox_id, image_uri, mode, \
+     created_at, last_active_at, last_event_at, park_rung, parked_at, suggested_title, labels";
+
 pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
     let id: Uuid = row.try_get("id").map_err(col_err)?;
     let host_id: Option<Uuid> = row.try_get("host_id").map_err(col_err)?;
@@ -40,32 +45,12 @@ pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
             )));
         }
     };
-    // Issue #535 (b): migration 0082's TEXT[] NOT NULL DEFAULT '{}' column.
-    // Missing-column-tolerant (defaults empty) so a SELECT that doesn't
-    // project it (e.g. `list_evacuating_sessions`/`list_evicting_sessions`,
-    // which don't need it) still decodes.
-    // ADR 0074 parking ladder: park_rung added in migration 0087.
-    // SELECTs that don't project it (or pre-migration rows) fall back
-    // to 0 = "not parked".
-    let park_rung: i16 = row.try_get("park_rung").unwrap_or(0);
-    let parked_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("parked_at").ok().flatten();
-    // Session titles: suggested_title added in migration 0101. Missing-column-
-    // tolerant so a SELECT that doesn't project it still decodes.
-    let suggested_title: Option<String> = row.try_get("suggested_title").ok().flatten();
-    // Activity clock added in migration 0068 (nullable, no backfill).
-    // Missing-column-tolerant so a SELECT that doesn't project it still
-    // decodes — a consumer that needs it reads
-    // `last_event_at.unwrap_or(last_active_at)`, so an unprojected column
-    // degrades to the state-transition clock instead of a decode error.
-    let last_event_at: Option<DateTime<Utc>> = row.try_get("last_event_at").ok().flatten();
-    // Projected only by the reads that return a session to a caller; a
-    // SELECT without the column decodes to no labels. Any other error is
-    // a real decode failure.
-    let labels = match row.try_get::<sqlx::types::Json<BTreeMap<String, String>>, _>("labels") {
-        Ok(json) => json.0,
-        Err(sqlx::Error::ColumnNotFound(_)) => BTreeMap::new(),
-        Err(e) => return Err(col_err(e)),
-    };
+    let park_rung: i16 = row.try_get("park_rung").map_err(col_err)?;
+    let parked_at: Option<DateTime<Utc>> = row.try_get("parked_at").map_err(col_err)?;
+    let suggested_title: Option<String> = row.try_get("suggested_title").map_err(col_err)?;
+    let last_event_at: Option<DateTime<Utc>> = row.try_get("last_event_at").map_err(col_err)?;
+    let labels: sqlx::types::Json<BTreeMap<String, String>> =
+        row.try_get("labels").map_err(col_err)?;
     Ok(Session {
         id: SessionId(id),
         status: parse_session_state(&status)?,
@@ -79,7 +64,7 @@ pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
         park_rung,
         parked_at,
         suggested_title,
-        labels,
+        labels: labels.0,
     })
 }
 
