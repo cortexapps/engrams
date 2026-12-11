@@ -21,7 +21,8 @@ pub enum ApiError {
     HostLost(String),
     Unsupported(String),
     /// The request needs a Cargo feature that this coordinator build does
-    /// not include. 501 over HTTP, `FAILED_PRECONDITION` over app gRPC.
+    /// not include. 501 over HTTP and `UNIMPLEMENTED` over app gRPC, the same
+    /// as a service that the build does not register.
     FeatureDisabled(String),
     /// 503 — request was rejected because the system is temporarily
     /// unable to satisfy it. Used for capacity-fit failures at

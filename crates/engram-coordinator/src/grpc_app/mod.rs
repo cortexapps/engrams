@@ -100,10 +100,10 @@ pub(crate) fn into_status(err: ApiError) -> Status {
         ApiError::Forbidden(_) => Code::PermissionDenied,
         ApiError::Unauthorized(_) => Code::Unauthenticated,
         ApiError::BadRequest(_) => Code::InvalidArgument,
-        ApiError::Conflict(_) | ApiError::FeatureDisabled(_) => Code::FailedPrecondition,
+        ApiError::Conflict(_) => Code::FailedPrecondition,
         ApiError::Gone(_) | ApiError::HostLost(_) => Code::FailedPrecondition,
         ApiError::Unavailable(_) => Code::Unavailable,
-        ApiError::Unsupported(_) => Code::Unimplemented,
+        ApiError::Unsupported(_) | ApiError::FeatureDisabled(_) => Code::Unimplemented,
         ApiError::PayloadTooLarge(_) | ApiError::TooManyRequests(_) => Code::ResourceExhausted,
         // ADR 0051: BadGateway (a failed upstream hop, e.g. a host RPC) maps to
         // Unavailable — transient/retryable from the caller's view, like the
@@ -361,6 +361,11 @@ mod into_status_tests {
                 ApiError::Unsupported("x".into()),
                 Code::Unimplemented,
                 "unsupported",
+            ),
+            (
+                ApiError::FeatureDisabled("x".into()),
+                Code::Unimplemented,
+                "feature_disabled",
             ),
             (
                 ApiError::PayloadTooLarge("x".into()),

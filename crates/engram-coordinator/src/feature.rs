@@ -168,10 +168,10 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_is_a_failed_precondition_that_names_the_feature() {
+    fn the_refusal_is_unimplemented_and_names_the_feature() {
         let err = ApiError::FeatureDisabled(Feature::Integrations.disabled_message("a thing"));
         let status = crate::grpc_app::into_status(err);
-        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
         assert!(status.message().contains("`integrations`"));
     }
 }
