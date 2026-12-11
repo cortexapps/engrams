@@ -372,6 +372,13 @@ jobs:
       - name: cargo check --workspace --all-targets
         if: always()
         run: cargo check --workspace --all-targets
+      # The coordinator's optional features (catalog, integrations, oauth)
+      # are all default-on, so the workspace steps above never build the
+      # coordinator without them. Clippy also type-checks, so this one step
+      # keeps the slim build compiling and warning-free.
+      - name: cargo clippy -p engram-coordinator --no-default-features -- -D warnings
+        if: always()
+        run: cargo clippy -p engram-coordinator --no-default-features -- -D warnings
       # Catch dep additions that didn't regenerate workspace-hack, AND
       # any hand edit to it. Run `just hakari` locally and commit
       # `workspace-hack/Cargo.toml` if this fails.
