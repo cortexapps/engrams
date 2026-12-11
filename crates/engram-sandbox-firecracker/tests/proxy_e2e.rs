@@ -11,9 +11,8 @@
 //!      static-mapped fake upstream.
 //!   3. Placeholder substitution — the upstream sees the real
 //!      secret value, the in-VM env never had it.
-//!   4. Violation close — when a placeholder hits a host outside
-//!      the secret's `allow_hosts`, the connection drops without
-//!      forwarding.
+//!   4. Header inject — a session's static header credential reaches
+//!      the upstream, and the guest env never holds its value.
 //!
 //! Heavy: bakes a debian-slim rootfs with curl, builds a substrate
 //! that includes the engram CA, boots an FC microVM, configures
@@ -61,6 +60,9 @@ use common::{drain, fc_preflight, require_bin};
 /// resolve it. We seed `/etc/hosts` in the guest so curl can dial
 /// it (any IP works — iptables REDIRECT catches all 443).
 const TEST_HOST: &str = "engram-test.invalid";
+
+/// The value of the session's injected header. Only the host holds it.
+const INJECTED_VALUE: &str = "Basic ZTJlLWluamVjdGVkLXZhbHVl";
 
 /// A `/proc/self/status`-based root check matching `host_startup.rs`.
 fn require_root() -> bool {
@@ -446,7 +448,17 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         network_allow,
         allow_all: false,
         secrets: vec![secret],
-        injects: Vec::new(),
+        injects: vec![engram_egress_proxy::InjectEntry {
+            header_name: "X-Session-Credential".into(),
+            header_template: "{}".into(),
+            allow: engram_egress_proxy::HostList::from_manifest(&[TEST_HOST.into()], &[]).unwrap(),
+            policy: engram_egress_proxy::RequestPolicy::default(),
+            mint_source: None,
+            cred: engram_egress_proxy::RefreshableCred::new(
+                INJECTED_VALUE.into(),
+                Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            ),
+        }],
         observes: Vec::new(),
         guest_services: vec![GuestService::new("gcp.gce_metadata")],
         tunnels: Vec::new(),
@@ -500,7 +512,8 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
             "/bin/sh".into(),
             "-c".into(),
             format!(
-                "echo '1.2.3.4 {TEST_HOST}' >> /etc/hosts && \
+                "! env | grep -qF '{INJECTED_VALUE}' && \
+                 echo '1.2.3.4 {TEST_HOST}' >> /etc/hosts && \
                  curl -sS --max-time 10 \
                  -H 'Authorization: Bearer engram_ph_e2e_xxx' \
                  https://{TEST_HOST}/v1/test && printf '\n' && \
@@ -555,13 +568,19 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     assert_eq!(
         exit,
         Some(0),
-        "curl should succeed (CA must be installed + proxy reachable). \
+        "the guest env must not hold the injected value, and curl should succeed \
+         (CA must be installed + proxy reachable). \
          stdout=`{stdout}` stderr=`{stderr}`",
     );
     let body = String::from_utf8_lossy(&captured_bytes);
     assert!(
         body.contains("Authorization: Bearer sk-real-secret-from-host"),
         "upstream should have received the real secret after substitution; got: {body}",
+    );
+    assert!(
+        body.to_ascii_lowercase()
+            .contains(&format!("x-session-credential: {INJECTED_VALUE}").to_ascii_lowercase()),
+        "upstream should have received the injected header; got: {body}",
     );
     assert!(
         !body.contains("engram_ph_e2e_xxx"),
