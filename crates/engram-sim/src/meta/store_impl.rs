@@ -825,6 +825,9 @@ impl MetadataStore for SimMetadataStore {
         if let Some(secrets) = ws.sealed_secrets {
             db.session_secrets.insert(ws.session_id, secrets);
         }
+        if let Some(values) = ws.sealed_egress_values {
+            db.session_egress_values.insert(ws.session_id, values);
+        }
         if !ws.capabilities.is_empty() {
             db.session_capabilities
                 .insert(ws.session_id, ws.capabilities.clone());
@@ -856,6 +859,8 @@ impl MetadataStore for SimMetadataStore {
         });
         if remove {
             db.sessions.remove(&session_id);
+            // PG: the table's ON DELETE CASCADE.
+            db.session_egress_values.remove(&session_id);
         }
         Ok(())
     }
@@ -2284,6 +2289,26 @@ impl MetadataStore for SimMetadataStore {
     async fn delete_session_secrets(&self, session_id: SessionId) -> Result<(), MetaError> {
         self.gate()?;
         self.db.lock().session_secrets.remove(&session_id);
+        Ok(())
+    }
+
+    async fn get_session_egress_values(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError> {
+        self.gate()?;
+        Ok(self
+            .db
+            .lock()
+            .session_egress_values
+            .get(&session_id)
+            .cloned())
+    }
+
+    /// Deliberately idempotent — a missing row is fine.
+    async fn delete_session_egress_values(&self, session_id: SessionId) -> Result<(), MetaError> {
+        self.gate()?;
+        self.db.lock().session_egress_values.remove(&session_id);
         Ok(())
     }
 

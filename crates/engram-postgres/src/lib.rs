@@ -1615,6 +1615,30 @@ impl MetadataStore for PostgresStore {
             .await
             .map_err(db_err)?;
         }
+        if let Some(values) = ws.sealed_egress_values {
+            sqlx::query(
+                r#"
+                INSERT INTO session_egress_values
+                    (session_id, wrapped_dek, nonce, ciphertext, key_id, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (session_id) DO UPDATE SET
+                    wrapped_dek = EXCLUDED.wrapped_dek,
+                    nonce       = EXCLUDED.nonce,
+                    ciphertext  = EXCLUDED.ciphertext,
+                    key_id      = EXCLUDED.key_id,
+                    created_at  = EXCLUDED.created_at
+                "#,
+            )
+            .bind(values.session_id.as_uuid())
+            .bind(&values.wrapped_dek)
+            .bind(&values.nonce)
+            .bind(&values.ciphertext)
+            .bind(&values.key_id)
+            .bind(values.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
         // ON CONFLICT DO NOTHING keeps a re-persist idempotent; `resource`
         // '' is the no-resource sentinel (mirrors `bind_session_capabilities`).
         for c in &ws.capabilities {
@@ -7454,6 +7478,33 @@ impl MetadataStore for PostgresStore {
         // Idempotent: missing row is fine. Caller deletes on
         // session-terminate; if there were never overrides, no row
         // ever existed.
+        Ok(())
+    }
+
+    async fn get_session_egress_values(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError> {
+        let row = sqlx::query(
+            r#"
+            SELECT session_id, wrapped_dek, nonce, ciphertext, key_id, created_at
+            FROM session_egress_values
+            WHERE session_id = $1
+            "#,
+        )
+        .bind(session_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|r| row::session_secrets_from_row(&r)).transpose()
+    }
+
+    async fn delete_session_egress_values(&self, session_id: SessionId) -> Result<(), MetaError> {
+        sqlx::query("DELETE FROM session_egress_values WHERE session_id = $1")
+            .bind(session_id.as_uuid())
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
         Ok(())
     }
 

@@ -58,6 +58,9 @@ pub struct SessionCreateWriteSet {
     /// KEK-sealed BEFORE this call — async crypto has no place inside a DB
     /// transaction. `None` when there are no per-request secret overrides.
     pub sealed_secrets: Option<SessionSecrets>,
+    /// The header values of the typed egress field, KEK-sealed before this
+    /// call like `sealed_secrets`. `None` when the request gave none.
+    pub sealed_egress_values: Option<SessionSecrets>,
     /// ADR 0056: profile-granted capabilities, already parsed + validated.
     pub capabilities: Vec<Capability>,
     /// ADR 0056 (B′): the compiled integration policy, pre-serialized to
@@ -3276,6 +3279,21 @@ pub trait MetadataStore: Send + Sync {
         session_id: SessionId,
     ) -> Result<Option<SessionSecrets>, MetaError>;
     async fn delete_session_secrets(&self, session_id: SessionId) -> Result<(), MetaError>;
+
+    /// The sealed header values of the session's typed egress field
+    /// (`session_egress_values`), or `None` when the create gave none.
+    /// The write happens inside `reserve_and_persist_create`'s transaction.
+    async fn get_session_egress_values(
+        &self,
+        _session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError> {
+        unimplemented!("get_session_egress_values")
+    }
+    /// Delete the sealed header values when the session ends. Idempotent.
+    /// The table's `ON DELETE CASCADE` is the backstop.
+    async fn delete_session_egress_values(&self, _session_id: SessionId) -> Result<(), MetaError> {
+        unimplemented!("delete_session_egress_values")
+    }
 
     // ---- session capabilities (ADR 0056) ----
     //

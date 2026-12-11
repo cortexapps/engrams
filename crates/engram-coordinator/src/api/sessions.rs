@@ -769,6 +769,7 @@ async fn boot_prepared(
         mem_budget_mib: memory_mib as i64,
         cpu_budget_vcpus: cpu_budget_vcpus as i32,
         sealed_secrets,
+        sealed_egress_values: None,
         capabilities: inputs.capabilities.clone(),
         integration_policy_json,
         // ADR 0077 phase 3: the session's boot inputs as ONE persisted

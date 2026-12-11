@@ -781,6 +781,7 @@ async fn session_labels(ctx: &Ctx) {
             mem_budget_mib: 1024,
             cpu_budget_vcpus: 1,
             sealed_secrets: None,
+            sealed_egress_values: None,
             capabilities: Vec::new(),
             integration_policy_json: None,
             runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -913,6 +914,99 @@ async fn session_labels(ctx: &Ctx) {
         labels_of(meta.list_parked_sessions().await.unwrap(), parked),
         j3
     );
+}
+
+/// The sealed egress header values ride the create transaction, read back
+/// byte for byte, are absent for a create that gave none, and go away on an
+/// explicit delete (idempotent) and with the session row (PG: ON DELETE
+/// CASCADE).
+async fn session_egress_values(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let host = HostId::new();
+    meta.upsert_host(host_record(host, "conf-egress-values", ctx.clock.now_utc()))
+        .await
+        .unwrap();
+    let mut hb = heartbeat_fixture();
+    hb.utilization =
+        serde_json::from_value(serde_json::json!({"allocatable_mib": 8192})).expect("utilization");
+    meta.touch_host_heartbeat(host, hb).await.unwrap();
+
+    let sealed = |sid: SessionId, byte: u8| engram_core::types::SessionSecrets {
+        session_id: sid,
+        wrapped_dek: vec![byte; 4],
+        nonce: vec![byte; 12],
+        ciphertext: vec![byte; 9],
+        key_id: format!("kek-{byte}"),
+        created_at: ctx.clock.now_utc(),
+    };
+    let ws = |sid: SessionId, values: Option<engram_core::types::SessionSecrets>| {
+        engram_core::traits::metadata::SessionCreateWriteSet {
+            session_id: sid,
+            spec: spec("conf:egress-values"),
+            mem_budget_mib: 1024,
+            cpu_budget_vcpus: 1,
+            sealed_secrets: None,
+            sealed_egress_values: values,
+            capabilities: Vec::new(),
+            integration_policy_json: None,
+            runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            ),
+            oauth_binding: None,
+            labels: Default::default(),
+        }
+    };
+
+    let (with, without, cascaded) = (SessionId::new(), SessionId::new(), SessionId::new());
+    for (sid, values) in [
+        (with, Some(sealed(with, 1))),
+        (without, None),
+        (cascaded, Some(sealed(cascaded, 2))),
+    ] {
+        let d = meta
+            .reserve_and_persist_create(ws(sid, values), &[host], 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            d,
+            engram_core::traits::metadata::CreateDisposition::Placed(_)
+        ));
+    }
+
+    let got = meta
+        .get_session_egress_values(with)
+        .await
+        .unwrap()
+        .expect("sealed values persisted");
+    let want = sealed(with, 1);
+    assert_eq!(got.session_id, with);
+    assert_eq!(got.wrapped_dek, want.wrapped_dek);
+    assert_eq!(got.nonce, want.nonce);
+    assert_eq!(got.ciphertext, want.ciphertext);
+    assert_eq!(got.key_id, want.key_id);
+    assert!(meta
+        .get_session_egress_values(without)
+        .await
+        .unwrap()
+        .is_none());
+
+    meta.delete_session_egress_values(with).await.unwrap();
+    assert!(meta
+        .get_session_egress_values(with)
+        .await
+        .unwrap()
+        .is_none());
+    meta.delete_session_egress_values(with).await.unwrap();
+
+    meta.delete_pending_session(cascaded).await.unwrap();
+    assert!(meta
+        .get_session_egress_values(cascaded)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// Transition legality: illegal edges are Conflict, transitions return
@@ -1200,6 +1294,7 @@ async fn queue_fifo(ctx: &Ctx) {
         mem_budget_mib: 1024,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_egress_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -3234,6 +3329,7 @@ async fn a_host_without_reported_cores_has_no_cpu_gate(ctx: &Ctx) {
                 mem_budget_mib: 4096,
                 cpu_budget_vcpus: 2,
                 sealed_secrets: None,
+                sealed_egress_values: None,
                 capabilities: Vec::new(),
                 integration_policy_json: None,
                 runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -3274,6 +3370,7 @@ async fn session_budget_is_the_create_time_reservation(ctx: &Ctx) {
                 mem_budget_mib: 4096,
                 cpu_budget_vcpus: 2,
                 sealed_secrets: None,
+                sealed_egress_values: None,
                 capabilities: Vec::new(),
                 integration_policy_json: None,
                 runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -4420,6 +4517,7 @@ conformance!(
     super::resident_sandbox_assignments_state_matrix
 );
 conformance!(t_session_labels, super::session_labels);
+conformance!(t_session_egress_values, super::session_egress_values);
 conformance!(t_session_lifecycle, super::session_lifecycle);
 conformance!(
     t_binding_disposition_contract,
@@ -4523,6 +4621,7 @@ async fn stale_pending_reservation(ctx: &Ctx) {
         mem_budget_mib: 2048,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_egress_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -6272,6 +6371,7 @@ async fn teleport_reservation_arm_counts_open_rows(ctx: &Ctx) {
         mem_budget_mib: 1,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_egress_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -6751,6 +6851,7 @@ async fn teleport_admission_fixture(
         mem_budget_mib: 4096,
         cpu_budget_vcpus: 2,
         sealed_secrets: None,
+        sealed_egress_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(

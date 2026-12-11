@@ -801,6 +801,7 @@ async fn list_sessions_filters_by_label_selector() {
                     mem_budget_mib: 1024,
                     cpu_budget_vcpus: 1,
                     sealed_secrets: None,
+                    sealed_egress_values: None,
                     capabilities: Vec::new(),
                     integration_policy_json: None,
                     runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
