@@ -115,6 +115,11 @@ pub enum InterceptError {
         method: String,
         path: String,
     },
+    /// A static injected credential that covers the request is past its
+    /// `expires_at`. The request is refused, not sent without the header.
+    CredentialExpired {
+        header_name: String,
+    },
 }
 
 impl std::fmt::Display for InterceptError {
@@ -158,6 +163,13 @@ impl std::fmt::Display for InterceptError {
                 write!(
                     f,
                     "credential-producing Google API request rejected: {method} {path}"
+                )
+            }
+            Self::CredentialExpired { header_name } => {
+                write!(
+                    f,
+                    "the `{header_name}` credential for this host has expired; \
+                     the request was not sent"
                 )
             }
         }
@@ -938,6 +950,13 @@ async fn evaluate_stream<'a>(
             entry.refresh_if_stale(context.session_id, refresher).await;
         }
     }
+    // Forwarding without the header would send an unauthenticated request the
+    // caller did not ask for, so an expired static credential refuses it.
+    if let Some(entry) = matched.iter().find(|entry| entry.expired()) {
+        return Err(InterceptError::CredentialExpired {
+            header_name: entry.header_name.clone(),
+        });
+    }
 
     // ADR 0056 (Phase 4) / 0059: observe the response for any observe spec whose
     // request shape matches — REST by (method, path); GraphQL by a top-level
@@ -1006,7 +1025,8 @@ async fn evaluate_stream<'a>(
 fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
     match error {
         InterceptError::RequestRejected { .. }
-        | InterceptError::CredentialRequestRejected { .. } => Some(http::StatusCode::FORBIDDEN),
+        | InterceptError::CredentialRequestRejected { .. }
+        | InterceptError::CredentialExpired { .. } => Some(http::StatusCode::FORBIDDEN),
         InterceptError::GraphqlRejected { .. } => Some(http::StatusCode::BAD_REQUEST),
         _ => None,
     }
@@ -1015,6 +1035,9 @@ fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
 /// What the guest reads when the policy refuses a request. Only a request the
 /// grants do not cover can be fixed by granting a power.
 fn denial_message(error: &InterceptError) -> String {
+    if let InterceptError::CredentialExpired { .. } = error {
+        return format!("{error}. Create a new session with a current credential.");
+    }
     let grantable = match error {
         InterceptError::RequestRejected { .. } => true,
         InterceptError::GraphqlRejected { reason } => *reason == GRAPHQL_NOT_PERMITTED,

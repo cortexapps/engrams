@@ -507,6 +507,125 @@ async fn injects_header_on_allowed_request() {
     );
 }
 
+/// A per-session header value the API caller gave at create: a static entry
+/// with no request policy and an optional expiry.
+fn session_value_entry(
+    value: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> InjectEntry {
+    InjectEntry {
+        header_name: "Authorization".into(),
+        header_template: "{}".into(),
+        allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
+        policy: RequestPolicy::default(),
+        mint_source: None,
+        cred: RefreshableCred::new(value.into(), expires_at),
+    }
+}
+
+/// Send one HTTP/1.1 request through `intercept::run` with `inj` and return
+/// the proxy outcome, what the guest read, and what the upstream saw.
+async fn run_one_request(
+    inj: InjectEntry,
+    request: &'static [u8],
+) -> (Result<(), InterceptError>, String, String) {
+    let ca = ca();
+    let mint = Arc::new(CertMint::new(ca.clone()));
+    let server_cfg = build_server_config(mint);
+    let client_cfg = build_client_config();
+    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_addr = fake_upstream(captured.clone()).await;
+    let (client_to_proxy, proxy_from_client) = tokio::io::duplex(64 * 1024);
+    let resolver = Arc::new(StaticResolver::new().with("fake-upstream", upstream_addr));
+    let proxy_task = tokio::spawn(async move {
+        let injects: Vec<&InjectEntry> = vec![&inj];
+        intercept::run(
+            proxy_from_client,
+            Vec::new(),
+            resolver,
+            intercept::StreamContext {
+                sni: "fake-upstream",
+                port: upstream_addr.port(),
+                secrets: &[],
+                injects: &injects,
+                observes: &[],
+                foreign_placeholders: &[],
+                session_id: SessionId::new(),
+                sink: None,
+                refresher: None,
+            },
+            server_cfg,
+            client_cfg,
+        )
+        .await
+    });
+    let mut tls_client = tls_client_to(&ca, client_to_proxy).await;
+    tls_client.write_all(request).await.unwrap();
+    tls_client.flush().await.unwrap();
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tls_client.read_to_end(&mut resp),
+    )
+    .await;
+    drop(tls_client);
+    let outcome = proxy_task.await.unwrap();
+    let seen = String::from_utf8(captured.lock().clone()).unwrap();
+    (outcome, String::from_utf8_lossy(&resp).into_owned(), seen)
+}
+
+// A per-session value with no request policy covers every method and path on
+// its host, and replaces an Authorization header the guest sent.
+#[tokio::test]
+async fn session_value_is_injected_on_any_request_and_replaces_the_guest_header() {
+    let inj = session_value_entry(
+        "Basic dXNlcjp0MQ==",
+        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+    );
+    let (outcome, _resp, seen) = run_one_request(
+        inj,
+        b"POST /o/r.git/git-upload-pack HTTP/1.1\r\nHost: fake-upstream\r\n\
+          Authorization: Basic Z3Vlc3Q=\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    outcome.expect("the proxy must complete a permitted request");
+    assert!(
+        seen.contains("Authorization: Basic dXNlcjp0MQ==\r\n"),
+        "upstream must see the session value; got: {seen}",
+    );
+    assert!(
+        !seen.contains("Z3Vlc3Q="),
+        "the guest's own Authorization must be replaced; got: {seen}",
+    );
+}
+
+// Past its expiry a static value is never sent, and the request is refused
+// with a 403 instead of going out without the header.
+#[tokio::test]
+async fn expired_session_value_refuses_the_request() {
+    let inj = session_value_entry(
+        "Basic dXNlcjp0MQ==",
+        Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
+    );
+    let (outcome, resp, seen) = run_one_request(
+        inj,
+        b"GET /o/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+          Host: fake-upstream\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(InterceptError::CredentialExpired { .. })),
+        "expected CredentialExpired, got: {outcome:?}",
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "an expired credential must answer 403; got: {resp:?}",
+    );
+    assert!(resp.contains("expired"), "{resp}");
+    assert!(!resp.contains("dXNlcjp0MQ=="), "{resp}");
+    assert!(seen.is_empty(), "upstream must see nothing; got: {seen}");
+}
+
 // 2026-07-21 regression: the gate/inject/substitute passes see only the FIRST
 // request on an intercepted connection — everything after the buffered prefix
 // streams verbatim. A keep-alive client's second request therefore reached the

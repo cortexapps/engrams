@@ -121,6 +121,14 @@ impl InjectEntry {
         self.cred.secret()
     }
 
+    /// A static credential (no `mint_source`) past its `expires_at`. The
+    /// proxy never sends it and refuses the request instead. A minted
+    /// credential is re-minted near expiry instead (see
+    /// [`Self::refresh_if_stale`]).
+    pub fn expired(&self) -> bool {
+        self.mint_source.is_none() && self.cred.expired()
+    }
+
     /// WS4: if this is a refreshable (minted) entry within 5 min of expiry,
     /// re-mint it via `refresher`, single-flighted so concurrent connections
     /// re-mint at most once. On refresh failure the STALE secret is kept — a
@@ -222,6 +230,13 @@ impl RefreshableCred {
 
     fn secret(&self) -> String {
         self.current.read().secret.clone()
+    }
+
+    fn expired(&self) -> bool {
+        self.current
+            .read()
+            .expires_at
+            .is_some_and(|exp| exp <= crate::time_source::wall_now())
     }
 
     /// Is the credential comfortably inside its validity window? A static secret
@@ -986,6 +1001,59 @@ mod tests {
         e.refresh_if_stale(SessionId::new(), &r).await;
         assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(e.secret(), "static");
+    }
+
+    #[test]
+    fn only_a_static_entry_past_its_expiry_is_expired() {
+        let static_entry = |expires_at| InjectEntry {
+            mint_source: None,
+            ..mint_entry("Basic dXNlcjp0MQ==", expires_at)
+        };
+        assert!(!static_entry(None).expired());
+        assert!(!static_entry(Some(Utc::now() + Duration::hours(1))).expired());
+        assert!(static_entry(Some(Utc::now() - Duration::seconds(1))).expired());
+        // A minted entry past its expiry is re-minted, not refused.
+        assert!(!mint_entry("stale", Some(Utc::now() - Duration::seconds(1))).expired());
+    }
+
+    /// Two sessions inject different values for the same host name. Each
+    /// guest IP resolves to its own session, so each gets its own value.
+    #[test]
+    fn two_sessions_get_their_own_value_for_the_same_host() {
+        let session = |ip: &str, value: &str| SessionState {
+            session_id: SessionId::new(),
+            guest_ip: Ipv4Addr::from_str(ip).unwrap(),
+            network_allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+            secrets: Vec::new(),
+            injects: vec![InjectEntry {
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+                policy: RequestPolicy::default(),
+                mint_source: None,
+                cred: RefreshableCred::new(value.into(), None),
+            }],
+            observes: Vec::new(),
+            ..state()
+        };
+        let registry = Registry::new();
+        registry.register(session("10.200.0.2", "Bearer t1"));
+        registry.register(session("10.200.0.6", "Bearer t2"));
+        let value_for = |ip: &str| {
+            let state = registry.lookup(Ipv4Addr::from_str(ip).unwrap()).unwrap();
+            let Decision::Intercept { injects, .. } = state.decide("git.example.test") else {
+                panic!("an inject host is intercepted");
+            };
+            crate::inject::rendered_headers(&injects).unwrap()
+        };
+        assert_eq!(
+            value_for("10.200.0.2"),
+            vec![("Authorization".to_string(), "Bearer t1".to_string())]
+        );
+        assert_eq!(
+            value_for("10.200.0.6"),
+            vec![("Authorization".to_string(), "Bearer t2".to_string())]
+        );
     }
 
     #[tokio::test]
