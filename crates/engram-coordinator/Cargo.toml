@@ -30,7 +30,7 @@ catalog = [
 ]
 # Connector credentials for sessions: minted inject credentials, the in-session
 # git forge, org secrets, and the mint and integration-op app services.
-integrations = ["dep:engram-git-github"]
+integrations = ["dep:engram-git-github", "dep:reqwest"]
 # The sealed OAuth credential store, its grant flows and refresh loops, and the
 # OAuth credential app service. OAuth credentials reach a session through the
 # integrations plane, so this feature needs it.
@@ -85,8 +85,8 @@ tar = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 sqlx.workspace = true
-# Outbound HTTP for the connector "test connection" probe (MintService.RunConnectorTest).
-reqwest.workspace = true
+# Outbound HTTP for credential minting and integration ops.
+reqwest = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
