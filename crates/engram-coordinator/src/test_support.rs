@@ -36,20 +36,25 @@ pub(crate) fn sim_state(
 
 /// A loopback stand-in for the orchestrator's connection credential broker.
 /// It records each request and answers `tok-1`, `tok-2`, ...
+#[cfg(feature = "integrations")]
 pub(crate) struct FakeConnectionBroker {
     url: String,
     requests: Arc<parking_lot::Mutex<Vec<FakeBrokerRequest>>>,
 }
 
+#[cfg(feature = "integrations")]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FakeBrokerRequest {
     pub authorization: String,
     pub body: serde_json::Value,
 }
 
+#[cfg(feature = "integrations")]
 pub(crate) const FAKE_BROKER_BEARER: &str = "broker-secret";
+#[cfg(feature = "integrations")]
 pub(crate) const FAKE_BROKER_EXPIRY: &str = "2030-01-01T00:00:00Z";
 
+#[cfg(feature = "integrations")]
 impl FakeConnectionBroker {
     pub(crate) async fn start() -> Self {
         let requests: Arc<parking_lot::Mutex<Vec<FakeBrokerRequest>>> = Arc::default();

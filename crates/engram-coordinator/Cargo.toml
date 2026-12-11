@@ -107,6 +107,10 @@ tempfile = "3"
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+# `enable_reuse_live_pg` builds image layers. The crate depends on these
+# only with `catalog`.
+flate2.workspace = true
+tar.workspace = true
 rsa.workspace = true
 rand_core06.workspace = true
 # ADR 0099 H3: the event-stream ordering property. Example tests all

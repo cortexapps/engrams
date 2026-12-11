@@ -372,13 +372,20 @@ jobs:
       - name: cargo check --workspace --all-targets
         if: always()
         run: cargo check --workspace --all-targets
-      # The coordinator's optional features (catalog, integrations, oauth)
-      # are all default-on, so the workspace steps above never build the
-      # coordinator without them. Clippy also type-checks, so this one step
-      # keeps the slim build compiling and warning-free.
-      - name: cargo clippy -p engram-coordinator --no-default-features -- -D warnings
+      # The coordinator's optional features are all default-on, so the
+      # workspace steps above build it only with every feature. Clippy also
+      # type-checks, so this step keeps each other valid feature set, test
+      # targets included, compiling and warning-free. `oauth` implies
+      # `integrations`.
+      - name: cargo clippy engram-coordinator, each feature set
         if: always()
-        run: cargo clippy -p engram-coordinator --no-default-features -- -D warnings
+        run: |
+          for features in "" catalog integrations catalog,integrations oauth; do
+            echo "::group::features: ${features:-none}"
+            cargo clippy -p engram-coordinator --all-targets --no-default-features \
+              --features "$features" -- -D warnings
+            echo "::endgroup::"
+          done
       # Catch dep additions that didn't regenerate workspace-hack, AND
       # any hand edit to it. Run `just hakari` locally and commit
       # `workspace-hack/Cargo.toml` if this fails.
@@ -537,6 +544,12 @@ jobs:
       - name: cargo nextest run --workspace
         if: always()
         run: cargo nextest run --workspace --no-fail-fast
+      # The coordinator's feature checks refuse work only in a build that
+      # leaves a feature out, so its unit tests also run without the
+      # default features.
+      - name: cargo nextest run engram-coordinator --no-default-features
+        if: always()
+        run: cargo nextest run -p engram-coordinator --no-default-features --lib --no-fail-fast
 
       # Postgres-gated ignored tests — the FC `#[ignore]` set needs KVM
       # so we don't try to run them here. Scoping by `--test` keeps us

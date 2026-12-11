@@ -322,21 +322,27 @@ mod tests {
         }
     }
 
+    /// `result` is a refusal naming `feature` exactly when the build lacks it.
+    fn assert_refused_without(feature: Feature, result: Result<(), ApiError>) {
+        if feature.enabled() {
+            result.unwrap_or_else(|e| panic!("the build includes `{}`: {e}", feature.name()));
+        } else {
+            match result {
+                Err(ApiError::FeatureDisabled(m)) => {
+                    assert!(m.contains(&format!("`{}`", feature.name())), "{m}")
+                }
+                other => panic!("expected FeatureDisabled, got {other:?}"),
+            }
+        }
+    }
+
     /// Runs in every feature set: a build without a feature refuses the
     /// request that needs it, and a build with it accepts the request.
     #[test]
     fn check_create_refuses_exactly_the_missing_features() {
         let mut req = request();
         req.capabilities = vec!["github:contents:read".into()];
-        let result = check_create(&req);
-        if Feature::Integrations.enabled() {
-            result.expect("the build includes `integrations`");
-        } else {
-            match result {
-                Err(ApiError::FeatureDisabled(m)) => assert!(m.contains("`integrations`"), "{m}"),
-                other => panic!("expected FeatureDisabled, got {other:?}"),
-            }
-        }
+        assert_refused_without(Feature::Integrations, check_create(&req));
 
         let mut req = request();
         req.integration_policy = Some(IntegrationPolicy {
@@ -347,14 +353,22 @@ mod tests {
             }))],
             ..Default::default()
         });
-        let result = check_create(&req);
-        if Feature::OAuth.enabled() {
-            result.expect("the build includes `oauth`");
-        } else {
-            match result {
-                Err(ApiError::FeatureDisabled(m)) => assert!(m.contains("`oauth`"), "{m}"),
-                other => panic!("expected FeatureDisabled, got {other:?}"),
+        assert_refused_without(Feature::OAuth, check_create(&req));
+    }
+
+    /// The rule `check_stored` applies to what it reads back.
+    #[test]
+    fn a_stored_session_is_refused_exactly_without_its_features() {
+        let stored = |capabilities, oauth_binding| {
+            Needs {
+                capabilities,
+                oauth_binding,
+                policy: None,
             }
-        }
+            .check()
+        };
+        stored(false, false).expect("a session without credentials needs no feature");
+        assert_refused_without(Feature::Integrations, stored(true, false));
+        assert_refused_without(Feature::OAuth, stored(false, true));
     }
 }
