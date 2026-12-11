@@ -99,6 +99,58 @@ fn to_sealed_cred(sealed: &SealedOrgSecret) -> Result<SealedCred, SecretError> {
     })
 }
 
+/// A GitHub App key from the boot environment, served under the canonical
+/// `github_app.*` secret names.
+pub struct GitHubAppKey {
+    app_id: String,
+    private_key_pem: String,
+}
+
+impl GitHubAppKey {
+    /// Fails on a malformed private key, so a bad key fails boot.
+    pub fn new(app_id: String, private_key_pem: String) -> Result<Self, crate::CoordinatorError> {
+        engram_git_github::GitHubApp::new(app_id.clone(), &private_key_pem)
+            .map_err(|e| crate::CoordinatorError::Config(format!("github integration: {e}")))?;
+        Ok(Self {
+            app_id,
+            private_key_pem,
+        })
+    }
+}
+
+/// The session secret store: admin-entered org secrets, then the boot GitHub
+/// App key, then the deployment backend in `services.secrets`.
+pub(crate) fn session_secret_store(
+    services: &crate::Services,
+    github_app: Option<GitHubAppKey>,
+) -> Arc<dyn SecretStore> {
+    // An org secret (profile secret, inject credential, GitHub App mint key)
+    // resolves first. Anything it does not hold falls through to the
+    // deployment backend (image and manifest secrets, ops-provisioned refs).
+    let mut layers: Vec<Arc<dyn SecretStore>> = vec![Arc::new(OrgSecretBackend::new(
+        services.meta.clone(),
+        services.kek.clone(),
+    ))];
+    // The boot GitHub App key must come before the deployment backend: GCP
+    // Secret Manager cannot resolve the synthetic `github_app.*` names and
+    // returns an `Err`, which `LayeredSecretStore` returns before it reaches
+    // a later layer. This layer holds only `github_app.*`, so it cannot
+    // shadow an image or profile secret.
+    if let Some(key) = github_app {
+        layers.push(Arc::new(engram_core::traits::StaticSecretStore::new(
+            std::collections::HashMap::from([
+                ("github_app.app_id".to_string(), key.app_id),
+                (
+                    "github_app.private_key_pem".to_string(),
+                    key.private_key_pem,
+                ),
+            ]),
+        )));
+    }
+    layers.push(services.secrets.clone());
+    Arc::new(engram_core::traits::LayeredSecretStore::new(layers))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

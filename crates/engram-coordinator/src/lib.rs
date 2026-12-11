@@ -137,8 +137,51 @@ pub struct Services {
     pub entropy: Arc<dyn engram_core::traits::Entropy>,
 }
 
+/// Session credential sources that the deployment configures at boot.
+#[derive(Default)]
+pub struct SessionCredentials {
+    /// The git forge's GitHub App key from the boot environment. An org
+    /// secret of the same name wins over it.
+    #[cfg(feature = "integrations")]
+    pub github_app: Option<org_secrets::GitHubAppKey>,
+}
+
+/// Build the coordinator state from the deployment's services.
+///
+/// Boot fails when the environment configures a feature this build does not
+/// include. With `integrations`, the session secret store resolves org
+/// secrets first, then the boot GitHub App key, then the deployment backend
+/// in `services.secrets`; and the integration broker reaches the
+/// orchestrator's connection broker when the environment names one.
+pub fn build_state(
+    cfg: CoordinatorConfig,
+    services: Services,
+    host_registry: Arc<HostRegistry>,
+    credentials: SessionCredentials,
+) -> Result<AppState, CoordinatorError> {
+    feature::check_env(|name| std::env::var(name).ok()).map_err(CoordinatorError::Config)?;
+    let SessionCredentials {
+        #[cfg(feature = "integrations")]
+        github_app,
+    } = credentials;
+    #[cfg(feature = "integrations")]
+    let services = Services {
+        secrets: org_secrets::session_secret_store(&services, github_app),
+        ..services
+    };
+    let app = AppState::new_with_registry(cfg, services, host_registry);
+    #[cfg(feature = "integrations")]
+    let app = {
+        let mut app = app;
+        app.integrations = integrations::IntegrationBroker::from_env();
+        app
+    };
+    Ok(app)
+}
+
 /// Serve the coordinator until a shutdown signal: the HTTP API, the app
-/// gRPC surface, and every background driver.
+/// gRPC surface, and every background driver. [`build_state`] builds the
+/// state.
 ///
 /// `in_proc_local` is the `--mode=all` in-process host. Its backend is
 /// wrapped in a `LocalHostClient` that shares the AppState's `HarnessHub`,
@@ -148,19 +191,18 @@ pub async fn run_with_registry_and_local(
     cfg: CoordinatorConfig,
     services: Services,
     host_registry: Arc<HostRegistry>,
+    credentials: SessionCredentials,
     in_proc_local: Option<(
         engram_core::HostId,
         Arc<dyn engram_core::traits::SandboxBackend>,
     )>,
 ) -> Result<(), CoordinatorError> {
-    let app = AppState::new_with_registry(cfg.clone(), services, host_registry);
-    #[cfg(feature = "integrations")]
-    let app = {
-        let mut app = app;
-        app.integrations = crate::integrations::IntegrationBroker::from_env();
-        app
-    };
-    let state = Arc::new(app);
+    let state = Arc::new(build_state(
+        cfg.clone(),
+        services,
+        host_registry,
+        credentials,
+    )?);
     #[cfg(feature = "oauth")]
     {
         crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
