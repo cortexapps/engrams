@@ -13,10 +13,11 @@
 //! suffered from DNS re-resolve drift and duplicated the secret
 //! broker's hostname allowlist at a different layer (L3 vs L7).
 //! The proxy is now the single source of truth: iptables shrinks to
-//! a static ruleset applied once at host-agent startup that drops
-//! everything except VM→proxy and VM→DNS, plus standard hard-isolation
-//! drops (RFC1918, link-local, loopback, inter-VM). Per-VM
-//! provisioning is now just TAP creation.
+//! a static ruleset applied once at host-agent startup. Guest packets
+//! are matched by the interface they arrive on: none is forwarded, only
+//! the proxy, DNS and gateway pinholes reach the host, and a forged
+//! source address is dropped.
+//! Per-VM provisioning is TAP (or netns + veth) creation only.
 //!
 //! **Invariant: two deliberate subprocess spawns per happy-path
 //! restore.** Everything in the per-VM netns leg is netlink/ioctl
@@ -289,285 +290,228 @@ pub fn tap_name_for(sandbox_id: SandboxId) -> String {
     format!("tap-engr-{prefix}")
 }
 
-/// Static iptables ruleset applied once per host-agent at startup.
-/// All policy lives at the proxy now; iptables is hard isolation +
-/// proxy-redirect only.
+/// Interface patterns a guest's packets enter the host root netns on:
+/// the cold path's TAP and the warm path's host-side veth. Every guest
+/// rule matches on these, not on a source address, because the guest
+/// chooses its source address and cannot choose its interface.
+const GUEST_IFACES: [&str; 2] = ["tap-engr-+", "vh-engr-+"];
+
+/// A chain the host-agent owns, jumped to from the top of `hook`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OwnedChain {
+    pub table: &'static str,
+    pub hook: &'static str,
+    pub name: &'static str,
+}
+
+/// Drops a guest packet whose source address does not route back out
+/// the interface it came in on: a guest cannot use another guest's
+/// address, or any address it does not own.
+pub const GUEST_RAW_CHAIN: OwnedChain = OwnedChain {
+    table: "raw",
+    hook: "PREROUTING",
+    name: "ENGRAM-GUEST-RAW",
+};
+
+/// What a guest may send to the host itself: replies to host-opened
+/// flows and the pinhole ports. Everything else is dropped.
+pub const GUEST_INPUT_CHAIN: OwnedChain = OwnedChain {
+    table: "filter",
+    hook: "INPUT",
+    name: "ENGRAM-GUEST-INPUT",
+};
+
+/// Nothing from a guest is forwarded. Guest egress reaches the proxy
+/// by REDIRECT, which delivers it locally (INPUT), never through FORWARD.
+pub const GUEST_FORWARD_CHAIN: OwnedChain = OwnedChain {
+    table: "filter",
+    hook: "FORWARD",
+    name: "ENGRAM-GUEST-FORWARD",
+};
+
+/// The owned chains, in the order `iptables-restore` applies them.
+pub const OWNED_CHAINS: [&OwnedChain; 3] =
+    [&GUEST_RAW_CHAIN, &GUEST_INPUT_CHAIN, &GUEST_FORWARD_CHAIN];
+
+/// Comment on each hook-to-chain jump.
+const GUEST_JUMP_COMMENT: &str = "engram-guest-isolation";
+
+/// The rules of the owned guest chains, as `(chain, rule)` pairs in
+/// order. The chains hold the whole guest filter policy; the hooks hold
+/// only a jump at position 1, so a rule another agent adds to a hook
+/// (kube-proxy, a CNI, a node image's firewall) cannot sit in front of it.
 ///
-/// `proxy_port`: when Some, REDIRECT VM→tcp/443 to that port (the
-/// proxy runs on `127.0.0.1:port` per the coord wiring) AND apply a
-/// final FORWARD DROP so the proxy is the only egress path. In
-/// production this is ALWAYS Some — the egress proxy is mandatory
-/// (issue #240) and host-agent refuses to start without it. `None`
-/// is reachable only from in-process tests / non-FC dev backends; it
-/// still applies the final FORWARD DROP (no public-resolver ACCEPT),
-/// so no code path leaves a guest with an unfiltered DNS route.
-///
-/// `dns_port`: when proxy mode is on, where the filtering DNS proxy
-/// is bound. Iptables REDIRECTs guest `{udp,tcp}/53` to this port
-/// so the proxy can enforce `allow_hosts` on resolution. Defaults to
-/// 5353 if the caller passes `None` while proxy mode is on —
-/// matching the default in `engram-egress-proxy::ProxyConfig::new`
-/// (chosen to avoid the systemd-resolved bind on 127.0.0.53:53).
-///
-/// `guest_gateway_port`: where the session-scoped host service gateway is
-/// bound. Guest traffic to 169.254.169.254:80 is redirected there. Native
-/// tunnel routes and compatibility metadata adapters share this listener.
-///
-/// `guest_otel_port`: ADR 0019 / #526 phase 2 (in-guest OTLP export).
-/// When the host is configured with a guest-reachable collector
-/// endpoint (`ENGRAM_GUEST_OTEL_ENDPOINT` → `engram_otel=` on the
-/// cold-boot kernel cmdline), the guest dials its default gateway —
-/// the slot-0 TAP at 10.200.0.1, a host-local IP — on this port, and
-/// the packet hits the host INPUT chain where the blanket
-/// `-s {pool} -j DROP` would eat it. This opens a tcp pinhole for
-/// exactly that port, from the pool only, ordered BEFORE the drop.
-/// The otelcol sidecar binds 0.0.0.0 under hostNetwork, so local
-/// delivery on the gateway IP reaches it. Forged/spammy spans from an
-/// untrusted guest are an accepted risk, handled collector-side
-/// (memory_limiter + the receiver comment in
-/// `deploy/otel/collector-gcp.yaml`) — same posture as the proxy DNS
-/// pinhole above it. `None` (the default) renders no rule.
-pub fn host_startup_lines(
+/// `proxy_port`, `dns_port` and `guest_gateway_port` open INPUT pinholes
+/// only when `proxy_port` is `Some` (the ports the REDIRECTs in
+/// [`host_nat_lines`] deliver to). `guest_otel_port` opens the in-guest
+/// OTLP export pinhole: the guest dials its gateway on that port, and
+/// the otelcol sidecar binds 0.0.0.0 under hostNetwork. Forged spans from
+/// a guest are an accepted risk, handled collector-side.
+pub fn guest_chain_rules(
     proxy_port: Option<u16>,
     dns_port: Option<u16>,
     guest_gateway_port: Option<u16>,
     guest_otel_port: Option<u16>,
-) -> Vec<String> {
+) -> Vec<(&'static OwnedChain, String)> {
     let dns_port = dns_port.unwrap_or(DEFAULT_DNS_PORT);
-    let pool = ENGRAM_POOL_CIDR;
-    let mut out = Vec::new();
-
-    // 1. Inter-VM block — once. (-I prepends so this beats anything
-    //    distro-installed.)
-    out.push(format!(
-        "-I FORWARD 1 -s {pool} -d {pool} -j DROP \
-         -m comment --comment engram-isolate-vm-vm",
-    ));
-
-    // 2. Host-LAN protection: VMs can't reach RFC1918 / link-local
-    //    / loopback (the host's own private networks are off-limits).
-    for net in HOST_LAN_BLOCK {
-        out.push(format!(
-            "-A FORWARD -s {pool} -d {net} -j DROP \
-             -m comment --comment engram-host-lan",
-        ));
-    }
-
-    // 3. host-INPUT protection: VMs can't reach the host directly
-    //    (no SSH, no coord HTTP). EXCEPT: when proxy mode is on,
-    //    the PREROUTING REDIRECT rewrites the destination IP to
-    //    localhost; the rewritten packet still has the VM's source
-    //    IP and hits the INPUT chain on its way to the proxy's
-    //    listening sockets. So we need explicit ACCEPTs for the
-    //    proxy's TCP/443 port AND its DNS port (53, both udp + tcp)
-    //    before the blanket DROP. Order matters: ACCEPT first,
-    //    DROP after.
-    //
-    //    ADR 0014 issue #6 follow-up: the host-agent's ProxyShell
-    //    tunnel dials the in-guest ttyd from host root (cold path)
-    //    or from the per-VM netns (warm path). Either way, the
-    //    guest's SYN+ACK reply comes back to host root with
-    //    src=10.200.0.x dst=10.200.0.1, hits the INPUT chain, and
-    //    the blanket DROP below catches it (no specific dport ACCEPT
-    //    matches the host's ephemeral source port). Result: every
-    //    host→VM TCP dial hangs until ETIMEDOUT and the SHELL tab
-    //    fails. Fix: accept ESTABLISHED + RELATED return traffic
-    //    from the pool BEFORE the DROP. This only permits return
-    //    traffic for flows the host initiated — it does NOT widen
-    //    the VM→host attack surface (new VM-initiated flows still
-    //    hit the DROP). Required for ProxyShell to actually reach
-    //    ttyd.
-    out.push(format!(
-        "-A INPUT -s {pool} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT \
-         -m comment --comment engram-host-input-established",
-    ));
+    let mut pinholes = Vec::new();
     if let Some(port) = proxy_port {
-        // `-I INPUT 1` (insert-at-top), NOT `-A` (append): these
-        // ACCEPTs MUST sit before the `engram-host-input` blanket DROP,
-        // and `-A` only lands them there when the DROP isn't present
-        // yet. Across a host-agent restart the DROP already exists, so
-        // an appended ACCEPT falls AFTER it and every REDIRECTed proxy
-        // packet is silently dropped (session stuck at run_started —
-        // observed on the fc-colima dev rig when the proxy port changed
-        // 0→8443 between runs). Inserting at the top is order-
-        // independent of history and can't open an isolation gap
-        // (adding a pool-scoped ACCEPT above the DROP only ever narrows
-        // what the DROP catches). `purge_engram_proxy_rules` clears any
-        // prior copy first so these re-insert cleanly every startup.
-        out.push(format!(
-            "-I INPUT 1 -s {pool} -p tcp --dport {port} -j ACCEPT \
-             -m comment --comment engram-proxy-input",
-        ));
-        out.push(format!(
-            "-I INPUT 1 -s {pool} -p udp --dport {dns_port} -j ACCEPT \
-             -m comment --comment engram-proxy-dns-input",
-        ));
-        out.push(format!(
-            "-I INPUT 1 -s {pool} -p tcp --dport {dns_port} -j ACCEPT \
-             -m comment --comment engram-proxy-dns-input",
-        ));
-        if let Some(guest_gateway_port) = guest_gateway_port {
-            out.push(format!(
-                "-I INPUT 1 -s {pool} -p tcp --dport {guest_gateway_port} -j ACCEPT \
-                 -m comment --comment engram-guest-gateway-input",
-            ));
+        pinholes.push(format!("-p tcp --dport {port}"));
+        pinholes.push(format!("-p udp --dport {dns_port}"));
+        pinholes.push(format!("-p tcp --dport {dns_port}"));
+        if let Some(port) = guest_gateway_port {
+            pinholes.push(format!("-p tcp --dport {port}"));
         }
     }
     if let Some(port) = guest_otel_port {
-        // In-guest OTLP export pinhole (see the doc comment). Must
-        // precede the blanket DROP below. `-I INPUT 1` (insert-at-top),
-        // NOT `-A` (append), for the SAME reason as the proxy pinholes
-        // above (ADR 0083 / #595): across a host-agent restart the DROP
-        // already exists, so an appended ACCEPT falls AFTER it and the
-        // guest's collector dial is silently dropped once the otel port
-        // changes under a config roll. `purge_engram_proxy_rules` clears
-        // any prior copy first so this re-inserts cleanly every startup.
-        out.push(format!(
-            "-I INPUT 1 -s {pool} -p tcp --dport {port} -j ACCEPT \
-             -m comment --comment engram-guest-otlp-input",
+        pinholes.push(format!("-p tcp --dport {port}"));
+    }
+
+    let mut out = Vec::new();
+    for iface in GUEST_IFACES {
+        out.push((
+            &GUEST_RAW_CHAIN,
+            format!("-i {iface} -m rpfilter --invert -j DROP"),
         ));
     }
-    out.push(format!(
-        "-A INPUT -s {pool} -j DROP -m comment --comment engram-host-input",
-    ));
-
-    if let Some(port) = proxy_port {
-        // 4a. PROXY mode: REDIRECT VM→tcp/443 to the local proxy
-        //     port. We install the rule TWICE, once for each input
-        //     interface that VM traffic can arrive on:
-        //
-        //     - `tap-engr-+`: cold-create path. The TAP sits in host
-        //       root netns (the pre-M1.16 layout we still take for
-        //       fresh sandboxes), so VM packets enter root netns
-        //       directly via the TAP.
-        //     - `vh-engr-+`: warm-restore path. The TAP lives inside
-        //       a per-VM netns; in root netns the VM's packets
-        //       arrive via the host-side veth (vh-engr-XXXXXX), not
-        //       the TAP. The TAP-only rule never fired for warm
-        //       restores (observed in prod 2026-05-20: packet
-        //       counters stuck at 0, the default-deny FORWARD
-        //       downstream was silently blackholing every outbound
-        //       API call from the harness).
-        //
-        //     Eventually the cold-create path should also use a per-
-        //     VM netns (ADR 0014 "Open questions"), at which point
-        //     the tap-engr-+ rule becomes dead code. Keep both for
-        //     now so neither path silently bypasses the proxy.
-        out.push(format!(
-            "-t nat -A PREROUTING -i tap-engr-+ -p tcp --dport 443 \
-             -j REDIRECT --to-port {port} \
-             -m comment --comment engram-proxy-redirect",
+    for iface in GUEST_IFACES {
+        // Replies to flows the host opened (the shell tunnel to the
+        // in-guest ttyd). A guest cannot open a new flow with this.
+        out.push((
+            &GUEST_INPUT_CHAIN,
+            format!("-i {iface} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"),
         ));
-        out.push(format!(
-            "-t nat -A PREROUTING -i vh-engr-+ -p tcp --dport 443 \
-             -j REDIRECT --to-port {port} \
-             -m comment --comment engram-proxy-redirect",
-        ));
-        if let Some(guest_gateway_port) = guest_gateway_port {
-            // GKE nodes install a metadata-concealment DNAT near the top of
-            // PREROUTING before the host-agent starts. Appending these rules
-            // lets that broader rule capture 169.254.169.254:80 first, so the
-            // guest sees GKE's 403 instead of the session-scoped gateway.
-            // Insert our interface-specific redirects at the head of the
-            // chain. They affect only Engrams VM traffic and must win before
-            // any platform metadata rule. The destination remains the standard
-            // link-local metadata address so existing cloud SDKs need no shim.
-            for interface in ["tap-engr-+", "vh-engr-+"] {
-                out.push(format!(
-                    "-t nat -I PREROUTING 1 -i {interface} -p tcp \
-                     -d 169.254.169.254 --dport 80 \
-                     -j REDIRECT --to-port {guest_gateway_port} \
-                     -m comment --comment engram-guest-gateway-redirect",
-                ));
-            }
+        for pinhole in &pinholes {
+            out.push((
+                &GUEST_INPUT_CHAIN,
+                format!("-i {iface} {pinhole} -j ACCEPT"),
+            ));
         }
-        // 4b. REDIRECT VM DNS (both transports) to the local DNS
-        //     proxy on :53. This catches queries to ANY upstream IP
-        //     the guest tries — 1.1.1.1, 8.8.8.8, even attacker-
-        //     controlled — and routes them through the filtering
-        //     proxy. The proxy then enforces `allow_hosts` on the
-        //     QNAME, closing the DNS-exfiltration channel. Without
-        //     these rules, the guest could resolve arbitrary names
-        //     even when every TCP connection downstream was blocked.
-        //
-        //     Same dual-interface story as 4a (tap-engr-+ for cold-
-        //     create, vh-engr-+ for warm-restore).
-        out.push(format!(
-            "-t nat -A PREROUTING -i tap-engr-+ -p udp --dport 53 \
-             -j REDIRECT --to-port {dns_port} \
-             -m comment --comment engram-dns-redirect",
-        ));
-        out.push(format!(
-            "-t nat -A PREROUTING -i vh-engr-+ -p udp --dport 53 \
-             -j REDIRECT --to-port {dns_port} \
-             -m comment --comment engram-dns-redirect",
-        ));
-        out.push(format!(
-            "-t nat -A PREROUTING -i tap-engr-+ -p tcp --dport 53 \
-             -j REDIRECT --to-port {dns_port} \
-             -m comment --comment engram-dns-redirect",
-        ));
-        out.push(format!(
-            "-t nat -A PREROUTING -i vh-engr-+ -p tcp --dport 53 \
-             -j REDIRECT --to-port {dns_port} \
-             -m comment --comment engram-dns-redirect",
-        ));
-        // 4c. After the REDIRECT, the connection is destined for
-        //     the host's local socket; iptables FORWARD doesn't
-        //     see it. So we don't need a separate ACCEPT for that
-        //     traffic. We DO still want to forbid any *other*
-        //     egress: drop everything else from the pool. Notably,
-        //     there's no longer an unconditional ACCEPT for
-        //     VM→1.1.1.1:53 — every DNS query must come through
-        //     the proxy via REDIRECT.
-        out.push(format!(
-            "-A FORWARD -s {pool} -j DROP \
-             -m comment --comment engram-default-deny",
-        ));
-    } else {
-        // 4d. NO-PROXY mode is reachable ONLY from in-process tests and
-        //     the non-FC dev backends that provision no guest network
-        //     (issue #240 removed the production opt-out: the egress
-        //     proxy is mandatory and host-agent fails to start without
-        //     it). There is deliberately NO public-resolver ACCEPT here
-        //     — an earlier `ACCEPT VM→1.1.1.1:53` was a DNS-tunnel
-        //     exfiltration channel. Apply the same default-deny so no
-        //     code path leaves a guest with an unfiltered route to a
-        //     public resolver. If a test genuinely needs egress, it
-        //     runs the real proxy with a permissive `allow_hosts`.
-        out.push(format!(
-            "-A FORWARD -s {pool} -j DROP \
-             -m comment --comment engram-default-deny",
-        ));
+        out.push((&GUEST_INPUT_CHAIN, format!("-i {iface} -j DROP")));
     }
-
-    // 6. MASQUERADE on POSTROUTING — required regardless of proxy
-    //    mode for return traffic to reach the VM.
-    out.push(format!(
-        "-t nat -A POSTROUTING -s {pool} ! -d {pool} -j MASQUERADE \
-         -m comment --comment engram-masq",
-    ));
-
+    for iface in GUEST_IFACES {
+        out.push((&GUEST_FORWARD_CHAIN, format!("-i {iface} -j DROP")));
+    }
     out
 }
 
-/// Default engram CIDR. Operators override via
-/// `--fc-net-cidr 10.201.0.0/16` if they're already using
-/// `10.200.0.0/16` for something else.
-pub const ENGRAM_POOL_CIDR: &str = "10.200.0.0/16";
+/// The `iptables-restore --noflush` input that installs `rules`. Each
+/// owned chain is declared, which flushes it, then refilled; each stale
+/// jump (an `iptables -S` line of a hook) is deleted; then one jump goes
+/// in at position 1. `iptables-restore` commits each table as one
+/// transaction, so a guest packet never sees a half-built chain or a
+/// hook without its jump.
+pub fn guest_restore_script(
+    rules: &[(&'static OwnedChain, String)],
+    stale_jumps: &[(&'static OwnedChain, String)],
+) -> String {
+    let mut script = String::new();
+    let mut tables: Vec<&str> = OWNED_CHAINS.iter().map(|c| c.table).collect();
+    tables.dedup();
+    for table in tables {
+        script.push_str(&format!("*{table}\n"));
+        let chains = OWNED_CHAINS.iter().filter(|c| c.table == table);
+        for chain in chains.clone() {
+            script.push_str(&format!(":{} - [0:0]\n", chain.name));
+        }
+        for (chain, rule) in rules.iter().filter(|(c, _)| c.table == table) {
+            script.push_str(&format!("-A {} {rule}\n", chain.name));
+        }
+        for (_, line) in stale_jumps.iter().filter(|(c, _)| c.table == table) {
+            script.push_str(&line.replacen("-A ", "-D ", 1));
+            script.push('\n');
+        }
+        for chain in chains {
+            script.push_str(&format!(
+                "-I {} 1 -m comment --comment {GUEST_JUMP_COMMENT} -j {}\n",
+                chain.hook, chain.name
+            ));
+        }
+        script.push_str("COMMIT\n");
+    }
+    script
+}
+
+/// True when an `iptables -S <hook>` line jumps to `chain`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_jump_to(line: &str, chain: &OwnedChain) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words.first() == Some(&"-A")
+        && words.get(1) == Some(&chain.hook)
+        && words.windows(2).any(|w| w == ["-j", chain.name])
+}
+
+/// The nat rules applied once per host-agent at startup. The REDIRECTs
+/// send guest TCP/443 to the egress proxy and guest DNS (both
+/// transports, to any resolver the guest names) to the filtering DNS
+/// proxy, so the proxy is the only egress path. REDIRECT rewrites the
+/// destination to the primary address of the incoming interface, so the
+/// redirected packet is delivered locally and the INPUT pinholes in
+/// [`guest_chain_rules`] admit it.
+///
+/// Each REDIRECT is installed for both interface families: `tap-engr-+`
+/// for the cold path (TAP in the host root netns) and `vh-engr-+` for
+/// the warm path (packets arrive in root through the per-VM netns veth).
+///
+/// `proxy_port`: in production ALWAYS `Some` — the egress proxy is
+/// mandatory and host-agent refuses to start without it. `None` is
+/// reachable only from tests and renders no rule; the guest chains then
+/// drop all guest egress.
+///
+/// `dns_port`: where the filtering DNS proxy binds. Defaults to 5353,
+/// matching `engram-egress-proxy::ProxyConfig::new` (chosen to avoid the
+/// systemd-resolved bind on 127.0.0.53:53).
+///
+/// `guest_gateway_port`: where the session-scoped host service gateway is
+/// bound. Guest traffic to 169.254.169.254:80 is redirected there.
+pub fn host_nat_lines(
+    proxy_port: Option<u16>,
+    dns_port: Option<u16>,
+    guest_gateway_port: Option<u16>,
+) -> Vec<String> {
+    let Some(port) = proxy_port else {
+        return Vec::new();
+    };
+    let dns_port = dns_port.unwrap_or(DEFAULT_DNS_PORT);
+    let mut out = Vec::new();
+    for iface in GUEST_IFACES {
+        out.push(format!(
+            "-t nat -A PREROUTING -i {iface} -p tcp --dport 443 \
+             -j REDIRECT --to-port {port} \
+             -m comment --comment engram-proxy-redirect",
+        ));
+    }
+    if let Some(guest_gateway_port) = guest_gateway_port {
+        // GKE nodes install a metadata-concealment DNAT near the top of
+        // PREROUTING before the host-agent starts. Insert these redirects
+        // at the head of the chain so they win for guest traffic. The
+        // destination stays the standard link-local metadata address so
+        // cloud SDKs need no shim.
+        for iface in GUEST_IFACES {
+            out.push(format!(
+                "-t nat -I PREROUTING 1 -i {iface} -p tcp \
+                 -d 169.254.169.254 --dport 80 \
+                 -j REDIRECT --to-port {guest_gateway_port} \
+                 -m comment --comment engram-guest-gateway-redirect",
+            ));
+        }
+    }
+    for proto in ["udp", "tcp"] {
+        for iface in GUEST_IFACES {
+            out.push(format!(
+                "-t nat -A PREROUTING -i {iface} -p {proto} --dport 53 \
+                 -j REDIRECT --to-port {dns_port} \
+                 -m comment --comment engram-dns-redirect",
+            ));
+        }
+    }
+    out
+}
 
 /// Default port the filtering DNS proxy binds on. 5353 not 53 so
 /// the host's systemd-resolved (bound on 127.0.0.53:53) can keep
 /// running for the host's own name resolution.
 pub const DEFAULT_DNS_PORT: u16 = 5353;
-
-const HOST_LAN_BLOCK: &[&str] = &[
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "169.254.0.0/16",
-    "127.0.0.0/8",
-];
 
 /// Per-sandbox network state stashed on `LiveSandbox` so destroy
 /// can release the slot and delete the TAP. No iptables per-VM —
@@ -644,15 +588,60 @@ async fn run_cmd(bin: &str, args: &[&str]) -> Result<(), NetError> {
     Ok(())
 }
 
+/// How long an iptables command waits for the xtables lock that
+/// kube-proxy and other agents on the node also take.
+#[cfg(target_os = "linux")]
+const XTABLES_WAIT_SECS: &str = "10";
+
+/// Run one iptables command line (`-t nat -C PREROUTING …`).
 #[cfg(target_os = "linux")]
 async fn run_iptables(line: &str) -> Result<(), NetError> {
-    let argv: Vec<&str> = line.split_whitespace().collect();
+    let mut argv = vec!["-w", XTABLES_WAIT_SECS];
+    argv.extend(line.split_whitespace());
     run_cmd("iptables", &argv).await
 }
 
-/// Apply the static ruleset. Idempotent — each rule has a unique
-/// `--comment` tag and we check-then-insert so a coord restart
-/// doesn't double up.
+/// `iptables -S <chain>` of `table`, or `None` when the listing fails.
+#[cfg(target_os = "linux")]
+async fn list_chain(table: &str, chain: &str) -> Option<String> {
+    let out = tokio::process::Command::new("iptables")
+        .args(["-w", XTABLES_WAIT_SECS, "-t", table, "-S", chain])
+        .output()
+        .await
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Install the owned guest chains (see [`guest_chain_rules`]) in one
+/// `iptables-restore`, moving each hook's jump to position 1.
+#[cfg(target_os = "linux")]
+async fn install_guest_chains(rules: &[(&'static OwnedChain, String)]) -> Result<(), NetError> {
+    let mut stale = Vec::new();
+    for chain in OWNED_CHAINS {
+        let listing = list_chain(chain.table, chain.hook).await.ok_or_else(|| {
+            NetError::Spawn(
+                format!("iptables -t {} -S {}", chain.table, chain.hook),
+                std::io::Error::other("listing failed"),
+            )
+        })?;
+        for line in listing.lines().filter(|l| is_jump_to(l, chain)) {
+            stale.push((chain, line.to_string()));
+        }
+    }
+    restore_iptables(
+        "iptables-restore",
+        &["--noflush", "-w", XTABLES_WAIT_SECS],
+        &guest_restore_script(rules, &stale),
+    )
+    .await
+}
+
+/// Apply the host-wide guest network policy. Idempotent, and declarative
+/// across restarts: the owned chains are rebuilt from the current
+/// arguments, the nat rules of earlier runs are purged and re-added, and
+/// the rules of the earlier ruleset shape are removed.
 #[cfg(target_os = "linux")]
 pub async fn host_startup(
     proxy_port: Option<u16>,
@@ -660,19 +649,17 @@ pub async fn host_startup(
     guest_gateway_port: Option<u16>,
     guest_otel_port: Option<u16>,
 ) -> Result<(), NetError> {
+    // The warm path's per-VM netns forwards guest packets to its veth,
+    // and a new netns copies `ip_forward` from the root netns. The root
+    // FORWARD chain still drops every guest packet (`GUEST_FORWARD_CHAIN`).
     if let Err(e) = tokio::fs::write("/proc/sys/net/ipv4/ip_forward", b"1").await {
         return Err(NetError::Spawn(
             "write /proc/sys/net/ipv4/ip_forward".into(),
             e,
         ));
     }
-    // Required when proxy mode is on: iptables PREROUTING REDIRECT
-    // rewrites a guest-bound 1.2.3.4 destination to 127.0.0.1 (the
-    // proxy's listener). Without `route_localnet`, the kernel marks
-    // any 127.0.0.0/8 destination arriving on a non-loopback
-    // interface as a martian and drops it before INPUT delivery.
-    // Setting `all` covers all current and future TAPs without
-    // having to set it per-interface.
+    // A packet whose destination is in 127.0.0.0/8 arriving on a
+    // non-loopback interface is a martian unless `route_localnet` is set.
     if proxy_port.is_some() {
         if let Err(e) = tokio::fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1").await {
             return Err(NetError::Spawn(
@@ -681,34 +668,22 @@ pub async fn host_startup(
             ));
         }
     }
-    // Clear any prior engram proxy/dns/redirect/otlp rules before
-    // re-applying. The `-C`-then-insert loop below is history-BLIND: if a
-    // previous host_startup ran with a different `proxy_port`/`dns_port`/
-    // `guest_otel_port` (a config change, or the dev-only
-    // `ENGRAM_EGRESS_PROXY_PORT=0` footgun), its rules linger. Concrete
-    // failures that caused, both silently wedging egress with a guest
-    // stuck at run_started:
-    //   1. A stale nat `REDIRECT … redir ports <old>` sits BEFORE the new
-    //      one; iptables is first-match, so :443 is redirected to a dead
-    //      port and the proxy never sees the connection.
-    //   2. The new INPUT `--dport <new> ACCEPT` is appended AFTER the
-    //      already-present blanket DROP and never fires.
-    // Purging these comment classes first (they are always safe to
-    // remove — an absent ACCEPT/REDIRECT can only tighten policy, and we
-    // never touch the FORWARD egress-deny) makes host_startup declarative:
-    // the final ruleset depends only on the current args, not on history.
-    purge_engram_proxy_rules().await;
-    for line in host_startup_lines(proxy_port, dns_port, guest_gateway_port, guest_otel_port) {
-        // Idempotency check: replace the leading `-A`/`-I` with `-C`
-        // (or skip altogether for non-rule meta commands like
-        // create-chain — none of our lines do that today). Order:
-        // `-I FORWARD 1` and `-I INPUT` need a check, NAT-table
-        // inserts need `-t nat -C`. We let iptables tell us via its
-        // exit code: success on -C means "exists, skip insert."
-        let normalized = check_form(&line);
-        let argv: Vec<&str> = normalized.split_whitespace().collect();
-        let exists = run_cmd("iptables", &argv).await.is_ok();
-        if !exists {
+
+    install_guest_chains(&guest_chain_rules(
+        proxy_port,
+        dns_port,
+        guest_gateway_port,
+        guest_otel_port,
+    ))
+    .await?;
+
+    // The `-C`-then-add loop below is history-blind: a rule from an
+    // earlier run with a different port would stay, and a stale REDIRECT
+    // ahead of the new one sends guest traffic to a dead port. Purge
+    // first so the nat rules depend only on the current arguments.
+    purge_engram_rules().await;
+    for line in host_nat_lines(proxy_port, dns_port, guest_gateway_port) {
+        if run_iptables(&check_form(&line)).await.is_err() {
             run_iptables(&line).await?;
         }
     }
@@ -717,7 +692,7 @@ pub async fn host_startup(
 
 /// Extract the TCP port a guest must be let through to for the
 /// configured `ENGRAM_GUEST_OTEL_ENDPOINT`, for the INPUT pinhole in
-/// [`host_startup_lines`]. Accepts the `http://host:port` shapes the
+/// [`guest_chain_rules`]. Accepts the `http://host:port` shapes the
 /// OTLP SDKs accept; an endpoint with no explicit port defaults to
 /// 4317 (OTLP/gRPC). Returns `None` only for a malformed port —
 /// the caller then installs no pinhole and the guest dial fails
@@ -735,71 +710,74 @@ pub fn otel_endpoint_port(endpoint: &str) -> Option<u16> {
     }
 }
 
-/// The engram-owned rule comments that `purge_engram_proxy_rules`
-/// deletes-and-reapplies each startup. All are ACCEPTs (INPUT) or
-/// REDIRECTs (nat PREROUTING) — never a DROP — so removing them can
-/// only tighten policy, never open an egress path. `engram-guest-otlp-input`
-/// (ADR 0084 (d) alignment) joins the set: it too is an insert-at-top
-/// INPUT ACCEPT whose port can change under a config roll, so it needs
-/// the same purge-and-reapply as the proxy/dns pinholes.
+/// Rule comments `purge_engram_rules` deletes from the hooks each
+/// startup, by `(table, chain)`. The nat REDIRECTs are re-added after the
+/// purge. The rest are the earlier ruleset shape: filter rules appended
+/// to or inserted in the hooks themselves, now replaced by the owned
+/// chains, and a MASQUERADE that nothing needs once no guest packet is
+/// forwarded.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const PURGEABLE_PROXY_COMMENTS: &[&str] = &[
-    "engram-proxy-input",
-    "engram-proxy-dns-input",
-    "engram-guest-gateway-input",
-    // Upgrade-only names from the metadata-specific listener. Keep them so an
-    // in-place host-agent roll removes rules installed by the previous build.
-    "engram-proxy-metadata-input",
-    "engram-proxy-redirect",
-    "engram-dns-redirect",
-    "engram-guest-gateway-redirect",
-    "engram-metadata-redirect",
-    "engram-guest-otlp-input",
+const PURGEABLE_COMMENTS: &[(&str, &str, &[&str])] = &[
+    (
+        "nat",
+        "PREROUTING",
+        &[
+            "engram-proxy-redirect",
+            "engram-dns-redirect",
+            "engram-guest-gateway-redirect",
+            "engram-metadata-redirect",
+        ],
+    ),
+    (
+        "filter",
+        "INPUT",
+        &[
+            "engram-proxy-input",
+            "engram-proxy-dns-input",
+            "engram-guest-gateway-input",
+            "engram-proxy-metadata-input",
+            "engram-guest-otlp-input",
+            "engram-host-input",
+        ],
+    ),
+    (
+        "filter",
+        "FORWARD",
+        &[
+            "engram-isolate-vm-vm",
+            "engram-host-lan",
+            "engram-default-deny",
+        ],
+    ),
+    ("nat", "POSTROUTING", &["engram-masq"]),
 ];
 
-/// Delete every engram proxy/dns/redirect/otlp rule so `host_startup` can
-/// re-apply them fresh (see the call site for why the plain `-C`/`-A`
-/// idempotency isn't enough). Enumerates the live ruleset with
-/// `iptables -S` and issues the `-D` twin of each matching line — this
-/// catches rules carrying a STALE port (which a spec-based delete of the
-/// current-args rule would miss). Best-effort: a delete that races
-/// another writer just no-ops; we never fail startup on it.
+/// Delete every rule `PURGEABLE_COMMENTS` names. Enumerates the live
+/// ruleset with `iptables -S` and issues the `-D` twin of each matching
+/// line, which also catches rules carrying a stale port. Best-effort: a
+/// delete that races another writer just no-ops. Removing any of these
+/// cannot open a path for a guest: the owned chains, installed first,
+/// hold the whole guest filter policy.
 #[cfg(target_os = "linux")]
-async fn purge_engram_proxy_rules() {
-    for (table, chain) in [("filter", "INPUT"), ("nat", "PREROUTING")] {
-        let listing = match tokio::process::Command::new("iptables")
-            .args(["-t", table, "-S", chain])
-            .output()
-            .await
-        {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-            _ => continue,
+async fn purge_engram_rules() {
+    for (table, chain, comments) in PURGEABLE_COMMENTS {
+        let Some(listing) = list_chain(table, chain).await else {
+            continue;
         };
         for line in listing.lines() {
-            if !PURGEABLE_PROXY_COMMENTS.iter().any(|c| line.contains(c)) {
+            if !comments.iter().any(|c| line.contains(c)) {
                 continue;
             }
-            // `-S` prints rules as `-A <chain> …`; the `-D <chain> …`
-            // twin deletes exactly that rule (stale port and all).
-            let del = line.replacen("-A ", "-D ", 1);
-            let mut argv = vec!["-t", table];
-            argv.extend(del.split_whitespace());
-            let _ = run_cmd("iptables", &argv).await;
+            let _ = run_iptables(&format!("-t {table} {}", line.replacen("-A ", "-D ", 1))).await;
         }
     }
 }
 
-/// Convert an `-I/-A`-style line into its `-C` (check) twin. We do
-/// the swap textually to avoid duplicating the rule construction.
+/// Convert a nat `-I`/`-A` line into its `-C` (check) twin.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn check_form(line: &str) -> String {
-    line.replacen("-I FORWARD 1", "-C FORWARD", 1)
-        .replacen("-A FORWARD", "-C FORWARD", 1)
-        .replacen("-I INPUT 1", "-C INPUT", 1)
-        .replacen("-A INPUT", "-C INPUT", 1)
-        .replacen("-t nat -I PREROUTING 1", "-t nat -C PREROUTING", 1)
+    line.replacen("-t nat -I PREROUTING 1", "-t nat -C PREROUTING", 1)
         .replacen("-t nat -A PREROUTING", "-t nat -C PREROUTING", 1)
-        .replacen("-t nat -A POSTROUTING", "-t nat -C POSTROUTING", 1)
 }
 
 /// Provision the host-side networking for a fresh sandbox: alloc
@@ -1237,14 +1215,17 @@ async fn provision_netns_inner(
     // Netns-local SNAT. Rewrites every outbound packet's source
     // from `bake_cidr.guest()` (the VM's baked-in eth0 IP) to
     // `snat_cidr.guest()` (this netns's unique pool slot). After
-    // SNAT the packet reaches host-root iptables (PREROUTING
-    // REDIRECT, MASQUERADE, etc.) carrying the unique source —
-    // the egress proxy registry can then map it back to this
+    // SNAT the packet reaches host-root iptables carrying the unique
+    // source — the egress proxy registry can then map it back to this
     // specific session.
     let snat_guest = snat_cidr.guest().to_string();
-    run_iptables_in_netns(
-        &netns_name,
+    run_cmd(
+        "ip",
         &[
+            "netns",
+            "exec",
+            &netns_name,
+            "iptables",
             "-t",
             "nat",
             "-A",
@@ -1387,11 +1368,40 @@ fn create_persistent_tap(tap: &str) -> Result<(), NetError> {
     Ok(())
 }
 
+/// Run `program args…` with `script` on stdin.
 #[cfg(target_os = "linux")]
-async fn run_iptables_in_netns(netns: &str, args: &[&str]) -> Result<(), NetError> {
-    let mut full = vec!["netns", "exec", netns, "iptables"];
-    full.extend_from_slice(args);
-    run_cmd("ip", &full).await
+async fn restore_iptables(program: &str, args: &[&str], script: &str) -> Result<(), NetError> {
+    use tokio::io::AsyncWriteExt;
+
+    let cmd = format!("{program} {}", args.join(" "));
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| NetError::Spawn(cmd.clone(), e))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin
+        .write_all(script.as_bytes())
+        .await
+        .map_err(|e| NetError::Spawn(cmd.clone(), e))?;
+    drop(stdin);
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| NetError::Spawn(cmd.clone(), e))?;
+    if !output.status.success() {
+        return Err(NetError::Failed {
+            cmd,
+            status: output.status.code().unwrap_or(-1),
+            stderr: format!(
+                "{}\n--- input ---\n{script}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// ADR 0044 K2: re-create the `/var/run/netns/<name>` NAME for an already-
@@ -1829,277 +1839,219 @@ mod tests {
         );
     }
 
+    fn rules_of(rules: &[(&'static OwnedChain, String)], chain: &OwnedChain) -> Vec<String> {
+        rules
+            .iter()
+            .filter(|(c, _)| *c == chain)
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+
+    /// A guest picks its own source address, so no guest rule may key on
+    /// one: every rule names the guest interface it applies to. This is
+    /// also why the rules do not depend on the configured guest pool.
     #[test]
-    fn host_startup_no_proxy_default_denies_and_has_no_public_resolver() {
-        // issue #240: the no-proxy lane is test/dev only, and even it
-        // must never leave a guest with an unfiltered route. It keeps
-        // the hard-isolation drops AND applies the final FORWARD
-        // default-deny with NO public-resolver ACCEPT.
-        let lines = host_startup_lines(None, None, None, None).join("\n");
-        // Inter-VM block.
-        assert!(lines.contains("-s 10.200.0.0/16 -d 10.200.0.0/16 -j DROP"));
-        // Host-LAN drops.
-        assert!(lines.contains("-d 10.0.0.0/8 -j DROP"));
-        assert!(lines.contains("-d 192.168.0.0/16 -j DROP"));
-        // No public-resolver ACCEPT — that was the DNS-exfil channel.
-        assert!(
-            !lines.contains("-d 1.1.1.1"),
-            "no code path may ACCEPT egress to a public resolver (DNS-exfil hatch closed)",
-        );
-        // No proxy redirect (no proxy_port supplied).
-        assert!(!lines.contains("REDIRECT"));
-        // Final default-deny present — egress is closed in every lane.
-        assert!(lines.contains("engram-default-deny"));
-        // MASQUERADE present so return traffic reaches the VM.
-        assert!(lines.contains("MASQUERADE"));
+    fn every_guest_rule_matches_on_a_guest_interface_not_a_source() {
+        let rules = guest_chain_rules(Some(8443), Some(5353), Some(13338), Some(4317));
+        for (chain, rule) in &rules {
+            assert!(
+                GUEST_IFACES
+                    .iter()
+                    .any(|i| rule.starts_with(&format!("-i {i} "))),
+                "{}: rule does not match a guest interface: {rule}",
+                chain.name,
+            );
+            assert!(
+                !rule.contains("-s "),
+                "{}: source match: {rule}",
+                chain.name
+            );
+        }
     }
 
     #[test]
-    fn host_startup_with_proxy_redirects_443_and_default_denies() {
-        let lines = host_startup_lines(Some(9443), None, None, None).join("\n");
-        // Both cold-path (tap-engr-+, TAP in root netns) and warm-
-        // path (vh-engr-+, host-side veth into per-VM netns) need a
-        // REDIRECT rule. Pre-fix only the cold-path rule existed and
-        // every warm restore silently bypassed the proxy.
-        assert!(lines.contains("-i tap-engr-+ -p tcp --dport 443"));
-        assert!(lines.contains("-i vh-engr-+ -p tcp --dport 443"));
-        assert!(lines.contains("--to-port 9443"));
-        assert!(lines.contains("engram-default-deny"));
-        assert!(lines.contains("--dport 9443 -j ACCEPT"));
-        assert!(lines.contains("engram-proxy-input"));
+    fn nothing_from_a_guest_is_forwarded() {
+        let rules = guest_chain_rules(Some(8443), None, None, None);
+        assert_eq!(
+            rules_of(&rules, &GUEST_FORWARD_CHAIN),
+            vec!["-i tap-engr-+ -j DROP", "-i vh-engr-+ -j DROP"],
+        );
     }
 
     #[test]
-    fn host_startup_with_proxy_redirects_dns_through_filtering_proxy() {
-        // The DNS-exfil close: no unconditional ACCEPT to a public
-        // resolver; instead, REDIRECT every guest DNS query to the
-        // local filtering proxy regardless of which upstream IP
-        // they chose.
-        let lines = host_startup_lines(Some(9443), Some(5353), None, None);
-        let joined = lines.join("\n");
-        // No more blanket ACCEPT for VM→1.1.1.1:53 in proxy mode.
-        assert!(
-            !joined.contains("--dport 53 -d 1.1.1.1"),
-            "proxy mode must not have an unconditional ACCEPT to 1.1.1.1:53; \
-             that's exactly the DNS-exfil channel this change closes",
+    fn a_forged_source_is_dropped_on_both_paths() {
+        let rules = guest_chain_rules(None, None, None, None);
+        assert_eq!(
+            rules_of(&rules, &GUEST_RAW_CHAIN),
+            vec![
+                "-i tap-engr-+ -m rpfilter --invert -j DROP",
+                "-i vh-engr-+ -m rpfilter --invert -j DROP",
+            ],
         );
-        // REDIRECT for both transports, targeting the proxy's DNS port.
-        // Both interface families: tap-engr-+ for cold-create, vh-engr-+
-        // for warm-restore (post-M1.16 per-VM netns).
-        assert!(joined.contains("-i tap-engr-+ -p udp --dport 53"));
-        assert!(joined.contains("-i vh-engr-+ -p udp --dport 53"));
-        assert!(joined.contains("-i tap-engr-+ -p tcp --dport 53"));
-        assert!(joined.contains("-i vh-engr-+ -p tcp --dport 53"));
-        assert!(joined.contains("--to-port 5353"));
-        // INPUT accept for the proxy's DNS port (so REDIRECTed
-        // packets aren't caught by the blanket VM-INPUT drop).
-        assert!(joined.contains("-p udp --dport 5353 -j ACCEPT"));
-        assert!(joined.contains("-p tcp --dport 5353 -j ACCEPT"));
-        // INPUT accepts (incl. DNS) must sit before the
-        // engram-host-input DROP.
-        let drop_idx = lines
+    }
+
+    /// Per interface: replies to host-opened flows, then the pinholes,
+    /// then a DROP. Nothing after the DROP for that interface.
+    #[test]
+    fn guest_input_opens_only_the_pinholes_then_drops() {
+        let rules = guest_chain_rules(Some(8443), Some(5353), Some(13338), Some(4317));
+        let input = rules_of(&rules, &GUEST_INPUT_CHAIN);
+        for iface in GUEST_IFACES {
+            let mine: Vec<&String> = input
+                .iter()
+                .filter(|r| r.starts_with(&format!("-i {iface} ")))
+                .collect();
+            let tail: Vec<String> = mine
+                .iter()
+                .map(|r| r[format!("-i {iface} ").len()..].to_string())
+                .collect();
+            assert_eq!(
+                tail,
+                vec![
+                    "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+                    "-p tcp --dport 8443 -j ACCEPT",
+                    "-p udp --dport 5353 -j ACCEPT",
+                    "-p tcp --dport 5353 -j ACCEPT",
+                    "-p tcp --dport 13338 -j ACCEPT",
+                    "-p tcp --dport 4317 -j ACCEPT",
+                    "-j DROP",
+                ],
+                "{iface}",
+            );
+        }
+    }
+
+    #[test]
+    fn guest_input_without_a_proxy_has_no_proxy_pinholes() {
+        let rules = guest_chain_rules(None, Some(5353), Some(13338), None);
+        let input = rules_of(&rules, &GUEST_INPUT_CHAIN);
+        assert_eq!(
+            input,
+            vec![
+                "-i tap-engr-+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+                "-i tap-engr-+ -j DROP",
+                "-i vh-engr-+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+                "-i vh-engr-+ -j DROP",
+            ],
+        );
+        // The OTLP pinhole does not depend on the proxy.
+        let with_otel = guest_chain_rules(None, None, None, Some(4317));
+        assert!(rules_of(&with_otel, &GUEST_INPUT_CHAIN)
+            .contains(&"-i tap-engr-+ -p tcp --dport 4317 -j ACCEPT".to_string()));
+    }
+
+    #[test]
+    fn restore_script_rebuilds_chains_and_moves_each_jump_to_the_top() {
+        let rules = guest_chain_rules(Some(8443), None, None, None);
+        let stale = vec![(
+            &GUEST_INPUT_CHAIN,
+            "-A INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-INPUT"
+                .to_string(),
+        )];
+        let script = guest_restore_script(&rules, &stale);
+        let lines: Vec<&str> = script.lines().collect();
+
+        assert_eq!(lines.iter().filter(|l| **l == "COMMIT").count(), 2);
+        let raw = lines.iter().position(|l| *l == "*raw").unwrap();
+        let filter = lines.iter().position(|l| *l == "*filter").unwrap();
+        assert!(raw < filter);
+
+        // Each declaration flushes the chain under `--noflush`.
+        for chain in OWNED_CHAINS {
+            assert!(lines.contains(&format!(":{} - [0:0]", chain.name).as_str()));
+            assert!(lines.contains(
+                &format!(
+                    "-I {} 1 -m comment --comment engram-guest-isolation -j {}",
+                    chain.hook, chain.name
+                )
+                .as_str()
+            ));
+        }
+        // The stale jump is deleted before the new one is inserted.
+        let delete = lines
             .iter()
             .position(|l| {
-                l.contains("comment engram-host-input ") || l.ends_with("comment engram-host-input")
+                *l == "-D INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-INPUT"
             })
-            .expect("host-input drop present");
-        let dns_input_idx = lines
+            .expect("stale jump deleted");
+        let insert = lines
             .iter()
-            .position(|l| l.contains("engram-proxy-dns-input"))
-            .expect("dns input accept present");
-        assert!(
-            dns_input_idx < drop_idx,
-            "DNS input ACCEPT must precede the engram-host-input DROP",
-        );
+            .position(|l| l.starts_with("-I INPUT 1 "))
+            .unwrap();
+        assert!(delete < insert);
+        // Rules land in their own table's section.
+        let rpfilter = lines.iter().position(|l| l.contains("rpfilter")).unwrap();
+        assert!(raw < rpfilter && rpfilter < filter);
     }
 
     #[test]
-    fn host_startup_dns_port_defaults_to_5353_when_none() {
-        // None dns_port falls through to DEFAULT_DNS_PORT so the
-        // operator only needs to override when something else on the
-        // host already binds 5353.
-        let lines = host_startup_lines(Some(9443), None, None, None).join("\n");
-        assert!(lines.contains("--to-port 5353"));
-        assert!(lines.contains("--dport 5353 -j ACCEPT"));
+    fn is_jump_to_matches_only_a_jump_from_the_hook() {
+        let jump = "-A FORWARD -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-FORWARD";
+        assert!(is_jump_to(jump, &GUEST_FORWARD_CHAIN));
+        assert!(!is_jump_to(jump, &GUEST_INPUT_CHAIN));
+        assert!(!is_jump_to(
+            "-A FORWARD -j DOCKER-USER",
+            &GUEST_FORWARD_CHAIN
+        ));
+        assert!(!is_jump_to("-N ENGRAM-GUEST-FORWARD", &GUEST_FORWARD_CHAIN));
     }
 
     #[test]
-    fn host_startup_inserts_guest_gateway_redirects_ahead_of_platform_rules() {
-        let lines = host_startup_lines(Some(8443), Some(5353), Some(13338), None).join("\n");
-        assert!(lines
-            .contains("-t nat -I PREROUTING 1 -i tap-engr-+ -p tcp -d 169.254.169.254 --dport 80"));
-        assert!(lines
-            .contains("-t nat -I PREROUTING 1 -i vh-engr-+ -p tcp -d 169.254.169.254 --dport 80"));
-        assert!(lines.contains("--to-port 13338"));
-        assert!(lines.contains("--dport 13338 -j ACCEPT"));
+    fn nat_lines_redirect_443_and_dns_on_both_paths() {
+        let lines = host_nat_lines(Some(9443), None, None).join("\n");
+        for iface in GUEST_IFACES {
+            assert!(lines.contains(&format!(
+                "-i {iface} -p tcp --dport 443 -j REDIRECT --to-port 9443"
+            )));
+            for proto in ["udp", "tcp"] {
+                assert!(lines.contains(&format!(
+                    "-i {iface} -p {proto} --dport 53 -j REDIRECT --to-port {DEFAULT_DNS_PORT}"
+                )));
+            }
+        }
+        // No unconditional route to a public resolver.
+        assert!(!lines.contains("1.1.1.1"));
+    }
+
+    #[test]
+    fn nat_lines_are_empty_without_a_proxy() {
+        assert!(host_nat_lines(None, Some(5353), Some(13338)).is_empty());
+    }
+
+    #[test]
+    fn guest_gateway_redirects_insert_ahead_of_platform_rules() {
+        let lines = host_nat_lines(Some(8443), Some(5353), Some(13338)).join("\n");
+        for iface in GUEST_IFACES {
+            assert!(lines.contains(&format!(
+                "-t nat -I PREROUTING 1 -i {iface} -p tcp -d 169.254.169.254 --dport 80 \
+                 -j REDIRECT --to-port 13338"
+            )));
+        }
         assert!(!lines.contains("-p tcp --dport 80 -j REDIRECT"));
     }
 
+    /// An in-place roll removes every rule the earlier ruleset shape
+    /// put in the hooks themselves.
     #[test]
-    fn purge_list_retains_metadata_listener_upgrade_names() {
-        assert!(PURGEABLE_PROXY_COMMENTS.contains(&"engram-proxy-metadata-input"));
-        assert!(PURGEABLE_PROXY_COMMENTS.contains(&"engram-metadata-redirect"));
-    }
-
-    #[test]
-    fn check_form_handles_inserted_guest_gateway_redirects() {
-        let rule = "-t nat -I PREROUTING 1 -i tap-engr-+ -p tcp \
-                    -d 169.254.169.254 --dport 80 \
-                    -j REDIRECT --to-port 13338";
-        assert_eq!(
-            check_form(rule),
-            "-t nat -C PREROUTING -i tap-engr-+ -p tcp \
-             -d 169.254.169.254 --dport 80 \
-             -j REDIRECT --to-port 13338"
-        );
-    }
-
-    #[test]
-    fn host_startup_no_proxy_has_no_public_resolver_hatch() {
-        // issue #240 regression guard: the no-proxy lane (test/dev
-        // only — production always supplies a proxy_port) must NOT
-        // emit the legacy "DNS allowed to 1.1.1.1" ACCEPT. That rule
-        // was an open recursive resolver = a DNS-tunnel exfiltration
-        // channel. With egress now mandatory, this lane drops the
-        // hatch entirely. Before the fix this assertion fails (the
-        // rule was present); after, it passes.
-        let lines = host_startup_lines(None, None, None, None).join("\n");
-        assert!(
-            !lines.contains("--dport 53 -d 1.1.1.1"),
-            "no-proxy lane must not ACCEPT VM->1.1.1.1:53 (DNS-exfil hatch); \
-             egress is mandatory and the public-resolver path is gone",
-        );
-        // It also doesn't install REDIRECTs (those belong to proxy mode).
-        assert!(!lines.contains("engram-dns-redirect"));
-        // But it DOES close egress with the default-deny.
-        assert!(lines.contains("engram-default-deny"));
-    }
-
-    #[test]
-    fn proxy_input_accepts_insert_at_top_not_append() {
-        // Regression: the proxy/DNS INPUT ACCEPTs must be emitted as
-        // `-I INPUT 1` (insert-at-top), not `-A INPUT` (append). With
-        // `-A`, a host-agent restart whose proxy port CHANGED (e.g. the
-        // fc-colima dev rig going 0→8443) appends the new ACCEPT AFTER
-        // the already-present blanket DROP, so every REDIRECTed proxy
-        // packet is dropped and the session hangs at run_started.
-        // Insert-at-top is order-independent of history.
-        for line in host_startup_lines(Some(8443), Some(5353), None, None) {
-            if line.contains("engram-proxy-input") || line.contains("engram-proxy-dns-input") {
-                assert!(
-                    line.starts_with("-I INPUT 1 "),
-                    "proxy/DNS INPUT ACCEPT must insert-at-top, got: {line}",
-                );
-            }
+    fn purge_list_covers_the_earlier_ruleset_shape() {
+        let all: Vec<&str> = PURGEABLE_COMMENTS
+            .iter()
+            .flat_map(|(_, _, c)| c.iter().copied())
+            .collect();
+        for comment in [
+            "engram-isolate-vm-vm",
+            "engram-host-lan",
+            "engram-default-deny",
+            "engram-host-input",
+            "engram-proxy-input",
+            "engram-proxy-metadata-input",
+            "engram-metadata-redirect",
+            "engram-masq",
+        ] {
+            assert!(all.contains(&comment), "{comment} not purged");
         }
-        // The blanket DROP still appends (always last).
-        assert!(host_startup_lines(Some(8443), Some(5353), None, None)
-            .iter()
-            .any(|l| l.starts_with("-A INPUT") && l.ends_with("engram-host-input")));
-    }
-
-    #[test]
-    fn check_form_maps_insert_at_top_input_to_check() {
-        // The idempotency pre-check must recognise `-I INPUT 1` (else it
-        // would try to `-C` a literal `-I INPUT 1 …` string, mis-detect
-        // "not present", and re-insert a duplicate every startup).
-        let inserted = "-I INPUT 1 -s 10.200.0.0/16 -p tcp --dport 8443 -j ACCEPT \
-             -m comment --comment engram-proxy-input";
-        assert!(check_form(inserted).starts_with("-C INPUT "));
-        assert!(!check_form(inserted).contains("-I INPUT 1"));
-    }
-
-    #[test]
-    fn host_startup_proxy_input_accept_comes_before_drop() {
-        // Ordering matters — ACCEPT before DROP — otherwise the
-        // blanket VM-INPUT drop catches the REDIRECTed proxy
-        // traffic too. The two sit consecutively in the output;
-        // assert ACCEPT line index < DROP line index.
-        let lines = host_startup_lines(Some(9443), None, None, None);
-        let accept_idx = lines.iter().position(|l| l.contains("engram-proxy-input"));
-        let drop_idx = lines.iter().position(|l| {
-            l.contains("comment engram-host-input ") || l.ends_with("comment engram-host-input")
-        });
-        assert!(accept_idx.is_some() && drop_idx.is_some());
-        assert!(accept_idx < drop_idx);
-    }
-
-    /// ADR 0014 issue #6 follow-up: regression guard. The host-agent
-    /// ProxyShell dials the in-guest ttyd from host root (cold path)
-    /// and the guest's SYN+ACK return packet hits the INPUT chain.
-    /// Without an ESTABLISHED,RELATED ACCEPT *before* the blanket
-    /// engram-host-input DROP, every host→VM TCP dial times out.
-    /// This test pins the rule's presence and ordering.
-    #[test]
-    fn host_startup_accepts_established_input_before_drop() {
-        let lines = host_startup_lines(Some(9443), Some(5353), None, None);
-        let est_idx = lines
-            .iter()
-            .position(|l| l.contains("engram-host-input-established"))
-            .expect("host-input ESTABLISHED ACCEPT must be present");
-        let drop_idx = lines
-            .iter()
-            .position(|l| {
-                l.contains("comment engram-host-input ") || l.ends_with("comment engram-host-input")
-            })
-            .filter(|i| *i != est_idx)
-            .expect("host-input DROP must be present and distinct from the ESTABLISHED rule");
-        assert!(
-            est_idx < drop_idx,
-            "ESTABLISHED,RELATED ACCEPT must precede the engram-host-input DROP \
-             so host-initiated TCP flows (proxy_shell ↔ ttyd) see their SYN+ACK \
-             return packets",
-        );
-        let est_line = &lines[est_idx];
-        assert!(
-            est_line.contains("--ctstate ESTABLISHED,RELATED"),
-            "rule must match by conntrack state, not by port/protocol — \
-             keeps the VM→host attack surface narrow"
-        );
-        // Also assert the rule is present in no-proxy mode (which
-        // operators use when egress filtering is disabled).
-        let nolines = host_startup_lines(None, None, None, None);
-        assert!(
-            nolines
-                .iter()
-                .any(|l| l.contains("engram-host-input-established")),
-            "ESTABLISHED ACCEPT must be present in both proxy and no-proxy modes"
-        );
-    }
-
-    /// ADR 0019 / #526 phase 2: the guest→collector OTLP pinhole.
-    /// Present + pool-scoped + tcp-only + ordered before the blanket
-    /// host-INPUT DROP when configured; entirely absent when not.
-    #[test]
-    fn host_startup_guest_otlp_pinhole_is_scoped_and_precedes_drop() {
-        let lines = host_startup_lines(Some(9443), Some(5353), None, Some(4317));
-        let otlp_idx = lines
-            .iter()
-            .position(|l| l.contains("engram-guest-otlp-input"))
-            .expect("guest-otlp ACCEPT must be present when a port is configured");
-        let drop_idx = lines
-            .iter()
-            .position(|l| {
-                l.contains("comment engram-host-input ") || l.ends_with("comment engram-host-input")
-            })
-            .expect("host-input DROP must be present");
-        assert!(
-            otlp_idx < drop_idx,
-            "guest-otlp ACCEPT must precede the engram-host-input DROP or the \
-             guest's collector dial is eaten before local delivery",
-        );
-        let rule = &lines[otlp_idx];
-        assert!(
-            rule.contains("-s 10.200.0.0/16") && rule.contains("-p tcp --dport 4317"),
-            "pinhole must be pool-scoped and exactly one tcp port, got: {rule}",
-        );
-        // Unconfigured (the default, and every deployment that hasn't
-        // opted into in-guest export): no pinhole at all.
-        let nolines = host_startup_lines(Some(9443), Some(5353), None, None).join("\n");
-        assert!(
-            !nolines.contains("engram-guest-otlp-input"),
-            "no guest-otlp ACCEPT may render without a configured endpoint",
-        );
+        // The purge must never remove the jumps to the owned chains.
+        assert!(!all.iter().any(|c| GUEST_JUMP_COMMENT.contains(c)));
     }
 
     /// `otel_endpoint_port` accepts the endpoint shapes the OTLP SDKs
@@ -2120,18 +2072,14 @@ mod tests {
     }
 
     #[test]
-    fn check_form_swaps_insert_for_check() {
+    fn check_form_swaps_insert_and_append_for_check() {
         assert_eq!(
-            check_form("-I FORWARD 1 -s 10.200.0.0/16 -d 10.200.0.0/16 -j DROP"),
-            "-C FORWARD -s 10.200.0.0/16 -d 10.200.0.0/16 -j DROP",
+            check_form("-t nat -I PREROUTING 1 -i tap-engr-+ -p tcp -j REDIRECT --to-port 1"),
+            "-t nat -C PREROUTING -i tap-engr-+ -p tcp -j REDIRECT --to-port 1",
         );
         assert_eq!(
-            check_form("-A INPUT -s 10.200.0.0/16 -j DROP"),
-            "-C INPUT -s 10.200.0.0/16 -j DROP",
-        );
-        assert_eq!(
-            check_form("-t nat -A POSTROUTING -s 10.200.0.0/16 -j MASQUERADE"),
-            "-t nat -C POSTROUTING -s 10.200.0.0/16 -j MASQUERADE",
+            check_form("-t nat -A PREROUTING -i vh-engr-+ -p udp -j REDIRECT --to-port 2"),
+            "-t nat -C PREROUTING -i vh-engr-+ -p udp -j REDIRECT --to-port 2",
         );
     }
 }
