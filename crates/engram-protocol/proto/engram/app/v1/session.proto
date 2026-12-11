@@ -95,7 +95,12 @@ service PortRelayService {
   rpc Relay(stream RelayPortRequest) returns (stream RelayPortResponse);
 }
 
-message ListSessionsRequest {}
+message ListSessionsRequest {
+  // Return only sessions whose labels hold every key=value pair given here.
+  // Empty = every active session. Keys and values obey the same rules as
+  // CreateSessionRequest.labels.
+  map<string, string> label_selector = 1;
+}
 
 message ListSessionsResponse {
   repeated SessionListItem sessions = 1;
@@ -145,6 +150,8 @@ message Session {
   // `last_active_at` when unset (rows that predate migration 0068, and a
   // session that has not emitted an event yet).
   optional string last_event_at = 10;
+  // Operator labels set at create (CreateSessionRequest.labels); immutable.
+  map<string, string> labels = 11;
 }
 
 message CreateSessionRequest {
@@ -216,6 +223,12 @@ message CreateSessionRequest {
   // connection back into the sibling's port instead of sending it to the
   // internet. Empty = no apps.
   repeated AppEndpoint apps = 15;
+  // Operator metadata (for example team, job, or pull request), returned on
+  // reads and usable as a ListSessions filter. Immutable after create; no
+  // effect on placement. The label count and the key and value lengths are
+  // bounded; a key uses only a-z, 0-9, '-', '_', '.' and '/'; a value has no
+  // control characters. A violation is INVALID_ARGUMENT.
+  map<string, string> labels = 16;
 }
 
 // ADR 0118: one app's RESOLVED public address. Distinct from the declaration

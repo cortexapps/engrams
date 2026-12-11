@@ -19,6 +19,7 @@ use engram_protocol::app;
 use crate::api::exec::ExecRequest as ApiExecRequest;
 use crate::api::sessions::{CreateSessionRequest, ListSessionsResponse, SessionListItem};
 use crate::error::ApiError;
+use engram_core::types::labels::SessionLabels;
 use engram_core::types::session::SessionMode;
 
 /// `engram_core::types::Session` → proto `Session`. Drops `user_id`
@@ -41,6 +42,7 @@ pub(crate) fn session_to_proto(s: &engram_core::types::Session) -> app::Session 
         park_rung: _, // Internal parking-ladder state (ADR 0074); not on the wire shape.
         parked_at: _, // Internal parking-ladder state (ADR 0074); not on the wire shape.
         suggested_title,
+        labels,
     } = s;
     app::Session {
         id: id.to_string(),
@@ -54,6 +56,7 @@ pub(crate) fn session_to_proto(s: &engram_core::types::Session) -> app::Session 
         last_active_at: last_active_at.to_rfc3339(),
         last_event_at: last_event_at.map(|t| t.to_rfc3339()),
         suggested_title: suggested_title.clone(),
+        labels: labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
     }
 }
 
@@ -147,7 +150,9 @@ pub(crate) fn create_request_from_proto(
         // ADR 0118: apps arrive already resolved to public hostnames (the
         // orchestrator reserves them before this call).
         apps,
+        labels,
     } = r;
+    let labels = labels_from_proto(labels)?;
     let mode = match mode.as_str() {
         "" | "agent" => SessionMode::Agent,
         "dev_vm" => SessionMode::DevVm,
@@ -247,7 +252,22 @@ pub(crate) fn create_request_from_proto(
         integration_policy,
         selected_harness: harness,
         oauth_credential,
+        labels,
     })
+}
+
+/// proto label map (a create request's `labels` or a list request's
+/// `label_selector`) → validated [`SessionLabels`]. A violation is a
+/// `BadRequest` (gRPC `InvalidArgument`).
+pub(crate) fn labels_from_proto(
+    labels: std::collections::HashMap<String, String>,
+) -> Result<SessionLabels, ApiError> {
+    SessionLabels::try_from(
+        labels
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    )
+    .map_err(|e| ApiError::BadRequest(format!("invalid labels: {e}")))
 }
 
 /// proto `ExecRequest` → api `ExecRequest`.
@@ -945,6 +965,7 @@ mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         }
     }
 

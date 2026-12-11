@@ -516,6 +516,9 @@ pub struct CreateSessionRequest {
     /// the trusted orchestrator request; it never contains OAuth material.
     #[serde(skip)]
     pub oauth_credential: Option<engram_core::types::oauth::OAuthCredentialKey>,
+    /// Operator labels, validated by deserialization; stored on the row.
+    #[serde(default)]
+    pub labels: engram_core::types::labels::SessionLabels,
 }
 
 #[derive(Serialize)]
@@ -595,7 +598,14 @@ pub(crate) async fn create_session_core(
             return result;
         }
     };
-    let result = boot_prepared(state, prepared, start, req.oauth_credential.clone()).await;
+    let result = boot_prepared(
+        state,
+        prepared,
+        start,
+        req.oauth_credential.clone(),
+        req.labels.clone(),
+    )
+    .await;
     let kind = match &result {
         Ok(body) => body.kind,
         Err(_) => "unknown",
@@ -637,6 +647,7 @@ async fn boot_prepared(
     // (now-concurrent, host-side) restore work.
     create_start: std::time::Duration,
     oauth_credential: Option<engram_core::types::oauth::OAuthCredentialKey>,
+    labels: engram_core::types::labels::SessionLabels,
 ) -> Result<CreateSessionResponse, ApiError> {
     let crate::session_boot::PreparedBoot {
         inputs,
@@ -769,6 +780,7 @@ async fn boot_prepared(
         ),
         oauth_binding: oauth_credential
             .map(|key| engram_core::types::oauth::SessionOAuthBinding { session_id, key }),
+        labels: labels.clone(),
     };
 
     let disposition = state
@@ -777,6 +789,9 @@ async fn boot_prepared(
         .reserve_and_persist_create(write_set, &candidates.hosts, candidates.affinity_len)
         .await
         .map_err(|e| ApiError::Internal(format!("reserve_and_persist_create: {e}")))?;
+    // Labels go to logs only, never to metric labels: their values are
+    // unbounded.
+    tracing::info!(%session_id, labels = ?labels.as_map(), "session create committed");
 
     // ADR 0073 → ADR 0108 A6: the create-time initial prompt gets its
     // durable accept here (receipt + user echo + outbox row, committed
@@ -1539,13 +1554,18 @@ pub(crate) async fn get_session_core(
 }
 
 /// ADR 0051: the trusted-caller session list (gRPC `ListSessions`): ALL
-/// active sessions, no owner scoping. Owner annotation (`owner_email` /
-/// `owner_name`) is left empty — the orchestrator resolves identities from
-/// its own task model.
+/// active sessions whose labels match `selector`, no owner scoping. Owner
+/// annotation (`owner_email` / `owner_name`) is left empty — the
+/// orchestrator resolves identities from its own task model.
 pub(crate) async fn list_sessions_core(
     state: &SharedState,
+    selector: &engram_core::types::labels::SessionLabels,
 ) -> Result<ListSessionsResponse, ApiError> {
-    let all = state.services.meta.list_active_sessions().await?;
+    let all = state
+        .services
+        .meta
+        .list_active_sessions_with_labels(selector)
+        .await?;
     let sessions = all
         .into_iter()
         .map(|session| SessionListItem {

@@ -27,7 +27,7 @@ use engram_core::types::{
     ArtifactRow, BindingDisposition, Capability, CaptureJobAssignment, CaptureJobReport,
     CaptureJobRow, CaptureTerminalReport, ColdBaseRow, EnableJob, EnableJobState, EnabledImage,
     EventCursor, HostRecord, HostStatus, NewCaptureJob, PersistedEvent, RegistryCredential,
-    Session, SessionSecrets, SessionSpec, SessionState, SnapshotRecord,
+    Session, SessionLabels, SessionSecrets, SessionSpec, SessionState, SnapshotRecord,
 };
 use engram_core::{CaptureJobId, HostId, MetaError, SandboxId, SessionId, SnapshotId};
 use row::col_err;
@@ -1510,8 +1510,8 @@ impl MetadataStore for PostgresStore {
                         (id, status, host_id, sandbox_id,
                          image_uri, mode, mem_budget_mib, cpu_budget_vcpus,
                          harness,
-                         created_at, last_active_at)
-                    VALUES ($1, 'pending', $2, NULL, $3, $4, $5, $6, $7, $8, $8)
+                         created_at, last_active_at, labels)
+                    VALUES ($1, 'pending', $2, NULL, $3, $4, $5, $6, $7, $8, $8, $9)
                     "#,
                 )
                 .bind(ws.session_id.as_uuid())
@@ -1526,6 +1526,7 @@ impl MetadataStore for PostgresStore {
                 // below (migration 0090 dropped the column).
                 .bind(ws.runtime_spec.selected_harness.as_deref())
                 .bind(now)
+                .bind(sqlx::types::Json(ws.labels.as_map()))
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -1542,8 +1543,8 @@ impl MetadataStore for PostgresStore {
                          mem_budget_mib, cpu_budget_vcpus,
                          harness,
                          queued_at, queue_origin,
-                         created_at, last_active_at)
-                    VALUES ($1, 'queued', NULL, NULL, $2, $3, $4, $5, $6, $7, 'create', $7, $7)
+                         created_at, last_active_at, labels)
+                    VALUES ($1, 'queued', NULL, NULL, $2, $3, $4, $5, $6, $7, 'create', $7, $7, $8)
                     "#,
                 )
                 .bind(ws.session_id.as_uuid())
@@ -1555,6 +1556,7 @@ impl MetadataStore for PostgresStore {
                 // selected_skills column (lives in the RuntimeSpec below).
                 .bind(ws.runtime_spec.selected_harness.as_deref())
                 .bind(now)
+                .bind(sqlx::types::Json(ws.labels.as_map()))
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -2599,7 +2601,7 @@ impl MetadataStore for PostgresStore {
             SELECT id, status, host_id, sandbox_id,
                    image_uri, mode,
                    created_at, last_active_at, last_event_at,
-                   park_rung, parked_at, suggested_title
+                   park_rung, parked_at, suggested_title, labels
             FROM sessions WHERE id = $1
             "#,
         )
@@ -2676,6 +2678,14 @@ impl MetadataStore for PostgresStore {
     }
 
     async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+        self.list_active_sessions_with_labels(&SessionLabels::default())
+            .await
+    }
+
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &SessionLabels,
+    ) -> Result<Vec<Session>, MetaError> {
         // Every non-terminal state except `host_lost` (limbo pending the
         // reconciler; its bindings are stale by definition) — spelled as
         // the reserving set (from the const, so a new resident state can't
@@ -2696,13 +2706,15 @@ impl MetadataStore for PostgresStore {
                    image_uri, mode,
                    created_at, last_active_at, last_event_at,
                    park_rung, parked_at,
-                   suggested_title
+                   suggested_title, labels
             FROM sessions
             WHERE status IN ({reserving},'idle')
+              AND labels @> $1
             "#,
             reserving = reserving_states_sql(),
         );
         let rows = sqlx::query(&sql)
+            .bind(sqlx::types::Json(selector.as_map()))
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;

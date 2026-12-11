@@ -721,6 +721,7 @@ async fn create_session_unknown_image_is_invalid_argument() {
             // before harness resolution.
             harness: None,
             harness_mode: None,
+            labels: Default::default(),
         })
         .await
         .expect_err("non-enabled image must error");
@@ -729,6 +730,181 @@ async fn create_session_unknown_image_is_invalid_argument() {
         tonic::Code::InvalidArgument,
         "non-enabled image → InvalidArgument: {err:?}"
     );
+
+    server.abort();
+}
+
+/// Labels are a create-time contract: a violation is InvalidArgument
+/// that names the labels, and it is checked before the image lookup.
+#[tokio::test]
+async fn create_session_invalid_labels_is_invalid_argument() {
+    let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+
+    let too_many: HashMap<String, String> = (0..=engram_core::types::MAX_LABELS)
+        .map(|i| (format!("k{i}"), "v".to_string()))
+        .collect();
+    for labels in [
+        HashMap::from([("Team".to_string(), "a".to_string())]),
+        HashMap::from([(String::new(), "a".to_string())]),
+        HashMap::from([(
+            "team".to_string(),
+            "v".repeat(engram_core::types::MAX_LABEL_VALUE_BYTES + 1),
+        )]),
+        too_many,
+    ] {
+        let err = client
+            .create_session(app::CreateSessionRequest {
+                image_uri: "localhost:5001/never-enabled:warm".into(),
+                mode: "agent".into(),
+                labels,
+                ..Default::default()
+            })
+            .await
+            .expect_err("invalid labels must error");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+        assert!(err.message().contains("label"), "{err:?}");
+    }
+
+    server.abort();
+}
+
+/// ListSessions returns each session's labels and keeps only the sessions
+/// that hold every pair of the selector; an empty selector lists all; an
+/// invalid selector is InvalidArgument.
+#[tokio::test]
+async fn list_sessions_filters_by_label_selector() {
+    let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
+
+    let seed = |pairs: &[(&str, &str)]| {
+        let labels: engram_core::types::SessionLabels = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .try_into()
+            .expect("valid labels");
+        let meta = meta.clone();
+        async move {
+            let sid = SessionId::new();
+            meta.reserve_and_persist_create(
+                engram_core::traits::SessionCreateWriteSet {
+                    session_id: sid,
+                    spec: SessionSpec {
+                        image: "localhost:5001/demo:warm".to_string(),
+                        mode: Default::default(),
+                    },
+                    mem_budget_mib: 1024,
+                    cpu_budget_vcpus: 1,
+                    sealed_secrets: None,
+                    capabilities: Vec::new(),
+                    integration_policy_json: None,
+                    runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                    ),
+                    oauth_binding: None,
+                    labels,
+                },
+                &[],
+                0,
+            )
+            .await
+            .expect("seed session");
+            // No hosts, so the row is queued; drive it into the active set.
+            for target in [
+                SessionState::Pending,
+                SessionState::Created,
+                SessionState::Active,
+            ] {
+                meta.transition_session(sid, target, BindingDisposition::Retain)
+                    .await
+                    .expect("transition to active");
+            }
+            sid
+        }
+    };
+    let a = seed(&[("team", "a"), ("job", "j1")]).await;
+    let b = seed(&[("team", "a"), ("job", "j2")]).await;
+    let c = seed(&[]).await;
+
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+    let list = |pairs: &[(&str, &str)]| {
+        let label_selector = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut client = client.clone();
+        async move {
+            client
+                .list_sessions(app::ListSessionsRequest { label_selector })
+                .await
+        }
+    };
+    let ids = |resp: app::ListSessionsResponse| {
+        resp.sessions
+            .into_iter()
+            .filter_map(|item| item.session.map(|s| s.id))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+
+    let all = list(&[]).await.expect("unfiltered list").into_inner();
+    let listed_a = all
+        .sessions
+        .iter()
+        .filter_map(|item| item.session.as_ref())
+        .find(|s| s.id == a.to_string())
+        .expect("a is listed");
+    assert_eq!(
+        listed_a.labels,
+        HashMap::from([
+            ("team".to_string(), "a".to_string()),
+            ("job".to_string(), "j1".to_string()),
+        ])
+    );
+    assert_eq!(
+        ids(all),
+        [a, b, c].iter().map(ToString::to_string).collect()
+    );
+    assert_eq!(
+        ids(list(&[("team", "a")]).await.expect("team=a").into_inner()),
+        [a, b].iter().map(ToString::to_string).collect()
+    );
+    assert_eq!(
+        ids(list(&[("team", "a"), ("job", "j1")])
+            .await
+            .expect("team=a,job=j1")
+            .into_inner()),
+        [a.to_string()].into_iter().collect()
+    );
+    assert!(ids(list(&[("team", "b")]).await.expect("team=b").into_inner()).is_empty());
+
+    let err = list(&[("Team", "a")])
+        .await
+        .expect_err("invalid selector must error");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+
+    let got = client
+        .get_session(app::GetSessionRequest {
+            session_id: a.to_string(),
+        })
+        .await
+        .expect("GetSession")
+        .into_inner()
+        .session
+        .expect("session present");
+    assert_eq!(got.labels.get("job").map(String::as_str), Some("j1"));
 
     server.abort();
 }

@@ -12,6 +12,7 @@ use engram_core::types::{
 use engram_core::{CaptureJobId, HostId, MetaError, SandboxId, SessionId, SnapshotId};
 use sqlx::postgres::PgRow;
 use sqlx::Row;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) fn col_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> MetaError {
@@ -57,6 +58,14 @@ pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
     // `last_event_at.unwrap_or(last_active_at)`, so an unprojected column
     // degrades to the state-transition clock instead of a decode error.
     let last_event_at: Option<DateTime<Utc>> = row.try_get("last_event_at").ok().flatten();
+    // Projected only by the reads that return a session to a caller; a
+    // SELECT without the column decodes to no labels. Any other error is
+    // a real decode failure.
+    let labels = match row.try_get::<sqlx::types::Json<BTreeMap<String, String>>, _>("labels") {
+        Ok(json) => json.0,
+        Err(sqlx::Error::ColumnNotFound(_)) => BTreeMap::new(),
+        Err(e) => return Err(col_err(e)),
+    };
     Ok(Session {
         id: SessionId(id),
         status: parse_session_state(&status)?,
@@ -70,6 +79,7 @@ pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
         park_rung,
         parked_at,
         suggested_title,
+        labels,
     })
 }
 

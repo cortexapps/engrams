@@ -47,6 +47,7 @@ impl MetadataStore for MiniMeta {
                 park_rung: 0,
                 parked_at: None,
                 suggested_title: None,
+                labels: Default::default(),
             },
         );
         Ok(id)
