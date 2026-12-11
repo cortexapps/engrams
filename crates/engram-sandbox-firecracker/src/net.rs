@@ -23,10 +23,11 @@
 //! restore.** Everything in the per-VM netns leg is netlink/ioctl
 //! except `ip netns add` (owns the `/var/run/netns/<name>` bind-mount
 //! bookkeeping the teardown cascade and the ADR 0044 K2 `ip netns
-//! attach` reattach both key on) and the in-ns iptables SNAT rule
-//! (packet-filter engine, not a spawn-elimination candidate without
-//! an nftables migration). Firecracker itself is exec'd directly
-//! and `setns`'d in via `pre_exec` — no `ip netns exec` wrapper fork.
+//! attach` reattach both key on) and the in-ns `iptables-restore` of
+//! the SNAT and FORWARD rules (packet-filter engine, not a
+//! spawn-elimination candidate without an nftables migration).
+//! Firecracker itself is exec'd directly and `setns`'d in via
+//! `pre_exec` — no `ip netns exec` wrapper fork.
 //! Any future addition to this leg that shells out is a regression
 //! against this contract (ADR 0020 P4).
 
@@ -993,8 +994,9 @@ impl NetnsSetup {
 /// - Inside the netns: create the bake's TAP, terminate at
 ///   `bake_cidr.host()` (the VM's expected gateway), default route
 ///   via the veth-A peer endpoint.
-/// - Netns-local `iptables -t nat POSTROUTING SNAT` rewrites
-///   source `bake_cidr.guest()` → `snat_cidr.guest()` on egress.
+/// - Inside the netns, one `iptables-restore` installs the SNAT of
+///   `bake_cidr.guest()` → `snat_cidr.guest()` and the FORWARD filter
+///   (see [`netns_filter_script`]).
 /// - On error, releases the SNAT slot AND best-effort deletes any
 ///   partially-created netns + veth so a subsequent retry doesn't
 ///   trip over a leftover.
@@ -1100,7 +1102,7 @@ async fn provision_netns_inner(
     // the teleport dest pipeline (ADR 0045 C2 lever 3; ADR 0020 P4
     // measured the same leg on the cold path). This is now down to
     // exactly two deliberate spawns on the happy path: `ip netns
-    // add` here and the in-ns iptables SNAT rule below.
+    // add` here and the in-ns `iptables-restore` below.
     run_cmd("ip", &["netns", "add", &netns_name]).await?;
 
     // veth pair: A in host root (gets the SNAT-slot host octet),
@@ -1249,31 +1251,14 @@ async fn provision_netns_inner(
     ns_conn_task.abort();
     ns_setup?;
 
-    // Netns-local SNAT. Rewrites every outbound packet's source
-    // from `bake_cidr.guest()` (the VM's baked-in eth0 IP) to
-    // `snat_cidr.guest()` (this netns's unique pool slot). After
-    // SNAT the packet reaches host-root iptables carrying the unique
-    // source — the egress proxy registry can then map it back to this
-    // specific session.
-    let snat_guest = snat_cidr.guest().to_string();
-    run_cmd(
+    restore_iptables(
         "ip",
-        &[
-            "netns",
-            "exec",
-            &netns_name,
-            "iptables",
-            "-t",
-            "nat",
-            "-A",
-            "POSTROUTING",
-            "-o",
-            &veth_ns,
-            "-j",
-            "SNAT",
-            "--to-source",
-            &snat_guest,
-        ],
+        &["netns", "exec", &netns_name, "iptables-restore"],
+        &format!(
+            "{}{}",
+            netns_nat_script(&veth_ns, snat_cidr.guest()),
+            netns_filter_script(tap_name, bake_cidr.guest())
+        ),
     )
     .await?;
 
@@ -1405,7 +1390,8 @@ fn create_persistent_tap(tap: &str) -> Result<(), NetError> {
     Ok(())
 }
 
-/// Run `program args…` with `script` on stdin.
+/// Run `program args…` with `script` on stdin: an `iptables-restore`,
+/// directly or through `ip netns exec`.
 #[cfg(target_os = "linux")]
 async fn restore_iptables(program: &str, args: &[&str], script: &str) -> Result<(), NetError> {
     use tokio::io::AsyncWriteExt;
@@ -1441,6 +1427,73 @@ async fn restore_iptables(program: &str, args: &[&str], script: &str) -> Result<
     Ok(())
 }
 
+/// The nat half of the `iptables-restore` input for a fresh per-VM
+/// netns: SNAT every packet leaving through the veth from the guest's
+/// baked-in address to this netns's unique pool slot, which the egress
+/// proxy registry keys on.
+pub fn netns_nat_script(veth_ns: &str, snat_guest: Ipv4Addr) -> String {
+    format!(
+        "*nat\n\
+         -A POSTROUTING -o {veth_ns} -j SNAT --to-source {snat_guest}\n\
+         COMMIT\n"
+    )
+}
+
+/// The filter half of the per-VM netns `iptables-restore` input. The
+/// netns forwards from the TAP only what the root REDIRECTs deliver to
+/// the host's proxy, DNS and gateway listeners, from the guest's own
+/// address, and drops the rest. No other agent writes rules in this
+/// netns, so this deny holds whatever the root netns holds. Nothing
+/// listens in the netns, so its INPUT needs no rule. A restore of this
+/// script alone replaces the netns filter table and leaves its nat
+/// table as it is.
+pub fn netns_filter_script(tap: &str, guest: Ipv4Addr) -> String {
+    let mut s = format!(
+        "*filter\n\
+         -A FORWARD -i {tap} ! -s {guest} -j DROP\n\
+         -A FORWARD -i {tap} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n"
+    );
+    for allow in [
+        "-p tcp --dport 443",
+        "-p udp --dport 53",
+        "-p tcp --dport 53",
+        "-p tcp -d 169.254.169.254 --dport 80",
+    ] {
+        s.push_str(&format!("-A FORWARD -i {tap} {allow} -j ACCEPT\n"));
+    }
+    s.push_str(&format!("-A FORWARD -i {tap} -j DROP\nCOMMIT\n"));
+    s
+}
+
+/// Bring the netns of a VM that outlived a host-agent restart to the
+/// current per-VM policy: the FORWARD filter and no IPv6. The netns may
+/// come from an earlier build that installed neither. Both steps are
+/// idempotent. Flows the filter allows keep their conntrack entries.
+#[cfg(target_os = "linux")]
+pub async fn harden_reattached_netns(setup: &NetnsSetup) -> Result<(), NetError> {
+    let ns = setup.netns_name.as_str();
+    // Writing `all` also sets every interface that exists in the netns.
+    run_cmd(
+        "ip",
+        &[
+            "netns",
+            "exec",
+            ns,
+            "sysctl",
+            "-q",
+            "-w",
+            "net.ipv6.conf.all.disable_ipv6=1",
+        ],
+    )
+    .await?;
+    restore_iptables(
+        "ip",
+        &["netns", "exec", ns, "iptables-restore"],
+        &netns_filter_script(&setup.tap_name, setup.vm_cidr.guest()),
+    )
+    .await
+}
+
 /// ADR 0044 K2: re-create the `/var/run/netns/<name>` NAME for an already-
 /// running VM after a host-agent pod restart. The netns *kernel object*
 /// survives the pod (the FC process holds it open via its own
@@ -1448,8 +1501,7 @@ async fn restore_iptables(program: &str, args: &[&str], script: &str) -> Result<
 /// mount namespace and is gone — so reattach can no longer resolve it by name.
 /// `ip netns attach` re-binds the FC's live netns under the name, the network
 /// analog of the cgroup escape. Assumes the name is currently absent (caller
-/// checks); under `hostNetwork` the veth + iptables are already in the node
-/// root netns, so re-naming the netns is the only missing piece.
+/// checks); the veth and the in-netns rules survive with the netns.
 #[cfg(target_os = "linux")]
 pub async fn reattach_netns_name(netns_name: &str, fc_pid: u32) -> Result<(), NetError> {
     run_cmd("ip", &["netns", "attach", netns_name, &fc_pid.to_string()]).await
@@ -1483,6 +1535,17 @@ pub async fn teardown_netns(
 pub async fn reattach_netns_name(_netns_name: &str, _fc_pid: u32) -> Result<(), NetError> {
     Err(NetError::Spawn(
         "reattach_netns_name".into(),
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "FC networking is Linux-only",
+        ),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn harden_reattached_netns(_setup: &NetnsSetup) -> Result<(), NetError> {
+    Err(NetError::Spawn(
+        "harden_reattached_netns".into(),
         std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "FC networking is Linux-only",
@@ -2031,6 +2094,38 @@ mod tests {
             &GUEST_FORWARD_CHAIN
         ));
         assert!(!is_jump_to("-N ENGRAM-GUEST-FORWARD", &GUEST_FORWARD_CHAIN));
+    }
+
+    /// Inside the per-VM netns, the guest may send only what the root
+    /// REDIRECTs capture, and only from its own address; the DROP ends
+    /// the TAP's FORWARD rules.
+    #[test]
+    fn netns_forwards_only_redirected_traffic_from_the_guest() {
+        let script = format!(
+            "{}{}",
+            netns_nat_script("vg-engr-abc123", Ipv4Addr::new(10, 200, 0, 6)),
+            netns_filter_script("tap-engr-abc123", Ipv4Addr::new(10, 200, 0, 2)),
+        );
+        assert_eq!(
+            script,
+            "*nat\n\
+             -A POSTROUTING -o vg-engr-abc123 -j SNAT --to-source 10.200.0.6\n\
+             COMMIT\n\
+             *filter\n\
+             -A FORWARD -i tap-engr-abc123 ! -s 10.200.0.2 -j DROP\n\
+             -A FORWARD -i tap-engr-abc123 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n\
+             -A FORWARD -i tap-engr-abc123 -p tcp --dport 443 -j ACCEPT\n\
+             -A FORWARD -i tap-engr-abc123 -p udp --dport 53 -j ACCEPT\n\
+             -A FORWARD -i tap-engr-abc123 -p tcp --dport 53 -j ACCEPT\n\
+             -A FORWARD -i tap-engr-abc123 -p tcp -d 169.254.169.254 --dport 80 -j ACCEPT\n\
+             -A FORWARD -i tap-engr-abc123 -j DROP\n\
+             COMMIT\n"
+        );
+        // Every port the netns lets out is one the root REDIRECTs.
+        let nat = host_nat_lines(Some(8443), None, Some(13338)).join("\n");
+        for port in ["--dport 443", "--dport 53", "-d 169.254.169.254 --dport 80"] {
+            assert!(nat.contains(port), "{port} not redirected in root");
+        }
     }
 
     #[test]

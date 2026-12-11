@@ -1256,12 +1256,13 @@ impl FirecrackerBackend {
         };
 
         // ADR 0044 K2 — per-VM netns path (warm-restored VMs): the netns,
-        // veth pair, TAP, and SNAT rule all survive in the kernel across a
-        // host-agent restart. Verify the netns survived, re-reserve the
+        // veth pair, TAP, and in-netns rules all survive in the kernel across
+        // a host-agent restart. Verify the netns survived, re-reserve the
         // SNAT `/30` from the host pool (existence-check FIRST so a missing
-        // netns doesn't leak a reservation), and rebuild the in-memory
-        // `NetnsSetup` so `destroy()` can later tear it down + `guest_endpoints()`
-        // resolves `egress_identity` to the SNAT IP. Mutually exclusive with `net_setup`.
+        // netns doesn't leak a reservation), apply the current in-netns
+        // filter, and rebuild the in-memory `NetnsSetup` so `destroy()` can
+        // later tear it down + `guest_endpoints()` resolves `egress_identity`
+        // to the SNAT IP. Mutually exclusive with `net_setup`.
         let netns_setup = if let Some(ns_rec) = manifest.netns.as_ref() {
             let netns_path =
                 std::path::PathBuf::from(format!("/var/run/netns/{}", ns_rec.netns_name));
@@ -1271,9 +1272,9 @@ impl FirecrackerBackend {
                 // object* survives because the FC process still holds it open
                 // (it's that process's /proc/<pid>/ns/net). Re-bind it under
                 // the name so reattach can resolve it again. Under hostNetwork
-                // the veth host-side + SNAT iptables are in the node root netns
-                // and already survived the pod delete, so re-naming the netns
-                // is the only missing piece. The network analog of the cgroup
+                // the host-side veth is in the node root netns and the SNAT
+                // rule is in the netns itself; both survived the pod delete,
+                // so re-naming the netns is the only missing piece. The network analog of the cgroup
                 // escape (the FC process itself survived the same way).
                 net::reattach_netns_name(&ns_rec.netns_name, fc.process.pid)
                     .await
@@ -1294,14 +1295,24 @@ impl FirecrackerBackend {
                 .lock()
                 .reserve(snat_cidr)
                 .map_err(|e| ReattachError::NetReserveFailed(format!("{e:?}")))?;
-            Some(net::NetnsSetup {
+            let setup = net::NetnsSetup {
                 netns_name: ns_rec.netns_name.clone(),
                 veth_host: ns_rec.veth_host.clone(),
                 veth_ns: ns_rec.veth_ns.clone(),
                 tap_name: ns_rec.tap_name.clone(),
                 vm_cidr: net::VmCidr::new(ns_rec.vm_cidr_network),
                 snat_cidr,
-            })
+            };
+            // The root-netns guest chains still filter this VM if this
+            // fails, so a running session is kept, not failed.
+            if let Err(e) = net::harden_reattached_netns(&setup).await {
+                tracing::error!(
+                    netns = %setup.netns_name,
+                    error = %e,
+                    "could not apply the per-VM filter to a reattached netns",
+                );
+            }
+            Some(setup)
         } else {
             None
         };

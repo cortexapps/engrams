@@ -2,8 +2,8 @@
 //! guest chains are installed and jumped to from position 1 of each
 //! hook, even when another agent's rule is already there; re-applying
 //! does not double anything; the rules of the earlier ruleset shape are
-//! removed; and the warm-path REDIRECT delivers a netns dial to the
-//! proxy port. `guest_net_isolation` proves the policy with real guests.
+//! removed; the warm-path REDIRECT delivers a netns dial to the proxy
+//! port; and a reattached netns gets the current per-VM policy. `guest_net_isolation` proves the policy with real guests.
 //!
 //! Run with sudo on the dev VM:
 //!
@@ -14,8 +14,9 @@
 
 use engram_core::SandboxId;
 use engram_sandbox_firecracker::net::{
-    host_startup, netns_name_for, provision_netns, tap_name_for, teardown_netns, veth_names_for,
-    NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, OWNED_CHAINS,
+    harden_reattached_netns, host_startup, netns_filter_script, netns_name_for, provision_netns,
+    tap_name_for, teardown_netns, veth_names_for, NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN,
+    GUEST_INPUT_CHAIN, OWNED_CHAINS,
 };
 use parking_lot::Mutex;
 
@@ -319,4 +320,83 @@ async fn host_startup_redirects_warm_path_via_vh_engr() {
     );
     let mut buf = [0u8; 64];
     let _ = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+}
+
+/// `ip netns exec <ns> <args…>` stdout; requires success.
+fn in_netns(ns: &str, args: &[&str]) -> String {
+    let out = std::process::Command::new("ip")
+        .args(["netns", "exec", ns])
+        .args(args)
+        .output()
+        .expect("spawn ip netns exec");
+    assert!(
+        out.status.success(),
+        "ip netns exec {ns} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
+/// `-A` lines of an `iptables -S` or restore text.
+fn append_lines(s: &str) -> Vec<String> {
+    s.lines()
+        .filter(|l| l.starts_with("-A "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A netns that an earlier build made (no FORWARD filter, IPv6 on) gets
+/// the current filter and loses IPv6 at reattach; its SNAT stays, and a
+/// second pass changes nothing.
+#[tokio::test]
+#[ignore = "requires Linux + root (CAP_NET_ADMIN + netns); run with sudo on the dev VM"]
+async fn harden_reattached_netns_applies_the_current_policy() {
+    if !require_root() {
+        return;
+    }
+    let sandbox_id = SandboxId::new();
+    let bake_cidr = VmCidr::new("10.200.0.0".parse().unwrap());
+    let tap_name = tap_name_for(sandbox_id);
+    // A pool apart from the other tests' 10.200.0.0, so a parallel test
+    // never gets the same SNAT slot.
+    let allocator = Mutex::new(NetworkAllocator::new("10.201.0.0".parse().unwrap()));
+    let setup = provision_netns(sandbox_id, bake_cidr, &tap_name, &allocator)
+        .await
+        .expect("provision_netns");
+    let ns = setup.netns_name.clone();
+
+    in_netns(&ns, &["iptables", "-F", "FORWARD"]);
+    in_netns(
+        &ns,
+        &["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=0"],
+    );
+    let tap_ipv6 = format!("net.ipv6.conf.{tap_name}.disable_ipv6");
+    in_netns(&ns, &["sysctl", "-q", "-w", &format!("{tap_ipv6}=0")]);
+
+    let first = harden_reattached_netns(&setup).await;
+    let forward_once = in_netns(&ns, &["iptables", "-S", "FORWARD"]);
+    let second = harden_reattached_netns(&setup).await;
+    let forward = in_netns(&ns, &["iptables", "-S", "FORWARD"]);
+    let nat = in_netns(&ns, &["iptables", "-t", "nat", "-S", "POSTROUTING"]);
+    let ipv6 = in_netns(&ns, &["sysctl", "-n", &tap_ipv6]);
+    teardown_netns(&setup, &allocator).await;
+
+    first.expect("first harden");
+    second.expect("second harden");
+    // `iptables -S` adds `-m tcp`/`-m udp` to port matches, so compare
+    // the rule count and the closing DROP, which carry the property.
+    let want = append_lines(&netns_filter_script(&tap_name, bake_cidr.guest()));
+    assert_eq!(
+        append_lines(&forward_once).len(),
+        want.len(),
+        "{forward_once}"
+    );
+    assert_eq!(forward, forward_once, "a second pass must change nothing");
+    assert_eq!(
+        append_lines(&forward).last(),
+        Some(&format!("-A FORWARD -i {tap_name} -j DROP")),
+    );
+    let snat = format!("--to-source {}", setup.snat_cidr.guest());
+    assert_eq!(nat.matches(&snat).count(), 1, "SNAT kept once: {nat}");
+    assert_eq!(ipv6.trim(), "1", "the TAP must carry no IPv6");
 }
