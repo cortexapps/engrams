@@ -654,6 +654,34 @@ async fn install_guest_chains(rules: &[(&'static OwnedChain, String)]) -> Result
         &guest_restore_script(rules, &stale),
     )
     .await
+    .map_err(name_missing_rpfilter)
+}
+
+/// Name the kernel module when `iptables-restore` fails because it
+/// cannot load the rpfilter match, which the raw chain needs.
+#[cfg(any(target_os = "linux", test))]
+fn name_missing_rpfilter(e: NetError) -> NetError {
+    match e {
+        NetError::Failed {
+            cmd,
+            status,
+            stderr,
+        } if stderr
+            .split("--- input ---")
+            .next()
+            .is_some_and(|s| s.contains("rpfilter")) =>
+        {
+            NetError::Failed {
+                cmd,
+                status,
+                stderr: format!(
+                    "the kernel has no rpfilter match: load the xt_rpfilter module \
+                     (CONFIG_IP_NF_MATCH_RPFILTER; nft_fib_ipv4 under iptables-nft). {stderr}"
+                ),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Apply the host-wide guest network policy. Idempotent, and declarative
@@ -2094,6 +2122,24 @@ mod tests {
             &GUEST_FORWARD_CHAIN
         ));
         assert!(!is_jump_to("-N ENGRAM-GUEST-FORWARD", &GUEST_FORWARD_CHAIN));
+    }
+
+    /// A restore that fails on the rpfilter match names the module; the
+    /// rule text echoed after the error does not trigger it.
+    #[test]
+    fn missing_rpfilter_names_the_module() {
+        let failed = |stderr: &str| NetError::Failed {
+            cmd: "iptables-restore".into(),
+            status: 2,
+            stderr: stderr.into(),
+        };
+        let named = name_missing_rpfilter(failed(
+            "Couldn't load match `rpfilter':No such file or directory\n--- input ---\n-m rpfilter",
+        ));
+        assert!(named.to_string().contains("xt_rpfilter"), "{named}");
+        let other =
+            name_missing_rpfilter(failed("line 3 failed\n--- input ---\n-m rpfilter --invert"));
+        assert!(!other.to_string().contains("xt_rpfilter"), "{other}");
     }
 
     /// Inside the per-VM netns, the guest may send only what the root

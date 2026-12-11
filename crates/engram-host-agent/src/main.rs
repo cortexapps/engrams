@@ -482,21 +482,14 @@ async fn main() -> Result<(), HostAgentError> {
                 cli.work_dir.clone(),
                 fc_cfg,
             ));
-            // Apply per-host iptables: inter-VM block, host-LAN drops,
-            // proxy REDIRECTs (TCP/443 + DNS), and the
-            // engram-default-deny that makes the proxy the only egress.
-            // Without this, FC sessions still come up but nothing
-            // touches iptables and the guest gets no NAT — every
-            // outbound packet from the VM goes nowhere. Mirrors the
-            // mode=all wiring in `engram-coordinator::main`.
-            if let Err(e) = fc.host_startup().await {
-                tracing::warn!(
-                    error = %e,
-                    "FC host_startup failed; per-VM networking will fail at session create. \
-                     Check that the host-agent runs as root (or with CAP_NET_ADMIN) and \
-                     iptables/ip are on PATH."
-                );
-            }
+            // The guest network policy: without it a guest boots with no
+            // isolation, so a host that cannot apply it must not serve.
+            fc.host_startup().await.map_err(|e| {
+                HostAgentError::Config(format!(
+                    "FC host_startup (guest network policy): {e}. The host-agent needs \
+                     root or CAP_NET_ADMIN, and iptables, iptables-restore and ip on PATH."
+                ))
+            })?;
             fc_for_reattach = Some(fc.clone());
             fc
         }
