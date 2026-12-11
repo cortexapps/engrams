@@ -15,12 +15,16 @@ pub enum Feature {
     /// Minted connector credentials, the in-session git forge, org secrets,
     /// and the mint and integration-op app services.
     Integrations,
+    /// The sealed OAuth credential store, its grant flows and refresh loops,
+    /// and the OAuth credential app service. Needs `Integrations`.
+    OAuth,
 }
 
 impl Feature {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Integrations => "integrations",
+            Self::OAuth => "oauth",
         }
     }
 
@@ -28,6 +32,7 @@ impl Feature {
     pub const fn enabled(self) -> bool {
         match self {
             Self::Integrations => cfg!(feature = "integrations"),
+            Self::OAuth => cfg!(feature = "oauth"),
         }
     }
 
@@ -52,21 +57,27 @@ pub(crate) fn check_create(req: &CreateSessionRequest) -> Result<(), ApiError> {
 fn required_by(req: &CreateSessionRequest) -> impl Iterator<Item = (Feature, &'static str)> + '_ {
     let capabilities =
         (!req.capabilities.is_empty()).then_some((Feature::Integrations, "a session capability"));
+    let oauth_binding = req
+        .oauth_credential
+        .is_some()
+        .then_some((Feature::OAuth, "an OAuth credential binding"));
     let mints = req
         .integration_policy
         .iter()
         .flat_map(|policy| &policy.injects)
         .filter_map(|inject| inject.mint_source.as_ref())
         .map(|source| (mint_source_feature(source), "a minted inject credential"));
-    capabilities.into_iter().chain(mints)
+    capabilities.into_iter().chain(oauth_binding).chain(mints)
 }
 
 fn mint_source_feature(source: &CredentialMintSource) -> Feature {
     match source {
-        CredentialMintSource::Connection { .. }
-        | CredentialMintSource::Federated { .. }
-        | CredentialMintSource::OauthConnector { .. }
-        | CredentialMintSource::OauthUser { .. } => Feature::Integrations,
+        CredentialMintSource::Connection { .. } | CredentialMintSource::Federated { .. } => {
+            Feature::Integrations
+        }
+        CredentialMintSource::OauthConnector { .. } | CredentialMintSource::OauthUser { .. } => {
+            Feature::OAuth
+        }
     }
 }
 
@@ -114,6 +125,25 @@ mod tests {
         });
         let needs: Vec<_> = required_by(&req).map(|(f, _)| f).collect();
         assert_eq!(needs, vec![Feature::Integrations, Feature::Integrations]);
+    }
+
+    #[test]
+    fn oauth_bindings_and_sources_need_oauth() {
+        let mut req = request();
+        req.oauth_credential = Some(engram_core::types::oauth::OAuthCredentialKey {
+            subject_kind: engram_core::types::oauth::OAuthSubjectKind::User,
+            subject_id: "U1".into(),
+            provider: "p1".into(),
+        });
+        req.integration_policy = Some(IntegrationPolicy {
+            injects: vec![mint_inject(CredentialMintSource::OauthConnector {
+                connection_id: "c1".into(),
+                provider: "p1".into(),
+            })],
+            ..Default::default()
+        });
+        let needs: Vec<_> = required_by(&req).map(|(f, _)| f).collect();
+        assert_eq!(needs, vec![Feature::OAuth, Feature::OAuth]);
     }
 
     #[test]

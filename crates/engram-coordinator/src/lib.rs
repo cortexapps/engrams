@@ -37,10 +37,15 @@ pub mod integration_ops;
 #[cfg(feature = "integrations")]
 pub mod integrations;
 pub mod metrics;
+#[cfg(feature = "oauth")]
 pub mod oauth;
+#[cfg(feature = "oauth")]
 pub mod oauth_client_credentials;
+#[cfg(feature = "oauth")]
 pub mod oauth_redirect;
+#[cfg(feature = "oauth")]
 pub mod oauth_refresh;
+#[cfg(feature = "oauth")]
 pub mod oauth_service_account;
 #[cfg(feature = "integrations")]
 pub mod org_secrets;
@@ -153,8 +158,14 @@ pub async fn run_with_registry_and_local(
         app
     };
     let state = Arc::new(app);
-    crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
-    crate::oauth_refresh::spawn_connector_refresh(state.oauth.clone(), state.subscribe_shutdown());
+    #[cfg(feature = "oauth")]
+    {
+        crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
+        crate::oauth_refresh::spawn_connector_refresh(
+            state.oauth.clone(),
+            state.subscribe_shutdown(),
+        );
+    }
     if let Some((host_id, backend)) = in_proc_local {
         state.register_local_host(host_id, backend);
     }

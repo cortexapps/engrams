@@ -20,6 +20,7 @@ mod integration_op;
 #[cfg(feature = "integrations")]
 mod mint;
 mod mount_catalog;
+#[cfg(feature = "oauth")]
 mod oauth;
 #[cfg(feature = "integrations")]
 mod org_secret;
@@ -42,6 +43,7 @@ pub use integration_op::AppIntegrationOpService;
 #[cfg(feature = "integrations")]
 pub use mint::AppMintService;
 pub use mount_catalog::AppMountCatalogService;
+#[cfg(feature = "oauth")]
 pub use oauth::AppOAuthCredentialService;
 #[cfg(feature = "integrations")]
 pub use org_secret::AppOrgSecretService;
@@ -240,14 +242,17 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
                 auth: auth.clone(),
             },
         ));
-    router.add_service(
+    #[cfg(feature = "oauth")]
+    let router = router.add_service(
         app::o_auth_credential_service_server::OAuthCredentialServiceServer::new(
             AppOAuthCredentialService { state, auth },
         )
         .max_decoding_message_size(MAX_OAUTH_CONTROL_MESSAGE_BYTES),
-    )
+    );
+    router
 }
 
+#[cfg(feature = "oauth")]
 const MAX_OAUTH_CONTROL_MESSAGE_BYTES: usize = crate::oauth::MAX_OAUTH_BUNDLE_BYTES + 16 * 1024;
 
 #[cfg(test)]

@@ -17,14 +17,18 @@ name = "engram-coordinator"
 path = "src/main.rs"
 
 [features]
-default = ["integrations"]
+default = ["integrations", "oauth"]
 # Connector credentials for sessions: minted inject credentials, the in-session
 # git forge, org secrets, and the mint and integration-op app services.
 integrations = ["dep:engram-git-github"]
+# The sealed OAuth credential store, its grant flows and refresh loops, and the
+# OAuth credential app service. OAuth credentials reach a session through the
+# integrations plane, so this feature needs it.
+oauth = ["integrations", "dep:jsonwebtoken", "dep:hmac"]
 
 [dependencies]
 engram-heap-profile.workspace = true
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, optional = true }
 engram-tls.workspace = true
 engram-core.workspace = true
 engram-protocol.workspace = true
@@ -63,7 +67,7 @@ parking_lot.workspace = true
 serde.workspace = true
 sha2.workspace = true
 hex.workspace = true
-hmac.workspace = true
+hmac = { workspace = true, optional = true }
 serde_json.workspace = true
 # ADR 0055 P2: unpack an uploaded skill archive (tar/tar.gz/zip, magic-sniffed,
 # budgeted against decompression bombs) for the squashfs pack.

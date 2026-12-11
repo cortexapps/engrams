@@ -3,6 +3,8 @@
 //! PAT↔OAuth replacement semantics, sweep coverage for user-subject OAuth,
 //! and the structural invisibility of static tokens to the refresh rail.
 
+#![cfg(feature = "oauth")]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

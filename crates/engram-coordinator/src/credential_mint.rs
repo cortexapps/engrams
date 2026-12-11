@@ -9,6 +9,41 @@ use engram_core::SessionId;
 use crate::error::ApiError;
 use crate::state::SharedState;
 
+/// A connector OAuth token from the sealed store.
+pub(crate) struct OAuthToken {
+    pub(crate) secret: String,
+    pub(crate) expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Resolve the sealed (and, when expired, refreshed) OAuth token of `key`.
+/// `Err` carries the store's error code.
+#[cfg(feature = "oauth")]
+pub(crate) async fn resolve_oauth_token(
+    state: &SharedState,
+    key: &engram_core::types::oauth::OAuthCredentialKey,
+) -> Result<OAuthToken, String> {
+    state
+        .oauth
+        .resolve_connector_token(key)
+        .await
+        .map(|token| OAuthToken {
+            secret: token.secret,
+            expires_at: token.expires_at,
+        })
+        .map_err(|error| error.code().to_string())
+}
+
+/// A build without `oauth` holds no OAuth credential. Create refuses a policy
+/// that names one, so only a policy persisted by a build with the feature, or
+/// an integration op, reaches here.
+#[cfg(not(feature = "oauth"))]
+pub(crate) async fn resolve_oauth_token(
+    _state: &SharedState,
+    _key: &engram_core::types::oauth::OAuthCredentialKey,
+) -> Result<OAuthToken, String> {
+    Err(crate::feature::Feature::OAuth.disabled_message("an OAuth connector credential"))
+}
+
 /// Mint the credential of one inject entry. A local engine mints a credential
 /// scoped to the session's caps and renders it into a header
 /// (`Integration::inject_header`, e.g. github → `Bearer`). The orchestrator
@@ -43,7 +78,7 @@ pub(crate) async fn mint_inject_header(
                 subject_id: connection_id.clone(),
                 provider: provider.clone(),
             };
-            return match state.oauth.resolve_connector_token(&key).await {
+            return match resolve_oauth_token(state, &key).await {
                 Ok(token) => Some((
                     engram_core::traits::InjectHeader {
                         name: String::new(),
@@ -59,7 +94,7 @@ pub(crate) async fn mint_inject_header(
                     tracing::warn!(
                         %session_id,
                         provider = %provider,
-                        code = error.code(),
+                        code = %error,
                         "connector OAuth token could not be resolved for inject"
                     );
                     None
@@ -79,7 +114,7 @@ pub(crate) async fn mint_inject_header(
                 subject_id: user_id.clone(),
                 provider: provider.clone(),
             };
-            return match state.oauth.resolve_connector_token(&key).await {
+            return match resolve_oauth_token(state, &key).await {
                 Ok(token) => Some((
                     engram_core::traits::InjectHeader {
                         name: String::new(),
@@ -97,7 +132,7 @@ pub(crate) async fn mint_inject_header(
                     tracing::warn!(
                         %session_id,
                         provider = %provider,
-                        code = error.code(),
+                        code = %error,
                         "user connector credential could not be resolved for inject"
                     );
                     None

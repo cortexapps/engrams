@@ -950,6 +950,7 @@ pub struct AppState {
     #[cfg(feature = "integrations")]
     pub integrations: crate::integrations::IntegrationBroker,
     /// ADR 0106: shared provider registry, sealed store, and active flow owner.
+    #[cfg(feature = "oauth")]
     pub oauth: Arc<crate::oauth::OAuthManager>,
     // ADR 0051: the per-user auth runtime (`auth: Option<Arc<AuthRuntime>>`)
     // is removed. The coordinator no longer resolves human principals — the
@@ -1024,6 +1025,7 @@ impl AppState {
             services.clock.clone(),
         ));
         Self {
+            #[cfg(feature = "oauth")]
             oauth: crate::oauth::OAuthManager::new(
                 services.meta.clone(),
                 services.kek.clone(),

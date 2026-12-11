@@ -5,6 +5,8 @@
 //! fails the route when the credential is absent so the proxy keeps its
 //! stale secret.
 
+#![cfg(feature = "oauth")]
+
 use std::sync::Arc;
 
 use axum::body::Body;

@@ -263,6 +263,13 @@ async fn process_request(state: &SharedState, req: ForgeRequest) -> ForgeRespons
                 Err(message) => ForgeResponse::Error { message },
             }
         }
+        #[cfg(not(feature = "oauth"))]
+        ForgeOp::FetchOAuthCredential
+        | ForgeOp::UpdateOAuthCredential { .. }
+        | ForgeOp::ReportOAuthCredentialBroken { .. } => ForgeResponse::Error {
+            message: crate::feature::Feature::OAuth.disabled_message("an OAuth session credential"),
+        },
+        #[cfg(feature = "oauth")]
         ForgeOp::FetchOAuthCredential => match state.oauth.fetch_session(req.session_id).await {
             Ok((provider, version, opaque_bundle)) => ForgeResponse::OAuthCredential {
                 provider,
@@ -273,6 +280,7 @@ async fn process_request(state: &SharedState, req: ForgeRequest) -> ForgeRespons
                 message: error.code().into(),
             },
         },
+        #[cfg(feature = "oauth")]
         ForgeOp::UpdateOAuthCredential {
             expected_version,
             opaque_bundle,
@@ -290,6 +298,7 @@ async fn process_request(state: &SharedState, req: ForgeRequest) -> ForgeRespons
                 message: error.code().into(),
             },
         },
+        #[cfg(feature = "oauth")]
         ForgeOp::ReportOAuthCredentialBroken {
             expected_version,
             reason,
