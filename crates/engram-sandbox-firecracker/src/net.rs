@@ -16,7 +16,7 @@
 //! a static ruleset applied once at host-agent startup. Guest packets
 //! are matched by the interface they arrive on: none is forwarded, only
 //! the proxy, DNS and gateway pinholes reach the host, and a forged
-//! source address is dropped.
+//! source address is dropped. The guest-facing interfaces carry no IPv6.
 //! Per-VM provisioning is TAP (or netns + veth) creation only.
 //!
 //! **Invariant: two deliberate subprocess spawns per happy-path
@@ -614,6 +614,23 @@ async fn list_chain(table: &str, chain: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Write `1` to an interface's `disable_ipv6` in the calling thread's
+/// netns. The guest-facing interfaces carry IPv4 only: with IPv6 off the
+/// kernel drops every IPv6 packet a guest sends before any protocol
+/// handling, so no host IPv6 listener, neighbour discovery or router
+/// advertisement is reachable from a guest, and no ip6tables rule order
+/// matters. `iface` may be `all`, which in a fresh netns also sets the
+/// default for interfaces created later. A kernel without IPv6 has no
+/// `/proc/sys/net/ipv6`; there is then nothing to disable.
+#[cfg(target_os = "linux")]
+fn disable_ipv6(iface: &str) -> Result<(), NetError> {
+    if !std::path::Path::new("/proc/sys/net/ipv6").exists() {
+        return Ok(());
+    }
+    let path = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
+    std::fs::write(&path, b"1").map_err(|e| NetError::Spawn(format!("write {path}"), e))
+}
+
 /// Install the owned guest chains (see [`guest_chain_rules`]) in one
 /// `iptables-restore`, moving each hook's jump to position 1.
 #[cfg(target_os = "linux")]
@@ -666,6 +683,21 @@ pub async fn host_startup(
                 "write /proc/sys/net/ipv4/conf/all/route_localnet".into(),
                 e,
             ));
+        }
+    }
+    // Guests that outlive a host-agent restart keep the interfaces an
+    // earlier build made; new ones get IPv6 disabled at provision.
+    let mut entries = tokio::fs::read_dir("/sys/class/net")
+        .await
+        .map_err(|e| NetError::Spawn("read /sys/class/net".into(), e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| NetError::Spawn("read /sys/class/net".into(), e))?
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("tap-engr-") || name.starts_with("vh-engr-") {
+            disable_ipv6(&name)?;
         }
     }
 
@@ -823,6 +855,8 @@ pub async fn provision_with_named_tap(
     // netns'd call to the same helper inside a dedicated setns'd
     // thread in `provision_netns_inner`.
     create_persistent_tap(tap_name)?;
+    // Before the link comes up, so it never gets an IPv6 address.
+    disable_ipv6(tap_name)?;
 
     let tap_idx = link_index(&handle, tap_name).await?;
     handle
@@ -1077,6 +1111,7 @@ async fn provision_netns_inner(
         .execute()
         .await
         .map_err(|e| netlink_err("veth add", e.to_string()))?;
+    disable_ipv6(&veth_host)?;
     let host_idx = link_index(&handle, &veth_host).await?;
     let ns_idx = link_index(&handle, &veth_ns).await?;
 
@@ -1136,6 +1171,8 @@ async fn provision_netns_inner(
                         std::io::Error::last_os_error().to_string(),
                     ));
                 }
+                // Covers lo, the veth already moved in, and the TAP.
+                disable_ipv6("all")?;
                 create_persistent_tap(&tap)?;
                 let _rt = rt.enter();
                 rtnetlink::new_connection()

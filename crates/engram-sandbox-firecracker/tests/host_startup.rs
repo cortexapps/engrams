@@ -14,8 +14,8 @@
 
 use engram_core::SandboxId;
 use engram_sandbox_firecracker::net::{
-    host_startup, netns_name_for, provision_netns, tap_name_for, teardown_netns, NetworkAllocator,
-    VmCidr, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, OWNED_CHAINS,
+    host_startup, netns_name_for, provision_netns, tap_name_for, teardown_netns, veth_names_for,
+    NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, OWNED_CHAINS,
 };
 use parking_lot::Mutex;
 
@@ -236,7 +236,7 @@ async fn host_startup_removes_the_earlier_ruleset_shape() {
 
 /// The warm-path REDIRECT: from inside a per-VM netns, a dial to any
 /// address on tcp/443 arrives at the proxy port with the netns SNAT
-/// source.
+/// source, and the host-side veth has IPv6 disabled.
 #[tokio::test]
 #[ignore = "requires Linux + root (CAP_NET_ADMIN + netns); run with sudo on the dev VM"]
 async fn host_startup_redirects_warm_path_via_vh_engr() {
@@ -267,6 +267,9 @@ async fn host_startup_redirects_warm_path_via_vh_engr() {
     let setup = provision_netns(sandbox_id, bake_cidr, &tap_name, &allocator)
         .await
         .expect("provision_netns");
+    let (veth_host, _) = veth_names_for(sandbox_id);
+    let veth_ipv6 =
+        std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{veth_host}/disable_ipv6"));
 
     // A TEST-NET (RFC 5737) address: no real host owns it, and the
     // REDIRECT catches every dport 443.
@@ -297,6 +300,11 @@ async fn host_startup_redirects_warm_path_via_vh_engr() {
     teardown_netns(&setup, &allocator).await;
     cleanup();
 
+    assert_eq!(
+        veth_ipv6.expect("read veth disable_ipv6").trim(),
+        "1",
+        "the host-side veth must carry no IPv6",
+    );
     let (mut stream, peer) = accept_res
         .expect("REDIRECT did not deliver the netns dial to the proxy port within 5s")
         .expect("listener accept");
