@@ -13,12 +13,14 @@
 pub mod auth;
 mod convert;
 mod fleet;
+#[cfg(feature = "catalog")]
 mod harness_catalog;
 mod image;
 #[cfg(feature = "integrations")]
 mod integration_op;
 #[cfg(feature = "integrations")]
 mod mint;
+#[cfg(feature = "catalog")]
 mod mount_catalog;
 #[cfg(feature = "oauth")]
 mod oauth;
@@ -36,12 +38,14 @@ use engram_protocol::app;
 use tonic::Status;
 
 pub use fleet::AppFleetService;
+#[cfg(feature = "catalog")]
 pub use harness_catalog::AppHarnessCatalogService;
 pub use image::AppImageService;
 #[cfg(feature = "integrations")]
 pub use integration_op::AppIntegrationOpService;
 #[cfg(feature = "integrations")]
 pub use mint::AppMintService;
+#[cfg(feature = "catalog")]
 pub use mount_catalog::AppMountCatalogService;
 #[cfg(feature = "oauth")]
 pub use oauth::AppOAuthCredentialService;
@@ -190,7 +194,9 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
                 state: state.clone(),
                 auth: auth.clone(),
             },
-        ))
+        ));
+    #[cfg(feature = "catalog")]
+    let router = router
         // ADR 0055 P2: the org-shared user-uploaded skill catalog. ADR 0058
         // uploaded-binary arm: raise the decode cap above tonic's 4 MiB default so
         // a CLI-binary upload (`skill_pack` caps it at MAX_SKILL_UPLOAD_BYTES) is

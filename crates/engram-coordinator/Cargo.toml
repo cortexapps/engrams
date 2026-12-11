@@ -17,7 +17,17 @@ name = "engram-coordinator"
 path = "src/main.rs"
 
 [features]
-default = ["integrations", "oauth"]
+default = ["catalog", "integrations", "oauth"]
+# Registration of custom harnesses and uploaded skills: the harness-catalog and
+# mount-catalog app services, the skill-archive unpacker, and the squashfs
+# packer. Without it, sessions still boot the built-in harnesses and the
+# catalog rows that exist.
+catalog = [
+    "dep:engram-mount-manifest",
+    "dep:tar",
+    "dep:flate2",
+    "dep:zip",
+]
 # Connector credentials for sessions: minted inject credentials, the in-session
 # git forge, org secrets, and the mint and integration-op app services.
 integrations = ["dep:engram-git-github"]
@@ -34,7 +44,7 @@ engram-core.workspace = true
 engram-protocol.workspace = true
 engram-postgres.workspace = true
 # ADR 0055 P2: the shared mount.json schema, generated for an uploaded skill.
-engram-mount-manifest.workspace = true
+engram-mount-manifest = { workspace = true, optional = true }
 engram-chunk-store.workspace = true
 engram-host-agent.workspace = true
 # ADR 0023: ProcessBackend is now an operator-selectable (guarded) backend,
@@ -71,9 +81,9 @@ hmac = { workspace = true, optional = true }
 serde_json.workspace = true
 # ADR 0055 P2: unpack an uploaded skill archive (tar/tar.gz/zip, magic-sniffed,
 # budgeted against decompression bombs) for the squashfs pack.
-tar.workspace = true
-flate2.workspace = true
-zip.workspace = true
+tar = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 sqlx.workspace = true
 # Outbound HTTP for the connector "test connection" probe (MintService.RunConnectorTest).
 reqwest.workspace = true

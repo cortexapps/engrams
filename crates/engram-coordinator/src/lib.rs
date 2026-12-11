@@ -26,6 +26,7 @@ pub mod enable_scanner;
 pub mod error;
 pub mod feature;
 pub mod grpc_app;
+#[cfg(feature = "catalog")]
 pub mod harness_catalog;
 pub mod harness_desync;
 pub mod harness_paths;
@@ -59,10 +60,12 @@ pub mod session_boot;
 pub mod session_ops;
 pub mod session_shell_pin;
 pub mod session_verbs;
+#[cfg(feature = "catalog")]
 pub mod skill_pack;
 pub mod snapshot_blob_gc;
 #[cfg(test)]
 mod span_parenting_tests;
+#[cfg(feature = "catalog")]
 pub mod squashfs;
 pub mod state;
 pub mod teleport;

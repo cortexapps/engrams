@@ -12,6 +12,9 @@ use crate::error::ApiError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
+    /// Registration of custom harnesses and uploaded skills: the
+    /// harness-catalog and mount-catalog app services.
+    Catalog,
     /// Minted connector credentials, the in-session git forge, org secrets,
     /// and the mint and integration-op app services.
     Integrations,
@@ -23,6 +26,7 @@ pub enum Feature {
 impl Feature {
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Catalog => "catalog",
             Self::Integrations => "integrations",
             Self::OAuth => "oauth",
         }
@@ -31,6 +35,7 @@ impl Feature {
     /// Whether this build includes the feature.
     pub const fn enabled(self) -> bool {
         match self {
+            Self::Catalog => cfg!(feature = "catalog"),
             Self::Integrations => cfg!(feature = "integrations"),
             Self::OAuth => cfg!(feature = "oauth"),
         }
