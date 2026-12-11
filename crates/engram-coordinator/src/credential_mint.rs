@@ -3,7 +3,8 @@
 //! The egress proxy renders it into the matched request on the host; the
 //! credential never enters the guest.
 
-use engram_core::types::integration::CredentialMintSource;
+use engram_core::types::egress::EgressInjectEntry;
+use engram_core::types::integration::{CredentialMintSource, IntegrationInject};
 use engram_core::SessionId;
 
 use crate::error::ApiError;
@@ -44,6 +45,61 @@ pub(crate) async fn resolve_oauth_token(
     Err(crate::feature::Feature::OAuth.disabled_message("an OAuth connector credential"))
 }
 
+/// The egress entry for one minted inject: the policy owns the gating (hosts,
+/// methods, paths), the provider owns the header. `caps` holds the session's
+/// bound capabilities, read on the first call. `None` (logged) when the
+/// credential is not available.
+pub(crate) async fn minted_inject_entry(
+    state: &SharedState,
+    session_id: SessionId,
+    inj: &IntegrationInject,
+    mint_source: &CredentialMintSource,
+    caps: &mut Option<Vec<engram_core::types::Capability>>,
+) -> Result<Option<EgressInjectEntry>, ApiError> {
+    let caps = match caps {
+        Some(caps) => caps,
+        None => caps.insert(
+            state
+                .services
+                .meta
+                .get_session_capabilities(session_id)
+                .await?,
+        ),
+    };
+    let Some((h, expires_at)) = mint_inject_header(state, session_id, mint_source, caps).await
+    else {
+        return Ok(None);
+    };
+    // A connection mint returns a rendered header (name and full value; the
+    // template is "{}"). The other sources return the raw token, which the
+    // policy's own header name and template render, so a refresh only has to
+    // supply a new raw token.
+    let (header_name, header_template) = match mint_source {
+        CredentialMintSource::Connection { .. } => (h.name, "{}".to_string()),
+        CredentialMintSource::OauthConnector { .. }
+        | CredentialMintSource::OauthUser { .. }
+        | CredentialMintSource::Federated { .. } => {
+            (inj.header_name.clone(), inj.header_template.clone())
+        }
+    };
+    Ok(Some(EgressInjectEntry {
+        secret: h.value,
+        header_name,
+        header_template,
+        allow_hosts: inj.hosts.clone(),
+        allow_host_patterns: Vec::new(),
+        methods: inj.methods.clone(),
+        path_globs: inj.path_globs.clone(),
+        // The same minted token authorizes REST and GraphQL on the
+        // provider's host.
+        graphql_operation: inj.graphql_operation.clone(),
+        graphql_field: inj.graphql_field.clone(),
+        // The proxy refreshes a minted entry near `expires_at`.
+        mint_source: Some(mint_source.clone()),
+        expires_at: Some(expires_at),
+    }))
+}
+
 /// Mint the credential of one inject entry. A local engine mints a credential
 /// scoped to the session's caps and renders it into a header
 /// (`Integration::inject_header`, e.g. github → `Bearer`). The orchestrator
@@ -52,7 +108,7 @@ pub(crate) async fn resolve_oauth_token(
 /// The `expires_at` lets the egress proxy mint again before the token goes
 /// stale. `None` (logged) when the provider isn't resolvable, minting fails, or
 /// the credential isn't header-injectable (e.g. AWS SigV4).
-pub(crate) async fn mint_inject_header(
+async fn mint_inject_header(
     state: &SharedState,
     session_id: SessionId,
     source: &CredentialMintSource,

@@ -182,7 +182,8 @@ fn create_needs(req: &CreateSessionRequest) -> Needs<'_> {
 /// this build does not include. A build with every feature reads nothing.
 pub(crate) async fn check_stored(
     state: &SharedState,
-    session_id: SessionId) -> Result<(), ApiError> {
+    session_id: SessionId,
+) -> Result<(), ApiError> {
     if Feature::ALL.iter().all(|feature| feature.enabled()) {
         return Ok(());
     }

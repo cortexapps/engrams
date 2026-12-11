@@ -15,7 +15,6 @@ pub(crate) mod enabled_images;
 // persistence path with the real host/guest exec boundary.
 pub(crate) mod events;
 pub mod exec;
-#[cfg(feature = "integrations")]
 pub(crate) mod forge;
 // ADR 0021 P1.5a retired `mod harnesses;` — the harness_packs
 // registry doesn't exist anymore (the harness is an image property
@@ -95,7 +94,7 @@ pub fn router(state: SharedState) -> Router {
     #[cfg(feature = "integrations")]
     let internal = internal
         .route("/hosts/forge", post(forge::forge_forward))
-        // WS4: the egress proxy re-mints a near-expiry inject credential.
+        // The egress proxy re-mints a near-expiry inject credential.
         .route(
             "/hosts/{id}/sessions/{session_id}/inject/refresh",
             post(inject_refresh::refresh_inject),

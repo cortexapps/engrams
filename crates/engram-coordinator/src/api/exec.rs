@@ -84,7 +84,6 @@ async fn session_exec_env(
         }
     };
     let mut env = HashMap::new();
-    #[cfg(feature = "integrations")]
     if bundle.is_some() {
         if let Err(e) = crate::api::forge::inject_env(state, id, &mut env).await {
             tracing::warn!(session_id = %id, error = %e, "exec forge environment unavailable");

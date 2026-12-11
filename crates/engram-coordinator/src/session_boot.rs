@@ -28,7 +28,6 @@
 use std::collections::HashMap;
 
 use engram_core::traits::SessionFence;
-use engram_core::types::integration::CredentialMintSource;
 use engram_core::types::integration::GuestService;
 use engram_core::types::sandbox::AgentSpec;
 use engram_core::types::session::{SessionSpec, SessionState};
@@ -37,7 +36,7 @@ use engram_core::types::SnapshotId;
 use engram_core::{HostId, SandboxId, SessionId};
 
 #[cfg(feature = "integrations")]
-use crate::credential_mint::mint_inject_header;
+use crate::credential_mint::minted_inject_entry;
 use crate::error::ApiError;
 use crate::state::{SessionEvent, SharedState};
 
@@ -853,17 +852,8 @@ pub(crate) async fn resolve_inject_entries(
         repo: &repo,
         image_tag: &image_tag,
     };
-    // ADR 0056 amendment: mint entries scope their token to the session's bound
-    // capabilities. Fetch them once, only when a mint entry is actually present.
-    let caps = if policy.injects.iter().any(|i| i.mint_source.is_some()) {
-        state
-            .services
-            .meta
-            .get_session_capabilities(session_id)
-            .await?
-    } else {
-        Vec::new()
-    };
+    // Read on the first mint entry, then shared by the rest.
+    let mut caps = None;
     let mut out = Vec::with_capacity(policy.injects.len());
     for inj in &policy.injects {
         if inj.mint_source.is_none() && inj.secret_ref.trim().is_empty() {
@@ -872,48 +862,10 @@ pub(crate) async fn resolve_inject_entries(
             continue;
         }
         let entry = if let Some(mint_source) = &inj.mint_source {
-            // Minted: the GATING is policy-owned (this entry's hosts/methods/paths),
-            // but the HEADER (name + rendered value) is the integration's — so the
-            // auth scheme is the provider's, not hardcoded by the policy compiler.
-            // The scoped credential never enters the guest.
-            match mint_inject_header(state, session_id, mint_source, &caps).await {
-                Some((h, expires_at)) => {
-                    // Connection mints return a pre-rendered header (name +
-                    // full value; template collapses to "{}"). The other
-                    // sources return the RAW token: the policy's own header
-                    // name and template render around it, and a refresh only
-                    // has to supply a new raw token.
-                    let (header_name, header_template) = match mint_source {
-                        CredentialMintSource::Connection { .. } => (h.name, "{}".to_string()),
-                        CredentialMintSource::OauthConnector { .. }
-                        | CredentialMintSource::OauthUser { .. }
-                        | CredentialMintSource::Federated { .. } => {
-                            (inj.header_name.clone(), inj.header_template.clone())
-                        }
-                    };
-                    engram_core::types::egress::EgressInjectEntry {
-                        secret: h.value,
-                        header_name,
-                        header_template,
-                        allow_hosts: inj.hosts.clone(),
-                        allow_host_patterns: Vec::new(),
-                        methods: inj.methods.clone(),
-                        path_globs: inj.path_globs.clone(),
-                        // ADR 0059: the same minted token authorizes REST + GraphQL on
-                        // the provider's host; the GraphQL matcher rides through.
-                        graphql_operation: inj.graphql_operation.clone(),
-                        graphql_field: inj.graphql_field.clone(),
-                        // WS4: a minted entry is refreshable — the proxy re-mints via
-                        // its InjectRefresher near `expires_at` (this provider is the
-                        // one the refresh route re-runs the mint for).
-                        mint_source: Some(mint_source.clone()),
-                        expires_at: Some(expires_at),
-                    }
-                }
-                None => {
-                    // Logged inside `mint_inject_header`.
-                    continue;
-                }
+            match minted_inject_entry(state, session_id, inj, mint_source, &mut caps).await? {
+                Some(entry) => entry,
+                // Logged inside `minted_inject_entry`.
+                None => continue,
             }
         } else {
             // Static secret: value from the SecretStore, header from the config.
@@ -952,7 +904,7 @@ pub(crate) async fn resolve_inject_entries(
                 // ADR 0059: a static-token connector can also gate GraphQL ops.
                 graphql_operation: inj.graphql_operation.clone(),
                 graphql_field: inj.graphql_field.clone(),
-                // WS4: a static secret is not refreshable (empty provider, no TTL).
+                // A static secret is not refreshable.
                 mint_source: None,
                 expires_at: None,
             }
@@ -962,27 +914,19 @@ pub(crate) async fn resolve_inject_entries(
     Ok(out)
 }
 
-/// A build without `integrations` mints nothing. Create refuses a policy that
-/// names a mint source, so only a policy persisted by a build that had the
-/// feature reaches here; its minted entries are omitted like any other
-/// credential that is not available.
+/// A build without `integrations` refuses a minted inject at create and
+/// before a stored session boots, so none reaches here.
 #[cfg(not(feature = "integrations"))]
-async fn mint_inject_header(
+async fn minted_inject_entry(
     _state: &SharedState,
-    session_id: SessionId,
-    source: &CredentialMintSource,
-    _caps: &[engram_core::types::Capability],
-) -> Option<(
-    engram_core::traits::InjectHeader,
-    chrono::DateTime<chrono::Utc>,
-)> {
-    tracing::warn!(
-        %session_id,
-        ?source,
-        "{}",
+    _session_id: SessionId,
+    _inject: &engram_core::types::integration::IntegrationInject,
+    _mint_source: &engram_core::types::integration::CredentialMintSource,
+    _caps: &mut Option<Vec<engram_core::types::Capability>>,
+) -> Result<Option<engram_core::types::egress::EgressInjectEntry>, ApiError> {
+    Err(ApiError::FeatureDisabled(
         crate::feature::Feature::Integrations.disabled_message("a minted inject credential"),
-    );
-    None
+    ))
 }
 
 #[cfg(test)]

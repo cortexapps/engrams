@@ -1799,7 +1799,6 @@ pub(crate) async fn inject_harness_env(
     session_id: SessionId,
     env: &mut HashMap<String, String>,
 ) -> Result<(), ApiError> {
-    #[cfg(feature = "integrations")]
     crate::api::forge::inject_env(state, session_id, env).await?;
     // ADR 0026: artifact-upload token, injected for every image
     // (not git-gated) so the baked `engram-share` skill always works.

@@ -233,9 +233,7 @@ pub(crate) async fn admit_for_rpc(
 pub(crate) async fn drive(ctx: &OpCtx<'_>) -> OpOutcome {
     match drive_inner(ctx).await {
         Ok(out) => out,
-        Err(e @ ApiError::FeatureDisabled(_)) => {
-            crate::session_verbs::outcome_from_api_error(e)
-        }
+        Err(e @ ApiError::FeatureDisabled(_)) => crate::session_verbs::outcome_from_api_error(e),
         Err(e) => OpOutcome::Retry(e.to_string()),
     }
 }
