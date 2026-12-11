@@ -39,14 +39,16 @@ pub async fn dispatch(ctx: &OpCtx<'_>) -> OpOutcome {
 }
 
 /// Map a pipeline `ApiError` into the verb outcome. `Conflict` /
-/// `Unavailable` are retryable (requeue with backoff); `Gone` is
-/// terminal and tagged `gone:` so the bounded-observe entry points can
-/// surface an honest 410 to the caller; everything else is terminal.
-fn outcome_from_api_error(e: ApiError) -> OpOutcome {
+/// `Unavailable` are retryable (requeue with backoff); `Gone` and
+/// `FeatureDisabled` are terminal and tagged (`gone:`,
+/// `feature_disabled:`) so the bounded-observe entry points can return
+/// the same error to the caller; everything else is terminal.
+pub(crate) fn outcome_from_api_error(e: ApiError) -> OpOutcome {
     match e {
         ApiError::Conflict(m) => OpOutcome::Retry(m),
         ApiError::Unavailable(m) => OpOutcome::Retry(m),
         ApiError::Gone(m) => OpOutcome::Failed(format!("gone: {m}")),
+        ApiError::FeatureDisabled(m) => OpOutcome::Failed(format!("feature_disabled: {m}")),
         other => OpOutcome::Failed(other.to_string()),
     }
 }
@@ -425,6 +427,12 @@ async fn resume_inner(ctx: &OpCtx<'_>) -> OpOutcome {
         }
         Err(e) => return OpOutcome::Retry(format!("get_session: {e}")),
     };
+    // At the `dispatch` step, before any side effect, so a refusal leaves
+    // the session where it is and does not count toward the resume
+    // failure streak.
+    if let Err(e) = crate::feature::check_stored(state, id).await {
+        return outcome_from_api_error(e);
+    }
 
     // Crash-resume shortcut (idempotent-from-step): a prior attempt of
     // THIS op already restored a VM and bound it (step >= "bind" and the
@@ -1404,6 +1412,11 @@ async fn create_boot(ctx: &OpCtx<'_>) -> OpOutcome {
     let Some(host_id) = session.host_id else {
         return OpOutcome::Failed("placed queued session has no bound host".into());
     };
+    // A refusal fails this op only: the session stays `pending` on its
+    // host, and the pending-orphan sweep offers it to the next build.
+    if let Err(e) = crate::feature::check_stored(state, id).await {
+        return outcome_from_api_error(e);
+    }
 
     if !ctx.step("prepare").await {
         return OpOutcome::Failed("fenced at prepare".into());

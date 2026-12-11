@@ -1,32 +1,34 @@
-//! The optional Cargo features of the coordinator, and the create-time check
-//! that refuses a session which needs a feature this build leaves out.
+//! The optional Cargo features of the coordinator, and the checks that refuse
+//! work a build without a feature cannot do. The crate manifest says what each
+//! feature gates.
 //!
-//! A build without a feature does not register that feature's app services or
-//! HTTP routes, so a call to one gets `UNIMPLEMENTED` or a 404. A session that
-//! needs a feature must fail at create, because its boot cannot do the work.
+//! A build without a feature does not register that feature's app services
+//! or mount its HTTP routes, so a call to one gets `UNIMPLEMENTED` or a 404.
+//! A session that needs a missing feature is refused before any side effect:
+//! at create ([`check_create`]), and before a queued create is placed or
+//! booted, a resume restores, or a move is admitted ([`check_stored`]). A
+//! refusal leaves the session's stored state as it is, so a build with the
+//! feature can still serve it.
 
-use engram_core::types::integration::CredentialMintSource;
+use engram_core::types::integration::{CredentialMintSource, IntegrationPolicy};
+use engram_core::SessionId;
 
 use crate::api::sessions::CreateSessionRequest;
 use crate::error::ApiError;
+use crate::state::SharedState;
 
+/// One optional Cargo feature. Each variant has the name of its feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
-    /// Registration of custom harnesses and uploaded skills: the
-    /// harness-catalog and mount-catalog app services.
-    Catalog,
-    /// Minted connector credentials, the in-session git forge, org secrets,
-    /// and the mint and integration-op app services.
     Integrations,
-    /// The sealed OAuth credential store, its grant flows and refresh loops,
-    /// and the OAuth credential app service. Needs `Integrations`.
     OAuth,
 }
 
 impl Feature {
+    const ALL: [Feature; 2] = [Feature::Integrations, Feature::OAuth];
+
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Catalog => "catalog",
             Self::Integrations => "integrations",
             Self::OAuth => "oauth",
         }
@@ -35,7 +37,6 @@ impl Feature {
     /// Whether this build includes the feature.
     pub const fn enabled(self) -> bool {
         match self {
-            Self::Catalog => cfg!(feature = "catalog"),
             Self::Integrations => cfg!(feature = "integrations"),
             Self::OAuth => cfg!(feature = "oauth"),
         }
@@ -48,31 +49,95 @@ impl Feature {
             self.name()
         )
     }
+
+    /// Refuse `what` when this build does not include the feature.
+    pub(crate) fn require(self, what: &str) -> Result<(), ApiError> {
+        if self.enabled() {
+            Ok(())
+        } else {
+            Err(ApiError::FeatureDisabled(self.disabled_message(what)))
+        }
+    }
 }
 
-/// Refuse a create request that needs a feature this build does not include.
-pub(crate) fn check_create(req: &CreateSessionRequest) -> Result<(), ApiError> {
-    match required_by(req).find(|(feature, _)| !feature.enabled()) {
-        Some((feature, what)) => Err(ApiError::FeatureDisabled(feature.disabled_message(what))),
+/// The environment variables that configure a feature. Each one is read only
+/// by code its feature gates.
+const FEATURE_ENV: &[(&str, Feature)] = &[
+    ("ENGRAM_ORCHESTRATOR_INTERNAL_URL", Feature::Integrations),
+    ("ENGRAM_CONNECTION_BROKER_BEARER", Feature::Integrations),
+    ("ENGRAM_GITHUB_APP_ID", Feature::Integrations),
+    ("ENGRAM_GITHUB_APP_PRIVATE_KEY", Feature::Integrations),
+    ("ENGRAM_GITHUB_APP_PRIVATE_KEY_PATH", Feature::Integrations),
+    ("ENGRAM_CODEX_BIN", Feature::OAuth),
+];
+
+/// Refuse to boot when the environment configures a feature this build does
+/// not include: the build would ignore that configuration. `var` reads one
+/// variable; an empty value counts as unset.
+pub fn check_env(var: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    match FEATURE_ENV.iter().find(|(name, feature)| {
+        !feature.enabled() && var(name).is_some_and(|v| !v.trim().is_empty())
+    }) {
+        Some((name, feature)) => Err(feature.disabled_message(&format!("`{name}`"))),
         None => Ok(()),
     }
 }
 
-/// Each part of `req` that needs a feature, with the feature it needs.
-fn required_by(req: &CreateSessionRequest) -> impl Iterator<Item = (Feature, &'static str)> + '_ {
-    let capabilities =
-        (!req.capabilities.is_empty()).then_some((Feature::Integrations, "a session capability"));
-    let oauth_binding = req
-        .oauth_credential
-        .is_some()
-        .then_some((Feature::OAuth, "an OAuth credential binding"));
-    let mints = req
-        .integration_policy
+/// What a session needs, read from its create request or its stored state.
+struct Needs<'a> {
+    capabilities: bool,
+    oauth_binding: bool,
+    policy: Option<&'a IntegrationPolicy>,
+}
+
+impl Needs<'_> {
+    /// Each part of the session that needs a feature, with the feature.
+    fn features(&self) -> impl Iterator<Item = (Feature, &'static str)> + '_ {
+        let capabilities = self
+            .capabilities
+            .then_some((Feature::Integrations, "a session capability"));
+        let oauth_binding = self
+            .oauth_binding
+            .then_some((Feature::OAuth, "an OAuth credential binding"));
+        capabilities
+            .into_iter()
+            .chain(oauth_binding)
+            .chain(self.policy.into_iter().flat_map(policy_needs))
+    }
+
+    fn check(&self) -> Result<(), ApiError> {
+        match self.features().find(|(feature, _)| !feature.enabled()) {
+            Some((feature, what)) => feature.require(what),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The parts of a policy that need a feature: each mint authority.
+fn policy_needs(policy: &IntegrationPolicy) -> impl Iterator<Item = (Feature, &'static str)> + '_ {
+    let IntegrationPolicy {
+        injects,
+        tunnels,
+        // Observe specs carry no credential.
+        observes: _,
+        // The network allow-list is enforced by the host proxy alone.
+        network: _,
+        // Policy secrets resolve through the session secret store, and an
+        // unresolved one fails the boot.
+        secrets: _,
+        // Guest services are a transport. Their credentials come from the
+        // injects and tunnels above.
+        guest_services: _,
+    } = policy;
+    let injects = injects
         .iter()
-        .flat_map(|policy| &policy.injects)
         .filter_map(|inject| inject.mint_source.as_ref())
         .map(|source| (mint_source_feature(source), "a minted inject credential"));
-    capabilities.into_iter().chain(oauth_binding).chain(mints)
+    let tunnels = tunnels
+        .iter()
+        .filter_map(|tunnel| tunnel.mint_source.as_ref())
+        .map(|source| (mint_source_feature(source), "a minted tunnel credential"));
+    injects.chain(tunnels)
 }
 
 fn mint_source_feature(source: &CredentialMintSource) -> Feature {
@@ -86,9 +151,56 @@ fn mint_source_feature(source: &CredentialMintSource) -> Feature {
     }
 }
 
+/// Refuse a create request that needs a feature this build does not include.
+pub(crate) fn check_create(req: &CreateSessionRequest) -> Result<(), ApiError> {
+    create_needs(req).check()
+}
+
+fn create_needs(req: &CreateSessionRequest) -> Needs<'_> {
+    let CreateSessionRequest {
+        capabilities,
+        oauth_credential,
+        integration_policy,
+        requested_session_id: _,
+        image: _,
+        mode: _,
+        prompt: _,
+        harness_mode: _,
+        secrets: _,
+        selected_skills: _,
+        apps: _,
+        selected_harness: _,
+    } = req;
+    Needs {
+        capabilities: !capabilities.is_empty(),
+        oauth_binding: oauth_credential.is_some(),
+        policy: integration_policy.as_ref(),
+    }
+}
+
+/// Refuse to boot, restore, or move a stored session that needs a feature
+/// this build does not include. A build with every feature reads nothing.
+pub(crate) async fn check_stored(
+    state: &SharedState,
+    session_id: SessionId) -> Result<(), ApiError> {
+    if Feature::ALL.iter().all(|feature| feature.enabled()) {
+        return Ok(());
+    }
+    let meta = state.services.meta.as_ref();
+    let capabilities = !meta.get_session_capabilities(session_id).await?.is_empty();
+    let oauth_binding = meta.get_session_oauth_binding(session_id).await?.is_some();
+    let policy = crate::api::sessions::load_session_policy(state, session_id).await?;
+    Needs {
+        capabilities,
+        oauth_binding,
+        policy: policy.as_ref(),
+    }
+    .check()
+}
+
 #[cfg(test)]
 mod tests {
-    use engram_core::types::integration::{IntegrationInject, IntegrationPolicy};
+    use engram_core::types::integration::{IntegrationInject, SessionTunnel};
 
     use super::*;
 
@@ -97,13 +209,28 @@ mod tests {
             .expect("minimal create request")
     }
 
-    fn mint_inject(source: CredentialMintSource) -> IntegrationInject {
+    fn needs(req: &CreateSessionRequest) -> Vec<Feature> {
+        create_needs(req).features().map(|(f, _)| f).collect()
+    }
+
+    fn federated() -> CredentialMintSource {
+        CredentialMintSource::Federated {
+            connection_id: "c1".into(),
+            provider: "p1".into(),
+        }
+    }
+
+    fn inject(mint_source: Option<CredentialMintSource>) -> IntegrationInject {
         IntegrationInject {
             hosts: vec!["api.example.com".into()],
             header_name: String::new(),
             header_template: String::new(),
-            secret_ref: String::new(),
-            mint_source: Some(source),
+            secret_ref: if mint_source.is_some() {
+                String::new()
+            } else {
+                "token".into()
+            },
+            mint_source,
             methods: vec![],
             path_globs: vec![],
             graphql_operation: String::new(),
@@ -111,29 +238,39 @@ mod tests {
         }
     }
 
+    fn tunnel(mint_source: Option<CredentialMintSource>) -> SessionTunnel {
+        SessionTunnel {
+            id: "db".into(),
+            connector: "gcp.cloud_sql".into(),
+            config_json: "{}".into(),
+            mint_source,
+        }
+    }
+
     #[test]
-    fn a_plain_dev_vm_request_needs_no_feature() {
-        assert_eq!(required_by(&request()).count(), 0);
+    fn a_dev_vm_request_without_credentials_needs_no_feature() {
+        assert!(needs(&request()).is_empty());
         check_create(&request()).expect("a plain request passes in every build");
     }
 
     #[test]
-    fn capabilities_and_mint_sources_need_integrations() {
+    fn capabilities_and_minted_injects_and_tunnels_need_integrations() {
         let mut req = request();
         req.capabilities = vec!["github:contents:read".into()];
         req.integration_policy = Some(IntegrationPolicy {
-            injects: vec![mint_inject(CredentialMintSource::Federated {
-                connection_id: "c1".into(),
-                provider: "p1".into(),
-            })],
+            injects: vec![inject(Some(federated()))],
+            tunnels: vec![tunnel(Some(federated()))],
             ..Default::default()
         });
-        let needs: Vec<_> = required_by(&req).map(|(f, _)| f).collect();
-        assert_eq!(needs, vec![Feature::Integrations, Feature::Integrations]);
+        assert_eq!(needs(&req), vec![Feature::Integrations; 3]);
     }
 
     #[test]
     fn oauth_bindings_and_sources_need_oauth() {
+        let oauth_source = CredentialMintSource::OauthConnector {
+            connection_id: "c1".into(),
+            provider: "p1".into(),
+        };
         let mut req = request();
         req.oauth_credential = Some(engram_core::types::oauth::OAuthCredentialKey {
             subject_kind: engram_core::types::oauth::OAuthSubjectKind::User,
@@ -141,37 +278,82 @@ mod tests {
             provider: "p1".into(),
         });
         req.integration_policy = Some(IntegrationPolicy {
-            injects: vec![mint_inject(CredentialMintSource::OauthConnector {
-                connection_id: "c1".into(),
-                provider: "p1".into(),
-            })],
+            injects: vec![inject(Some(oauth_source.clone()))],
+            tunnels: vec![tunnel(Some(oauth_source))],
             ..Default::default()
         });
-        let needs: Vec<_> = required_by(&req).map(|(f, _)| f).collect();
-        assert_eq!(needs, vec![Feature::OAuth, Feature::OAuth]);
+        assert_eq!(needs(&req), vec![Feature::OAuth; 3]);
     }
 
     #[test]
-    fn a_static_inject_needs_no_feature() {
+    fn static_injects_and_unminted_tunnels_need_no_feature() {
         let mut req = request();
-        let mut inject = mint_inject(CredentialMintSource::Federated {
-            connection_id: "c1".into(),
-            provider: "p1".into(),
-        });
-        inject.mint_source = None;
-        inject.secret_ref = "token".into();
         req.integration_policy = Some(IntegrationPolicy {
-            injects: vec![inject],
+            injects: vec![inject(None)],
+            tunnels: vec![tunnel(None)],
             ..Default::default()
         });
-        assert_eq!(required_by(&req).count(), 0);
+        assert!(needs(&req).is_empty());
     }
 
     #[test]
     fn the_refusal_is_unimplemented_and_names_the_feature() {
-        let err = ApiError::FeatureDisabled(Feature::Integrations.disabled_message("a thing"));
-        let status = crate::grpc_app::into_status(err);
+        let err = Feature::Integrations.disabled_message("a thing");
+        let status = crate::grpc_app::into_status(ApiError::FeatureDisabled(err));
         assert_eq!(status.code(), tonic::Code::Unimplemented);
         assert!(status.message().contains("`integrations`"));
+    }
+
+    #[test]
+    fn the_env_check_names_a_set_variable_of_a_missing_feature() {
+        let only = |name: &'static str, value: &'static str| {
+            move |var: &str| (var == name).then(|| value.to_string())
+        };
+        check_env(|_| None).expect("an empty environment passes in every build");
+        check_env(only("ENGRAM_GITHUB_APP_ID", " ")).expect("an empty value counts as unset");
+        let result = check_env(only("ENGRAM_CONNECTION_BROKER_BEARER", "token"));
+        if Feature::Integrations.enabled() {
+            result.expect("the build includes the feature");
+        } else {
+            let err = result.expect_err("the build ignores the variable");
+            assert!(err.contains("`ENGRAM_CONNECTION_BROKER_BEARER`"), "{err}");
+            assert!(err.contains("`integrations`"), "{err}");
+        }
+    }
+
+    /// Runs in every feature set: a build without a feature refuses the
+    /// request that needs it, and a build with it accepts the request.
+    #[test]
+    fn check_create_refuses_exactly_the_missing_features() {
+        let mut req = request();
+        req.capabilities = vec!["github:contents:read".into()];
+        let result = check_create(&req);
+        if Feature::Integrations.enabled() {
+            result.expect("the build includes `integrations`");
+        } else {
+            match result {
+                Err(ApiError::FeatureDisabled(m)) => assert!(m.contains("`integrations`"), "{m}"),
+                other => panic!("expected FeatureDisabled, got {other:?}"),
+            }
+        }
+
+        let mut req = request();
+        req.integration_policy = Some(IntegrationPolicy {
+            tunnels: vec![tunnel(Some(CredentialMintSource::OauthUser {
+                user_id: "U1".into(),
+                connection_id: "c1".into(),
+                provider: "p1".into(),
+            }))],
+            ..Default::default()
+        });
+        let result = check_create(&req);
+        if Feature::OAuth.enabled() {
+            result.expect("the build includes `oauth`");
+        } else {
+            match result {
+                Err(ApiError::FeatureDisabled(m)) => assert!(m.contains("`oauth`"), "{m}"),
+                other => panic!("expected FeatureDisabled, got {other:?}"),
+            }
+        }
     }
 }

@@ -447,13 +447,16 @@ pub(crate) enum ObservedResume {
 }
 
 /// Map a failed op's recorded error back to a wire `ApiError`. The
-/// verbs tag terminal-gone failures with a `gone:` prefix
-/// (`session_verbs::outcome_from_api_error`); everything else is the
-/// retryable 409 the pre-op entry points returned.
+/// verbs tag terminal failures with a `gone:` or `feature_disabled:`
+/// prefix (`session_verbs::outcome_from_api_error`); everything else is
+/// the retryable 409 the pre-op entry points returned.
 fn api_error_from_op_failure(msg: &str) -> ApiError {
-    match msg.strip_prefix("gone: ") {
-        Some(rest) => ApiError::Gone(rest.to_string()),
-        None => ApiError::Conflict(msg.to_string()),
+    if let Some(rest) = msg.strip_prefix("gone: ") {
+        ApiError::Gone(rest.to_string())
+    } else if let Some(rest) = msg.strip_prefix("feature_disabled: ") {
+        ApiError::FeatureDisabled(rest.to_string())
+    } else {
+        ApiError::Conflict(msg.to_string())
     }
 }
 

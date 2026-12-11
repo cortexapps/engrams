@@ -233,6 +233,9 @@ pub(crate) async fn admit_for_rpc(
 pub(crate) async fn drive(ctx: &OpCtx<'_>) -> OpOutcome {
     match drive_inner(ctx).await {
         Ok(out) => out,
+        Err(e @ ApiError::FeatureDisabled(_)) => {
+            crate::session_verbs::outcome_from_api_error(e)
+        }
         Err(e) => OpOutcome::Retry(e.to_string()),
     }
 }
@@ -750,6 +753,8 @@ mod steps {
         if session.status != SessionState::Active {
             return Ok(TeleportAdmitOutcome::SessionNotActive(session.status));
         }
+        // Refused before a row exists: the session stays on its source.
+        crate::feature::check_stored(state, session.id).await?;
         let (mem, cpu) =
             crate::boot_materializer::resolve_resume_budget(&state.services.meta, &session)
                 .await
