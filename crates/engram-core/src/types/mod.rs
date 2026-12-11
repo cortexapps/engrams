@@ -41,7 +41,7 @@ pub use host::*;
 pub use ids::*;
 pub use image::*;
 pub use integration::*;
-pub use labels::*;
+pub use labels::SessionLabels;
 pub use manifest::*;
 pub use materialize::*;
 pub use oauth::*;

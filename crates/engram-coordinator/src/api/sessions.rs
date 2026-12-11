@@ -516,8 +516,10 @@ pub struct CreateSessionRequest {
     /// the trusted orchestrator request; it never contains OAuth material.
     #[serde(skip)]
     pub oauth_credential: Option<engram_core::types::oauth::OAuthCredentialKey>,
-    /// Operator labels, validated by deserialization; stored on the row.
-    #[serde(default)]
+    /// Operator labels. The gRPC adapter validates them
+    /// (`grpc_app::convert::labels_from_proto`); the JSON surface cannot set
+    /// them.
+    #[serde(skip)]
     pub labels: engram_core::types::labels::SessionLabels,
 }
 
@@ -610,6 +612,14 @@ pub(crate) async fn create_session_core(
         Ok(body) => body.kind,
         Err(_) => "unknown",
     };
+    // Labels go to logs only, never to metric labels: their values are
+    // unbounded.
+    if let Ok(body) = &result {
+        if !req.labels.as_map().is_empty() {
+            tracing::info!(session_id = %body.session_id, kind, labels = ?req.labels.as_map(),
+                "session created with labels");
+        }
+    }
     record_create_metrics(
         state
             .services
@@ -780,7 +790,7 @@ async fn boot_prepared(
         ),
         oauth_binding: oauth_credential
             .map(|key| engram_core::types::oauth::SessionOAuthBinding { session_id, key }),
-        labels: labels.clone(),
+        labels,
     };
 
     let disposition = state
@@ -789,9 +799,6 @@ async fn boot_prepared(
         .reserve_and_persist_create(write_set, &candidates.hosts, candidates.affinity_len)
         .await
         .map_err(|e| ApiError::Internal(format!("reserve_and_persist_create: {e}")))?;
-    // Labels go to logs only, never to metric labels: their values are
-    // unbounded.
-    tracing::info!(%session_id, labels = ?labels.as_map(), "session create committed");
 
     // ADR 0073 → ADR 0108 A6: the create-time initial prompt gets its
     // durable accept here (receipt + user echo + outbox row, committed

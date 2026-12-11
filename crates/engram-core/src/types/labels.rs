@@ -8,33 +8,33 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
 /// The most labels one session (or one selector) can carry.
 pub const MAX_LABELS: usize = 32;
 /// The longest label key, in bytes.
 pub const MAX_LABEL_KEY_BYTES: usize = 63;
 /// The longest label value, in bytes.
 pub const MAX_LABEL_VALUE_BYTES: usize = 255;
+/// How many characters of a rejected key an error repeats.
+const KEY_PREFIX_CHARS: usize = 16;
 
 /// A label map that obeys the limits above. Keys are non-empty and use only
 /// `a-z`, `0-9`, `-`, `_`, `.` and `/`. Values have no control characters:
-/// Postgres `jsonb` rejects `\u0000`, and logs print values verbatim.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    try_from = "BTreeMap<String, String>",
-    into = "BTreeMap<String, String>"
-)]
+/// Postgres `jsonb` rejects the NUL character, and logs print values
+/// verbatim.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionLabels(BTreeMap<String, String>);
 
-/// Why a label map is not valid.
+/// Why a label map is not valid. A variant for a rejected key carries only
+/// the key's length and first characters, so an error stays small whatever
+/// the caller sent. A value error names its key, which has passed the key
+/// rules by then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LabelError {
     TooMany { count: usize },
     EmptyKey,
-    KeyTooLong { key: String },
-    KeyCharset { key: String },
-    ValueTooLong { key: String },
+    KeyTooLong { prefix: String, len: usize },
+    KeyCharset { prefix: String },
+    ValueTooLong { key: String, len: usize },
     ValueControlChar { key: String },
 }
 
@@ -45,17 +45,19 @@ impl fmt::Display for LabelError {
                 write!(f, "{count} labels given; the maximum is {MAX_LABELS}")
             }
             Self::EmptyKey => write!(f, "a label key must not be empty"),
-            Self::KeyTooLong { key } => write!(
+            Self::KeyTooLong { prefix, len } => write!(
                 f,
-                "label key {key:?} is longer than {MAX_LABEL_KEY_BYTES} bytes"
+                "label key starting {prefix:?} is {len} bytes; the maximum is \
+                 {MAX_LABEL_KEY_BYTES}"
             ),
-            Self::KeyCharset { key } => write!(
+            Self::KeyCharset { prefix } => write!(
                 f,
-                "label key {key:?} may use only a-z, 0-9, '-', '_', '.' and '/'"
+                "label key starting {prefix:?} may use only a-z, 0-9, '-', '_', '.' and '/'"
             ),
-            Self::ValueTooLong { key } => write!(
+            Self::ValueTooLong { key, len } => write!(
                 f,
-                "the value of label {key:?} is longer than {MAX_LABEL_VALUE_BYTES} bytes"
+                "the value of label {key:?} is {len} bytes; the maximum is \
+                 {MAX_LABEL_VALUE_BYTES}"
             ),
             Self::ValueControlChar { key } => {
                 write!(f, "the value of label {key:?} contains a control character")
@@ -65,6 +67,10 @@ impl fmt::Display for LabelError {
 }
 
 impl std::error::Error for LabelError {}
+
+fn key_prefix(key: &str) -> String {
+    key.chars().take(KEY_PREFIX_CHARS).collect()
+}
 
 impl SessionLabels {
     pub fn as_map(&self) -> &BTreeMap<String, String> {
@@ -90,16 +96,24 @@ impl TryFrom<BTreeMap<String, String>> for SessionLabels {
                 return Err(LabelError::EmptyKey);
             }
             if key.len() > MAX_LABEL_KEY_BYTES {
-                return Err(LabelError::KeyTooLong { key: key.clone() });
+                return Err(LabelError::KeyTooLong {
+                    prefix: key_prefix(key),
+                    len: key.len(),
+                });
             }
             if !key
                 .bytes()
                 .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/'))
             {
-                return Err(LabelError::KeyCharset { key: key.clone() });
+                return Err(LabelError::KeyCharset {
+                    prefix: key_prefix(key),
+                });
             }
             if value.len() > MAX_LABEL_VALUE_BYTES {
-                return Err(LabelError::ValueTooLong { key: key.clone() });
+                return Err(LabelError::ValueTooLong {
+                    key: key.clone(),
+                    len: value.len(),
+                });
             }
             if value.chars().any(char::is_control) {
                 return Err(LabelError::ValueControlChar { key: key.clone() });
@@ -158,16 +172,43 @@ mod tests {
             );
         }
         let long_value = "v".repeat(MAX_LABEL_VALUE_BYTES + 1);
-        assert!(matches!(
+        assert_eq!(
             parse(&[("team", &long_value)]),
-            Err(LabelError::ValueTooLong { .. })
-        ));
+            Err(LabelError::ValueTooLong {
+                key: "team".into(),
+                len: MAX_LABEL_VALUE_BYTES + 1
+            })
+        );
         for bad in ["a\0b", "a\nb"] {
             assert!(matches!(
                 parse(&[("team", bad)]),
                 Err(LabelError::ValueControlChar { .. })
             ));
         }
+    }
+
+    #[test]
+    fn errors_do_not_echo_a_long_key() {
+        let huge = "k".repeat(1 << 20);
+        let err = parse(&[(&huge, "v")]).unwrap_err();
+        assert_eq!(
+            err,
+            LabelError::KeyTooLong {
+                prefix: "k".repeat(KEY_PREFIX_CHARS),
+                len: 1 << 20
+            }
+        );
+        assert!(err.to_string().len() < 128, "{err}");
+
+        // A bad character inside an allowed length: only the prefix returns.
+        let bad = format!("{}{}", "K".repeat(MAX_LABEL_KEY_BYTES - 1), "x");
+        let err = parse(&[(&bad, "v")]).unwrap_err();
+        assert_eq!(
+            err,
+            LabelError::KeyCharset {
+                prefix: "K".repeat(KEY_PREFIX_CHARS)
+            }
+        );
     }
 
     #[test]
@@ -179,12 +220,6 @@ mod tests {
             .map(|i| (format!("k{i}"), "v".into()))
             .collect();
         assert!(SessionLabels::try_from(max).is_ok());
-    }
-
-    #[test]
-    fn deserialize_validates() {
-        assert!(serde_json::from_str::<SessionLabels>(r#"{"team":"a"}"#).is_ok());
-        assert!(serde_json::from_str::<SessionLabels>(r#"{"Team":"a"}"#).is_err());
     }
 
     #[test]

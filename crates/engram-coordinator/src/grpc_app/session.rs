@@ -33,8 +33,9 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::ListSessionsRequest>,
     ) -> Result<Response<app::ListSessionsResponse>, Status> {
         self.auth.check(&req)?;
-        // Trusted caller: return ALL sessions that match the label selector,
-        // owner-annotated. The orchestrator scopes by task ownership (ADR §6).
+        // Trusted caller: return ALL active sessions that match the label
+        // selector, with no owner annotation. The orchestrator scopes by task
+        // ownership (ADR §6).
         let app::ListSessionsRequest { label_selector } = req.into_inner();
         let selector = super::convert::labels_from_proto(label_selector).map_err(into_status)?;
         let resp = crate::api::sessions::list_sessions_core(&self.state, &selector)

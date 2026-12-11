@@ -637,7 +637,8 @@ pub struct Session {
     #[serde(default)]
     pub suggested_title: Option<String>,
     /// Operator labels set at create; immutable. Written only from a
-    /// validated [`super::labels::SessionLabels`].
+    /// validated [`super::labels::SessionLabels`]; a read returns the stored
+    /// map and does not validate it again.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
 }

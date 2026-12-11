@@ -746,7 +746,7 @@ async fn create_session_invalid_labels_is_invalid_argument() {
         bearer(TEST_TOKEN),
     );
 
-    let too_many: HashMap<String, String> = (0..=engram_core::types::MAX_LABELS)
+    let too_many: HashMap<String, String> = (0..=engram_core::types::labels::MAX_LABELS)
         .map(|i| (format!("k{i}"), "v".to_string()))
         .collect();
     for labels in [
@@ -754,7 +754,7 @@ async fn create_session_invalid_labels_is_invalid_argument() {
         HashMap::from([(String::new(), "a".to_string())]),
         HashMap::from([(
             "team".to_string(),
-            "v".repeat(engram_core::types::MAX_LABEL_VALUE_BYTES + 1),
+            "v".repeat(engram_core::types::labels::MAX_LABEL_VALUE_BYTES + 1),
         )]),
         too_many,
     ] {
