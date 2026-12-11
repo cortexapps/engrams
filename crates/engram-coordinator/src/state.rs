@@ -903,9 +903,7 @@ pub struct AppState {
     pub harness_hub: Arc<HarnessHub>,
     /// Issue #535 (a): per-enabled-image manifest/snapshot/budget cache +
     /// the fleet bundle-catalog cache, invalidated by `pg_listener` on
-    /// `enabled_image_changed` / `fleet_catalog_changed` NOTIFYs. Shared
-    /// with the listener task the same way `host_registry`/`integrations`
-    /// are (an `Arc` clone at spawn time).
+    /// `enabled_image_changed` / `fleet_catalog_changed` NOTIFYs.
     pub boot_bundles: Arc<crate::boot_bundle::BootBundleCache>,
     /// ADR 0073: wakes the outbox delivery driver on local enqueues.
     pub outbox_wake: Arc<tokio::sync::Notify>,

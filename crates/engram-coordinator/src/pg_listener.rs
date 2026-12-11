@@ -16,17 +16,13 @@
 
 use std::sync::Arc;
 
-use engram_core::traits::MetadataStore;
 use engram_core::{HostId, SessionId};
 use engram_postgres::OP_FINISHED_CHANNEL;
 use serde::Deserialize;
 use sqlx::postgres::PgListener;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::Notify;
 
-use crate::boot_bundle::BootBundleCache;
-use crate::host_registry::HostRegistry;
-use crate::integrations::IntegrationBroker;
-use crate::state::{IndexedEvent, SessionEvent, SessionEventBus};
+use crate::state::{AppState, IndexedEvent, SessionEvent, SharedState};
 
 #[derive(Debug, Deserialize)]
 struct NotifyPayload {
@@ -49,51 +45,25 @@ struct DeltaNotifyPayload {
 /// follow-up wraps this in an exp-backoff supervisor; for 3c the
 /// coordinator restarts on connection loss because there's nothing
 /// else useful to do without Postgres.
-#[allow(clippy::too_many_arguments)] // cohesive listener wiring: state caches + NOTIFY wakes
+///
+/// The NOTIFYs feed `state`'s caches, event bus, and wakes. `queue_wake`
+/// belongs to the queue scanner, which is spawned beside this task.
 pub fn spawn(
     database_url: String,
-    meta: Arc<dyn MetadataStore>,
-    events: Arc<SessionEventBus>,
-    host_registry: Arc<HostRegistry>,
-    integrations: IntegrationBroker,
-    boot_bundles: Arc<BootBundleCache>,
+    state: SharedState,
     queue_wake: Arc<Notify>,
-    outbox_wake: Arc<Notify>,
-    session_ops_wake: Arc<Notify>,
-    op_finished: broadcast::Sender<i64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(e) = run(
-            &database_url,
-            meta,
-            events,
-            host_registry,
-            integrations,
-            boot_bundles,
-            queue_wake,
-            outbox_wake,
-            session_ops_wake,
-            op_finished,
-        )
-        .await
-        {
+        if let Err(e) = run(&database_url, &state, &queue_wake).await {
             tracing::error!(error = %e, "pg listener task exited");
         }
     })
 }
 
-#[allow(clippy::too_many_arguments)] // cohesive listener wiring (mirrors spawn)
 async fn run(
     database_url: &str,
-    meta: Arc<dyn MetadataStore>,
-    events: Arc<SessionEventBus>,
-    host_registry: Arc<HostRegistry>,
-    integrations: IntegrationBroker,
-    boot_bundles: Arc<BootBundleCache>,
-    queue_wake: Arc<Notify>,
-    outbox_wake: Arc<Notify>,
-    session_ops_wake: Arc<Notify>,
-    op_finished: broadcast::Sender<i64>,
+    state: &AppState,
+    queue_wake: &Notify,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut listener = PgListener::connect(database_url).await?;
     listener.listen("session_events").await?;
@@ -129,14 +99,14 @@ async fn run(
             "session_ops" => {
                 // ADR 0079: wake the op executor (the enqueue's NOTIFY —
                 // the kernel's hot path; the 5s poll is fallback only).
-                session_ops_wake.notify_waiters();
+                state.session_ops_wake.notify_waiters();
                 continue;
             }
             OP_FINISHED_CHANNEL => {
                 match notification.payload().parse::<i64>() {
                     // No receivers is the normal case: no RPC is waiting.
                     Ok(op_id) => {
-                        let _ = op_finished.send(op_id);
+                        let _ = state.op_finished.send(op_id);
                     }
                     Err(e) => tracing::warn!(
                         error = %e,
@@ -147,7 +117,7 @@ async fn run(
                 continue;
             }
             "session_outbox" => {
-                outbox_wake.notify_one();
+                state.outbox_wake.notify_one();
                 continue;
             }
             "placement_changed" => {
@@ -164,7 +134,7 @@ async fn run(
                 // detector emits it as a plain text NOTIFY.
                 match notification.payload().parse::<HostId>() {
                     Ok(host_id) => {
-                        host_registry.unregister(host_id);
+                        state.host_registry.unregister(host_id);
                         tracing::debug!(
                             %host_id,
                             "pg_listener dropped host_registry entry on host_dead",
@@ -185,7 +155,7 @@ async fn run(
                 // path NOTIFYs the secret name). Invalidate the broker's lazy
                 // mint-engine cache so the next mint rebuilds from the updated
                 // value. Fires on every replica, so each rebuilds independently.
-                integrations.invalidate();
+                state.integrations.invalidate();
                 tracing::info!(
                     secret = notification.payload(),
                     "org secret changed; invalidated mint-engine cache",
@@ -195,7 +165,7 @@ async fn run(
             "enabled_image_changed" => {
                 // Issue #535 (a): the payload is the plain `image_uri` text
                 // (no JSON wrapper), matching `host_dead`'s convention.
-                boot_bundles.invalidate_image(notification.payload());
+                state.boot_bundles.invalidate_image(notification.payload());
                 tracing::debug!(
                     image_uri = notification.payload(),
                     "enabled image changed; invalidated boot-bundle cache entry",
@@ -207,7 +177,7 @@ async fn run(
                 // (a host roll) — invalidate the whole cached catalog rather
                 // than tracking which host the cached view came from (see
                 // `BootBundleCache::invalidate_fleet_catalog` docs).
-                boot_bundles.invalidate_fleet_catalog();
+                state.boot_bundles.invalidate_fleet_catalog();
                 tracing::debug!(
                     host_id = notification.payload(),
                     "fleet bundle stamp changed; invalidated fleet-catalog cache",
@@ -224,7 +194,7 @@ async fn run(
                 match serde_json::from_str::<DeltaNotifyPayload>(notification.payload()) {
                     Ok(p) => match p.session_id.parse::<SessionId>() {
                         Ok(session_id) => {
-                            events.publish(
+                            state.events.publish(
                                 session_id,
                                 IndexedEvent {
                                     idx: 0,
@@ -276,7 +246,9 @@ async fn run(
         };
 
         // Fetch the row (`since=idx-1` returns at most this one event).
-        let rows = match meta
+        let rows = match state
+            .services
+            .meta
             .list_session_events_since(session_id, payload.idx - 1, 1)
             .await
         {
@@ -298,7 +270,9 @@ async fn run(
                 // replicas trade a tiny bit of latency for a clean dedupe
                 // story by re-querying once after a short delay.
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                match meta
+                match state
+                    .services
+                    .meta
                     .list_session_events_since(session_id, payload.idx - 1, 1)
                     .await
                 {
@@ -336,7 +310,7 @@ async fn run(
                 continue;
             }
         };
-        events.publish(
+        state.events.publish(
             session_id,
             IndexedEvent {
                 idx: row.idx,

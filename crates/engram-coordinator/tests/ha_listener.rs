@@ -376,15 +376,8 @@ async fn build_app_state(
     // test's duration and the runtime collects it on shutdown.
     drop(engram_coordinator::pg_listener::spawn(
         database_url.to_string(),
-        meta,
-        state.events.clone(),
-        state.host_registry.clone(),
-        state.integrations.clone(),
-        state.boot_bundles.clone(),
+        state.clone(),
         Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-        state.op_finished.clone(),
     ));
     state
 }

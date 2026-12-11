@@ -142,7 +142,6 @@ pub async fn run_with_registry_and_local(
     // empty. Set onto `AppState.integrations` for the in-session forge endpoints.
     integrations: crate::integrations::IntegrationBroker,
 ) -> Result<(), CoordinatorError> {
-    let meta_for_listener = services.meta.clone();
     let mut app = AppState::new_with_registry(cfg.clone(), services, host_registry);
     app.integrations = integrations;
     let state = Arc::new(app);
@@ -191,18 +190,8 @@ pub async fn run_with_registry_and_local(
     // any replica wins the dead-host race. Drops the JoinHandle —
     // the task lives for the coordinator's lifetime and exits when
     // axum::serve returns (process shutdown).
-    let _pg_listener = pg_listener::spawn(
-        cfg.database_url.clone(),
-        meta_for_listener.clone(),
-        state.events.clone(),
-        state.host_registry.clone(),
-        state.integrations.clone(),
-        state.boot_bundles.clone(),
-        queue_wake.clone(),
-        state.outbox_wake.clone(),
-        state.session_ops_wake.clone(),
-        state.op_finished.clone(),
-    );
+    let _pg_listener =
+        pg_listener::spawn(cfg.database_url.clone(), state.clone(), queue_wake.clone());
 
     // Phase 3d follow-up: dead-host auto-detector. Fully trait-driven
     // (ADR 0098 D4): cross-replica mutual exclusion is a MetadataStore
