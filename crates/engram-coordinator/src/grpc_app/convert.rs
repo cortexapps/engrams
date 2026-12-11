@@ -151,8 +151,12 @@ pub(crate) fn create_request_from_proto(
         // orchestrator reserves them before this call).
         apps,
         labels,
+        // The per-session allowlist and header credentials; validated and
+        // compiled at prepare, where the injected clock checks expiry.
+        egress,
     } = r;
     let labels = labels_from_proto(labels)?;
+    let egress = egress.map(egress_from_proto).transpose()?;
     let mode = match mode.as_str() {
         "" | "agent" => SessionMode::Agent,
         "dev_vm" => SessionMode::DevVm,
@@ -253,6 +257,53 @@ pub(crate) fn create_request_from_proto(
         selected_harness: harness,
         oauth_credential,
         labels,
+        egress,
+    })
+}
+
+/// proto `SessionEgress` → [`crate::session_egress::SessionEgress`]. Only
+/// parses `expires_at` (RFC 3339); `session_egress::compose` validates the
+/// rest.
+fn egress_from_proto(
+    egress: app::SessionEgress,
+) -> Result<crate::session_egress::SessionEgress, ApiError> {
+    let app::SessionEgress {
+        allow_hosts,
+        credentials,
+    } = egress;
+    let credentials = credentials
+        .into_iter()
+        .enumerate()
+        .map(|(index, credential)| {
+            let app::HeaderCredential {
+                hosts,
+                header_name,
+                header_value,
+                expires_at,
+            } = credential;
+            let expires_at = expires_at
+                .map(|raw| {
+                    chrono::DateTime::parse_from_rfc3339(&raw)
+                        .map(|t| t.with_timezone(&chrono::Utc))
+                        .map_err(|e| {
+                            ApiError::BadRequest(format!(
+                                "egress.credentials[{index}].expires_at is not an RFC 3339 \
+                                 time: {e}"
+                            ))
+                        })
+                })
+                .transpose()?;
+            Ok(crate::session_egress::HeaderCredential {
+                hosts,
+                header_name,
+                header_value,
+                expires_at,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(crate::session_egress::SessionEgress {
+        allow_hosts,
+        credentials,
     })
 }
 

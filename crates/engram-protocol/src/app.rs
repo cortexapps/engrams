@@ -27,10 +27,23 @@ tonic::include_proto!("engram.app.v1");
 pub const FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/engram_app_descriptor.bin"));
 
+/// Redacts `header_value`, so a logged request never shows the credential.
+impl std::fmt::Debug for HeaderCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderCredential")
+            .field("hosts", &self.hosts)
+            .field("header_name", &self.header_name)
+            .field("header_value", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        PauseSessionRequest, PauseSessionResponse, ResumeSessionRequest, ResumeSessionResponse,
+        CreateSessionRequest, HeaderCredential, PauseSessionRequest, PauseSessionResponse,
+        ResumeSessionRequest, ResumeSessionResponse, SessionEgress,
     };
     use proptest::prelude::*;
     use prost::Message;
@@ -43,5 +56,31 @@ mod tests {
             let _ = ResumeSessionRequest::decode(bytes.as_slice());
             let _ = ResumeSessionResponse::decode(bytes.as_slice());
         }
+
+        #[test]
+        fn create_session_decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = CreateSessionRequest::decode(bytes.as_slice());
+            let _ = SessionEgress::decode(bytes.as_slice());
+        }
+    }
+
+    #[test]
+    fn header_credential_debug_redacts_the_value() {
+        let request = CreateSessionRequest {
+            egress: Some(SessionEgress {
+                allow_hosts: vec!["git.example.test".into()],
+                credentials: vec![HeaderCredential {
+                    hosts: vec!["git.example.test".into()],
+                    header_name: "Authorization".into(),
+                    header_value: "Bearer t1".into(),
+                    expires_at: None,
+                }],
+            }),
+            ..Default::default()
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("Bearer t1"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        assert!(shown.contains("Authorization"), "{shown}");
     }
 }

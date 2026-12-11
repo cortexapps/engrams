@@ -45,6 +45,7 @@ pub mod queue_scanner;
 pub mod reconcile;
 pub mod scheduler;
 pub mod session_boot;
+pub mod session_egress;
 pub mod session_ops;
 pub mod session_shell_pin;
 pub mod session_verbs;

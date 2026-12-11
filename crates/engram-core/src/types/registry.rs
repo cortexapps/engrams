@@ -206,6 +206,11 @@ pub struct SessionBrokerToken {
 /// supplied, read once per resume, deleted via the table's
 /// `ON DELETE CASCADE` on `sessions(id)`. The coordinator never
 /// echoes the row in any list endpoint.
+///
+/// A row in `session_egress_values` has the same envelope: the
+/// plaintext is the JSON map of the header values an API caller gave
+/// in the typed egress field at create, keyed by
+/// `IntegrationInject::session_value`.
 #[derive(Clone, Debug)]
 pub struct SessionSecrets {
     pub session_id: crate::SessionId,

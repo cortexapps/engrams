@@ -125,6 +125,10 @@ pub(crate) struct BootInputs {
     /// inner`'s shared shape; nothing downstream of `boot_prepared` reads it
     /// any more.
     pub deferred_session_secrets: Option<HashMap<String, String>>,
+    /// The typed egress field's PLAINTEXT header values, carried like
+    /// `deferred_session_secrets`: `boot_prepared` takes and seals them into
+    /// the write set. The boot reads the sealed row, never this field.
+    pub egress_values: Option<crate::session_egress::HeaderValues>,
     /// The create-time initial prompt. Read ONCE by `create_session_core`
     /// (right after the session row commits) to enqueue it onto the durable
     /// outbox via `send_prompt_core` — the same path every follow-up uses
@@ -216,6 +220,7 @@ pub(crate) async fn boot_on_reserved_host(
         integration_policy,
         selected_harness: _,
         deferred_session_secrets: _,
+        egress_values: _,
         // The create-time prompt was enqueued to the outbox by
         // `create_session_core`; the boot pipeline no longer delivers it.
         prompt: _,
@@ -819,8 +824,9 @@ pub(crate) fn build_observe_entries(
         .collect()
 }
 
-/// Resolve the host-side inject entries. Capability read errors stop the boot.
-/// Invalid entries and unavailable credentials are logged and omitted.
+/// Resolve the host-side inject entries. Capability read errors and a
+/// session value the session does not hold stop the boot. Other invalid
+/// entries and unavailable credentials are logged and omitted.
 pub(crate) async fn resolve_inject_entries(
     state: &SharedState,
     session_id: SessionId,
@@ -830,19 +836,32 @@ pub(crate) async fn resolve_inject_entries(
     let Some(policy) = integration_policy else {
         return Ok(Vec::new());
     };
-    let structurally_invalid = policy
-        .injects
-        .iter()
-        .filter(|i| i.mint_source.is_none() && i.secret_ref.trim().is_empty())
-        .count();
+    let has_no_source = |i: &engram_core::types::IntegrationInject| {
+        i.mint_source.is_none() && i.session_value.is_none() && i.secret_ref.trim().is_empty()
+    };
+    let structurally_invalid = policy.injects.iter().filter(|i| has_no_source(i)).count();
     if structurally_invalid > 0 {
         tracing::warn!(
             %session_id,
             entries = structurally_invalid,
-            "integration policy carries inject entries with neither a \
-             mint_source nor a secret_ref; skipping them (policy-shape defect)",
+            "integration policy carries inject entries with no mint_source, \
+             session_value, or secret_ref; skipping them (policy-shape defect)",
         );
     }
+    // Opened only when an entry names one, so other sessions pay no KEK call.
+    let session_values = if policy.injects.iter().any(|i| i.session_value.is_some()) {
+        Some(
+            crate::session_egress::load(state, session_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::Internal(
+                        "session policy names header values the session does not hold".into(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let (repo, image_tag) = {
         let (r, t) = engram_core::types::session::split_image_ref(image);
         (r.to_string(), t.to_string())
@@ -864,7 +883,7 @@ pub(crate) async fn resolve_inject_entries(
     };
     let mut out = Vec::with_capacity(policy.injects.len());
     for inj in &policy.injects {
-        if inj.mint_source.is_none() && inj.secret_ref.trim().is_empty() {
+        if has_no_source(inj) {
             // Structurally invalid — aggregated warn above; never a
             // store call (an empty ref can resolve to nothing).
             continue;
@@ -913,6 +932,18 @@ pub(crate) async fn resolve_inject_entries(
                     continue;
                 }
             }
+        } else if let Some(key) = &inj.session_value {
+            // A value the API caller gave at create, from the sealed row.
+            let secret = session_values
+                .as_ref()
+                .and_then(|values| values.get(key))
+                .ok_or_else(|| {
+                    ApiError::Internal(format!(
+                        "session policy names header value `{key}`, which the session \
+                         does not hold"
+                    ))
+                })?;
+            static_inject_entry(inj, secret.to_string())
         } else {
             // Static secret: value from the SecretStore, header from the config.
             let secret = match crate::api::sessions::resolve_explicit_secret_ref(
@@ -939,25 +970,33 @@ pub(crate) async fn resolve_inject_entries(
                     continue;
                 }
             };
-            engram_core::types::egress::EgressInjectEntry {
-                secret,
-                header_name: inj.header_name.clone(),
-                header_template: inj.header_template.clone(),
-                allow_hosts: inj.hosts.clone(),
-                allow_host_patterns: Vec::new(),
-                methods: inj.methods.clone(),
-                path_globs: inj.path_globs.clone(),
-                // ADR 0059: a static-token connector can also gate GraphQL ops.
-                graphql_operation: inj.graphql_operation.clone(),
-                graphql_field: inj.graphql_field.clone(),
-                // WS4: a static secret is not refreshable (empty provider, no TTL).
-                mint_source: None,
-                expires_at: None,
-            }
+            static_inject_entry(inj, secret)
         };
         out.push(entry);
     }
     Ok(out)
+}
+
+/// The host-side entry for a static value. The proxy never refreshes it and,
+/// past `expires_at`, refuses the requests it covers.
+fn static_inject_entry(
+    inj: &engram_core::types::IntegrationInject,
+    secret: String,
+) -> engram_core::types::egress::EgressInjectEntry {
+    engram_core::types::egress::EgressInjectEntry {
+        secret,
+        header_name: inj.header_name.clone(),
+        header_template: inj.header_template.clone(),
+        allow_hosts: inj.hosts.clone(),
+        allow_host_patterns: Vec::new(),
+        methods: inj.methods.clone(),
+        path_globs: inj.path_globs.clone(),
+        // ADR 0059: a static-token connector can also gate GraphQL ops.
+        graphql_operation: inj.graphql_operation.clone(),
+        graphql_field: inj.graphql_field.clone(),
+        mint_source: None,
+        expires_at: inj.expires_at,
+    }
 }
 
 /// Mint the credential of one inject entry. A local engine mints a credential
@@ -1380,7 +1419,9 @@ mod capture_egress_tests {
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+    use engram_core::traits::Clock;
     use engram_core::types::integration::{IntegrationInject, IntegrationPolicy};
+    use engram_core::MetadataStore;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -1407,6 +1448,8 @@ mod credential_tests {
                 header_template: "Bearer {}".into(),
                 secret_ref: String::new(),
                 mint_source: Some(source.clone()),
+                session_value: None,
+                expires_at: None,
                 methods: vec![],
                 path_globs: vec![],
                 graphql_operation: String::new(),
@@ -1433,6 +1476,127 @@ mod credential_tests {
             .await
             .unwrap();
         assert_eq!(forge.recorded_mint_caps(), vec![vec![], vec![]]);
+    }
+
+    /// A typed-egress session's values come from its sealed row, and every
+    /// resolve (the first boot, a resume, or a teleport, on this coordinator
+    /// or another one with the same KEK) gives the same entries.
+    #[tokio::test]
+    async fn session_values_resolve_from_the_sealed_row() {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let state = crate::test_support::sim_state(meta.clone(), clock.clone());
+        let expires_at = clock.now_utc() + chrono::Duration::hours(1);
+        let egress = crate::session_egress::SessionEgress {
+            allow_hosts: vec!["git.example.test".into()],
+            credentials: vec![crate::session_egress::HeaderCredential {
+                hosts: vec!["git.example.test".into()],
+                header_name: "Authorization".into(),
+                header_value: "Basic dXNlcjp0MQ==".into(),
+                expires_at: Some(expires_at),
+            }],
+        };
+        let (policy, values) =
+            crate::session_egress::compose(None, Some(&egress), clock.now_utc()).unwrap();
+        let policy = policy.unwrap();
+        let session = SessionId::from(uuid::Uuid::from_u128(11));
+
+        // Before the row exists, a policy that names a value stops the boot.
+        assert!(matches!(
+            resolve_inject_entries(&state, session, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
+
+        let sealed = crate::session_egress::seal(&state, session, &values.unwrap())
+            .await
+            .unwrap();
+        assert!(!sealed
+            .ciphertext
+            .windows(b"dXNlcjp0MQ==".len())
+            .any(|w| w == b"dXNlcjp0MQ=="));
+        meta.reserve_and_persist_create(
+            engram_core::traits::SessionCreateWriteSet {
+                session_id: session,
+                spec: engram_core::types::SessionSpec {
+                    image: "test/image:v1".into(),
+                    mode: Default::default(),
+                },
+                mem_budget_mib: 1024,
+                cpu_budget_vcpus: 1,
+                sealed_secrets: None,
+                sealed_egress_values: Some(sealed),
+                capabilities: Vec::new(),
+                integration_policy_json: Some(serde_json::to_string(&policy).unwrap()),
+                runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                ),
+                oauth_binding: None,
+                labels: Default::default(),
+            },
+            &[],
+            0,
+        )
+        .await
+        .unwrap();
+
+        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+            .await
+            .unwrap();
+        assert_eq!(
+            entries,
+            vec![engram_core::types::egress::EgressInjectEntry {
+                secret: "Basic dXNlcjp0MQ==".into(),
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                allow_hosts: vec!["git.example.test".into()],
+                allow_host_patterns: Vec::new(),
+                methods: Vec::new(),
+                path_globs: Vec::new(),
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+                mint_source: None,
+                expires_at: Some(expires_at),
+            }]
+        );
+
+        // A second coordinator (fresh state, same store and KEK) rebuilds
+        // the same entries from the persisted policy.
+        let restarted = crate::test_support::sim_state(meta.clone(), clock.clone());
+        let persisted = crate::api::sessions::load_session_policy(&restarted, session)
+            .await
+            .unwrap();
+        assert_eq!(persisted.as_ref(), Some(&policy));
+        assert_eq!(
+            resolve_inject_entries(&restarted, session, persisted.as_ref(), "test/image:v1")
+                .await
+                .unwrap(),
+            entries
+        );
+
+        // A resume or teleport after `expires_at` still emits the entry with
+        // its expiry, so the proxy refuses the request. Dropping the entry
+        // would send the request upstream with no header.
+        clock.advance(std::time::Duration::from_secs(2 * 3600));
+        assert!(restarted.services.clock.now_utc() > expires_at);
+        assert_eq!(
+            resolve_inject_entries(&restarted, session, persisted.as_ref(), "test/image:v1")
+                .await
+                .unwrap(),
+            entries
+        );
+
+        // Once the session ends, its values are gone.
+        meta.delete_session_egress_values(session).await.unwrap();
+        assert!(matches!(
+            resolve_inject_entries(&state, session, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
     }
 
     use crate::test_support::{FakeConnectionBroker, FAKE_BROKER_BEARER, FAKE_BROKER_EXPIRY};
@@ -1462,6 +1626,8 @@ mod credential_tests {
                 header_template: header_template.into(),
                 secret_ref: String::new(),
                 mint_source: Some(source.clone()),
+                session_value: None,
+                expires_at: None,
                 methods: vec![],
                 path_globs: vec![],
                 graphql_operation: String::new(),

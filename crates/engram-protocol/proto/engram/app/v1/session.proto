@@ -238,6 +238,49 @@ message CreateSessionRequest {
   //   - a value is at most 255 bytes and has no control characters.
   // A violation is INVALID_ARGUMENT.
   map<string, string> labels = 16;
+  // This session's own network allowlist and the HTTP headers the host adds
+  // to the session's requests. Unset = the session's network comes from
+  // `integration_policy_json`, or is deny-all. Setting this field and a
+  // non-empty `integration_policy_json` in one request is INVALID_ARGUMENT:
+  // a session's policy has one source. Fixed at create; header values are
+  // stored encrypted, never enter the guest, and are never returned.
+  SessionEgress egress = 17;
+}
+
+// One session's network allowlist and header credentials.
+//
+// A host pattern is an exact host name (`git.example.test`) or one leading
+// wildcard label (`*.example.test`, which matches `a.example.test` but not
+// `example.test` or `a.b.example.test`). Matching ignores case. No other
+// wildcard form is accepted.
+message SessionEgress {
+  // Hosts the session can reach over TLS. The selected harness's own hosts
+  // are added to this list. At most 64 entries.
+  repeated string allow_hosts = 1;
+  // Headers the host adds to the session's HTTPS requests. At most 16.
+  repeated HeaderCredential credentials = 2;
+}
+
+// One header the host adds to every HTTPS request the session sends to
+// `hosts`. A header of the same name that the guest sends is replaced. The
+// guest never sees `header_value`.
+message HeaderCredential {
+  // Host patterns this header goes to. Each one must also be covered by
+  // `SessionEgress.allow_hosts` (a wildcard only by the same wildcard). At
+  // least one, at most 16.
+  repeated string hosts = 1;
+  // An HTTP field name, for example `Authorization`. Connection-level and
+  // framing headers (`Host`, `Connection`, `Content-Length`,
+  // `Transfer-Encoding`, and similar) are not accepted.
+  string header_name = 2;
+  // The full header value, for example `Basic dXNlcjp0b2tlbg==` or
+  // `Bearer t1`. Not empty, at most 8192 bytes, no control characters
+  // other than tab.
+  string header_value = 3;
+  // Optional RFC 3339 time after which the host stops adding the header and
+  // refuses the session's requests to `hosts` instead of sending them
+  // without it. Must be in the future at create. Unset = no expiry.
+  optional string expires_at = 4;
 }
 
 // ADR 0118: one app's RESOLVED public address. Distinct from the declaration

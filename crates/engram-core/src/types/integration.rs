@@ -214,6 +214,18 @@ pub struct IntegrationInject {
     /// Mutually exclusive with `secret_ref`. NEVER a value.
     #[serde(default)]
     pub mint_source: Option<CredentialMintSource>,
+    /// The key of a header value the API caller supplied at create. The
+    /// coordinator holds the value KEK-sealed per session and resolves the
+    /// key host-side. Only the typed create field writes this source; it is
+    /// mutually exclusive with `secret_ref` and `mint_source`. NEVER a value.
+    #[serde(default)]
+    pub session_value: Option<String>,
+    /// When a static value stops being valid. After this instant the egress
+    /// proxy refuses every request this entry covers instead of sending the
+    /// value. `None` = no expiry. Not used with `mint_source`, whose expiry
+    /// comes from each mint.
+    #[serde(default)]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Request shapes this injection gates + applies to. Empty = any.
     #[serde(default)]
     pub methods: Vec<String>,
@@ -371,6 +383,8 @@ mod tests {
                 header_template: "{}".into(),
                 secret_ref: "datadog-api-key".into(),
                 mint_source: None,
+                session_value: None,
+                expires_at: None,
                 methods: vec!["GET".into()],
                 path_globs: vec!["/api/v2/logs*".into()],
                 graphql_operation: String::new(),
@@ -396,6 +410,8 @@ mod tests {
                     connection_id: "github-default".into(),
                     provider: "github".into(),
                 }),
+                session_value: None,
+                expires_at: None,
                 methods: vec!["POST".into()],
                 path_globs: vec!["/graphql".into()],
                 graphql_operation: "mutation".into(),

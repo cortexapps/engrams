@@ -722,6 +722,7 @@ async fn create_session_unknown_image_is_invalid_argument() {
             harness: None,
             harness_mode: None,
             labels: Default::default(),
+            egress: None,
         })
         .await
         .expect_err("non-enabled image must error");
@@ -769,6 +770,167 @@ async fn create_session_invalid_labels_is_invalid_argument() {
             .expect_err("invalid labels must error");
         assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
         assert!(err.message().contains("label"), "{err:?}");
+    }
+
+    server.abort();
+}
+
+fn git_egress(value: &str, expires_at: Option<String>) -> app::SessionEgress {
+    app::SessionEgress {
+        allow_hosts: vec!["git.example.test".into()],
+        credentials: vec![app::HeaderCredential {
+            hosts: vec!["git.example.test".into()],
+            header_name: "Authorization".into(),
+            header_value: value.into(),
+            expires_at,
+        }],
+    }
+}
+
+/// The typed egress field is a create-time contract: each violation is
+/// InvalidArgument, checked before the image lookup, and no message echoes
+/// the header value.
+#[tokio::test]
+async fn create_session_invalid_egress_is_invalid_argument() {
+    let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+
+    let past = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    let mut uncovered = git_egress("Bearer t1", None);
+    uncovered.allow_hosts = vec!["pkg.example.test".into()];
+    let cases = [
+        // One request may not carry two policy sources.
+        (
+            git_egress("Bearer t1", None),
+            r#"{"network":{"allow_hosts":["git.example.test"]}}"#,
+            "not both",
+        ),
+        (
+            git_egress("Bearer t1", Some("tomorrow".into())),
+            "",
+            "RFC 3339",
+        ),
+        (git_egress("Bearer t1", Some(past)), "", "expires_at"),
+        (uncovered, "", "not covered"),
+        (
+            git_egress(
+                "Bearer t1
+X-Injected: 1",
+                None,
+            ),
+            "",
+            "control character",
+        ),
+    ];
+    for (egress, policy_json, expected) in cases {
+        let err = client
+            .create_session(app::CreateSessionRequest {
+                image_uri: "localhost:5001/never-enabled:warm".into(),
+                mode: "dev_vm".into(),
+                integration_policy_json: policy_json.into(),
+                egress: Some(egress),
+                ..Default::default()
+            })
+            .await
+            .expect_err("invalid egress must error");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+        assert!(err.message().contains(expected), "{expected}: {err:?}");
+        assert!(!err.message().contains("Bearer t1"), "{err:?}");
+    }
+
+    // A JSON policy may not name a per-session value either.
+    let err = client
+        .create_session(app::CreateSessionRequest {
+            image_uri: "localhost:5001/never-enabled:warm".into(),
+            mode: "dev_vm".into(),
+            integration_policy_json: r#"{"injects":[{"hosts":["git.example.test"],
+                "header_name":"Authorization","header_template":"{}",
+                "session_value":"0"}]}"#
+                .into(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a JSON session_value must error");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+
+    server.abort();
+}
+
+/// A create with typed egress persists a policy that names the value by key
+/// and a sealed row that holds it. Neither the persisted policy, the sealed
+/// row, GetSession, nor the event log shows the value.
+#[tokio::test]
+async fn create_session_with_egress_seals_the_value() {
+    const VALUE: &str = "Basic dXNlcjpzZWNyZXQtdDE=";
+    let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
+    stage_enabled_image(meta.as_ref(), "localhost:5001/demo:warm").await;
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+
+    let expires_at = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let created = client
+        .create_session(app::CreateSessionRequest {
+            image_uri: "localhost:5001/demo:warm".into(),
+            mode: "dev_vm".into(),
+            egress: Some(git_egress(VALUE, Some(expires_at))),
+            ..Default::default()
+        })
+        .await
+        .expect("create with egress")
+        .into_inner();
+    // No host is registered, so the session queues with its write set
+    // committed.
+    assert_eq!(created.status, "queued", "{created:?}");
+    let sid: SessionId = uuid::Uuid::parse_str(&created.session_id)
+        .expect("session id")
+        .into();
+
+    let policy_json = meta
+        .get_session_integration_policy(sid)
+        .await
+        .expect("policy read")
+        .expect("policy persisted");
+    assert!(!policy_json.contains(VALUE), "{policy_json}");
+    let policy = engram_core::types::IntegrationPolicy::parse(&policy_json)
+        .expect("policy parses")
+        .expect("policy present");
+    assert_eq!(policy.network.allow_hosts, vec!["git.example.test"]);
+    assert_eq!(policy.injects.len(), 1);
+    assert_eq!(policy.injects[0].session_value.as_deref(), Some("0"));
+    assert!(policy.injects[0].expires_at.is_some());
+
+    let sealed = meta
+        .get_session_egress_values(sid)
+        .await
+        .expect("sealed read")
+        .expect("sealed row persisted");
+    let needle = VALUE.as_bytes();
+    assert!(!sealed.ciphertext.windows(needle.len()).any(|w| w == needle));
+
+    let got = client
+        .get_session(app::GetSessionRequest {
+            session_id: sid.to_string(),
+        })
+        .await
+        .expect("GetSession")
+        .into_inner();
+    assert!(!format!("{got:?}").contains(VALUE));
+    for event in meta
+        .list_session_events_since(sid, -1, 1000)
+        .await
+        .expect("events")
+    {
+        let shown = format!("{event:?}");
+        assert!(!shown.contains(VALUE), "{shown}");
     }
 
     server.abort();
