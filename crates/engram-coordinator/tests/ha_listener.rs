@@ -63,9 +63,9 @@ async fn cross_replica_event_fan_out() {
     let coord_b = build_app_state(meta.clone(), &database_url).await;
 
     // Subscribe BEFORE emitting so we don't race the broadcast.
-    // The pg_listener task in each AppState was spawned by
-    // `run_with_registry`; for this test we instead spawn it
-    // explicitly against the shared meta+events.
+    // In production `run_with_registry_and_local` spawns the
+    // pg_listener; this test spawns it explicitly against the shared
+    // meta+events.
     let mut rx = coord_a.events.subscribe(session_id);
 
     // Producer-side: emit through coord-B. This persists + fires
@@ -370,7 +370,7 @@ async fn build_app_state(
     let state = Arc::new(AppState::new_with_registry(cfg, services, registry));
 
     // Spawn a pg_listener bound to this AppState's event bus.
-    // `run_with_registry` does this in production; for the test we
+    // `run_with_registry_and_local` does this in production; for the test we
     // wire it up directly so we don't need to bind an axum server.
     // The handle is intentionally dropped — the task lives for the
     // test's duration and the runtime collects it on shutdown.

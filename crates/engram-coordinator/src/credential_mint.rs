@@ -282,11 +282,9 @@ struct ConnectionBrokerResponse {
 /// a real mint (one STS exchange plus one IAM call).
 const CONNECTION_BROKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The shared HTTP client for credential minting.
-///
-/// One client, built once. `reqwest::Client` owns a connection pool, so a fresh
-/// one per mint threw the pool away and paid a new TCP + TLS handshake on every
-/// call — while holding the single-flight guard.
+/// The shared HTTP client for credential minting, built once. It owns the
+/// connection pool, so a mint reuses a warm connection while it holds the
+/// single-flight guard.
 fn connection_broker_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {

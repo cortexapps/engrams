@@ -1,5 +1,6 @@
 //! `POST /api/hosts/:id/sessions/:session_id/inject/refresh`: the host's
-//! egress proxy mints a minted inject credential again before it expires.
+//! egress proxy gets a fresh minted inject credential before the current one
+//! expires.
 
 use axum::extract::{Path, State};
 use axum::Json;
