@@ -181,6 +181,18 @@ pub const SANDBOX_BOOT_SECONDS: &str = "engram_sandbox_boot_seconds";
 /// (`SSL certificate is not yet valid` — the 2026-08-07 review outage).
 pub const GUEST_CLOCK_STEP_SECONDS: &str = "engram_guest_clock_step_seconds";
 
+/// Counter of guest network policy checks that found the policy changed
+/// and repaired it: a hook whose first rule was no longer the owned
+/// jump, an owned chain with other rules, or a guest interface with
+/// IPv6 enabled. A steady rate means a component on the node rewrites
+/// its rules in a loop; the policy is back in place within one check.
+pub const GUEST_NET_POLICY_REPAIRS_TOTAL: &str = "engram_guest_net_policy_repairs_total";
+
+/// Counter of guest network policy checks that failed (a save or the
+/// reinstall). While it rises, a change to the policy stays unrepaired.
+pub const GUEST_NET_POLICY_REASSERT_FAILURES_TOTAL: &str =
+    "engram_guest_net_policy_reassert_failures_total";
+
 /// ADR 0070: gauge of `fs_free - fs_total * ENGRAM_KUBELET_EVICT_PCT/100`
 /// on the host's `work_dir` mount — how far free disk sits above the
 /// kubelet's ephemeral-storage hard-eviction line. Sampled every

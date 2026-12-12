@@ -994,13 +994,13 @@ impl FirecrackerBackend {
             .join(AuxRoDrive::staged_file_name(sha)))
     }
 
-    /// Apply once-per-host networking setup: enable IP forwarding,
-    /// install the inter-VM block rule. Idempotent — safe to call
-    /// from a coordinator restart. No-op when `config.net_pool` is
-    /// None (tests / disabled-networking deployments).
-    pub async fn host_startup(&self) -> Result<(), SandboxError> {
+    /// Install the host-wide guest network policy (see
+    /// [`net::host_startup`]). Idempotent. Returns the installed policy
+    /// for [`net::reassert_guest_policy`], or `None` when
+    /// `config.net_pool` is `None` (guests have no network).
+    pub async fn host_startup(&self) -> Result<Option<net::GuestPolicy>, SandboxError> {
         if self.config.net_pool.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         // ADR 0019 / #526 phase 2: when in-guest OTLP export is
         // configured, pinhole the collector port so the guest's dial
@@ -1027,6 +1027,7 @@ impl FirecrackerBackend {
             guest_otel_port,
         )
         .await
+        .map(Some)
         .map_err(SandboxError::from)
     }
 
@@ -1256,25 +1257,23 @@ impl FirecrackerBackend {
         };
 
         // ADR 0044 K2 — per-VM netns path (warm-restored VMs): the netns,
-        // veth pair, TAP, and SNAT rule all survive in the kernel across a
-        // host-agent restart. Verify the netns survived, re-reserve the
+        // veth pair, TAP, and in-netns rules all survive in the kernel across
+        // a host-agent restart. Verify the netns survived, re-reserve the
         // SNAT `/30` from the host pool (existence-check FIRST so a missing
-        // netns doesn't leak a reservation), and rebuild the in-memory
-        // `NetnsSetup` so `destroy()` can later tear it down + `guest_endpoints()`
-        // resolves `egress_identity` to the SNAT IP. Mutually exclusive with `net_setup`.
+        // netns doesn't leak a reservation), apply the current in-netns
+        // filter, and rebuild the in-memory `NetnsSetup` so `destroy()` can
+        // later tear it down + `guest_endpoints()` resolves `egress_identity`
+        // to the SNAT IP. Mutually exclusive with `net_setup`.
         let netns_setup = if let Some(ns_rec) = manifest.netns.as_ref() {
-            let netns_path =
-                std::path::PathBuf::from(format!("/var/run/netns/{}", ns_rec.netns_name));
-            if !netns_path.exists() {
+            if !std::path::Path::new(&net::netns_path(&ns_rec.netns_name)).exists() {
                 // ADR 0044 K2: the named bind-mount lived in the predecessor
                 // pod's mount namespace and is gone — but the netns *kernel
                 // object* survives because the FC process still holds it open
                 // (it's that process's /proc/<pid>/ns/net). Re-bind it under
                 // the name so reattach can resolve it again. Under hostNetwork
-                // the veth host-side + SNAT iptables are in the node root netns
-                // and already survived the pod delete, so re-naming the netns
-                // is the only missing piece. The network analog of the cgroup
-                // escape (the FC process itself survived the same way).
+                // the host-side veth is in the node root netns and the SNAT
+                // rule is in the netns itself; both survived the pod delete,
+                // so re-naming the netns is the only missing piece.
                 net::reattach_netns_name(&ns_rec.netns_name, fc.process.pid)
                     .await
                     .map_err(|e| {
@@ -1294,14 +1293,24 @@ impl FirecrackerBackend {
                 .lock()
                 .reserve(snat_cidr)
                 .map_err(|e| ReattachError::NetReserveFailed(format!("{e:?}")))?;
-            Some(net::NetnsSetup {
+            let setup = net::NetnsSetup {
                 netns_name: ns_rec.netns_name.clone(),
                 veth_host: ns_rec.veth_host.clone(),
                 veth_ns: ns_rec.veth_ns.clone(),
                 tap_name: ns_rec.tap_name.clone(),
                 vm_cidr: net::VmCidr::new(ns_rec.vm_cidr_network),
                 snat_cidr,
-            })
+            };
+            // The root-netns guest chains still filter this VM if this
+            // fails, so a running session is kept, not failed.
+            if let Err(e) = net::harden_reattached_netns(&setup).await {
+                tracing::error!(
+                    netns = %setup.netns_name,
+                    error = %e,
+                    "could not apply the per-VM filter to a reattached netns",
+                );
+            }
+            Some(setup)
         } else {
             None
         };
@@ -1736,7 +1745,7 @@ impl FirecrackerBackend {
         #[cfg(target_os = "linux")]
         let _ns_file = match netns_name {
             Some(ns) => {
-                let ns_path = format!("/var/run/netns/{ns}");
+                let ns_path = crate::net::netns_path(ns);
                 let ns_file = std::fs::File::open(&ns_path)
                     .map_err(|e| vm_err(format!("open netns {ns} ({ns_path}): {e}")))?;
                 use std::os::unix::io::AsRawFd;

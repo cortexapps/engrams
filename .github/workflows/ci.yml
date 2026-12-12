@@ -1218,7 +1218,7 @@ jobs:
       # permission errors. Docker buildx scratchpad (~/.docker/buildx)
       # also gets touched by proxy_e2e's image bake; cleanup includes
       # it.
-      - name: Firecracker `#[ignore]` tests (root — snapshot_net, patch_drive_swap, netns_isolation, warm_proxy_chain, proxy_e2e)
+      - name: Firecracker `#[ignore]` tests (root — snapshot_net, patch_drive_swap, netns_isolation, warm_proxy_chain, proxy_e2e, guest_net_isolation)
         run: |
           # ADR 0021 P1.6: `proxy_e2e` came back in the e2e
           # resurrection — baked-in harness path, CA delivered via
@@ -1240,6 +1240,7 @@ jobs:
             --test netns_isolation \
             --test warm_proxy_chain \
             --test proxy_e2e \
+            --test guest_net_isolation \
             --run-ignored ignored-only \
             --no-fail-fast \
             --test-threads=1
