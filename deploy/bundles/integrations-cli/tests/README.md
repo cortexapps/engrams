@@ -72,8 +72,9 @@ and check the responses, run the following commands.
 )
 ```
 
-The check runs the CLI tests, validates successful response bodies and
-status codes, and compares the covered method and path pairs with the
+For successful CLI calls, the check validates the query fields or JSON
+request body, response status and response body. It rejects deprecated
+operations and compares the tested method and path pairs with the
 connector seed, including the administrator's identity check. It does
 not validate live permissions, every filter or mutation option, workflows,
 notifications, or Investigation findings.
