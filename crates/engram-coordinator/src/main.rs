@@ -376,6 +376,9 @@ async fn main() -> Result<(), CoordinatorError> {
     let entropy: Arc<dyn engram_core::traits::Entropy> = Arc::new(engram_core::traits::OsEntropy);
 
     let cli = Cli::parse();
+    // Before migrations or any other side effect.
+    engram_coordinator::feature::check_env(|name| std::env::var(name).ok())
+        .map_err(CoordinatorError::Config)?;
 
     // Bring up the metrics exporter early so any later init step
     // (postgres connect, KEK load, etc.) can record startup

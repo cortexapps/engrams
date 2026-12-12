@@ -100,7 +100,8 @@ fn to_sealed_cred(sealed: &SealedOrgSecret) -> Result<SealedCred, SecretError> {
 }
 
 /// A GitHub App key from the boot environment, served under the canonical
-/// `github_app.*` secret names.
+/// `github_app.*` secret names. Public because the coordinator binary
+/// (`src/main.rs`, its own crate target) builds it from its flags.
 pub struct GitHubAppKey {
     app_id: String,
     private_key_pem: String,

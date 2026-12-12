@@ -138,6 +138,8 @@ pub struct Services {
 }
 
 /// Session credential sources that the deployment configures at boot.
+/// Public because the coordinator binary (`src/main.rs`, its own crate
+/// target) builds it from its flags.
 #[derive(Default)]
 pub struct SessionCredentials {
     /// The git forge's GitHub App key from the boot environment. An org
@@ -153,7 +155,7 @@ pub struct SessionCredentials {
 /// secrets first, then the boot GitHub App key, then the deployment backend
 /// in `services.secrets`; and the integration broker reaches the
 /// orchestrator's connection broker when the environment names one.
-pub fn build_state(
+pub(crate) fn build_state(
     cfg: CoordinatorConfig,
     services: Services,
     host_registry: Arc<HostRegistry>,
