@@ -1765,13 +1765,6 @@ impl HostAgent {
     }
 }
 
-/// ADR 0036 amendment (issue #538): whether this host's heartbeat should
-/// advertise `stages_images: true` — the queue-scanner's prestage-wait
-/// gates on this flag, so it must exactly track whether the
-/// image-prefetch supervisor actually spawned (`run`'s gate at the
-/// `enabled_images_tx` match, which needs both a `ChunkStore` and a
-/// `ChunkCache` configured). Pure so the boolean derivation is
-/// unit-testable without wiring a real supervisor.
 /// The session this host's durable binding store holds for a sandbox: the
 /// session a guest channel request from that sandbox acts for.
 fn bound_session(
@@ -1787,6 +1780,13 @@ fn bound_session(
     }
 }
 
+/// ADR 0036 amendment (issue #538): whether this host's heartbeat should
+/// advertise `stages_images: true` — the queue-scanner's prestage-wait
+/// gates on this flag, so it must exactly track whether the
+/// image-prefetch supervisor actually spawned (`run`'s gate at the
+/// `enabled_images_tx` match, which needs both a `ChunkStore` and a
+/// `ChunkCache` configured). Pure so the boolean derivation is
+/// unit-testable without wiring a real supervisor.
 fn stages_images_gate(has_chunk_store: bool, has_chunk_cache: bool) -> bool {
     has_chunk_store && has_chunk_cache
 }
