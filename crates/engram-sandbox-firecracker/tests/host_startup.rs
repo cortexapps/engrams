@@ -16,7 +16,7 @@ use engram_core::SandboxId;
 use engram_sandbox_firecracker::net::{
     harden_reattached_netns, host_startup, netns_filter_script, netns_name_for, provision_netns,
     tap_name_for, teardown_netns, veth_names_for, NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN,
-    GUEST_INPUT_CHAIN, OWNED_CHAINS,
+    GUEST_INPUT_CHAIN, GUEST_NAT_CHAIN, OWNED_CHAINS,
 };
 use parking_lot::Mutex;
 
@@ -177,7 +177,7 @@ async fn guest_chains_jump_from_the_top_of_each_hook_and_reapply_cleanly() {
     );
     assert_eq!(rules("filter", GUEST_FORWARD_CHAIN.name).len(), 2);
 
-    let nat = rules("nat", "PREROUTING");
+    let nat = rules("nat", GUEST_NAT_CHAIN.name);
     for iface in ["tap-engr-+", "vh-engr-+"] {
         assert_eq!(
             nat.iter()
@@ -207,6 +207,8 @@ async fn host_startup_removes_the_earlier_ruleset_shape() {
         "-A INPUT -s 10.200.0.0/16 -j DROP -m comment --comment engram-host-input",
         "-t nat -A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE \
          -m comment --comment engram-masq",
+        "-t nat -A PREROUTING -i tap-engr-+ -p tcp --dport 443 -j REDIRECT --to-ports 9443 \
+         -m comment --comment engram-proxy-redirect",
     ] {
         must_iptables(line);
     }
@@ -221,6 +223,7 @@ async fn host_startup_removes_the_earlier_ruleset_shape() {
         "engram-proxy-input",
         "engram-host-input",
         "engram-masq",
+        "engram-proxy-redirect",
     ] {
         assert!(
             !dump.contains(gone),

@@ -278,235 +278,54 @@ impl NetworkAllocator {
     }
 }
 
-/// Linux's `IFNAMSIZ` is 16 — including the trailing NUL. So
-/// interface names are limited to 15 chars. `tap-engr-` is 9 chars,
-/// leaving 6 for the sandbox ID prefix.
-pub fn tap_name_for(sandbox_id: SandboxId) -> String {
-    let s = sandbox_id.to_string();
-    let prefix: String = s
+mod guest_policy;
+
+use guest_policy::REDIRECTED;
+pub use guest_policy::{
+    guest_chain_rules, is_jump_to, parse_save, restore_script, GuestPorts, OwnedChain,
+    GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW_CHAIN, OWNED_CHAINS,
+};
+
+/// Name prefix of a guest TAP: a cold-path TAP in the host root netns,
+/// or the TAP inside a per-VM netns.
+pub const TAP_PREFIX: &str = "tap-engr-";
+/// Name prefix of the host-root side of a per-VM netns veth pair.
+pub const VETH_HOST_PREFIX: &str = "vh-engr-";
+/// Name prefix of the per-VM netns side of the veth pair.
+pub const VETH_NS_PREFIX: &str = "vg-engr-";
+/// Name prefix of a per-VM netns.
+pub const NETNS_PREFIX: &str = "engr-vm-";
+
+/// The interfaces a guest's packets enter the host root netns on: the
+/// cold path's TAP and the warm path's host-side veth. Guest rules match
+/// on these, not on a source address, because the guest chooses its
+/// source address and cannot choose its interface.
+pub const GUEST_IFACE_PREFIXES: [&str; 2] = [TAP_PREFIX, VETH_HOST_PREFIX];
+
+/// The iptables interface pattern for a name prefix.
+pub fn iface_pattern(prefix: &str) -> String {
+    format!("{prefix}+")
+}
+
+/// True for an interface a guest's packets enter the host root netns on.
+pub fn is_guest_iface(name: &str) -> bool {
+    GUEST_IFACE_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// The six hex characters of a sandbox ID that every per-sandbox
+/// interface and netns name ends in. Linux's `IFNAMSIZ` is 16 with the
+/// trailing NUL, so a name has at most 15 characters.
+fn id_suffix(sandbox_id: SandboxId) -> String {
+    sandbox_id
+        .to_string()
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
         .take(6)
-        .collect();
-    format!("tap-engr-{prefix}")
+        .collect()
 }
 
-/// Interface patterns a guest's packets enter the host root netns on:
-/// the cold path's TAP and the warm path's host-side veth. Every guest
-/// rule matches on these, not on a source address, because the guest
-/// chooses its source address and cannot choose its interface.
-const GUEST_IFACES: [&str; 2] = ["tap-engr-+", "vh-engr-+"];
-
-/// A chain the host-agent owns, jumped to from the top of `hook`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct OwnedChain {
-    pub table: &'static str,
-    pub hook: &'static str,
-    pub name: &'static str,
-}
-
-/// Drops a guest packet whose source address does not route back out
-/// the interface it came in on: a guest cannot use another guest's
-/// address, or any address it does not own.
-pub const GUEST_RAW_CHAIN: OwnedChain = OwnedChain {
-    table: "raw",
-    hook: "PREROUTING",
-    name: "ENGRAM-GUEST-RAW",
-};
-
-/// What a guest may send to the host itself: replies to host-opened
-/// flows and the pinhole ports. Everything else is dropped.
-pub const GUEST_INPUT_CHAIN: OwnedChain = OwnedChain {
-    table: "filter",
-    hook: "INPUT",
-    name: "ENGRAM-GUEST-INPUT",
-};
-
-/// Nothing from a guest is forwarded. Guest egress reaches the proxy
-/// by REDIRECT, which delivers it locally (INPUT), never through FORWARD.
-pub const GUEST_FORWARD_CHAIN: OwnedChain = OwnedChain {
-    table: "filter",
-    hook: "FORWARD",
-    name: "ENGRAM-GUEST-FORWARD",
-};
-
-/// The owned chains, in the order `iptables-restore` applies them.
-pub const OWNED_CHAINS: [&OwnedChain; 3] =
-    [&GUEST_RAW_CHAIN, &GUEST_INPUT_CHAIN, &GUEST_FORWARD_CHAIN];
-
-/// Comment on each hook-to-chain jump.
-const GUEST_JUMP_COMMENT: &str = "engram-guest-isolation";
-
-/// The rules of the owned guest chains, as `(chain, rule)` pairs in
-/// order. The chains hold the whole guest filter policy; the hooks hold
-/// only a jump at position 1, so a rule another agent adds to a hook
-/// (kube-proxy, a CNI, a node image's firewall) cannot sit in front of it.
-///
-/// `proxy_port`, `dns_port` and `guest_gateway_port` open INPUT pinholes
-/// only when `proxy_port` is `Some` (the ports the REDIRECTs in
-/// [`host_nat_lines`] deliver to). `guest_otel_port` opens the in-guest
-/// OTLP export pinhole: the guest dials its gateway on that port, and
-/// the otelcol sidecar binds 0.0.0.0 under hostNetwork. Forged spans from
-/// a guest are an accepted risk, handled collector-side.
-pub fn guest_chain_rules(
-    proxy_port: Option<u16>,
-    dns_port: Option<u16>,
-    guest_gateway_port: Option<u16>,
-    guest_otel_port: Option<u16>,
-) -> Vec<(&'static OwnedChain, String)> {
-    let dns_port = dns_port.unwrap_or(DEFAULT_DNS_PORT);
-    let mut pinholes = Vec::new();
-    if let Some(port) = proxy_port {
-        pinholes.push(format!("-p tcp --dport {port}"));
-        pinholes.push(format!("-p udp --dport {dns_port}"));
-        pinholes.push(format!("-p tcp --dport {dns_port}"));
-        if let Some(port) = guest_gateway_port {
-            pinholes.push(format!("-p tcp --dport {port}"));
-        }
-    }
-    if let Some(port) = guest_otel_port {
-        pinholes.push(format!("-p tcp --dport {port}"));
-    }
-
-    let mut out = Vec::new();
-    for iface in GUEST_IFACES {
-        out.push((
-            &GUEST_RAW_CHAIN,
-            format!("-i {iface} -m rpfilter --invert -j DROP"),
-        ));
-    }
-    for iface in GUEST_IFACES {
-        // Replies to flows the host opened (the shell tunnel to the
-        // in-guest ttyd). A guest cannot open a new flow with this.
-        out.push((
-            &GUEST_INPUT_CHAIN,
-            format!("-i {iface} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"),
-        ));
-        for pinhole in &pinholes {
-            out.push((
-                &GUEST_INPUT_CHAIN,
-                format!("-i {iface} {pinhole} -j ACCEPT"),
-            ));
-        }
-        out.push((&GUEST_INPUT_CHAIN, format!("-i {iface} -j DROP")));
-    }
-    for iface in GUEST_IFACES {
-        out.push((&GUEST_FORWARD_CHAIN, format!("-i {iface} -j DROP")));
-    }
-    out
-}
-
-/// The `iptables-restore --noflush` input that installs `rules`. Each
-/// owned chain is declared, which flushes it, then refilled; each stale
-/// jump (an `iptables -S` line of a hook) is deleted; then one jump goes
-/// in at position 1. `iptables-restore` commits each table as one
-/// transaction, so a guest packet never sees a half-built chain or a
-/// hook without its jump.
-pub fn guest_restore_script(
-    rules: &[(&'static OwnedChain, String)],
-    stale_jumps: &[(&'static OwnedChain, String)],
-) -> String {
-    let mut script = String::new();
-    let mut tables: Vec<&str> = OWNED_CHAINS.iter().map(|c| c.table).collect();
-    tables.dedup();
-    for table in tables {
-        script.push_str(&format!("*{table}\n"));
-        let chains = OWNED_CHAINS.iter().filter(|c| c.table == table);
-        for chain in chains.clone() {
-            script.push_str(&format!(":{} - [0:0]\n", chain.name));
-        }
-        for (chain, rule) in rules.iter().filter(|(c, _)| c.table == table) {
-            script.push_str(&format!("-A {} {rule}\n", chain.name));
-        }
-        for (_, line) in stale_jumps.iter().filter(|(c, _)| c.table == table) {
-            script.push_str(&line.replacen("-A ", "-D ", 1));
-            script.push('\n');
-        }
-        for chain in chains {
-            script.push_str(&format!(
-                "-I {} 1 -m comment --comment {GUEST_JUMP_COMMENT} -j {}\n",
-                chain.hook, chain.name
-            ));
-        }
-        script.push_str("COMMIT\n");
-    }
-    script
-}
-
-/// True when an `iptables -S <hook>` line jumps to `chain`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_jump_to(line: &str, chain: &OwnedChain) -> bool {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    words.first() == Some(&"-A")
-        && words.get(1) == Some(&chain.hook)
-        && words.windows(2).any(|w| w == ["-j", chain.name])
-}
-
-/// The nat rules applied once per host-agent at startup. The REDIRECTs
-/// send guest TCP/443 to the egress proxy and guest DNS (both
-/// transports, to any resolver the guest names) to the filtering DNS
-/// proxy, so the proxy is the only egress path. REDIRECT rewrites the
-/// destination to the primary address of the incoming interface, so the
-/// redirected packet is delivered locally and the INPUT pinholes in
-/// [`guest_chain_rules`] admit it.
-///
-/// Each REDIRECT is installed for both interface families: `tap-engr-+`
-/// for the cold path (TAP in the host root netns) and `vh-engr-+` for
-/// the warm path (packets arrive in root through the per-VM netns veth).
-///
-/// `proxy_port`: in production ALWAYS `Some` — the egress proxy is
-/// mandatory and host-agent refuses to start without it. `None` is
-/// reachable only from tests and renders no rule; the guest chains then
-/// drop all guest egress.
-///
-/// `dns_port`: where the filtering DNS proxy binds. Defaults to 5353,
-/// matching `engram-egress-proxy::ProxyConfig::new` (chosen to avoid the
-/// systemd-resolved bind on 127.0.0.53:53).
-///
-/// `guest_gateway_port`: where the session-scoped host service gateway is
-/// bound. Guest traffic to 169.254.169.254:80 is redirected there.
-pub fn host_nat_lines(
-    proxy_port: Option<u16>,
-    dns_port: Option<u16>,
-    guest_gateway_port: Option<u16>,
-) -> Vec<String> {
-    let Some(port) = proxy_port else {
-        return Vec::new();
-    };
-    let dns_port = dns_port.unwrap_or(DEFAULT_DNS_PORT);
-    let mut out = Vec::new();
-    for iface in GUEST_IFACES {
-        out.push(format!(
-            "-t nat -A PREROUTING -i {iface} -p tcp --dport 443 \
-             -j REDIRECT --to-port {port} \
-             -m comment --comment engram-proxy-redirect",
-        ));
-    }
-    if let Some(guest_gateway_port) = guest_gateway_port {
-        // GKE nodes install a metadata-concealment DNAT near the top of
-        // PREROUTING before the host-agent starts. Insert these redirects
-        // at the head of the chain so they win for guest traffic. The
-        // destination stays the standard link-local metadata address so
-        // cloud SDKs need no shim.
-        for iface in GUEST_IFACES {
-            out.push(format!(
-                "-t nat -I PREROUTING 1 -i {iface} -p tcp \
-                 -d 169.254.169.254 --dport 80 \
-                 -j REDIRECT --to-port {guest_gateway_port} \
-                 -m comment --comment engram-guest-gateway-redirect",
-            ));
-        }
-    }
-    for proto in ["udp", "tcp"] {
-        for iface in GUEST_IFACES {
-            out.push(format!(
-                "-t nat -A PREROUTING -i {iface} -p {proto} --dport 53 \
-                 -j REDIRECT --to-port {dns_port} \
-                 -m comment --comment engram-dns-redirect",
-            ));
-        }
-    }
-    out
+pub fn tap_name_for(sandbox_id: SandboxId) -> String {
+    format!("{TAP_PREFIX}{}", id_suffix(sandbox_id))
 }
 
 /// Default port the filtering DNS proxy binds on. 5353 not 53 so
@@ -581,18 +400,18 @@ impl std::error::Error for StringError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostBin {
     Ip,
-    Iptables,
+    IptablesSave,
     IptablesRestore,
 }
 
 impl HostBin {
     #[cfg(test)]
-    const ALL: [HostBin; 3] = [HostBin::Ip, HostBin::Iptables, HostBin::IptablesRestore];
+    const ALL: [HostBin; 3] = [HostBin::Ip, HostBin::IptablesSave, HostBin::IptablesRestore];
 
     fn name(self) -> &'static str {
         match self {
             HostBin::Ip => "ip",
-            HostBin::Iptables => "iptables",
+            HostBin::IptablesSave => "iptables-save",
             HostBin::IptablesRestore => "iptables-restore",
         }
     }
@@ -602,7 +421,7 @@ impl HostBin {
     fn package(self) -> &'static str {
         match self {
             HostBin::Ip => "iproute2",
-            HostBin::Iptables | HostBin::IptablesRestore => "iptables",
+            HostBin::IptablesSave | HostBin::IptablesRestore => "iptables",
         }
     }
 }
@@ -635,25 +454,22 @@ async fn run_cmd(bin: HostBin, args: &[&str]) -> Result<(), NetError> {
 #[cfg(target_os = "linux")]
 const XTABLES_WAIT_SECS: &str = "10";
 
-/// Run one iptables command line (`-t nat -C PREROUTING …`).
+/// The live ruleset of the calling netns, as `iptables-save` prints it.
 #[cfg(target_os = "linux")]
-async fn run_iptables(line: &str) -> Result<(), NetError> {
-    let mut argv = vec!["-w", XTABLES_WAIT_SECS];
-    argv.extend(line.split_whitespace());
-    run_cmd(HostBin::Iptables, &argv).await
-}
-
-/// `iptables -S <chain>` of `table`, or `None` when the listing fails.
-#[cfg(target_os = "linux")]
-async fn list_chain(table: &str, chain: &str) -> Option<String> {
-    let out = host_command(HostBin::Iptables)
-        .args(["-w", XTABLES_WAIT_SECS, "-t", table, "-S", chain])
+async fn iptables_save() -> Result<String, NetError> {
+    let bin = HostBin::IptablesSave;
+    let out = host_command(bin)
         .output()
         .await
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .map_err(|e| NetError::Spawn(bin.name().to_string(), e))?;
+    if !out.status.success() {
+        return Err(NetError::Failed {
+            cmd: bin.name().to_string(),
+            status: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Write `1` to an interface's `disable_ipv6` in the calling thread's
@@ -673,25 +489,14 @@ fn disable_ipv6(iface: &str) -> Result<(), NetError> {
     std::fs::write(&path, b"1").map_err(|e| NetError::Io(format!("write {path}"), e))
 }
 
-/// Install the owned guest chains (see [`guest_chain_rules`]) in one
-/// `iptables-restore`, moving each hook's jump to position 1.
+/// Install the guest policy (see [`guest_chain_rules`]) over the live
+/// ruleset in one `iptables-restore`.
 #[cfg(target_os = "linux")]
-async fn install_guest_chains(rules: &[(&'static OwnedChain, String)]) -> Result<(), NetError> {
-    let mut stale = Vec::new();
-    for chain in OWNED_CHAINS {
-        let listing = list_chain(chain.table, chain.hook).await.ok_or_else(|| {
-            NetError::Spawn(
-                format!("iptables -t {} -S {}", chain.table, chain.hook),
-                std::io::Error::other("listing failed"),
-            )
-        })?;
-        for line in listing.lines().filter(|l| is_jump_to(l, chain)) {
-            stale.push((chain, line.to_string()));
-        }
-    }
+async fn install_guest_policy(ports: &GuestPorts) -> Result<(), NetError> {
+    let save = iptables_save().await?;
     restore_iptables(
         &["--noflush", "-w", XTABLES_WAIT_SECS],
-        &guest_restore_script(rules, &stale),
+        &restore_script(&guest_chain_rules(ports), &save),
         None,
     )
     .await
@@ -727,8 +532,7 @@ fn name_missing_rpfilter(e: NetError) -> NetError {
 
 /// Apply the host-wide guest network policy. Idempotent, and declarative
 /// across restarts: the owned chains are rebuilt from the current
-/// arguments, the nat rules of earlier runs are purged and re-added, and
-/// the rules of the earlier ruleset shape are removed.
+/// arguments, and the rules of the earlier ruleset shape are removed.
 #[cfg(target_os = "linux")]
 pub async fn host_startup(
     proxy_port: Option<u16>,
@@ -766,30 +570,18 @@ pub async fn host_startup(
         .map_err(|e| NetError::Io("read /sys/class/net".into(), e))?
     {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("tap-engr-") || name.starts_with("vh-engr-") {
+        if is_guest_iface(&name) {
             disable_ipv6(&name)?;
         }
     }
 
-    install_guest_chains(&guest_chain_rules(
+    install_guest_policy(&GuestPorts::new(
         proxy_port,
         dns_port,
         guest_gateway_port,
         guest_otel_port,
     ))
-    .await?;
-
-    // The `-C`-then-add loop below is history-blind: a rule from an
-    // earlier run with a different port would stay, and a stale REDIRECT
-    // ahead of the new one sends guest traffic to a dead port. Purge
-    // first so the nat rules depend only on the current arguments.
-    purge_engram_rules().await;
-    for line in host_nat_lines(proxy_port, dns_port, guest_gateway_port) {
-        if run_iptables(&check_form(&line)).await.is_err() {
-            run_iptables(&line).await?;
-        }
-    }
-    Ok(())
+    .await
 }
 
 /// Extract the TCP port a guest must be let through to for the
@@ -810,76 +602,6 @@ pub fn otel_endpoint_port(endpoint: &str) -> Option<u16> {
         Some((_, port)) => port.parse().ok(),
         None => Some(OTLP_GRPC_DEFAULT_PORT),
     }
-}
-
-/// Rule comments `purge_engram_rules` deletes from the hooks each
-/// startup, by `(table, chain)`. The nat REDIRECTs are re-added after the
-/// purge. The rest are the earlier ruleset shape: filter rules appended
-/// to or inserted in the hooks themselves, now replaced by the owned
-/// chains, and a MASQUERADE that nothing needs once no guest packet is
-/// forwarded.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const PURGEABLE_COMMENTS: &[(&str, &str, &[&str])] = &[
-    (
-        "nat",
-        "PREROUTING",
-        &[
-            "engram-proxy-redirect",
-            "engram-dns-redirect",
-            "engram-guest-gateway-redirect",
-            "engram-metadata-redirect",
-        ],
-    ),
-    (
-        "filter",
-        "INPUT",
-        &[
-            "engram-proxy-input",
-            "engram-proxy-dns-input",
-            "engram-guest-gateway-input",
-            "engram-proxy-metadata-input",
-            "engram-guest-otlp-input",
-            "engram-host-input",
-        ],
-    ),
-    (
-        "filter",
-        "FORWARD",
-        &[
-            "engram-isolate-vm-vm",
-            "engram-host-lan",
-            "engram-default-deny",
-        ],
-    ),
-    ("nat", "POSTROUTING", &["engram-masq"]),
-];
-
-/// Delete every rule `PURGEABLE_COMMENTS` names. Enumerates the live
-/// ruleset with `iptables -S` and issues the `-D` twin of each matching
-/// line, which also catches rules carrying a stale port. Best-effort: a
-/// delete that races another writer just no-ops. Removing any of these
-/// cannot open a path for a guest: the owned chains, installed first,
-/// hold the whole guest filter policy.
-#[cfg(target_os = "linux")]
-async fn purge_engram_rules() {
-    for (table, chain, comments) in PURGEABLE_COMMENTS {
-        let Some(listing) = list_chain(table, chain).await else {
-            continue;
-        };
-        for line in listing.lines() {
-            if !comments.iter().any(|c| line.contains(c)) {
-                continue;
-            }
-            let _ = run_iptables(&format!("-t {table} {}", line.replacen("-A ", "-D ", 1))).await;
-        }
-    }
-}
-
-/// Convert a nat `-I`/`-A` line into its `-C` (check) twin.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn check_form(line: &str) -> String {
-    line.replacen("-t nat -I PREROUTING 1", "-t nat -C PREROUTING", 1)
-        .replacen("-t nat -A PREROUTING", "-t nat -C PREROUTING", 1)
 }
 
 /// Provision the host-side networking for a fresh sandbox: alloc
@@ -992,13 +714,7 @@ pub async fn teardown(setup: &NetSetup, allocator: &parking_lot::Mutex<NetworkAl
 /// `pre_exec` `setns(2)` closure opens to enter the namespace — the two
 /// consumers of this name.
 pub fn netns_name_for(sandbox_id: SandboxId) -> String {
-    let s = sandbox_id.to_string();
-    let prefix: String = s
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .take(6)
-        .collect();
-    format!("engr-vm-{prefix}")
+    format!("{NETNS_PREFIX}{}", id_suffix(sandbox_id))
 }
 
 /// Bind-mount path the kernel publishes per-netns. `ip netns add`
@@ -1013,16 +729,13 @@ pub fn netns_path(netns_name: &str) -> String {
     format!("/var/run/netns/{netns_name}")
 }
 
-/// veth pair names. Host side `vh-engr-XXXXXX`, netns side
-/// `vg-engr-XXXXXX` — both 14 chars, IFNAMSIZ-safe.
+/// veth pair names: the host side and the netns side.
 pub fn veth_names_for(sandbox_id: SandboxId) -> (String, String) {
-    let s = sandbox_id.to_string();
-    let prefix: String = s
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .take(6)
-        .collect();
-    (format!("vh-engr-{prefix}"), format!("vg-engr-{prefix}"))
+    let suffix = id_suffix(sandbox_id);
+    (
+        format!("{VETH_HOST_PREFIX}{suffix}"),
+        format!("{VETH_NS_PREFIX}{suffix}"),
+    )
 }
 
 /// Per-VM netns bookkeeping. Persisted on `LiveSandbox` so
@@ -1575,13 +1288,11 @@ pub fn netns_filter_script(tap: &str, guest: Ipv4Addr) -> String {
          -A FORWARD -i {tap} ! -s {guest} -j DROP\n\
          -A FORWARD -i {tap} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n"
     );
-    for allow in [
-        "-p tcp --dport 443",
-        "-p udp --dport 53",
-        "-p tcp --dport 53",
-        "-p tcp -d 169.254.169.254 --dport 80",
-    ] {
-        s.push_str(&format!("-A FORWARD -i {tap} {allow} -j ACCEPT\n"));
+    for service in REDIRECTED {
+        s.push_str(&format!(
+            "-A FORWARD -i {tap} {} -j ACCEPT\n",
+            service.guest_match()
+        ));
     }
     s.push_str(&format!("-A FORWARD -i {tap} -j DROP\nCOMMIT\n"));
     s
@@ -2083,6 +1794,23 @@ mod tests {
         assert_eq!(tap_suffix, ns_suffix);
     }
 
+    /// The rules match guest interfaces by prefix; every name the code
+    /// generates for one must carry that prefix, and the netns side of
+    /// the veth must not.
+    #[test]
+    fn generated_names_match_the_guest_interface_patterns() {
+        let sid = id();
+        let (vh, vg) = veth_names_for(sid);
+        assert!(is_guest_iface(&tap_name_for(sid)));
+        assert!(is_guest_iface(&vh));
+        assert!(!is_guest_iface(&vg));
+        assert!(!is_guest_iface(&netns_name_for(sid)));
+        for prefix in GUEST_IFACE_PREFIXES {
+            let pattern = iface_pattern(prefix);
+            assert_eq!(pattern.strip_suffix('+'), Some(prefix));
+        }
+    }
+
     #[test]
     fn netns_setup_host_reachable_ip_is_snat_guest() {
         let setup = NetnsSetup {
@@ -2101,163 +1829,6 @@ mod tests {
             setup.host_reachable_ip(),
             Ipv4Addr::from_str("10.200.0.6").unwrap()
         );
-    }
-
-    fn rules_of(rules: &[(&'static OwnedChain, String)], chain: &OwnedChain) -> Vec<String> {
-        rules
-            .iter()
-            .filter(|(c, _)| *c == chain)
-            .map(|(_, r)| r.clone())
-            .collect()
-    }
-
-    /// A guest picks its own source address, so no guest rule may key on
-    /// one: every rule names the guest interface it applies to. This is
-    /// also why the rules do not depend on the configured guest pool.
-    #[test]
-    fn every_guest_rule_matches_on_a_guest_interface_not_a_source() {
-        let rules = guest_chain_rules(Some(8443), Some(5353), Some(13338), Some(4317));
-        for (chain, rule) in &rules {
-            assert!(
-                GUEST_IFACES
-                    .iter()
-                    .any(|i| rule.starts_with(&format!("-i {i} "))),
-                "{}: rule does not match a guest interface: {rule}",
-                chain.name,
-            );
-            assert!(
-                !rule.contains("-s "),
-                "{}: source match: {rule}",
-                chain.name
-            );
-        }
-    }
-
-    #[test]
-    fn nothing_from_a_guest_is_forwarded() {
-        let rules = guest_chain_rules(Some(8443), None, None, None);
-        assert_eq!(
-            rules_of(&rules, &GUEST_FORWARD_CHAIN),
-            vec!["-i tap-engr-+ -j DROP", "-i vh-engr-+ -j DROP"],
-        );
-    }
-
-    #[test]
-    fn a_forged_source_is_dropped_on_both_paths() {
-        let rules = guest_chain_rules(None, None, None, None);
-        assert_eq!(
-            rules_of(&rules, &GUEST_RAW_CHAIN),
-            vec![
-                "-i tap-engr-+ -m rpfilter --invert -j DROP",
-                "-i vh-engr-+ -m rpfilter --invert -j DROP",
-            ],
-        );
-    }
-
-    /// Per interface: replies to host-opened flows, then the pinholes,
-    /// then a DROP. Nothing after the DROP for that interface.
-    #[test]
-    fn guest_input_opens_only_the_pinholes_then_drops() {
-        let rules = guest_chain_rules(Some(8443), Some(5353), Some(13338), Some(4317));
-        let input = rules_of(&rules, &GUEST_INPUT_CHAIN);
-        for iface in GUEST_IFACES {
-            let mine: Vec<&String> = input
-                .iter()
-                .filter(|r| r.starts_with(&format!("-i {iface} ")))
-                .collect();
-            let tail: Vec<String> = mine
-                .iter()
-                .map(|r| r[format!("-i {iface} ").len()..].to_string())
-                .collect();
-            assert_eq!(
-                tail,
-                vec![
-                    "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-                    "-p tcp --dport 8443 -j ACCEPT",
-                    "-p udp --dport 5353 -j ACCEPT",
-                    "-p tcp --dport 5353 -j ACCEPT",
-                    "-p tcp --dport 13338 -j ACCEPT",
-                    "-p tcp --dport 4317 -j ACCEPT",
-                    "-j DROP",
-                ],
-                "{iface}",
-            );
-        }
-    }
-
-    #[test]
-    fn guest_input_without_a_proxy_has_no_proxy_pinholes() {
-        let rules = guest_chain_rules(None, Some(5353), Some(13338), None);
-        let input = rules_of(&rules, &GUEST_INPUT_CHAIN);
-        assert_eq!(
-            input,
-            vec![
-                "-i tap-engr-+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-                "-i tap-engr-+ -j DROP",
-                "-i vh-engr-+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-                "-i vh-engr-+ -j DROP",
-            ],
-        );
-        // The OTLP pinhole does not depend on the proxy.
-        let with_otel = guest_chain_rules(None, None, None, Some(4317));
-        assert!(rules_of(&with_otel, &GUEST_INPUT_CHAIN)
-            .contains(&"-i tap-engr-+ -p tcp --dport 4317 -j ACCEPT".to_string()));
-    }
-
-    #[test]
-    fn restore_script_rebuilds_chains_and_moves_each_jump_to_the_top() {
-        let rules = guest_chain_rules(Some(8443), None, None, None);
-        let stale = vec![(
-            &GUEST_INPUT_CHAIN,
-            "-A INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-INPUT"
-                .to_string(),
-        )];
-        let script = guest_restore_script(&rules, &stale);
-        let lines: Vec<&str> = script.lines().collect();
-
-        assert_eq!(lines.iter().filter(|l| **l == "COMMIT").count(), 2);
-        let raw = lines.iter().position(|l| *l == "*raw").unwrap();
-        let filter = lines.iter().position(|l| *l == "*filter").unwrap();
-        assert!(raw < filter);
-
-        // Each declaration flushes the chain under `--noflush`.
-        for chain in OWNED_CHAINS {
-            assert!(lines.contains(&format!(":{} - [0:0]", chain.name).as_str()));
-            assert!(lines.contains(
-                &format!(
-                    "-I {} 1 -m comment --comment engram-guest-isolation -j {}",
-                    chain.hook, chain.name
-                )
-                .as_str()
-            ));
-        }
-        // The stale jump is deleted before the new one is inserted.
-        let delete = lines
-            .iter()
-            .position(|l| {
-                *l == "-D INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-INPUT"
-            })
-            .expect("stale jump deleted");
-        let insert = lines
-            .iter()
-            .position(|l| l.starts_with("-I INPUT 1 "))
-            .unwrap();
-        assert!(delete < insert);
-        // Rules land in their own table's section.
-        let rpfilter = lines.iter().position(|l| l.contains("rpfilter")).unwrap();
-        assert!(raw < rpfilter && rpfilter < filter);
-    }
-
-    #[test]
-    fn is_jump_to_matches_only_a_jump_from_the_hook() {
-        let jump = "-A FORWARD -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-FORWARD";
-        assert!(is_jump_to(jump, &GUEST_FORWARD_CHAIN));
-        assert!(!is_jump_to(jump, &GUEST_INPUT_CHAIN));
-        assert!(!is_jump_to(
-            "-A FORWARD -j DOCKER-USER",
-            &GUEST_FORWARD_CHAIN
-        ));
-        assert!(!is_jump_to("-N ENGRAM-GUEST-FORWARD", &GUEST_FORWARD_CHAIN));
     }
 
     /// A restore that fails on the rpfilter match names the module; the
@@ -2303,73 +1874,8 @@ mod tests {
              -A FORWARD -i tap-engr-abc123 -j DROP\n\
              COMMIT\n"
         );
-        // Every port the netns lets out is one the root REDIRECTs.
-        let nat = host_nat_lines(Some(8443), None, Some(13338)).join("\n");
-        for port in ["--dport 443", "--dport 53", "-d 169.254.169.254 --dport 80"] {
-            assert!(nat.contains(port), "{port} not redirected in root");
-        }
     }
 
-    #[test]
-    fn nat_lines_redirect_443_and_dns_on_both_paths() {
-        let lines = host_nat_lines(Some(9443), None, None).join("\n");
-        for iface in GUEST_IFACES {
-            assert!(lines.contains(&format!(
-                "-i {iface} -p tcp --dport 443 -j REDIRECT --to-port 9443"
-            )));
-            for proto in ["udp", "tcp"] {
-                assert!(lines.contains(&format!(
-                    "-i {iface} -p {proto} --dport 53 -j REDIRECT --to-port {DEFAULT_DNS_PORT}"
-                )));
-            }
-        }
-        // No unconditional route to a public resolver.
-        assert!(!lines.contains("1.1.1.1"));
-    }
-
-    #[test]
-    fn nat_lines_are_empty_without_a_proxy() {
-        assert!(host_nat_lines(None, Some(5353), Some(13338)).is_empty());
-    }
-
-    #[test]
-    fn guest_gateway_redirects_insert_ahead_of_platform_rules() {
-        let lines = host_nat_lines(Some(8443), Some(5353), Some(13338)).join("\n");
-        for iface in GUEST_IFACES {
-            assert!(lines.contains(&format!(
-                "-t nat -I PREROUTING 1 -i {iface} -p tcp -d 169.254.169.254 --dport 80 \
-                 -j REDIRECT --to-port 13338"
-            )));
-        }
-        assert!(!lines.contains("-p tcp --dport 80 -j REDIRECT"));
-    }
-
-    /// An in-place roll removes every rule the earlier ruleset shape
-    /// put in the hooks themselves.
-    #[test]
-    fn purge_list_covers_the_earlier_ruleset_shape() {
-        let all: Vec<&str> = PURGEABLE_COMMENTS
-            .iter()
-            .flat_map(|(_, _, c)| c.iter().copied())
-            .collect();
-        for comment in [
-            "engram-isolate-vm-vm",
-            "engram-host-lan",
-            "engram-default-deny",
-            "engram-host-input",
-            "engram-proxy-input",
-            "engram-proxy-metadata-input",
-            "engram-metadata-redirect",
-            "engram-masq",
-        ] {
-            assert!(all.contains(&comment), "{comment} not purged");
-        }
-        // The purge must never remove the jumps to the owned chains.
-        assert!(!all.iter().any(|c| GUEST_JUMP_COMMENT.contains(c)));
-    }
-
-    /// `otel_endpoint_port` accepts the endpoint shapes the OTLP SDKs
-    /// accept and fails CLOSED (None → no pinhole) on garbage.
     #[test]
     fn otel_endpoint_port_parses_sdk_shapes_and_fails_closed() {
         assert_eq!(otel_endpoint_port("http://10.200.0.1:4317"), Some(4317));
@@ -2383,17 +1889,5 @@ mod tests {
         // Malformed port → None → the caller installs no pinhole.
         assert_eq!(otel_endpoint_port("http://10.200.0.1:port"), None);
         assert_eq!(otel_endpoint_port("http://10.200.0.1:99999"), None);
-    }
-
-    #[test]
-    fn check_form_swaps_insert_and_append_for_check() {
-        assert_eq!(
-            check_form("-t nat -I PREROUTING 1 -i tap-engr-+ -p tcp -j REDIRECT --to-port 1"),
-            "-t nat -C PREROUTING -i tap-engr-+ -p tcp -j REDIRECT --to-port 1",
-        );
-        assert_eq!(
-            check_form("-t nat -A PREROUTING -i vh-engr-+ -p udp -j REDIRECT --to-port 2"),
-            "-t nat -C PREROUTING -i vh-engr-+ -p udp -j REDIRECT --to-port 2",
-        );
     }
 }
