@@ -97,8 +97,8 @@ impl std::fmt::Debug for HeaderValues {
 /// A session's policy comes from `integration_policy_json` or from the
 /// typed field, never both: two sources would need a merge rule for the
 /// network default and for header conflicts that neither caller asked for.
-/// `integration_policy_json` may not name a session value either, because
-/// only the typed field writes one.
+/// `integration_policy_json` may not set `session_value` or `expires_at`
+/// either: only the typed field writes them.
 pub(crate) fn compose(
     policy: Option<IntegrationPolicy>,
     egress: Option<&SessionEgress>,
@@ -110,9 +110,13 @@ pub(crate) fn compose(
                 "set either `egress` or `integration_policy_json`, not both".into(),
             ));
         }
-        if policy.injects.iter().any(|i| i.session_value.is_some()) {
+        if policy
+            .injects
+            .iter()
+            .any(|i| i.session_value.is_some() || i.expires_at.is_some())
+        {
             return Err(ApiError::BadRequest(
-                "integration_policy_json may not set `session_value`; \
+                "integration_policy_json may not set `session_value` or `expires_at`; \
                  give per-session header values in `egress`"
                     .into(),
             ));
@@ -427,27 +431,37 @@ mod tests {
     }
 
     #[test]
-    fn a_json_policy_cannot_name_a_session_value() {
-        let policy = IntegrationPolicy {
-            injects: vec![IntegrationInject {
-                hosts: vec!["git.example.test".into()],
-                header_name: "Authorization".into(),
-                header_template: "{}".into(),
-                secret_ref: String::new(),
-                mint_source: None,
-                session_value: Some("0".into()),
-                expires_at: None,
-                methods: Vec::new(),
-                path_globs: Vec::new(),
-                graphql_operation: String::new(),
-                graphql_field: String::new(),
-            }],
-            ..Default::default()
+    fn a_json_policy_cannot_set_a_session_value_or_an_expiry() {
+        let inject = |session_value: Option<&str>, expires_at| IntegrationInject {
+            hosts: vec!["git.example.test".into()],
+            header_name: "Authorization".into(),
+            header_template: "{}".into(),
+            secret_ref: if session_value.is_some() {
+                String::new()
+            } else {
+                "git-token".into()
+            },
+            mint_source: None,
+            session_value: session_value.map(Into::into),
+            expires_at,
+            methods: Vec::new(),
+            path_globs: Vec::new(),
+            graphql_operation: String::new(),
+            graphql_field: String::new(),
         };
-        assert!(matches!(
-            compose(Some(policy), None, now()),
-            Err(ApiError::BadRequest(m)) if m.contains("session_value")
-        ));
+        for inject in [
+            inject(Some("0"), None),
+            inject(None, Some(now() + chrono::Duration::hours(1))),
+        ] {
+            let policy = IntegrationPolicy {
+                injects: vec![inject],
+                ..Default::default()
+            };
+            assert!(matches!(
+                compose(Some(policy), None, now()),
+                Err(ApiError::BadRequest(m)) if m.contains("session_value") && m.contains("expires_at")
+            ));
+        }
     }
 
     #[test]
