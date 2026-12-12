@@ -78,6 +78,7 @@ async fn fixture() -> Fixture {
     )
     .await
     .unwrap();
+    bind_refresh_sources(&meta, session_id).await;
     let cfg = CoordinatorConfig {
         allow_insecure_internal_auth: true,
         ..Default::default()
@@ -90,6 +91,29 @@ async fn fixture() -> Fixture {
         clock,
         kek: EnvVarKeyProvider::from_bytes([0u8; 32], "test:v1"),
     }
+}
+
+/// Persist the session policy that holds the connector and user OAuth sources
+/// these tests refresh. The refresh route mints only for a source it holds.
+async fn bind_refresh_sources(meta: &SimMetadataStore, session_id: engram_core::SessionId) {
+    let inject = |mint_source: Value| {
+        json!({
+            "hosts": ["api.linear.app"],
+            "header_name": "Authorization",
+            "header_template": "Bearer {}",
+            "secret_ref": "",
+            "mint_source": mint_source,
+        })
+    };
+    let policy = json!({
+        "injects": [
+            inject(json!({"oauth_connector": {"connection_id": "conn-linear", "provider": "linear"}})),
+            inject(oauth_user_body()["mint_source"].clone()),
+        ]
+    });
+    meta.bind_session_integration_policy(session_id, &policy.to_string())
+        .await
+        .expect("bind policy");
 }
 
 fn linear_key() -> OAuthCredentialKey {

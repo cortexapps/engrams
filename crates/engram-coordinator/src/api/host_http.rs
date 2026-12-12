@@ -1655,6 +1655,7 @@ pub struct RefreshInjectResponse {
 }
 
 /// Refresh a credential for a non-terminal session bound to the requesting host.
+/// The mint source must be one that the session's persisted policy holds.
 pub async fn refresh_inject(
     State(state): State<SharedState>,
     Path((host_id, session_id)): Path<(HostId, SessionId)>,
@@ -1672,6 +1673,13 @@ pub async fn refresh_inject(
         return Err(ApiError::Conflict(format!(
             "session {session_id} is terminal ({})",
             session.status.as_str()
+        )));
+    }
+    let policy = crate::api::sessions::load_session_policy(&state, session_id).await?;
+    if !policy.is_some_and(|p| p.grants_mint_source(&req.mint_source)) {
+        return Err(ApiError::Forbidden(format!(
+            "session {session_id} has no credential source {:?}",
+            req.mint_source
         )));
     }
     // A host-only purpose exists only for a source the orchestrator mints.
@@ -1875,6 +1883,36 @@ mod tests {
 
     use crate::test_support::sim_state;
 
+    /// Persist a session policy that holds one inject entry per mint source.
+    async fn bind_mint_sources(
+        meta: &engram_sim::SimMetadataStore,
+        session: SessionId,
+        sources: &[engram_core::types::integration::CredentialMintSource],
+    ) {
+        use engram_core::traits::MetadataStore;
+        use engram_core::types::integration::{IntegrationInject, IntegrationPolicy};
+        let policy = IntegrationPolicy {
+            injects: sources
+                .iter()
+                .map(|source| IntegrationInject {
+                    hosts: vec!["api.example.com".into()],
+                    header_name: String::new(),
+                    header_template: String::new(),
+                    secret_ref: String::new(),
+                    mint_source: Some(source.clone()),
+                    methods: Vec::new(),
+                    path_globs: Vec::new(),
+                    graphql_operation: String::new(),
+                    graphql_field: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        meta.bind_session_integration_policy(session, &serde_json::to_string(&policy).unwrap())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn refresh_requires_a_bound_nonterminal_session() {
         use engram_core::traits::MetadataStore;
@@ -1897,6 +1935,21 @@ mod tests {
             })
             .await
             .unwrap();
+        bind_mint_sources(
+            &meta,
+            session,
+            &[
+                CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "github".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "gcp".into(),
+                },
+            ],
+        )
+        .await;
         let host = HostId::from(uuid::Uuid::from_u128(1));
         let other = HostId::from(uuid::Uuid::from_u128(2));
         let missing = SessionId::from(uuid::Uuid::from_u128(3));
@@ -1990,6 +2043,71 @@ mod tests {
         assert_eq!(forge.recorded_mint_caps().len(), 1);
     }
 
+    /// A refresh mints only for a source in the session's persisted policy.
+    #[tokio::test]
+    async fn refresh_refuses_a_source_outside_the_session_policy() {
+        use engram_core::traits::MetadataStore;
+        use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let mut state = sim_state(meta.clone(), clock);
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
+            "test-token",
+        ));
+        Arc::get_mut(&mut state).unwrap().integrations =
+            crate::integrations::IntegrationBroker::with(forge.clone());
+        let session = meta
+            .create_session(engram_core::types::session::SessionSpec {
+                image: "test/image:v1".into(),
+                mode: Default::default(),
+            })
+            .await
+            .unwrap();
+        let host = HostId::from(uuid::Uuid::from_u128(1));
+        meta.assign_session_host(session, Some(host)).await.unwrap();
+        let source = |connection_id: &str| CredentialMintSource::Connection {
+            connection_id: connection_id.into(),
+            provider: "github".into(),
+        };
+        let call = |mint_source| {
+            refresh_inject(
+                State(state.clone()),
+                Path((host, session)),
+                Json(RefreshInjectRequest {
+                    mint_source,
+                    purpose: CredentialPurpose::default(),
+                }),
+            )
+        };
+
+        // No persisted policy: no source is granted.
+        assert!(matches!(
+            call(source("conn-held")).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        bind_mint_sources(&meta, session, &[source("conn-held")]).await;
+        for refused in [
+            source("conn-other"),
+            CredentialMintSource::Connection {
+                connection_id: "conn-held".into(),
+                provider: "gcp".into(),
+            },
+            CredentialMintSource::OauthConnector {
+                connection_id: "conn-held".into(),
+                provider: "github".into(),
+            },
+        ] {
+            assert!(matches!(call(refused).await, Err(ApiError::Forbidden(_))));
+        }
+        assert!(forge.recorded_mint_caps().is_empty());
+        let response = call(source("conn-held")).await.unwrap();
+        assert!(!response.secret.is_empty());
+        assert_eq!(forge.recorded_mint_caps().len(), 1);
+    }
+
     /// A host-only purpose (a Cloud SQL tunnel login) returns the raw token
     /// for both remote sources, and is refused for a source the orchestrator
     /// does not mint.
@@ -2015,6 +2133,29 @@ mod tests {
             .unwrap();
         let host = HostId::from(uuid::Uuid::from_u128(1));
         meta.assign_session_host(session, Some(host)).await.unwrap();
+        bind_mint_sources(
+            &meta,
+            session,
+            &[
+                CredentialMintSource::Federated {
+                    connection_id: "conn-new".into(),
+                    provider: "gcp".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "conn-old".into(),
+                    provider: "gcp".into(),
+                },
+                CredentialMintSource::OauthConnector {
+                    connection_id: "conn-linear".into(),
+                    provider: "linear".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "conn-github".into(),
+                    provider: "github".into(),
+                },
+            ],
+        )
+        .await;
         let call = |mint_source| {
             refresh_inject(
                 State(state.clone()),

@@ -310,6 +310,16 @@ impl IntegrationPolicy {
         }
         serde_json::from_str(json).map(Some)
     }
+
+    /// Whether `source` is the mint authority of one of this policy's inject
+    /// entries or tunnels. A credential is minted only for such a source.
+    pub fn grants_mint_source(&self, source: &CredentialMintSource) -> bool {
+        self.injects
+            .iter()
+            .filter_map(|i| i.mint_source.as_ref())
+            .chain(self.tunnels.iter().filter_map(|t| t.mint_source.as_ref()))
+            .any(|s| s == source)
+    }
 }
 
 /// ADR 0063 addendum: concatenate the selected harness's declared egress
@@ -355,6 +365,47 @@ pub fn merge_harness_egress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grants_only_the_mint_sources_of_its_injects_and_tunnels() {
+        let connection = |id: &str| CredentialMintSource::Connection {
+            connection_id: id.into(),
+            provider: "github".into(),
+        };
+        let federated = CredentialMintSource::Federated {
+            connection_id: "conn-db".into(),
+            provider: "gcp".into(),
+        };
+        let p = IntegrationPolicy {
+            injects: vec![IntegrationInject {
+                hosts: vec!["api.github.com".into()],
+                header_name: String::new(),
+                header_template: String::new(),
+                secret_ref: String::new(),
+                mint_source: Some(connection("conn-a")),
+                methods: vec![],
+                path_globs: vec![],
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+            }],
+            tunnels: vec![SessionTunnel {
+                id: "db".into(),
+                connector: "gcp.cloud_sql".into(),
+                config_json: "{}".into(),
+                mint_source: Some(federated.clone()),
+            }],
+            ..Default::default()
+        };
+        assert!(p.grants_mint_source(&connection("conn-a")));
+        assert!(p.grants_mint_source(&federated));
+        assert!(!p.grants_mint_source(&connection("conn-b")));
+        // Same connection, another provider: not the same authority.
+        assert!(!p.grants_mint_source(&CredentialMintSource::Connection {
+            connection_id: "conn-a".into(),
+            provider: "gcp".into(),
+        }));
+        assert!(!IntegrationPolicy::default().grants_mint_source(&connection("conn-a")));
+    }
 
     #[test]
     fn empty_parses_to_none() {
