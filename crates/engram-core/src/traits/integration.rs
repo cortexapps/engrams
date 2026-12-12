@@ -31,13 +31,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::IntegrationError;
 use crate::types::Capability;
 
-/// A short-lived, capability-scoped credential the guest wields. Generalizes
-/// the retired `ScopedToken`: a GitHub App installation token is the
-/// `Basic { username: "x-access-token", password: "ghs_…" }` case. `expires_at`
-/// is advisory for the coordinator's caching — the guest fetches fresh per op.
+/// A short-lived, capability-scoped credential minted for a session.
+/// Generalizes the retired `ScopedToken`: a GitHub App installation token is
+/// the `Basic { username: "x-access-token", password: "ghs_…" }` case. The
+/// egress proxy injects it; the guest never holds it. `expires_at` drives the
+/// proxy's next mint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ScopedCredential {
-    /// HTTP basic / git askpass (username + password).
+    /// HTTP basic (username + password).
     Basic {
         username: String,
         password: String,

@@ -87,7 +87,7 @@ at boot.
 | `database` | The Secret and key that hold `DATABASE_URL`. |
 | `auth` | The Secret and key that hold the machine bearer tokens. |
 | `appGrpc` | The coordinator's private RPC port for the orchestrator, and the Secret with its bearer. Required in production; an empty bearer refuses every call. |
-| `forge` | An optional GitHub App so agents can fetch short-lived git credentials and open pull requests without a durable token in the sandbox. |
+| `forge` | An optional GitHub App. The host proxy adds a short-lived token from it to a session's GitHub API and git requests, so no token is in the sandbox. |
 | `service`, `serviceInternal`, `ingress` | The coordinator's Services and the Ingress that should stay disabled. |
 | `hpa`, `pdb`, `networkPolicy`, `resources`, `nodeSelector`, `tolerations`, `affinity` | Scheduling and availability. |
 | `otel` | An OTLP endpoint for the coordinator's own traces. |
