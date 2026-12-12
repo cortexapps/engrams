@@ -637,7 +637,7 @@ const RESTORE_ATTEMPTS: u32 = 4;
 
 /// Apply the host-wide guest network policy. Idempotent, and declarative
 /// across restarts: the owned chains are rebuilt from the current
-/// arguments, and the rules of the earlier ruleset shape are removed.
+/// arguments.
 /// Returns the installed policy, which [`reassert_guest_policy`] keeps
 /// in place.
 #[cfg(target_os = "linux")]

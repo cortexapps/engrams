@@ -1,8 +1,8 @@
 //! Live test of the `host_startup` ruleset on real iptables: the owned
 //! guest chains are installed and jumped to from position 1 of each
 //! hook, even when another agent's rule is already there; re-applying
-//! does not double anything; the rules of the earlier ruleset shape are
-//! removed; the warm-path REDIRECT delivers a netns dial to the proxy
+//! does not double anything; a re-assert repairs what other components
+//! change; the warm-path REDIRECT delivers a netns dial to the proxy
 //! port; and a reattached netns gets the current per-VM policy. `guest_net_isolation` proves the policy with real guests.
 //!
 //! Run with sudo on the dev VM:
@@ -98,15 +98,8 @@ fn iptables_save() -> String {
     save(Family::V4)
 }
 
-/// Comments of the rules these tests add themselves.
-const TEST_COMMENTS: [&str; 6] = [
-    "engram-test-other-agent",
-    "engram-default-deny",
-    "engram-proxy-input",
-    "engram-host-input",
-    "engram-masq",
-    "engram-proxy-redirect",
-];
+/// Comment on the rules these tests add themselves.
+const TEST_COMMENT: &str = "engram-test-other-agent";
 
 /// Delete what these tests and `host_startup` add: the jumps to the
 /// owned chains, the owned chains, and the rules with a test comment.
@@ -117,9 +110,7 @@ fn cleanup() {
                 let jump = OWNED_CHAINS
                     .iter()
                     .any(|c| c.family == family && c.table == table && is_jump_to(&line, c));
-                let tagged = TEST_COMMENTS
-                    .iter()
-                    .any(|m| line.split_whitespace().any(|w| w == *m));
+                let tagged = line.split_whitespace().any(|w| w == TEST_COMMENT);
                 if jump || tagged {
                     let mut argv = vec!["-t", &table, "-D"];
                     argv.extend(line["-A ".len()..].split_whitespace());
@@ -311,53 +302,6 @@ async fn reassert_repairs_what_other_components_change() {
     let _ = std::process::Command::new("ip")
         .args(["link", "del", TEST_IFACE])
         .output();
-    cleanup();
-}
-
-#[tokio::test]
-#[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
-async fn host_startup_removes_the_earlier_ruleset_shape() {
-    if !require_root() {
-        return;
-    }
-    cleanup();
-
-    // What an earlier build left in the hooks.
-    for line in [
-        "-A FORWARD -s 10.200.0.0/16 -j DROP -m comment --comment engram-default-deny",
-        "-I INPUT 1 -s 10.200.0.0/16 -p tcp --dport 8443 -j ACCEPT \
-         -m comment --comment engram-proxy-input",
-        "-A INPUT -s 10.200.0.0/16 -j DROP -m comment --comment engram-host-input",
-        "-t nat -A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE \
-         -m comment --comment engram-masq",
-        "-t nat -A PREROUTING -i tap-engr-+ -p tcp --dport 443 -j REDIRECT --to-ports 9443 \
-         -m comment --comment engram-proxy-redirect",
-    ] {
-        must_iptables(line);
-    }
-
-    host_startup(None, None, None, None)
-        .await
-        .expect("host_startup");
-
-    let dump = iptables_save();
-    for gone in [
-        "engram-default-deny",
-        "engram-proxy-input",
-        "engram-host-input",
-        "engram-masq",
-        "engram-proxy-redirect",
-    ] {
-        assert!(
-            !dump.contains(gone),
-            "{gone} survived host_startup:\n{dump}"
-        );
-    }
-    // No proxy: no REDIRECTs, and no pinholes in the guest INPUT chain.
-    assert!(!dump.contains("REDIRECT"), "{dump}");
-    assert_eq!(rules("filter", GUEST_INPUT_CHAIN.name).len(), 4);
-    assert_jump_on_top();
-
     cleanup();
 }
 

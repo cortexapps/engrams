@@ -313,43 +313,6 @@ pub fn guest_chain_rules(ports: &GuestPorts) -> Vec<(&'static OwnedChain, String
     out
 }
 
-/// Rule comments of the earlier ruleset shape, by `(table, chain)`: the
-/// rules it put in the hooks themselves. The restore deletes them.
-const OLD_SHAPE_COMMENTS: &[(&str, &str, &[&str])] = &[
-    (
-        "nat",
-        "PREROUTING",
-        &[
-            "engram-proxy-redirect",
-            "engram-dns-redirect",
-            "engram-guest-gateway-redirect",
-            "engram-metadata-redirect",
-        ],
-    ),
-    (
-        "filter",
-        "INPUT",
-        &[
-            "engram-proxy-input",
-            "engram-proxy-dns-input",
-            "engram-guest-gateway-input",
-            "engram-proxy-metadata-input",
-            "engram-guest-otlp-input",
-            "engram-host-input",
-        ],
-    ),
-    (
-        "filter",
-        "FORWARD",
-        &[
-            "engram-isolate-vm-vm",
-            "engram-host-lan",
-            "engram-default-deny",
-        ],
-    ),
-    ("nat", "POSTROUTING", &["engram-masq"]),
-];
-
 /// The `-A` lines of an `iptables-save` output, by table, in order.
 pub fn parse_save(save: &str) -> BTreeMap<String, Vec<String>> {
     let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -382,19 +345,12 @@ pub fn is_jump_to(line: &str, chain: &OwnedChain) -> bool {
         && words.windows(2).any(|w| w == ["-j", chain.name])
 }
 
-/// True when `line` of `table` is a rule of the earlier ruleset shape.
-fn is_old_shape(table: &str, line: &str) -> bool {
-    OLD_SHAPE_COMMENTS.iter().any(|(t, c, comments)| {
-        *t == table && chain_of(line) == Some(c) && comments.iter().any(|m| line.contains(m))
-    })
-}
-
 /// The `iptables-restore --noflush` (or `ip6tables-restore`) input that
 /// installs the `family` part of `rules` over the live ruleset `save`
 /// (the `iptables-save` output of that family). For each table: each
 /// owned chain is declared, which flushes it, then refilled; every jump
-/// to an owned chain and every rule of the earlier shape in `save` is
-/// deleted; then one jump goes in at position 1 of each hook. Each table
+/// to an owned chain in `save` is deleted; then one jump goes in at
+/// position 1 of each hook. Each table
 /// commits as one transaction, so a guest packet never sees a half-built
 /// chain or a hook without its jump.
 pub fn restore_script(
@@ -424,9 +380,7 @@ pub fn restore_script(
             script.push_str(&format!("-A {} {rule}\n", chain.name));
         }
         for line in saved.get(table).into_iter().flatten() {
-            if chains.iter().any(|c| is_jump_to(line, c))
-                || (family == Family::V4 && is_old_shape(table, line))
-            {
+            if chains.iter().any(|c| is_jump_to(line, c)) {
                 script.push_str(&line.replacen("-A ", "-D ", 1));
                 script.push('\n');
             }
@@ -760,10 +714,8 @@ COMMIT
                 )
         );
         at("-D PREROUTING -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-RAW");
-        // The earlier shape is deleted; other agents' rules are not.
-        at("-D PREROUTING -i tap-engr-+ -p tcp -m tcp --dport 443 -m comment --comment engram-proxy-redirect -j REDIRECT --to-ports 9443");
-        at("-D POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -m comment --comment engram-masq -j MASQUERADE");
-        at("-D FORWARD -m comment --comment engram-default-deny -s 10.200.0.0/16 -j DROP");
+        // Only jumps to owned chains are deleted.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("-D ")).count(), 2);
         for kept in [
             "KUBE-SERVICES",
             "DOCKER-USER",
@@ -896,55 +848,5 @@ COMMIT
             &GUEST_FORWARD_CHAIN
         ));
         assert!(!is_jump_to("-N ENGRAM-GUEST-FORWARD", &GUEST_FORWARD_CHAIN));
-    }
-
-    /// An in-place roll removes every rule the earlier ruleset shape put
-    /// in the hooks themselves.
-    #[test]
-    fn the_earlier_shape_is_recognised() {
-        for (table, line) in [
-            (
-                "filter",
-                "-A FORWARD -m comment --comment engram-isolate-vm-vm -j DROP",
-            ),
-            (
-                "filter",
-                "-A FORWARD -m comment --comment engram-host-lan -j DROP",
-            ),
-            (
-                "filter",
-                "-A INPUT -p tcp -m comment --comment engram-host-input -j DROP",
-            ),
-            (
-                "filter",
-                "-A INPUT -m comment --comment engram-proxy-input -j ACCEPT",
-            ),
-            (
-                "filter",
-                "-A INPUT -m comment --comment engram-proxy-metadata-input -j ACCEPT",
-            ),
-            (
-                "nat",
-                "-A PREROUTING -m comment --comment engram-metadata-redirect -j REDIRECT",
-            ),
-            (
-                "nat",
-                "-A PREROUTING -m comment --comment engram-dns-redirect -j REDIRECT",
-            ),
-            (
-                "nat",
-                "-A POSTROUTING -m comment --comment engram-masq -j MASQUERADE",
-            ),
-        ] {
-            assert!(is_old_shape(table, line), "{table}: {line}");
-        }
-        assert!(!is_old_shape(
-            "filter",
-            "-A INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-INPUT"
-        ));
-        assert!(!is_old_shape(
-            "nat",
-            "-A FORWARD -m comment --comment engram-masq -j DROP"
-        ));
     }
 }
