@@ -63,8 +63,10 @@ pub struct SessionEgressPolicy {
     /// Exact host-side tunnels. No credential value crosses this wire.
     #[serde(default)]
     pub tunnels: Vec<SessionTunnel>,
-    /// Image's secret delivery mode. The proxy uses this to decide
-    /// whether to MITM (`Broker`) or just SNI-filter (`Literal`).
+    /// Not read by the host: the proxy decides per connection, from
+    /// `secrets`, `injects` and `observes`, whether to intercept or only
+    /// filter by SNI. The field stays because this type crosses the wire as
+    /// positional bincode (see `apps` below).
     pub secret_mode: SecretMode,
     /// ADR 0118: the session's own apps, so the proxy can recognise one of this
     /// guest's public hostnames at SNI-peek time and splice the connection
@@ -107,7 +109,7 @@ pub struct AppEndpoint {
 /// guest sees in its env (`engram_ph_<session>_<hash>`); the proxy
 /// replaces it with `real_value` in outbound HTTPS traffic when the
 /// destination SNI matches `allow_hosts` / `allow_host_patterns`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressSecretEntry {
     pub placeholder: String,
     pub real_value: String,
@@ -122,7 +124,7 @@ pub struct EgressSecretEntry {
 /// request policy (`methods` + `path_globs`), the proxy adds
 /// `header_name: <header_template with "{}" → secret>`. The guest never
 /// holds the secret. Empty `methods`/`path_globs` = any.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressInjectEntry {
     pub secret: String,
     pub header_name: String,
@@ -155,6 +157,37 @@ pub struct EgressInjectEntry {
     /// `#[serde(default)]` for resume-safety.
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// `Debug` never shows `real_value`, so a logged policy holds no secret.
+impl std::fmt::Debug for EgressSecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressSecretEntry")
+            .field("placeholder", &self.placeholder)
+            .field("real_value", &"<redacted>")
+            .field("allow_hosts", &self.allow_hosts)
+            .field("allow_host_patterns", &self.allow_host_patterns)
+            .finish()
+    }
+}
+
+/// `Debug` never shows `secret`, so a logged policy holds no secret.
+impl std::fmt::Debug for EgressInjectEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressInjectEntry")
+            .field("secret", &"<redacted>")
+            .field("header_name", &self.header_name)
+            .field("header_template", &self.header_template)
+            .field("allow_hosts", &self.allow_hosts)
+            .field("allow_host_patterns", &self.allow_host_patterns)
+            .field("methods", &self.methods)
+            .field("path_globs", &self.path_globs)
+            .field("graphql_operation", &self.graphql_operation)
+            .field("graphql_field", &self.graphql_field)
+            .field("mint_source", &self.mint_source)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// ADR 0056 Phase 4: one resolved response-observation spec the host proxy
@@ -194,4 +227,37 @@ pub struct EgressObserveEntry {
     /// resume-safety.
     #[serde(default)]
     pub url_fallback: Option<crate::types::integration::ObserveUrlFallback>,
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_shows_a_secret() {
+        let inject = EgressInjectEntry {
+            secret: "inject-secret".into(),
+            header_name: "Authorization".into(),
+            header_template: "Bearer {}".into(),
+            allow_hosts: vec!["git.example.test".into()],
+            allow_host_patterns: Vec::new(),
+            methods: Vec::new(),
+            path_globs: Vec::new(),
+            graphql_operation: String::new(),
+            graphql_field: String::new(),
+            mint_source: None,
+            expires_at: None,
+        };
+        let secret = EgressSecretEntry {
+            placeholder: "engram_ph_x_y".into(),
+            real_value: "real-secret".into(),
+            allow_hosts: vec!["api.example.test".into()],
+            allow_host_patterns: Vec::new(),
+        };
+        let shown = format!("{inject:?} {secret:?}");
+        for value in ["inject-secret", "real-secret"] {
+            assert!(!shown.contains(value), "{value} in {shown}");
+        }
+        assert!(shown.contains("Authorization") && shown.contains("engram_ph_x_y"));
+    }
 }

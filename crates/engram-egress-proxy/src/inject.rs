@@ -9,6 +9,116 @@
 
 use crate::registry::InjectEntry;
 
+/// The longest header name [`check_static_header_name`] accepts.
+const MAX_STATIC_HEADER_NAME_BYTES: usize = 128;
+/// The shortest static value. A short value would make the proxy's response
+/// redaction rewrite ordinary text.
+const MIN_STATIC_HEADER_VALUE_BYTES: usize = 8;
+const MAX_STATIC_HEADER_VALUE_BYTES: usize = 8192;
+
+/// Header names an injected credential cannot set: connection-level and
+/// framing headers, `Host` (bound to the TLS server name), headers that
+/// change how the proxy reads the exchange, and method overrides.
+const REFUSED_HEADER_NAMES: &[&str] = &[
+    "accept-encoding",
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "http2-settings",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "x-http-method",
+    "x-http-method-override",
+    "x-method-override",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticHeaderError {
+    /// Not an HTTP field name, or longer than the limit.
+    Name,
+    /// A pseudo-header or a name on the refused list.
+    RefusedName,
+    /// Shorter or longer than the limits.
+    ValueLength,
+    /// A byte other than visible ASCII, space, or tab.
+    ValueBytes,
+    /// Leading or trailing space or tab.
+    ValueWhitespace,
+}
+
+/// The message names the rule, never the value.
+impl std::fmt::Display for StaticHeaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name => write!(
+                f,
+                "the header name must be an HTTP field name of 1 to \
+                 {MAX_STATIC_HEADER_NAME_BYTES} bytes"
+            ),
+            Self::RefusedName => write!(
+                f,
+                "the header name is a pseudo-header, a connection or framing header, or \
+                 a header that changes how the request is read, and cannot be set"
+            ),
+            Self::ValueLength => write!(
+                f,
+                "the header value must have {MIN_STATIC_HEADER_VALUE_BYTES} to \
+                 {MAX_STATIC_HEADER_VALUE_BYTES} bytes"
+            ),
+            Self::ValueBytes => write!(
+                f,
+                "the header value may contain only visible ASCII characters, space, and tab"
+            ),
+            Self::ValueWhitespace => {
+                write!(f, "the header value has leading or trailing whitespace")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StaticHeaderError {}
+
+/// The rule for the header name of an inject entry. The coordinator applies
+/// it to every entry at create; `http` parses the name the same way the
+/// proxy's HTTP/2 path does.
+pub fn check_static_header_name(name: &str) -> Result<(), StaticHeaderError> {
+    if name.starts_with(':')
+        || REFUSED_HEADER_NAMES
+            .iter()
+            .any(|r| name.eq_ignore_ascii_case(r))
+    {
+        return Err(StaticHeaderError::RefusedName);
+    }
+    if name.is_empty()
+        || name.len() > MAX_STATIC_HEADER_NAME_BYTES
+        || http::HeaderName::from_bytes(name.as_bytes()).is_err()
+    {
+        return Err(StaticHeaderError::Name);
+    }
+    Ok(())
+}
+
+/// The rule for a header value an API caller gives with a create request.
+pub fn check_static_header_value(value: &str) -> Result<(), StaticHeaderError> {
+    if !(MIN_STATIC_HEADER_VALUE_BYTES..=MAX_STATIC_HEADER_VALUE_BYTES).contains(&value.len()) {
+        return Err(StaticHeaderError::ValueLength);
+    }
+    if !value.is_ascii() || http::HeaderValue::from_str(value).is_err() {
+        return Err(StaticHeaderError::ValueBytes);
+    }
+    if value != value.trim_matches([' ', '\t']) {
+        return Err(StaticHeaderError::ValueWhitespace);
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InjectHeaderError {
     /// Multiple policy entries covered one request but resolved the same header
@@ -161,6 +271,52 @@ fn strip_named_headers(prefix: &[u8], insert_at: usize, entries: &[&InjectEntry]
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn static_header_rule() {
+        use super::{
+            check_static_header_name as name_rule, check_static_header_value as value_rule,
+            StaticHeaderError as E,
+        };
+        let check = |name: &str, value: &str| name_rule(name).and_then(|()| value_rule(value));
+        assert_eq!(check("Authorization", "Bearer t1-long"), Ok(()));
+        assert_eq!(check("X-Api-Key", "k1\tk2-long"), Ok(()));
+        assert_eq!(name_rule("DD_API_KEY"), Ok(()));
+        for (name, want) in [
+            ("", E::Name),
+            ("Bad Name", E::Name),
+            ("X:Colon", E::Name),
+            ("Ünicode", E::Name),
+            (":authority", E::RefusedName),
+            ("Host", E::RefusedName),
+            ("connection", E::RefusedName),
+            ("Expect", E::RefusedName),
+            ("HTTP2-Settings", E::RefusedName),
+            ("Accept-Encoding", E::RefusedName),
+            ("X-HTTP-Method-Override", E::RefusedName),
+            ("X-Method-Override", E::RefusedName),
+            ("Transfer-Encoding", E::RefusedName),
+        ] {
+            assert_eq!(check(name, "Bearer t1-long"), Err(want), "{name}");
+        }
+        assert_eq!(check(&"x".repeat(129), "Bearer t1-long"), Err(E::Name));
+        for (value, want) in [
+            ("", E::ValueLength),
+            ("short", E::ValueLength),
+            ("Bearer t1\r\nX-Injected: 1", E::ValueBytes),
+            ("Bearer \0t1-long", E::ValueBytes),
+            ("Bearer \x7ft1-long", E::ValueBytes),
+            ("Bearer t1-lönger", E::ValueBytes),
+            (" Bearer t1-long", E::ValueWhitespace),
+            ("Bearer t1-long\t", E::ValueWhitespace),
+        ] {
+            assert_eq!(check("Authorization", value), Err(want), "{value:?}");
+        }
+        assert_eq!(
+            check("Authorization", &"x".repeat(8193)),
+            Err(E::ValueLength)
+        );
+    }
+
     use super::*;
     use crate::policy::HostList;
     use crate::registry::RequestPolicy;

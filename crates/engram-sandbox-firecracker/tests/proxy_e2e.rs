@@ -11,9 +11,8 @@
 //!      static-mapped fake upstream.
 //!   3. Placeholder substitution — the upstream sees the real
 //!      secret value, the in-VM env never had it.
-//!   4. Violation close — when a placeholder hits a host outside
-//!      the secret's `allow_hosts`, the connection drops without
-//!      forwarding.
+//!   4. Header inject — a per-session static credential reaches the
+//!      upstream; no guest process holds its value.
 //!
 //! Heavy: bakes a debian-slim rootfs with curl, builds a substrate
 //! that includes the engram CA, boots an FC microVM, configures
@@ -61,6 +60,12 @@ use common::{drain, fc_preflight, require_bin};
 /// resolve it. We seed `/etc/hosts` in the guest so curl can dial
 /// it (any IP works — iptables REDIRECT catches all 443).
 const TEST_HOST: &str = "engram-test.invalid";
+
+/// The value of the session's injected header. Only the host holds it.
+const INJECTED_VALUE: &str = "Basic ZTJlLWluamVjdGVkLXZhbHVl";
+
+/// Separates the request output from the guest's process state in stdout.
+const GUEST_STATE_MARKER: &str = "--- guest process state ---";
 
 /// A `/proc/self/status`-based root check matching `host_startup.rs`.
 fn require_root() -> bool {
@@ -446,7 +451,17 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         network_allow,
         allow_all: false,
         secrets: vec![secret],
-        injects: Vec::new(),
+        injects: vec![engram_egress_proxy::InjectEntry {
+            header_name: "X-Session-Credential".into(),
+            header_template: "{}".into(),
+            allow: engram_egress_proxy::HostList::from_manifest(&[TEST_HOST.into()], &[]).unwrap(),
+            policy: engram_egress_proxy::RequestPolicy::default(),
+            mint_source: None,
+            cred: engram_egress_proxy::RefreshableCred::new(
+                INJECTED_VALUE.into(),
+                Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            ),
+        }],
         observes: Vec::new(),
         guest_services: vec![GuestService::new("gcp.gce_metadata")],
         tunnels: Vec::new(),
@@ -494,7 +509,10 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     // ---- 8. Exec curl from inside the VM ----
     // Seed /etc/hosts so the guest's resolver finds engram-test.invalid
     // (the IP is irrelevant — iptables REDIRECT catches all 443).
-    // Then issue the curl that should hit the proxy.
+    // Then issue the curl that should hit the proxy. Last, print every
+    // process's environment and command line, so the host can check that
+    // the injected value is in none of them. The guest is never told the
+    // value.
     let req = ExecRequest {
         command: vec![
             "/bin/sh".into(),
@@ -506,7 +524,9 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
                  https://{TEST_HOST}/v1/test && printf '\n' && \
                  curl -sS --max-time 10 \
                  -H 'Metadata-Flavor: Google' \
-                 http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
+                 http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token && \
+                 printf '\n{GUEST_STATE_MARKER}\n' && \
+                 {{ cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null; true; }}"
             ),
         ],
         stdin: None,
@@ -562,6 +582,19 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     assert!(
         body.contains("Authorization: Bearer sk-real-secret-from-host"),
         "upstream should have received the real secret after substitution; got: {body}",
+    );
+    let guest_state = stdout
+        .split_once(GUEST_STATE_MARKER)
+        .map(|(_, state)| state)
+        .expect("the guest printed its process state");
+    assert!(
+        !guest_state.contains(INJECTED_VALUE),
+        "no guest process environment or command line may hold the injected value",
+    );
+    assert!(
+        body.to_ascii_lowercase()
+            .contains(&format!("x-session-credential: {INJECTED_VALUE}").to_ascii_lowercase()),
+        "upstream should have received the injected header; got: {body}",
     );
     assert!(
         !body.contains("engram_ph_e2e_xxx"),

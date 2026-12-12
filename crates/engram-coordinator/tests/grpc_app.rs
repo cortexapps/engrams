@@ -774,6 +774,174 @@ async fn create_session_invalid_labels_is_invalid_argument() {
     server.abort();
 }
 
+/// A policy whose one inject entry takes its value from the request's
+/// `secrets` key `GIT_AUTH`.
+fn git_policy_json(hosts: &str) -> String {
+    format!(
+        r#"{{"network":{{"allow_hosts":["git.example.test"]}},
+            "injects":[{{"hosts":[{hosts}],"header_name":"Authorization",
+            "header_template":"{{}}","session_value":"GIT_AUTH"}}]}}"#
+    )
+}
+
+const GIT_HOST: &str = r#""git.example.test""#;
+
+/// The policy's inject entries are a create-time contract: each violation
+/// is InvalidArgument, checked before the image lookup, and no message
+/// echoes the credential value.
+#[tokio::test]
+async fn create_session_invalid_inject_is_invalid_argument() {
+    let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+
+    let cases = [
+        (
+            git_policy_json(GIT_HOST),
+            "Bearer t1\r\nX-Injected: 1",
+            "visible ASCII",
+        ),
+        (
+            git_policy_json(r#""*.example.test""#),
+            "Bearer t1-0123",
+            "wildcard",
+        ),
+        (
+            git_policy_json(r#""git.example.test:443""#),
+            "Bearer t1-0123",
+            "not a DNS host name",
+        ),
+    ];
+    for (policy_json, value, expected) in cases {
+        let err = client
+            .create_session(app::CreateSessionRequest {
+                image_uri: "localhost:5001/never-enabled:warm".into(),
+                mode: "dev_vm".into(),
+                integration_policy_json: policy_json,
+                secrets: HashMap::from([("GIT_AUTH".to_string(), value.to_string())]),
+                ..Default::default()
+            })
+            .await
+            .expect_err("an invalid inject must error");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+        assert!(err.message().contains(expected), "{expected}: {err:?}");
+        assert!(!err.message().contains(value), "{err:?}");
+    }
+
+    // The named key must be in `secrets`.
+    let err = client
+        .create_session(app::CreateSessionRequest {
+            image_uri: "localhost:5001/never-enabled:warm".into(),
+            mode: "dev_vm".into(),
+            integration_policy_json: git_policy_json(GIT_HOST),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a missing value must error");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("does not hold"), "{err:?}");
+
+    server.abort();
+}
+
+/// A create whose policy names a `secrets` key persists the policy with the
+/// key, seals the value apart, and does not seal it with the env overrides.
+/// Neither the persisted policy, the sealed row, GetSession, nor the event
+/// log shows the value, and deleting the session removes it.
+#[tokio::test]
+async fn create_session_seals_a_named_value_apart_from_the_env() {
+    const VALUE: &str = "Basic dXNlcjpzZWNyZXQtdDE=";
+    let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
+    stage_enabled_image(meta.as_ref(), "localhost:5001/demo:warm").await;
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+
+    let created = client
+        .create_session(app::CreateSessionRequest {
+            image_uri: "localhost:5001/demo:warm".into(),
+            mode: "dev_vm".into(),
+            integration_policy_json: git_policy_json(GIT_HOST),
+            secrets: HashMap::from([("GIT_AUTH".to_string(), VALUE.to_string())]),
+            ..Default::default()
+        })
+        .await
+        .expect("create with a session value")
+        .into_inner();
+    // No host is registered, so the session queues with its write set
+    // committed.
+    assert_eq!(created.status, "queued", "{created:?}");
+    let sid: SessionId = uuid::Uuid::parse_str(&created.session_id)
+        .expect("session id")
+        .into();
+
+    let policy_json = meta
+        .get_session_integration_policy(sid)
+        .await
+        .expect("policy read")
+        .expect("policy persisted");
+    assert!(!policy_json.contains(VALUE), "{policy_json}");
+    let policy = engram_core::types::IntegrationPolicy::parse(&policy_json)
+        .expect("policy parses")
+        .expect("policy present");
+    assert_eq!(policy.injects[0].session_value.as_deref(), Some("GIT_AUTH"));
+
+    let sealed = meta
+        .get_session_credential_values(sid)
+        .await
+        .expect("sealed read")
+        .expect("sealed row persisted");
+    let needle = VALUE.as_bytes();
+    assert!(!sealed.ciphertext.windows(needle.len()).any(|w| w == needle));
+    // The request's only `secrets` key was the named value, so there are
+    // no env overrides to seal: the value is not replayed into the guest.
+    assert!(meta
+        .get_session_secrets(sid)
+        .await
+        .expect("secrets read")
+        .is_none());
+
+    let got = client
+        .get_session(app::GetSessionRequest {
+            session_id: sid.to_string(),
+        })
+        .await
+        .expect("GetSession")
+        .into_inner();
+    assert!(!format!("{got:?}").contains(VALUE));
+    for event in meta
+        .list_session_events_since(sid, -1, 1000)
+        .await
+        .expect("events")
+    {
+        let shown = format!("{event:?}");
+        assert!(!shown.contains(VALUE), "{shown}");
+    }
+
+    // Deleting the session ends it, and the terminal session holds no value.
+    client
+        .delete_session(app::DeleteSessionRequest {
+            session_id: sid.to_string(),
+        })
+        .await
+        .expect("DeleteSession");
+    assert!(meta.get_session(sid).await.unwrap().status.is_terminal());
+    assert!(meta
+        .get_session_credential_values(sid)
+        .await
+        .expect("sealed read")
+        .is_none());
+
+    server.abort();
+}
+
 /// ListSessions returns each session's labels and keeps only the sessions
 /// that hold every pair of the selector; an empty selector lists all; an
 /// invalid selector is InvalidArgument.
@@ -801,6 +969,7 @@ async fn list_sessions_filters_by_label_selector() {
                     mem_budget_mib: 1024,
                     cpu_budget_vcpus: 1,
                     sealed_secrets: None,
+                    sealed_credential_values: None,
                     capabilities: Vec::new(),
                     integration_policy_json: None,
                     runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
