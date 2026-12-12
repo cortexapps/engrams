@@ -1,15 +1,9 @@
-//! Live test of the new (post-proxy) `host_startup` ruleset.
-//!
-//! Replaces the retired `network_provision.rs` — that one tested the
-//! per-VM iptables chain we deleted in favour of proxy enforcement.
-//! What we still need to verify on real iptables:
-//!
-//!   - host_startup is idempotent (re-applying doesn't double rules)
-//!   - the ruleset actually appears in iptables-save with the
-//!     expected comment tags
-//!   - proxy mode (Some(port)) adds the REDIRECT to the right port
-//!     and the default-deny FORWARD; bypass mode (None) does NOT
-//!     add either
+//! Live test of the `host_startup` ruleset on real iptables: the owned
+//! guest chains are installed and jumped to from position 1 of each
+//! hook, even when another agent's rule is already there; re-applying
+//! does not double anything; the rules of the earlier ruleset shape are
+//! removed; the warm-path REDIRECT delivers a netns dial to the proxy
+//! port; and a reattached netns gets the current per-VM policy. `guest_net_isolation` proves the policy with real guests.
 //!
 //! Run with sudo on the dev VM:
 //!
@@ -20,8 +14,11 @@
 
 use engram_core::SandboxId;
 use engram_sandbox_firecracker::net::{
-    host_startup, netns_name_for, provision_netns, tap_name_for, teardown_netns, NetworkAllocator,
-    VmCidr,
+    harden_reattached_netns, host_startup, is_jump_to, netns_filter_script, netns_name_for,
+    parse_save, provision_netns, reassert_guest_policy, tap_name_for, teardown_netns,
+    veth_names_for, Drift, Family, NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN,
+    GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN, GUEST_TRANSIT6_CHAIN,
+    GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 use parking_lot::Mutex;
 
@@ -46,269 +43,327 @@ fn require_root() -> bool {
     true
 }
 
-fn iptables_save() -> String {
-    String::from_utf8(
-        std::process::Command::new("iptables-save")
-            .output()
-            .expect("iptables-save")
-            .stdout,
-    )
-    .expect("utf8")
+fn tool(family: Family) -> &'static str {
+    match family {
+        Family::V4 => "iptables",
+        Family::V6 => "ip6tables",
+    }
 }
 
-/// Wipe every rule we manage so each test starts clean. Walk
-/// iptables-save: each `*<table>` header sets the current table;
-/// each `-A <chain> ...` line that mentions an engram comment tag
-/// gets re-issued as `iptables -t <table> -D <chain> ...`.
+fn iptables(args: &[&str]) -> std::process::Output {
+    xtables(Family::V4, args)
+}
+
+fn xtables(family: Family, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(tool(family))
+        .args(args)
+        .output()
+        .expect("spawn iptables")
+}
+
+/// Run one iptables command line and require success.
+fn must_iptables(line: &str) {
+    let args: Vec<&str> = line.split_whitespace().collect();
+    let out = iptables(&args);
+    assert!(
+        out.status.success(),
+        "iptables {line}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `iptables -t <table> -S <chain>` rule lines (the `-P`/`-N` header
+/// lines dropped).
+fn rules(table: &str, chain: &str) -> Vec<String> {
+    family_rules(Family::V4, table, chain)
+}
+
+fn family_rules(family: Family, table: &str, chain: &str) -> Vec<String> {
+    let out = xtables(family, &["-t", table, "-S", chain]);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("-A "))
+        .map(str::to_string)
+        .collect()
+}
+
+fn save(family: Family) -> String {
+    let out = std::process::Command::new(format!("{}-save", tool(family)))
+        .output()
+        .expect("iptables-save");
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
+fn iptables_save() -> String {
+    save(Family::V4)
+}
+
+/// Comments of the rules these tests add themselves.
+const TEST_COMMENTS: [&str; 6] = [
+    "engram-test-other-agent",
+    "engram-default-deny",
+    "engram-proxy-input",
+    "engram-host-input",
+    "engram-masq",
+    "engram-proxy-redirect",
+];
+
+/// Delete what these tests and `host_startup` add: the jumps to the
+/// owned chains, the owned chains, and the rules with a test comment.
 fn cleanup() {
-    let saved = iptables_save();
-    let mut current_table = "filter".to_string();
-    for line in saved.lines() {
-        if let Some(t) = line.strip_prefix('*') {
-            current_table = t.trim().to_string();
-            continue;
+    for family in [Family::V4, Family::V6] {
+        for (table, lines) in parse_save(&save(family)) {
+            for line in lines {
+                let jump = OWNED_CHAINS
+                    .iter()
+                    .any(|c| c.family == family && c.table == table && is_jump_to(&line, c));
+                let tagged = TEST_COMMENTS
+                    .iter()
+                    .any(|m| line.split_whitespace().any(|w| w == *m));
+                if jump || tagged {
+                    let mut argv = vec!["-t", &table, "-D"];
+                    argv.extend(line["-A ".len()..].split_whitespace());
+                    let _ = xtables(family, &argv);
+                }
+            }
         }
-        if !line.contains("engram-") {
-            continue;
+        for chain in OWNED_CHAINS.iter().filter(|c| c.family == family) {
+            let _ = xtables(family, &["-t", chain.table, "-F", chain.name]);
+            let _ = xtables(family, &["-t", chain.table, "-X", chain.name]);
         }
-        // `-A FORWARD -s ... -j DROP ...` → `-D FORWARD -s ... -j DROP ...`
-        let Some(rest) = line.strip_prefix("-A ") else {
-            continue;
-        };
-        let mut argv = vec!["-t".to_string(), current_table.clone(), "-D".to_string()];
-        argv.extend(rest.split_whitespace().map(str::to_string));
-        let _ = std::process::Command::new("iptables").args(&argv).output();
+    }
+}
+
+/// The hook's first rule is the one jump to its owned chain, and no
+/// other rule of the hook jumps there.
+fn assert_jump_on_top() {
+    for chain in OWNED_CHAINS {
+        let hook = family_rules(chain.family, chain.table, chain.hook);
+        let jumps: Vec<usize> = hook
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.ends_with(&format!("-j {}", chain.name)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            jumps,
+            vec![0],
+            "{:?} {} {} must hold exactly one jump to {}, at position 1; rules:\n{}",
+            chain.family,
+            chain.table,
+            chain.hook,
+            chain.name,
+            hook.join("\n"),
+        );
     }
 }
 
 #[tokio::test]
 #[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
-async fn host_startup_no_proxy_is_idempotent_and_lacks_redirect() {
+async fn guest_chains_jump_from_the_top_of_each_hook_and_reapply_cleanly() {
     if !require_root() {
         return;
     }
     cleanup();
 
-    host_startup(None, None, None, None)
+    // Another agent's ACCEPTs, already at the top of the hooks when the
+    // host-agent starts (a node firewall, kube-proxy). Scoped to the
+    // guest interfaces so the runner's own traffic is unaffected.
+    for hook in ["INPUT", "FORWARD"] {
+        must_iptables(&format!(
+            "-I {hook} 1 -i tap-engr-+ -j ACCEPT -m comment --comment engram-test-other-agent"
+        ));
+    }
+
+    host_startup(Some(9443), Some(5353), None, Some(4317))
         .await
         .expect("first host_startup");
+    host_startup(Some(9443), Some(5353), None, Some(4317))
+        .await
+        .expect("second host_startup");
+    assert_jump_on_top();
+
+    let input = rules("filter", GUEST_INPUT_CHAIN.name);
+    for iface in ["tap-engr-+", "vh-engr-+"] {
+        let mine: Vec<&String> = input
+            .iter()
+            .filter(|l| l.contains(&format!("-i {iface} ")))
+            .collect();
+        assert!(
+            mine.first().is_some_and(|l| l.contains("ESTABLISHED")),
+            "{iface}: replies to host-opened flows come first: {mine:?}"
+        );
+        assert!(
+            mine.last().is_some_and(|l| l.ends_with("-j DROP")),
+            "{iface}: the DROP comes last: {mine:?}"
+        );
+        assert!(mine
+            .iter()
+            .any(|l| l.contains("--dport 9443 ") && l.ends_with("-j ACCEPT")));
+        assert!(mine
+            .iter()
+            .any(|l| l.contains("--dport 4317 ") && l.ends_with("-j ACCEPT")));
+    }
+    assert_eq!(
+        input.len(),
+        2 * 6,
+        "re-applying must not double the chain: {input:?}"
+    );
+    assert_eq!(rules("filter", GUEST_FORWARD_CHAIN.name).len(), 4);
+    assert_eq!(rules("mangle", GUEST_TRANSIT_CHAIN.name).len(), 4);
+    assert_eq!(
+        family_rules(Family::V6, "raw", GUEST_RAW6_CHAIN.name).len(),
+        2
+    );
+    assert_eq!(
+        family_rules(Family::V6, "mangle", GUEST_TRANSIT6_CHAIN.name).len(),
+        2
+    );
+    assert_eq!(
+        rules("mangle", GUEST_LOCAL_CHAIN.name).len(),
+        2 * 6,
+        "re-applying must not double the chain"
+    );
+
+    let nat = rules("nat", GUEST_NAT_CHAIN.name);
+    for iface in ["tap-engr-+", "vh-engr-+"] {
+        assert_eq!(
+            nat.iter()
+                .filter(|l| l.contains(&format!("-i {iface} -p tcp -m tcp --dport 443")))
+                .count(),
+            1,
+            "{iface}: one 443 REDIRECT: {nat:?}"
+        );
+    }
+
+    cleanup();
+}
+
+/// A guest-named interface the re-assert test creates.
+const TEST_IFACE: &str = "tap-engr-gnitst";
+
+/// After startup, another component puts an ACCEPT above the owned jump
+/// in filter INPUT and FORWARD, flushes the IPv6 chain, and a guest
+/// interface gets IPv6 back. One re-assert repairs all of it; the next
+/// finds nothing.
+#[tokio::test]
+#[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
+async fn reassert_repairs_what_other_components_change() {
+    if !require_root() {
+        return;
+    }
+    cleanup();
+    let _ = std::process::Command::new("ip")
+        .args(["link", "del", TEST_IFACE])
+        .output();
+
+    let mut policy = host_startup(Some(9443), Some(5353), None, None)
+        .await
+        .expect("host_startup");
+    assert_eq!(
+        reassert_guest_policy(&mut policy).await.expect("reassert"),
+        vec![]
+    );
+
+    for hook in ["INPUT", "FORWARD"] {
+        must_iptables(&format!(
+            "-I {hook} 1 -i tap-engr-+ -j ACCEPT -m comment --comment engram-test-other-agent"
+        ));
+    }
+    let flushed = xtables(Family::V6, &["-t", "raw", "-F", GUEST_RAW6_CHAIN.name]);
+    assert!(flushed.status.success());
+    let added = std::process::Command::new("ip")
+        .args(["link", "add", TEST_IFACE, "type", "dummy"])
+        .output()
+        .expect("ip link add");
+    assert!(added.status.success(), "{added:?}");
+    std::fs::write(
+        format!("/proc/sys/net/ipv6/conf/{TEST_IFACE}/disable_ipv6"),
+        b"0",
+    )
+    .expect("enable IPv6");
+
+    let drift = reassert_guest_policy(&mut policy).await.expect("reassert");
+    for want in [
+        Drift::JumpNotFirst(&GUEST_INPUT_CHAIN),
+        Drift::JumpNotFirst(&GUEST_FORWARD_CHAIN),
+        Drift::ChainChanged(&GUEST_RAW6_CHAIN),
+        Drift::Ipv6Enabled(TEST_IFACE.to_string()),
+    ] {
+        assert!(drift.contains(&want), "{want} not in {drift:?}");
+    }
+    assert_jump_on_top();
+    assert_eq!(
+        family_rules(Family::V6, "raw", GUEST_RAW6_CHAIN.name).len(),
+        2
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{TEST_IFACE}/disable_ipv6"))
+            .expect("read disable_ipv6")
+            .trim(),
+        "1"
+    );
+    assert_eq!(
+        reassert_guest_policy(&mut policy).await.expect("reassert"),
+        vec![]
+    );
+
+    let _ = std::process::Command::new("ip")
+        .args(["link", "del", TEST_IFACE])
+        .output();
+    cleanup();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
+async fn host_startup_removes_the_earlier_ruleset_shape() {
+    if !require_root() {
+        return;
+    }
+    cleanup();
+
+    // What an earlier build left in the hooks.
+    for line in [
+        "-A FORWARD -s 10.200.0.0/16 -j DROP -m comment --comment engram-default-deny",
+        "-I INPUT 1 -s 10.200.0.0/16 -p tcp --dport 8443 -j ACCEPT \
+         -m comment --comment engram-proxy-input",
+        "-A INPUT -s 10.200.0.0/16 -j DROP -m comment --comment engram-host-input",
+        "-t nat -A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE \
+         -m comment --comment engram-masq",
+        "-t nat -A PREROUTING -i tap-engr-+ -p tcp --dport 443 -j REDIRECT --to-ports 9443 \
+         -m comment --comment engram-proxy-redirect",
+    ] {
+        must_iptables(line);
+    }
+
     host_startup(None, None, None, None)
         .await
-        .expect("second host_startup");
-
-    let dump = iptables_save();
-    // Hard-isolation rules present.
-    assert!(
-        dump.contains("engram-isolate-vm-vm"),
-        "missing inter-VM block"
-    );
-    assert!(dump.contains("engram-host-lan"), "missing host-LAN drops");
-    assert!(
-        dump.contains("engram-host-input"),
-        "missing host-INPUT drop"
-    );
-    assert!(dump.contains("engram-masq"), "missing MASQUERADE");
-    // issue #240: the no-proxy lane closed the DNS-exfil hatch. There is
-    // no longer a public-resolver ACCEPT (the legacy `engram-dns` rule),
-    // and instead the lane applies the default-deny so no guest is ever
-    // left with an unfiltered egress route.
-    assert!(
-        !dump.contains("engram-dns"),
-        "no-proxy lane must not install a public-resolver DNS allow (DNS-exfil hatch closed)",
-    );
-    assert!(
-        dump.contains("engram-default-deny"),
-        "no-proxy lane must still close egress with the default-deny FORWARD DROP",
-    );
-    // No proxy mode → no REDIRECT (those belong to proxy mode only).
-    assert!(
-        !dump.contains("engram-proxy-redirect"),
-        "REDIRECT should be absent under no-proxy mode",
-    );
-    assert!(
-        !dump.contains("engram-dns-redirect"),
-        "DNS REDIRECT should be absent under no-proxy mode",
-    );
-
-    cleanup();
-}
-
-#[tokio::test]
-#[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
-async fn host_startup_with_proxy_adds_redirect_and_default_deny() {
-    if !require_root() {
-        return;
-    }
-    cleanup();
-
-    host_startup(Some(9443), None, None, None)
-        .await
         .expect("host_startup");
 
     let dump = iptables_save();
-    assert!(dump.contains("engram-proxy-redirect"));
-    assert!(dump.contains("--to-ports 9443"));
-    assert!(dump.contains("engram-default-deny"));
-    // Both interface families must be present: tap-engr-+ for
-    // the cold-create path (TAP in root netns) and vh-engr-+ for
-    // the warm-restore path (TAP in per-VM netns, packet arrives
-    // at root via the host-side veth). Pre-fix only tap-engr-+
-    // existed and every warm restore silently bypassed the proxy
-    // (prod 2026-05-20).
-    assert!(
-        dump.contains("-i tap-engr-+"),
-        "cold-create REDIRECT must match the TAP; dump=\n{dump}",
-    );
-    assert!(
-        dump.contains("-i vh-engr-+"),
-        "warm-restore REDIRECT must match the host-side veth; dump=\n{dump}",
-    );
-
-    cleanup();
-}
-
-/// ADR 0014 issue #6 follow-up. The new ESTABLISHED,RELATED ACCEPT
-/// must land in iptables-save with the conntrack module loaded,
-/// matching the pool source, and ordered before the engram-host-input
-/// DROP. Without ordering, host-initiated TCP flows (proxy_shell ↔
-/// ttyd) lose their return SYN+ACK to the blanket DROP and time out.
-///
-/// This is the live-iptables counterpart to the
-/// `host_startup_accepts_established_input_before_drop` unit test in
-/// src/net.rs — that one asserts the rule string is generated; this
-/// one asserts the kernel actually installed it.
-#[tokio::test]
-#[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
-async fn host_startup_installs_established_accept_before_host_input_drop() {
-    if !require_root() {
-        return;
+    for gone in [
+        "engram-default-deny",
+        "engram-proxy-input",
+        "engram-host-input",
+        "engram-masq",
+        "engram-proxy-redirect",
+    ] {
+        assert!(
+            !dump.contains(gone),
+            "{gone} survived host_startup:\n{dump}"
+        );
     }
-    cleanup();
-
-    host_startup(Some(9443), Some(5353), None, None)
-        .await
-        .expect("host_startup");
-
-    let dump = iptables_save();
-    // The new rule lands with its comment tag and the conntrack match.
-    let est_line = dump
-        .lines()
-        .find(|l| l.contains("engram-host-input-established"))
-        .expect("ESTABLISHED ACCEPT rule must be present after host_startup");
-    assert!(
-        est_line.contains("ESTABLISHED,RELATED") || est_line.contains("RELATED,ESTABLISHED"),
-        "rule must use conntrack ESTABLISHED,RELATED state match; got: {est_line}"
-    );
-    assert!(
-        est_line.contains("ACCEPT"),
-        "rule must ACCEPT (not DROP); got: {est_line}"
-    );
-
-    // Ordering: ESTABLISHED ACCEPT before the blanket
-    // engram-host-input DROP in the filter table. iptables-save emits
-    // rules in chain order, so find the indices of the two lines and
-    // assert the ACCEPT precedes the DROP.
-    let est_idx = dump
-        .lines()
-        .position(|l| l.contains("engram-host-input-established"))
-        .expect("established line position");
-    let drop_idx = dump
-        .lines()
-        .position(|l| {
-            (l.contains("comment engram-host-input ") || l.ends_with("comment engram-host-input"))
-                && l.contains("DROP")
-        })
-        .expect("host-input DROP line position");
-    assert!(
-        est_idx < drop_idx,
-        "ESTABLISHED,RELATED ACCEPT must precede engram-host-input DROP \
-         in iptables-save; ACCEPT idx={est_idx}, DROP idx={drop_idx}",
-    );
+    // No proxy: no REDIRECTs, and no pinholes in the guest INPUT chain.
+    assert!(!dump.contains("REDIRECT"), "{dump}");
+    assert_eq!(rules("filter", GUEST_INPUT_CHAIN.name).len(), 4);
+    assert_jump_on_top();
 
     cleanup();
 }
 
-/// ADR 0019 / #526 phase 2: the guest→collector OTLP pinhole actually
-/// installs (live-iptables counterpart to the
-/// `host_startup_guest_otlp_pinhole_is_scoped_and_precedes_drop` unit
-/// test in src/net.rs). Deliberately minimal per the repo CI-time rule:
-/// installs the ruleset once with an otel port and asserts presence,
-/// scope, and ordering — no guest OTLP round trip (the collector-side
-/// half is deploy-layer, not net.rs's property).
-#[tokio::test]
-#[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
-async fn host_startup_installs_guest_otlp_pinhole_before_host_input_drop() {
-    if !require_root() {
-        return;
-    }
-    cleanup();
-
-    host_startup(Some(9443), Some(5353), None, Some(4317))
-        .await
-        .expect("host_startup");
-
-    let dump = iptables_save();
-    let otlp_line = dump
-        .lines()
-        .find(|l| l.contains("engram-guest-otlp-input"))
-        .expect("guest-otlp ACCEPT rule must be present after host_startup");
-    assert!(
-        otlp_line.contains("ACCEPT")
-            && otlp_line.contains("--dport 4317")
-            && otlp_line.contains("10.200.0.0/16"),
-        "pinhole must ACCEPT exactly tcp/4317 from the VM pool; got: {otlp_line}"
-    );
-
-    let otlp_idx = dump
-        .lines()
-        .position(|l| l.contains("engram-guest-otlp-input"))
-        .expect("otlp line position");
-    let drop_idx = dump
-        .lines()
-        .position(|l| {
-            (l.contains("comment engram-host-input ") || l.ends_with("comment engram-host-input"))
-                && l.contains("DROP")
-        })
-        .expect("host-input DROP line position");
-    assert!(
-        otlp_idx < drop_idx,
-        "guest-otlp ACCEPT must precede engram-host-input DROP in \
-         iptables-save; ACCEPT idx={otlp_idx}, DROP idx={drop_idx}",
-    );
-
-    // Idempotency: re-applying must not double the pinhole.
-    host_startup(Some(9443), Some(5353), None, Some(4317))
-        .await
-        .expect("second host_startup");
-    let dump2 = iptables_save();
-    assert_eq!(
-        dump2
-            .lines()
-            .filter(|l| l.contains("engram-guest-otlp-input"))
-            .count(),
-        1,
-        "re-applying host_startup must not duplicate the otlp pinhole",
-    );
-
-    cleanup();
-}
-
-/// Regression for the prod 2026-05-20 blackhole: post-M1.16 the per-VM
-/// netns moves the TAP off host root, so REDIRECT must match
-/// `vh-engr-+` (the host-side veth end) to catch warm-restored VM
-/// traffic. Pre-fix only `tap-engr-+` was matched and the warm-path
-/// REDIRECT never fired — packets fell through to the default-deny
-/// FORWARD DROP and harness API calls hung silently.
-///
-/// What this test actually exercises:
-///   1. host_startup installs the proxy rules (both interface families).
-///   2. Provision a per-VM netns the same way warm-restore does
-///      (provision_netns → TAP in netns + veth pair + SNAT POSTROUTING).
-///   3. Bind a TCP listener on the proxy port in host root.
-///   4. From inside the netns, attempt to connect to a random
-///      "internet" IP on tcp/443. The packet must arrive at the
-///      listener via REDIRECT — if it doesn't, the test times out
-///      (which is exactly the prod failure mode).
+/// The warm-path REDIRECT: from inside a per-VM netns, a dial to any
+/// address on tcp/443 arrives at the proxy port with the netns SNAT
+/// source, and the host-side veth has IPv6 disabled.
 #[tokio::test]
 #[ignore = "requires Linux + root (CAP_NET_ADMIN + netns); run with sudo on the dev VM"]
 async fn host_startup_redirects_warm_path_via_vh_engr() {
@@ -321,38 +376,30 @@ async fn host_startup_redirects_warm_path_via_vh_engr() {
     }
     cleanup();
 
-    // Use an unusual proxy port so we can be sure any accept on it
-    // came from our REDIRECT, not some other process.
+    // An unusual port, so an accept on it came from the REDIRECT.
     let proxy_port: u16 = 28443;
 
     host_startup(Some(proxy_port), Some(5353), None, None)
         .await
         .expect("host_startup");
 
-    // Listener in host root, accepts the redirected SYN.
     let listener = TcpListener::bind(("0.0.0.0", proxy_port))
         .await
         .expect("bind proxy listener");
 
-    // Provision the netns + veth pair + SNAT (warm-restore shape).
     let sandbox_id = SandboxId::new();
     let bake_cidr = VmCidr::new("10.200.0.0".parse().unwrap());
     let tap_name = tap_name_for(sandbox_id);
-    // The allocator's first usable slot is /30 #1 (slot 0 is reserved
-    // for the bake CIDR, see net.rs::NetworkAllocator::new).
     let allocator = Mutex::new(NetworkAllocator::new("10.200.0.0".parse().unwrap()));
     let setup = provision_netns(sandbox_id, bake_cidr, &tap_name, &allocator)
         .await
         .expect("provision_netns");
+    let (veth_host, _) = veth_names_for(sandbox_id);
+    let veth_ipv6 =
+        std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{veth_host}/disable_ipv6"));
 
-    // From inside the netns, attempt to dial a non-existent
-    // "internet" target on tcp/443. The IP doesn't matter — the
-    // REDIRECT catches every dport=443. We use a TEST-NET range
-    // (RFC 5737) so no real host owns the address.
-    //
-    // bash's /dev/tcp/<ip>/<port> is the smallest dependency for a
-    // TCP SYN we have in nix's coreutils set; busybox-nc isn't
-    // guaranteed and tools/nc bring extra footprint.
+    // A TEST-NET (RFC 5737) address: no real host owns it, and the
+    // REDIRECT catches every dport 443.
     let netns = netns_name_for(sandbox_id);
     let dialer = tokio::process::Command::new("ip")
         .args([
@@ -368,9 +415,6 @@ async fn host_startup_redirects_warm_path_via_vh_engr() {
         .spawn()
         .expect("spawn ip netns exec");
 
-    // Wait up to 5s for the listener to accept (REDIRECT is
-    // instantaneous; the dial inside the netns races us by tens of
-    // ms). Pre-fix this hangs forever.
     let accept_res = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
 
     // Clean up first so the kernel state doesn't leak into other
@@ -381,18 +425,16 @@ async fn host_startup_redirects_warm_path_via_vh_engr() {
             .output();
     });
     teardown_netns(&setup, &allocator).await;
+    cleanup();
 
+    assert_eq!(
+        veth_ipv6.expect("read veth disable_ipv6").trim(),
+        "1",
+        "the host-side veth must carry no IPv6",
+    );
     let (mut stream, peer) = accept_res
-        .expect(
-            "REDIRECT did not deliver the netns dial to the proxy port within 5s \
-             — this is the prod 2026-05-20 blackhole. Check that host_startup_lines \
-             emits a `-i vh-engr-+` rule and that provision_netns puts the host \
-             side of the veth in root.",
-        )
+        .expect("REDIRECT did not deliver the netns dial to the proxy port within 5s")
         .expect("listener accept");
-
-    // The peer's source IP should be in our SNAT pool (the netns
-    // POSTROUTING SNAT rewrote it from 10.200.0.2 → snat_cidr.guest()).
     let peer_ip = match peer {
         std::net::SocketAddr::V4(v4) => *v4.ip(),
         std::net::SocketAddr::V6(_) => panic!("expected IPv4 peer"),
@@ -400,14 +442,87 @@ async fn host_startup_redirects_warm_path_via_vh_engr() {
     assert_eq!(
         peer_ip,
         setup.snat_cidr.guest(),
-        "REDIRECTed connection's source IP must be the netns SNAT slot, \
-         confirming the packet traversed the netns→veth→REDIRECT path",
+        "the redirected connection's source must be the netns SNAT slot",
     );
+    let mut buf = [0u8; 64];
+    let _ = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+}
 
-    // Drain whatever the dialer wrote (probably nothing — bash's
-    // `head -c 0` exits immediately after the SYN/ACK handshake).
-    let mut _buf = [0u8; 64];
-    let _ = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut _buf)).await;
+/// `ip netns exec <ns> <args…>` stdout; requires success.
+fn in_netns(ns: &str, args: &[&str]) -> String {
+    let out = std::process::Command::new("ip")
+        .args(["netns", "exec", ns])
+        .args(args)
+        .output()
+        .expect("spawn ip netns exec");
+    assert!(
+        out.status.success(),
+        "ip netns exec {ns} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf8")
+}
 
-    cleanup();
+/// `-A` lines of an `iptables -S` or restore text.
+fn append_lines(s: &str) -> Vec<String> {
+    s.lines()
+        .filter(|l| l.starts_with("-A "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A netns that an earlier build made (no FORWARD filter, IPv6 on) gets
+/// the current filter and loses IPv6 at reattach; its SNAT stays, and a
+/// second pass changes nothing.
+#[tokio::test]
+#[ignore = "requires Linux + root (CAP_NET_ADMIN + netns); run with sudo on the dev VM"]
+async fn harden_reattached_netns_applies_the_current_policy() {
+    if !require_root() {
+        return;
+    }
+    let sandbox_id = SandboxId::new();
+    let bake_cidr = VmCidr::new("10.200.0.0".parse().unwrap());
+    let tap_name = tap_name_for(sandbox_id);
+    // A pool apart from the other tests' 10.200.0.0, so a parallel test
+    // never gets the same SNAT slot.
+    let allocator = Mutex::new(NetworkAllocator::new("10.201.0.0".parse().unwrap()));
+    let setup = provision_netns(sandbox_id, bake_cidr, &tap_name, &allocator)
+        .await
+        .expect("provision_netns");
+    let ns = setup.netns_name.clone();
+
+    in_netns(&ns, &["iptables", "-F", "FORWARD"]);
+    in_netns(
+        &ns,
+        &["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=0"],
+    );
+    let tap_ipv6 = format!("net.ipv6.conf.{tap_name}.disable_ipv6");
+    in_netns(&ns, &["sysctl", "-q", "-w", &format!("{tap_ipv6}=0")]);
+
+    let first = harden_reattached_netns(&setup).await;
+    let forward_once = in_netns(&ns, &["iptables", "-S", "FORWARD"]);
+    let second = harden_reattached_netns(&setup).await;
+    let forward = in_netns(&ns, &["iptables", "-S", "FORWARD"]);
+    let nat = in_netns(&ns, &["iptables", "-t", "nat", "-S", "POSTROUTING"]);
+    let ipv6 = in_netns(&ns, &["sysctl", "-n", &tap_ipv6]);
+    teardown_netns(&setup, &allocator).await;
+
+    first.expect("first harden");
+    second.expect("second harden");
+    // `iptables -S` adds `-m tcp`/`-m udp` to port matches, so compare
+    // the rule count and the closing DROP, which carry the property.
+    let want = append_lines(&netns_filter_script(&tap_name, bake_cidr.guest()));
+    assert_eq!(
+        append_lines(&forward_once).len(),
+        want.len(),
+        "{forward_once}"
+    );
+    assert_eq!(forward, forward_once, "a second pass must change nothing");
+    assert_eq!(
+        append_lines(&forward).last(),
+        Some(&format!("-A FORWARD -i {tap_name} -j DROP")),
+    );
+    let snat = format!("--to-source {}", setup.snat_cidr.guest());
+    assert_eq!(nat.matches(&snat).count(), 1, "SNAT kept once: {nat}");
+    assert_eq!(ipv6.trim(), "1", "the TAP must carry no IPv6");
 }

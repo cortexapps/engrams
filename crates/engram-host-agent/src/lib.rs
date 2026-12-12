@@ -76,6 +76,7 @@ pub mod durable_record;
 pub mod egress;
 pub mod eviction_finalize;
 pub mod grpc_server;
+pub mod guest_net_policy;
 pub mod harness;
 pub mod host_client;
 pub mod migrate_peer;
