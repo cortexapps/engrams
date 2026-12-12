@@ -892,6 +892,14 @@ pub trait MetadataStore: Send + Sync {
     /// SAME atomic write (`Detach` clears it; `host_id` is untouched so
     /// resume affinity survives).
     ///
+    /// The same write stamps the park columns for the new status
+    /// ([`SessionState::park_rung_from`]): `park_rung`, and `parked_at`
+    /// (set on entry to `Parked`, kept by `Parked → Evicting`, cleared
+    /// otherwise). The status writes outside this method that can leave
+    /// `Evicting` or `Parked` (the eviction settle, the dead-host sweep)
+    /// clear them. Only [`Self::restamp_parked_rung`] writes the rung
+    /// without a status change.
+    ///
     /// Impls must do the SELECT and UPDATE under a single row-level
     /// lock to prevent two concurrent callers racing on the same
     /// (from, to) — without that, both could validate against the
@@ -956,19 +964,6 @@ pub trait MetadataStore: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// ADR 0074: stamp the parking-ladder rung (and its entry time;
-    /// `None` clears both). Bookkeeping only — the FSM `status` stays
-    /// authoritative for lifecycle legality.
-    async fn set_session_park_rung(
-        &self,
-        id: SessionId,
-        rung: i16,
-        parked_at: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<(), MetaError> {
-        let _ = (id, rung, parked_at);
-        Ok(())
-    }
-
     /// Session titles: record the latest harness-suggested (LLM-generated)
     /// title on the session row. Idempotent; called from the harness event
     /// sink the moment a `TitleSuggested` event arrives, so the orchestrator
@@ -981,27 +976,6 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<(), MetaError> {
         let _ = (id, title);
         Ok(())
-    }
-
-    /// ADR 0079 (review finding #6): the FENCED park-rung write for
-    /// op-path callers (rung-2 park bookkeeping + its compensations, the
-    /// idle-evict park clear). Appends `AND current_epoch = $e`; `Ok(false)`
-    /// ⇒ a successor re-claimed — the stamp is a no-op so a fenced-out
-    /// predecessor's `set_session_park_rung(0)` compensation can never wipe
-    /// the successor's fresh `park_rung = 2` (the #585 stall reborn). The
-    /// out-of-op nomination (idle_detector rung 1) keeps the unfenced
-    /// variant above.
-    async fn fenced_set_session_park_rung(
-        &self,
-        id: SessionId,
-        epoch: i64,
-        rung: i16,
-        parked_at: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<bool, MetaError> {
-        let _ = (id, epoch, rung, parked_at);
-        Err(MetaError::Serialization(
-            "fenced writes not supported by this store".into(),
-        ))
     }
 
     /// ADR 0073 phase 4: stamp/renew the shell keep-alive pin. The WS
@@ -3740,6 +3714,21 @@ pub trait MetadataStore: Send + Sync {
     /// the partial-indexed `WHERE status = 'parked'` query (0107).
     async fn list_parked_sessions(&self) -> Result<Vec<Session>, MetaError> {
         Ok(Vec::new())
+    }
+
+    /// Repair a `parked` row whose `park_rung` is not 2: set the rung,
+    /// and `parked_at` to the store clock when it is absent. Returns
+    /// whether a row changed. A row in another status, or already at
+    /// rung 2, is untouched. Only a build that wrote the rung apart from
+    /// the status can leave such a row; the park reaper calls this.
+    ///
+    /// No silent default (ADR 0098 D4).
+    async fn restamp_parked_rung(&self, id: SessionId) -> Result<bool, MetaError> {
+        let _ = id;
+        unimplemented!(
+            "restamp_parked_rung: PG-semantic method; mocks on the park reaper path must \
+             implement it (ADR 0098 D4)"
+        )
     }
 
     /// ADR 0101 C: the durability-floor settle — atomically flip an

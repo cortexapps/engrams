@@ -884,6 +884,9 @@ pub struct PooledBackend {
     /// The adaptive checkpoint controller's input: what the last
     /// capture observed about the memory dirty rate (ADR 0101 B).
     checkpoint_pacing: Arc<DashMap<SandboxId, EpochPacingSample>>,
+    /// The sandboxes a capture found paused and that have not resumed
+    /// since ([`PausedCapture`]).
+    paused_captures: Arc<DashMap<SandboxId, PausedCapture>>,
     /// Root for checkpoint state: `records/` (durable per-checkpoint
     /// records awaiting coordinator ack) and `finalize/`. `None`
     /// disables checkpoint chains: `snapshot()` stays pure-Full.
@@ -1329,6 +1332,7 @@ impl PooledBackend {
         let inner = self.inner.clone();
         let volumes = self.volumes.clone();
         let migration_roles = self.migration_roles.clone();
+        let paused_captures = self.paused_captures.clone();
         let id = export.sandbox_id;
         let export_id = export.export_id.clone();
         tokio::spawn(async move {
@@ -1343,6 +1347,7 @@ impl PooledBackend {
                 .resume(id)
                 .await
                 .map_err(|e| SandboxError::Snapshot(format!("migration abort resume: {e}")))?;
+            paused_captures.remove(&id);
             // The guest runs again whether or not this manifest write
             // succeeds (`resume` retries the clear). In-memory first.
             migration_roles.remove(&id);
@@ -2215,6 +2220,7 @@ impl PooledBackend {
             memory_prefetches: DashMap::new(),
             disk_settles: DashMap::new(),
             checkpoint_pacing: Arc::new(DashMap::new()),
+            paused_captures: Arc::new(DashMap::new()),
             checkpoint_dir: None,
             checkpoint_recorded: Arc::new(tokio::sync::Notify::new()),
             chain_heads: None,
@@ -2511,6 +2517,7 @@ impl PooledBackend {
             inflight_snapshots: self.inflight_snapshots.clone(),
             last_snapshot_unix_ms: self.last_snapshot_unix_ms.clone(),
             checkpoint_pacing: self.checkpoint_pacing.clone(),
+            paused_captures: self.paused_captures.clone(),
             checkpoint_chains: self.checkpoint_chains.clone(),
             checkpoint_dir: self.checkpoint_dir.clone(),
             checkpoint_recorded: self.checkpoint_recorded.clone(),
@@ -2735,8 +2742,10 @@ impl PooledBackend {
 
     /// ADR 0045 D5: pause + drain + FC capture. Returns the capture lock,
     /// which the post phase must hold wherever it runs, and the artifacts
-    /// the post phase consumes. The quiesce guard ends on return. A
-    /// [`CaptureUser::HeldCapture`] leaves the guest paused.
+    /// the post phase consumes. The quiesce guard ends on return. The
+    /// guest returns to the run state the capture found: a paused guest
+    /// (a parked session) stays paused. A [`CaptureUser::HeldCapture`]
+    /// always leaves it paused.
     #[tracing::instrument(
         name = "host.capture_phase",
         skip_all,
@@ -2884,6 +2893,18 @@ impl PooledBackend {
         }
 
         let _quiesce = gate.quiesce(id, user).await;
+        // A capture leaves the guest in the run state it found. The
+        // external `resume` takes the quiesce lock, so the state read
+        // here holds until this capture's own pause.
+        let was_paused = self.inner.is_paused(id).await.map_err(|e| {
+            SandboxError::Snapshot(format!("read the run state before the capture: {e}"))
+        })?;
+        if was_paused {
+            self.paused_captures.insert(id, PausedCapture::InFlight);
+        } else {
+            self.paused_captures.remove(&id);
+        }
+        let leave_paused = hold || was_paused;
         // The pause instant is the coherence cut for memory, disk, and
         // the event log: the coordinator resolves the session_events
         // cursor against it.
@@ -2904,10 +2925,10 @@ impl PooledBackend {
             .map_err(|e| SandboxError::Snapshot(format!("pre-flush pause: {e}")))?;
 
         // Armed the instant the guest is paused: a failure or a dropped
-        // handler future from here must resume it and discard what the
-        // capture took.
+        // handler future from here must discard what the capture took,
+        // and resume the guest unless the capture leaves it paused.
         let mut unwind = CaptureUnwind::new(self, id);
-        unwind.resume_on_drop = !hold;
+        unwind.resume_on_drop = !leave_paused;
         unwind.arm();
 
         // Under the pause, only snapshot the disks: the upload runs in the
@@ -2930,10 +2951,9 @@ impl PooledBackend {
         // it up via snapshot_path_for after the inner call so we
         // can read/patch the on-disk artifacts the inner backend
         // wrote (memory.bin / memory.diff, manifest.json). The inner
-        // call's pause-create-resume cycle is idempotent against our
-        // earlier pause and brings the VM back to running on exit —
-        // for the diff flavor that resume lands after O(dirty set),
-        // not O(guest RAM).
+        // `snapshot` / `snapshot_diff` pause again (a no-op) and resume
+        // the guest on exit, after O(dirty set) for the diff flavor;
+        // `snapshot_hold` leaves it paused.
         // ADR 0038 B0: time the FC memory capture (`PUT /snapshot/
         // create`) — the previously-invisible step that hung 60 s on the
         // cold Full seed. After B2, `type="full"` should vanish on the
@@ -2941,14 +2961,14 @@ impl PooledBackend {
         let snap_type = if chain_prev.is_some() { "diff" } else { "full" };
         tracing::Span::current().record("snap_type", snap_type);
         let create_start = crate::time_source::metrics_now();
-        let create_res = if hold {
+        let create_res = if leave_paused {
             self.inner.snapshot_hold(id, chain_prev.is_some()).await
         } else if chain_prev.is_some() {
             self.inner.snapshot_diff(id).await
         } else {
             self.inner.snapshot(id).await
         };
-        if !hold {
+        if !leave_paused {
             // The inner create resumed the guest before it returned.
             tracing::Span::current()
                 .record("paused_ms", pause_started.elapsed().as_millis() as u64);
@@ -2979,11 +2999,11 @@ impl PooledBackend {
             }
         };
         let dest = self.inner.snapshot_path_for(metadata.id);
-        // `create_res` was Ok ⟹ `inner.snapshot`/`snapshot_diff` brought
-        // the guest back running. The guard rides into `SnapshotCapture`
-        // (still armed) so the cancellation gap in `snapshot_begin` and
-        // any failure before the finisher consumes it stays covered; the
-        // finisher takes the pending out of the guard and defuses it.
+        // The guest is back in the run state the capture found. The
+        // guard rides into `SnapshotCapture` (still armed) so the
+        // cancellation gap in `snapshot_begin` and any failure before the
+        // finisher consumes it stays covered; the finisher takes the
+        // pending out of the guard and defuses it.
         Ok((
             capture_guard,
             SnapshotCapture {
@@ -3650,6 +3670,10 @@ impl PooledBackend {
                 if self.migration_role(id).is_some() {
                     return None;
                 }
+                // A paused guest with a durable capture has nothing new.
+                if self.paused_captures.get(&id).map(|p| *p) == Some(PausedCapture::Durable) {
+                    return None;
+                }
                 let last = self.last_snapshot_unix_ms.get(&id).map(|v| *v).unwrap_or(0);
                 let due_after = match self.checkpoint_pacing.get(&id).map(|v| *v) {
                     Some(s) => crate::checkpoint::next_epoch_after(
@@ -4265,6 +4289,7 @@ pub(crate) struct SnapshotFinisher {
     inflight_snapshots: Arc<DashMap<SandboxId, engram_core::types::SnapshotId>>,
     last_snapshot_unix_ms: Arc<DashMap<SandboxId, i64>>,
     checkpoint_pacing: Arc<DashMap<SandboxId, EpochPacingSample>>,
+    paused_captures: Arc<DashMap<SandboxId, PausedCapture>>,
     checkpoint_chains: Arc<DashMap<SandboxId, crate::checkpoint::CheckpointChain>>,
     checkpoint_dir: Option<PathBuf>,
     checkpoint_recorded: Arc<tokio::sync::Notify>,
@@ -4311,6 +4336,17 @@ impl ChainSeed<'_> {
 pub struct EpochPacingSample {
     pub dirty_bytes: Option<u64>,
     pub epoch: std::time::Duration,
+}
+
+/// A sandbox that a capture found paused, until it resumes or goes.
+/// A capture leaves the guest in the run state it found, and a paused
+/// guest changes nothing, so one durable capture covers the whole pause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PausedCapture {
+    /// The capture's post phase has not finished.
+    InFlight,
+    /// The capture is durable: the periodic driver skips the sandbox.
+    Durable,
 }
 
 impl SnapshotFinisher {
@@ -4438,6 +4474,11 @@ impl SnapshotFinisher {
                 // durable capture and must not advance the pacing epoch.
                 let now_ms = self.clock.now_utc().timestamp_millis();
                 let prev_ms = self.last_snapshot_unix_ms.insert(id, now_ms);
+                // The entry is absent when the guest ran at the capture,
+                // or resumed since.
+                if let Some(mut paused) = self.paused_captures.get_mut(&id) {
+                    *paused = PausedCapture::Durable;
+                }
                 // ADR 0101 B: pacing sample for the adaptive checkpoint
                 // controller — the epoch is the gap since the previous
                 // successful capture (any flavor; that's what the dirty
@@ -5922,21 +5963,15 @@ impl SandboxBackend for PooledBackend {
         self.inner.supports_diff_checkpoints()
     }
 
-    /// ADR 0018 commit 12m: forward pause to the wrapped backend.
-    /// PooledBackend doesn't have its own pause concept — it just
-    /// delegates to whatever VMM is underneath. This is the EXTERNAL
-    /// orchestration surface (the coordinator's rung-2 park rides it);
-    /// every internal capture path quiesces via `self.inner.pause`
-    /// directly, under its own capture lock.
+    /// The EXTERNAL pause: the coordinator's park. The VMM holds the run
+    /// state ([`SandboxBackend::is_paused`]); this layer keeps no copy.
+    /// Every capture path pauses through `self.inner.pause` under its own
+    /// capture lock, and returns the guest to the state it found.
     ///
-    /// ADR 0091: refuse (typed, retryable) while a capture holds this
-    /// sandbox's capture lock instead of racing it on FC's single-
-    /// threaded API socket. This race — park pause vs the periodic
-    /// checkpoint's own pause/flush/resume — made rung-2 parking fail
-    /// on EVERY observed idle eviction (2026-07-11 campaign: 4/4 fell
-    /// through to a 15-19 min full checkpoint). The caller (idle
-    /// evictor) treats it like the checkpoint driver's own skip: retry
-    /// next nomination.
+    /// ADR 0091: refuses (typed, retryable) while a capture or a harness
+    /// spawn holds this sandbox's gate. A pause that lands inside a
+    /// capture is undone by that capture's resume. The caller retries
+    /// at the next nomination.
     async fn pause(&self, id: SandboxId) -> Result<(), SandboxError> {
         if self.capture_in_flight(id) {
             ::metrics::counter!(
@@ -5963,9 +5998,14 @@ impl SandboxBackend for PooledBackend {
         res
     }
 
-    /// Forward resume. Symmetric with pause.
+    /// The EXTERNAL resume: the coordinator's un-park, and the end of a
+    /// held capture. It waits for a capture's pause window (the quiesce
+    /// lock): a resume that lands between a capture's read of the run
+    /// state and its pause leaves a running session paused.
     async fn resume(&self, id: SandboxId) -> Result<(), SandboxError> {
+        let _quiesce = self.capture_gate(id).quiesce(id, CaptureUser::Resume).await;
         self.inner.resume(id).await?;
+        self.paused_captures.remove(&id);
         self.held_snapshots.remove(&id);
         // A resumed guest carries no source role. Idempotent, and the retry
         // path for a role clear that failed inside an earlier abort or hold.
@@ -6079,6 +6119,7 @@ impl SandboxBackend for PooledBackend {
                 let peer_registrations = self.peer_registrations.clone();
                 let sandbox_registrations = self.sandbox_registrations.clone();
                 let checkpoint_pacing = self.checkpoint_pacing.clone();
+                let paused_captures = self.paused_captures.clone();
                 let dead_probe_inflight = self.dead_probe_inflight.clone();
                 let checkpoint_chains = self.checkpoint_chains.clone();
                 let chain_heads = self.chain_heads.clone();
@@ -6141,6 +6182,7 @@ impl SandboxBackend for PooledBackend {
                     let _ = peer_registrations.remove(&id);
                     let _ = sandbox_registrations.remove(&id);
                     let _ = checkpoint_pacing.remove(&id);
+                    let _ = paused_captures.remove(&id);
                     let _ = dead_probe_inflight.remove(&id);
                     // Durable checkpoint records survive destroy: an eviction's
                     // final checkpoint stays re-advertisable until the
@@ -13233,5 +13275,250 @@ mod tests {
         assert!(!pooled.held_snapshots.contains_key(&id));
         assert_eq!(inner.rearms.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(inner.inner.destroy_calls.lock().as_slice(), &[id]);
+    }
+
+    /// A VMM stand-in that holds a run state: `snapshot` resumes the
+    /// guest on exit (the Firecracker pause/create/resume cycle) and
+    /// `snapshot_hold` leaves it paused.
+    struct RunStateBackend {
+        inner: FakeCaptureBackend,
+        paused: std::sync::atomic::AtomicBool,
+    }
+    impl RunStateBackend {
+        fn paused(&self) -> bool {
+            self.paused.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    #[async_trait]
+    impl SandboxBackend for RunStateBackend {
+        fn captures_guest_memory(&self) -> bool {
+            self.inner.captures_guest_memory()
+        }
+        fn supports_diff_checkpoints(&self) -> bool {
+            true
+        }
+        async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+            self.inner.create(id, spec).await
+        }
+        async fn exec_stream(
+            &self,
+            id: SandboxId,
+            cmd: ExecRequest,
+        ) -> Result<ExecStream, SandboxError> {
+            self.inner.exec_stream(id, cmd).await
+        }
+        async fn pause(&self, _: SandboxId) -> Result<(), SandboxError> {
+            self.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn resume(&self, _: SandboxId) -> Result<(), SandboxError> {
+            self.paused
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn is_paused(&self, _: SandboxId) -> Result<bool, SandboxError> {
+            Ok(self.paused())
+        }
+        async fn snapshot(&self, id: SandboxId) -> Result<SnapshotMetadata, SandboxError> {
+            let metadata = self.inner.snapshot(id).await;
+            self.resume(id).await?;
+            metadata
+        }
+        async fn snapshot_hold(
+            &self,
+            id: SandboxId,
+            _: bool,
+        ) -> Result<SnapshotMetadata, SandboxError> {
+            assert!(self.paused(), "a held capture runs on a paused guest");
+            self.inner.snapshot(id).await
+        }
+        fn snapshot_path_for(&self, id: engram_core::SnapshotId) -> PathBuf {
+            self.inner.snapshot_path_for(id)
+        }
+        async fn restore(
+            &self,
+            id: SandboxId,
+            meta: SnapshotMetadata,
+            disks: Option<engram_core::types::sandbox::SessionDisks>,
+        ) -> Result<(), SandboxError> {
+            self.inner.restore(id, meta, disks).await
+        }
+        async fn destroy(&self, id: SandboxId) -> Result<(), SandboxError> {
+            self.inner.destroy(id).await
+        }
+        async fn list(&self) -> Result<Vec<SandboxId>, SandboxError> {
+            self.inner.list().await
+        }
+    }
+    fn run_state_fixture() -> (tempfile::TempDir, Arc<PooledBackend>, Arc<RunStateBackend>) {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(RunStateBackend {
+            inner: FakeCaptureBackend {
+                payload: vec![0; 4096],
+                staging_root: dir.path().join("snapshots"),
+                destroy_calls: Arc::new(PlMutex::new(Vec::new())),
+            },
+            paused: std::sync::atomic::AtomicBool::new(false),
+        });
+        let pooled = Arc::new(
+            PooledBackend::new(inner.clone()).with_checkpoint_dir(dir.path().join("checkpoints")),
+        );
+        pooled.set_self_ref(&pooled);
+        (dir, pooled, inner)
+    }
+    /// A config under which a bound sandbox with no capture stamp is due.
+    fn always_due() -> crate::checkpoint::CheckpointConfig {
+        crate::checkpoint::CheckpointConfig {
+            interval: Some(std::time::Duration::from_secs(600)),
+            min_interval: std::time::Duration::from_secs(30),
+            target_epoch_bytes: 256 * 1024 * 1024,
+            first_interval: std::time::Duration::from_secs(120),
+        }
+    }
+    fn is_due(pooled: &PooledBackend, id: SandboxId) -> bool {
+        pooled.last_snapshot_unix_ms.remove(&id);
+        pooled
+            .checkpoint_candidates_adaptive(&always_due())
+            .iter()
+            .any(|(sb, _)| *sb == id)
+    }
+
+    /// The periodic checkpoint of a parked session resumed its paused VM.
+    /// The guest then ran, dirtied memory, and earned the floor cadence.
+    #[tokio::test]
+    async fn a_checkpoint_leaves_a_paused_guest_paused() {
+        let (_dir, pooled, inner) = run_state_fixture();
+        let id = SandboxId::new();
+        pooled.bind_session(SessionId::new(), id);
+        pooled.pause(id).await.unwrap();
+
+        pooled.checkpoint_sandbox(id).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(inner.paused(), "the capture changed the run state");
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_leaves_a_running_guest_running() {
+        let (_dir, pooled, inner) = run_state_fixture();
+        let id = SandboxId::new();
+        pooled.bind_session(SessionId::new(), id);
+
+        pooled.checkpoint_sandbox(id).await.unwrap();
+        assert!(!inner.paused());
+        assert!(
+            is_due(&pooled, id),
+            "a running guest stays a checkpoint candidate"
+        );
+    }
+
+    /// A failed capture of a paused guest unwinds without a resume.
+    #[tokio::test]
+    async fn a_dropped_capture_leaves_a_paused_guest_paused() {
+        let (_dir, pooled, inner) = run_state_fixture();
+        let id = SandboxId::new();
+        pooled.pause(id).await.unwrap();
+
+        let (guard, capture) = pooled
+            .capture_phase(id, CaptureUser::PeriodicCheckpoint)
+            .await
+            .unwrap();
+        drop(capture);
+        drop(guard);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(inner.paused(), "the unwind resumed a parked guest");
+    }
+
+    #[tokio::test]
+    async fn a_paused_guest_is_checkpointed_once_per_pause() {
+        let (_dir, pooled, _inner) = run_state_fixture();
+        let id = SandboxId::new();
+        pooled.bind_session(SessionId::new(), id);
+        pooled.pause(id).await.unwrap();
+        assert!(
+            is_due(&pooled, id),
+            "the pause itself is not a capture: the state since the last \
+             checkpoint is not durable yet"
+        );
+
+        pooled.checkpoint_sandbox(id).await.unwrap();
+        assert!(
+            !is_due(&pooled, id),
+            "a paused guest with a durable capture has nothing new"
+        );
+
+        pooled.resume(id).await.unwrap();
+        assert!(is_due(&pooled, id), "a resumed guest is a candidate again");
+    }
+
+    /// The capture is the skip condition only when its post phase
+    /// finished: a capture that consumed the dirty bitmap and then failed
+    /// must run again.
+    #[tokio::test]
+    async fn a_capture_in_flight_does_not_end_the_candidacy() {
+        let (_dir, pooled, _inner) = run_state_fixture();
+        let id = SandboxId::new();
+        pooled.bind_session(SessionId::new(), id);
+        pooled.pause(id).await.unwrap();
+
+        let (guard, capture) = pooled
+            .capture_phase(id, CaptureUser::PeriodicCheckpoint)
+            .await
+            .unwrap();
+        assert_eq!(
+            pooled.paused_captures.get(&id).map(|p| *p),
+            Some(PausedCapture::InFlight)
+        );
+        drop(capture);
+        drop(guard);
+        assert!(is_due(&pooled, id), "a failed capture runs again");
+    }
+
+    /// A resume that lands while the post phase of a paused capture runs
+    /// wins: the guest runs, so the finished capture does not end its
+    /// candidacy.
+    #[tokio::test]
+    async fn a_resume_during_the_post_phase_keeps_the_candidacy() {
+        let (_dir, pooled, inner) = run_state_fixture();
+        let id = SandboxId::new();
+        pooled.bind_session(SessionId::new(), id);
+        pooled.pause(id).await.unwrap();
+
+        let (_guard, capture) = pooled
+            .capture_phase(id, CaptureUser::PeriodicCheckpoint)
+            .await
+            .unwrap();
+        pooled.resume(id).await.unwrap();
+        pooled.finisher().finish(id, capture).await.unwrap();
+
+        assert!(!inner.paused());
+        assert!(is_due(&pooled, id));
+    }
+
+    /// The external resume waits for a capture's pause window. A resume
+    /// between the capture's read of the run state and its pause would
+    /// leave a running session paused.
+    #[tokio::test]
+    async fn the_external_resume_waits_for_a_capture_pause_window() {
+        let (_dir, pooled, inner) = run_state_fixture();
+        let id = SandboxId::new();
+        pooled.pause(id).await.unwrap();
+
+        let window = pooled
+            .capture_gate(id)
+            .quiesce(id, CaptureUser::PeriodicCheckpoint)
+            .await;
+        let resume = tokio::spawn({
+            let pooled = pooled.clone();
+            async move { pooled.resume(id).await }
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(inner.paused(), "the resume landed inside the pause window");
+        drop(window);
+        resume.await.unwrap().unwrap();
+        assert!(!inner.paused());
     }
 }

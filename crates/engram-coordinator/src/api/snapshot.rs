@@ -552,20 +552,7 @@ async fn observe_resume_op(
 pub async fn ensure_active(state: &SharedState, id: SessionId) -> Result<(), ApiError> {
     let session = state.services.meta.get_session(id).await?;
     match session.status {
-        SessionState::Active => {
-            // ADR 0074 rung-2 backstop: parked-paused now uniformly means
-            // `Evicting` (the park branch transitions the admin path's
-            // Active entry too), so Active + `park_rung == 2` only occurs
-            // in the crash window between the host `pause` landing and the
-            // park's PG bookkeeping committing. Returning Ok would
-            // advertise a live session over a PAUSED VM and stall the next
-            // prompt on a frozen harness — un-pause it first. No-op for
-            // the common not-parked Active session.
-            if session.park_rung == 2 {
-                let _ = try_cancel_nominated_eviction(state, id).await?;
-            }
-            Ok(())
-        }
+        SessionState::Active => Ok(()),
         SessionState::Idle => {
             // Snapshotted, sandbox destroyed, ready to resume. Enqueue
             // the resume verb and observe (ADR 0079) — the op executor
@@ -743,7 +730,7 @@ pub(crate) async fn ascend_evicting_to_active(
 /// result threaded in: [`try_cancel_nominated_eviction`] must cancel
 /// queued evicts BEFORE acquiring its short-lived claim (the exclusive
 /// claim needs a free lane), which would otherwise eat the causal
-/// evidence the non-parked gate below keys on.
+/// evidence the `Evicting` gate below keys on.
 pub(crate) async fn ascend_evicting_to_active_with(
     state: &SharedState,
     id: SessionId,
@@ -751,83 +738,36 @@ pub(crate) async fn ascend_evicting_to_active_with(
     caller_cancelled_nomination: bool,
 ) -> Result<bool, ApiError> {
     use engram_core::types::session_op::OpKind;
-    // The user is back: any queued evict op (nomination, rung descent)
-    // is stale. Idempotent with the caller's own cancel — and the
-    // RESULT is load-bearing for the non-parked arm below: cancelling a
-    // queued evict is the causal proof the eviction has NOT run (a
-    // capture that landed finishes its op — it never leaves a queued
-    // row behind).
+    // The user is back, so a queued evict op (nomination or descent) is
+    // stale. The result is the causal gate below: a capture that landed
+    // finishes its op, so a queued op to cancel proves that no capture
+    // ran.
     let cancelled_nomination = caller_cancelled_nomination
         || state
             .services
             .meta
             .op_cancel_queued(id, OpKind::Evict)
             .await?;
-    // ADR 0074 rung 2 (parked-paused ascent): if this session was parked
-    // by PAUSING the VM in place (park_rung == 2), the sandbox is still
-    // bound and alive — un-pause it BEFORE flipping the row back to
-    // Active so the harness is running the instant the caller resumes.
-    // Only commit the Active transition if the un-pause succeeds; a
-    // failed un-pause leaves the session Evicting for the reaper/normal
-    // resume path rather than advertising Active over a paused VM.
     let row = state.services.meta.get_session(id).await?;
-    let parked_paused = row.park_rung == 2;
-    if parked_paused {
-        if let Some(sandbox_id) = row.sandbox_id {
-            if let Err(e) = state.services.host.resume(sandbox_id, fence).await {
-                tracing::warn!(session_id = %id, %sandbox_id, error = %e,
-                    "rung-2 ascent: un-pause failed; leaving session Evicting for the standard resume path");
-                return Ok(false);
-            }
-        }
-        // Clear the park stamp the moment the un-pause lands, NOT in the
-        // transition's Ok arm: the `ensure_active` Active-arm backstop
-        // un-parks a session that is already Active (the pause-then-crash
-        // window before the park's Evicting transition), and Active→Active
-        // below is a same-state Conflict — tying the clear to the Ok arm
-        // left `park_rung=2` advertised forever over a running VM. Fenced
-        // by the caller's epoch (review finding #6): every ascent caller
-        // now holds a real op fence (the deliver verb, or the wire path's
-        // short-lived OpClaim), so a fenced-out ascent can't wipe a
-        // successor's rung.
-        let _ = state
-            .services
-            .meta
-            .fenced_set_session_park_rung(id, fence.epoch as i64, 0, None)
-            .await;
-        ::metrics::counter!(crate::metrics::EVICTION_UNPARKED_PAUSED_TOTAL).increment(1);
-    } else {
-        // ADR 0101 C gave `Evicting` a THIRD shape beyond the nomination
-        // window and the parked-paused VM: the post-capture SETTLE
-        // window — the evict op already completed (capture landed, VM
-        // destroyed or doomed) and the session stays `Evicting` until
-        // the next heartbeat's eviction-final advert settles it Idle.
-        // Cancelling "the eviction" here is meaningless (it already
-        // happened), and flipping Active advertised a session over a
-        // destroyed sandbox — the e2e stack caught it on main the day
-        // Phase C landed: no `evicted` event, "sandbox not found" on
-        // the first exec, and the wedged row held its reservation until
-        // the fleet read as full.
-        //
-        // Two gates, BOTH required (the probe alone raced the pipeline
-        // destroy: post-capture the FC process can still be momentarily
-        // alive — alive-but-doomed, PR #845 diagnostics run):
-        //
-        // 1. CAUSAL: this ascent (or its wire caller) actually
-        //    cancelled a QUEUED evict op. A capture that landed
-        //    finishes its op, so a cancellable queued row is proof the
-        //    eviction never ran and the VM was never touched. No row to
-        //    cancel → the Evicting state belongs to machinery that
-        //    already ran (settle window / crash-orphan the scanner
-        //    owns) → refuse.
-        // 2. LIVENESS: positive `probe_sandbox` proof, for the residual
-        //    shapes where a queued row exists over a dead VM (a
-        //    scanner-minted retry after a failed settle on a lost
-        //    host).
-        //
-        // Refusal is cheap: the caller retries, the settle lands Idle
-        // within a heartbeat, and the normal snapshot resume takes
-        // over.
+    // A `Parked` VM is paused and nothing captured it. Every other row
+    // here is `Evicting`, which has three shapes: nominated, a descent
+    // from `Parked`, and the settle window after the evict op completed
+    // (the capture landed, the VM is destroyed or about to be, and the
+    // heartbeat's eviction-final advert settles the row to Idle). An
+    // ascent in the settle window puts an Active row over a destroyed
+    // sandbox, so `Evicting` passes two gates, BOTH required:
+    //
+    // 1. CAUSAL: this ascent or its wire caller cancelled a QUEUED evict
+    //    op. With none to cancel, the row belongs to an eviction that
+    //    ran, or to the scanner.
+    // 2. LIVENESS: `probe_sandbox` proves a live VM. A queued op can
+    //    exist over a dead VM (a scanner retry after a failed settle),
+    //    and the probe alone is not enough: after a capture the VM
+    //    process can still be alive for a moment.
+    //
+    // A refusal is cheap: the caller retries, and the settle lands Idle
+    // within a heartbeat.
+    if row.status != SessionState::Parked {
         if !cancelled_nomination {
             tracing::info!(session_id = %id,
                 "ascent: no queued evict to cancel — the eviction already ran \
@@ -856,6 +796,21 @@ pub(crate) async fn ascend_evicting_to_active_with(
                 return Ok(false);
             }
         }
+    }
+    // A paused VM resumes BEFORE the row says Active, so the harness
+    // runs the instant the caller proceeds. A failed resume leaves the
+    // row as it is: the caller retries, and the park reaper still owns
+    // the descent.
+    let parked_paused = row.vm_paused();
+    if parked_paused {
+        if let Some(sandbox_id) = row.sandbox_id {
+            if let Err(e) = state.services.host.resume(sandbox_id, fence).await {
+                tracing::warn!(session_id = %id, %sandbox_id, error = %e,
+                    "un-park: the VM did not resume; the session stays as it is");
+                return Ok(false);
+            }
+        }
+        ::metrics::counter!(crate::metrics::EVICTION_UNPARKED_PAUSED_TOTAL).increment(1);
     }
     let result = match crate::session_ops::transition_with_fence(
         state,

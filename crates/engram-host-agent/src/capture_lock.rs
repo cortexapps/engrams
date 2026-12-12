@@ -22,10 +22,11 @@ pub(crate) enum CaptureUser {
     ChainRehydrate,
     FinalizeRedrive,
     ShutdownDrain,
+    Resume,
 }
 
 impl CaptureUser {
-    const ALL: [CaptureUser; 10] = [
+    const ALL: [CaptureUser; 11] = [
         CaptureUser::PeriodicCheckpoint,
         CaptureUser::SnapshotRpc,
         CaptureUser::EvictionCapture,
@@ -36,6 +37,7 @@ impl CaptureUser {
         CaptureUser::ChainRehydrate,
         CaptureUser::FinalizeRedrive,
         CaptureUser::ShutdownDrain,
+        CaptureUser::Resume,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -50,6 +52,7 @@ impl CaptureUser {
             CaptureUser::ChainRehydrate => "chain_rehydrate",
             CaptureUser::FinalizeRedrive => "finalize_redrive",
             CaptureUser::ShutdownDrain => "shutdown_drain",
+            CaptureUser::Resume => "resume",
         }
     }
 
@@ -102,9 +105,11 @@ impl TrackedLock {
 pub(crate) struct CaptureGate {
     /// The capture lock: serializes captures, held through the post phase.
     serial: TrackedLock,
-    /// Held by a capture from before its pause until its guest resumes,
-    /// and by `start_agent` (ADR 0123 D4: a `SpawnHarness`, which arms
-    /// swap, never straddles a pause). The post phase reads only what the
+    /// Held by a capture from before its pause until its guest is back
+    /// in the run state the capture found, by `start_agent` (ADR 0123
+    /// D4: a `SpawnHarness`, which arms swap, never straddles a pause),
+    /// and by the external `resume`, so a resume never lands between a
+    /// capture's read of the run state and its pause. The post phase reads only what the
     /// pause froze — the disk snapshots, the FC staging files, the chain
     /// head cloned under `serial` — so it runs without this lock.
     quiesce: TrackedLock,

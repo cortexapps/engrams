@@ -2624,7 +2624,7 @@ pub(crate) mod tests {
             let prev = s.status;
             prev.try_transition_to(target)
                 .map_err(|e| MetaError::Conflict(e.to_string()))?;
-            s.status = target;
+            s.enter(target, chrono::Utc::now());
             // Mirror PG's `Detach`: the binding clears in the SAME
             // write (host_id untouched). RequireUnbound/Retain keep
             // this mock's historical laxness — tests that need those
@@ -2667,35 +2667,13 @@ pub(crate) mod tests {
             s.status = SessionState::Queued;
             Ok(true)
         }
-        // ADR 0074 parking ladder: mirror the PG UPDATE into the
-        // in-memory session so the reaper/ascent paths read the stamped
-        // rung back (the default trait impl is a no-op, which would make
-        // any parking assertion vacuous).
-        async fn set_session_park_rung(
-            &self,
-            id: engram_core::SessionId,
-            rung: i16,
-            parked_at: Option<chrono::DateTime<chrono::Utc>>,
-        ) -> Result<(), MetaError> {
+        async fn restamp_parked_rung(&self, id: engram_core::SessionId) -> Result<bool, MetaError> {
             let mut s = self.session.lock();
-            if id != s.id {
-                return Err(MetaError::NotFound);
-            }
-            s.park_rung = rung;
-            s.parked_at = parked_at;
-            Ok(())
-        }
-        async fn fenced_set_session_park_rung(
-            &self,
-            id: engram_core::SessionId,
-            epoch: i64,
-            rung: i16,
-            parked_at: Option<chrono::DateTime<chrono::Utc>>,
-        ) -> Result<bool, MetaError> {
-            if self.ops.current_epoch(id) != epoch {
+            if id != s.id || s.status != SessionState::Parked || s.park_rung == 2 {
                 return Ok(false);
             }
-            self.set_session_park_rung(id, rung, parked_at).await?;
+            s.park_rung = 2;
+            s.parked_at.get_or_insert_with(chrono::Utc::now);
             Ok(true)
         }
         async fn assign_session_host(

@@ -884,7 +884,7 @@ impl MetadataStore for SimMetadataStore {
                 target.as_str()
             )));
         }
-        row.session.status = target;
+        row.session.enter(target, now);
         if matches!(disposition, BindingDisposition::Detach) {
             row.session.sandbox_id = None;
         }
@@ -1451,7 +1451,7 @@ impl MetadataStore for SimMetadataStore {
                 }
                 row.session.host_id = None;
                 row.session.sandbox_id = None;
-                row.session.status = SessionState::HostLost;
+                row.session.enter(SessionState::HostLost, now);
                 row.session.last_active_at = now;
                 log.push(super::TransitionLogEntry {
                     session: row.session.id,
@@ -2369,41 +2369,6 @@ impl MetadataStore for SimMetadataStore {
         Ok(())
     }
 
-    async fn set_session_park_rung(
-        &self,
-        id: SessionId,
-        rung: i16,
-        parked_at: Option<DateTime<Utc>>,
-    ) -> Result<(), MetaError> {
-        self.gate()?;
-        if let Some(r) = self.db.lock().sessions.get_mut(&id) {
-            r.session.park_rung = rung;
-            r.session.parked_at = parked_at;
-        }
-        Ok(())
-    }
-
-    /// Fenced on current_epoch; false = epoch miss or unknown id.
-    async fn fenced_set_session_park_rung(
-        &self,
-        id: SessionId,
-        epoch: i64,
-        rung: i16,
-        parked_at: Option<DateTime<Utc>>,
-    ) -> Result<bool, MetaError> {
-        self.gate()?;
-        let mut db = self.db.lock();
-        let Some(r) = db.sessions.get_mut(&id) else {
-            return Ok(false);
-        };
-        if r.current_epoch != epoch {
-            return Ok(false);
-        }
-        r.session.park_rung = rung;
-        r.session.parked_at = parked_at;
-        Ok(true)
-    }
-
     /// Fence FIRST (mismatch -> Ok(None), silent), then legality
     /// (illegal -> Conflict — a caller bug, not a race).
     async fn fenced_transition_session(
@@ -2435,7 +2400,7 @@ impl MetadataStore for SimMetadataStore {
                 to.as_str()
             )));
         }
-        row.session.status = to;
+        row.session.enter(to, now);
         if matches!(disposition, BindingDisposition::Detach) {
             row.session.sandbox_id = None;
         }
@@ -2498,7 +2463,7 @@ impl MetadataStore for SimMetadataStore {
                 to.as_str()
             )));
         }
-        row.session.status = to;
+        row.session.enter(to, now);
         row.session.last_active_at = now;
         row.updated_at = now;
         if matches!(disposition, BindingDisposition::Detach) {
@@ -3812,6 +3777,21 @@ impl MetadataStore for SimMetadataStore {
             .collect())
     }
 
+    async fn restamp_parked_rung(&self, id: SessionId) -> Result<bool, MetaError> {
+        self.gate()?;
+        let now = self.now();
+        let mut db = self.db.lock();
+        let Some(r) = db.sessions.get_mut(&id) else {
+            return Ok(false);
+        };
+        if r.session.status != SessionState::Parked || r.session.park_rung == 2 {
+            return Ok(false);
+        }
+        r.session.park_rung = 2;
+        r.session.parked_at.get_or_insert(now);
+        Ok(true)
+    }
+
     /// ADR 0101 C: mirrors the PG single-statement settle — status CAS
     /// + sandbox match + recoverable-row EXISTS, all-or-nothing.
     async fn settle_evicted_session_idle(
@@ -3842,7 +3822,7 @@ impl MetadataStore for SimMetadataStore {
         // ADR 0116 A6: same-tx tombstone for the released binding —
         // exactly the PG CTE'''s entombed leg.
         let tombstone_key = r.session.host_id.map(|h| (h, sandbox_id));
-        r.session.status = SessionState::Idle;
+        r.session.enter(SessionState::Idle, now);
         r.session.sandbox_id = None;
         // The settle's lifecycle facts land under the same db lock (the
         // sim's transaction) — the settle is CAS-once, so a caller-side

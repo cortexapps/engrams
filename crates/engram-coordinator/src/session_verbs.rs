@@ -591,18 +591,11 @@ async fn resume_inner(ctx: &OpCtx<'_>) -> OpOutcome {
                 Err(e) => outcome_from_api_error(e),
             }
         }
-        // Review finding #9: a direct /resume on a PARKED-PAUSED session
-        // (Evicting, park_rung=2, evict op already Done) must ascend — un-
-        // pause in ms — not Retry-forever behind a nonexistent evict.
-        // Because THIS resume op holds the one-running slot, no evict
-        // pipeline is mid-capture: Evicting is the nomination window, a
-        // parked-paused VM, or (ADR 0101 C) the post-capture SETTLE
-        // window — the ascent itself distinguishes them (it probes VM
-        // liveness and refuses the settle window, where the VM is
-        // already destroyed). Ascend under our fence; on `false` (mid-
-        // eviction we couldn't cancel, or awaiting the settle) fall to
-        // the Retry — the settle lands Idle within a heartbeat and the
-        // next attempt resumes from the snapshot.
+        // This resume op holds the one-running slot, so no evict
+        // pipeline is mid-capture: `Evicting` is the nomination window,
+        // a descent, or the post-capture settle window. The ascent
+        // tells them apart; on `false` the retry runs after the settle
+        // lands Idle, and resumes from the snapshot.
         SessionState::Evicting => {
             match crate::api::snapshot::ascend_evicting_to_active(state, id, ctx.fence()).await {
                 Ok(true) => OpOutcome::Done,
@@ -612,8 +605,7 @@ async fn resume_inner(ctx: &OpCtx<'_>) -> OpOutcome {
                 Err(e) => OpOutcome::Retry(format!("rung ascent: {e}")),
             }
         }
-        // ADR 0101 C: parked is a real state now — the VM is alive and
-        // paused in place; the same ascent machinery un-pauses it (~1s)
+        // The VM is alive and paused in place: the ascent resumes it
         // and flips `Parked → Active`.
         SessionState::Parked => {
             match crate::api::snapshot::ascend_evicting_to_active(state, id, ctx.fence()).await {
@@ -729,9 +721,8 @@ async fn evict(ctx: &OpCtx<'_>) -> OpOutcome {
             );
             OpOutcome::Done
         }
-        // Park: the op completes early at parked (session Evicting,
-        // park_rung = 2, VM paused in place). The rung reaper's descent
-        // is a FRESH evict op.
+        // Park: the op completes with the session `Parked` and the VM
+        // paused in place. The park reaper's descent is a new evict op.
         Ok(crate::idle_evictor::EvictOutcome::ParkedPaused) => OpOutcome::Done,
         // A re-entry guard fired (the session moved to a non-evictable
         // state before we ran): complete the op as a no-op.
@@ -958,17 +949,6 @@ async fn deliver(ctx: &OpCtx<'_>) -> OpOutcome {
             continue;
         }
         let deliverable = match session.status {
-            // ADR 0074 rung-2 backstop (`ensure_active`'s Active arm):
-            // Active + park_rung == 2 is the pause-landed-but-park-
-            // bookkeeping-crashed window — un-pause under OUR fence
-            // before forwarding to a frozen harness. The ascent's
-            // Active→Active transition conflicts harmlessly; the
-            // un-pause + park-clear are what matter.
-            SessionState::Active if session.park_rung == 2 => {
-                let _ =
-                    crate::api::snapshot::ascend_evicting_to_active(state, id, ctx.fence()).await;
-                true
-            }
             SessionState::Active => true,
             // ADR 0074 rungs 1+2, under the op: we HOLD the session's
             // one-running slot, so no evict pipeline is mid-capture —
@@ -2729,12 +2709,10 @@ mod tests {
         );
     }
 
-    /// Review finding #6: a fenced-out predecessor's lifecycle emit and
-    /// park-rung write are no-ops — `emit_fenced` does NOT append after a
-    /// successor bumped the epoch, and `fenced_set_session_park_rung` at a
-    /// stale epoch can't wipe the successor's fresh rung.
+    /// A fenced-out predecessor's lifecycle emit is a no-op: `emit_fenced`
+    /// does not append after a successor bumped the epoch.
     #[tokio::test]
-    async fn fenced_emit_and_park_rung_are_noops_for_a_stale_epoch() {
+    async fn fenced_emit_is_a_noop_for_a_stale_epoch() {
         use engram_core::traits::SessionFence;
         let id = SessionId::new();
         let (state, mini, _local) = crate::state::tests::build_state_for_session(idle_session(id));
@@ -2799,29 +2777,5 @@ mod tests {
             .await
             .unwrap();
         assert!(current.is_some(), "a current-epoch emit lands");
-
-        // fenced_set_session_park_rung: stale epoch is a no-op; current
-        // applies. Seed rung=2 under epoch 2 first.
-        assert!(state
-            .services
-            .meta
-            .fenced_set_session_park_rung(id, 2, 2, Some(chrono::Utc::now()))
-            .await
-            .unwrap());
-        // A stale (epoch 1) compensation trying to clear the rung is a no-op.
-        assert!(
-            !state
-                .services
-                .meta
-                .fenced_set_session_park_rung(id, 1, 0, None)
-                .await
-                .unwrap(),
-            "a stale-epoch park-rung write must be a no-op",
-        );
-        assert_eq!(
-            mini.session.lock().park_rung,
-            2,
-            "the fenced-out compensation must NOT wipe the successor's park_rung=2",
-        );
     }
 }

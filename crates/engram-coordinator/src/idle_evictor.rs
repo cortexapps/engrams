@@ -47,11 +47,9 @@ pub enum EvictOutcome {
     /// (for the D5 fast path, the host-owned finalize row also landed
     /// or the bounded watch expired — the op held through it).
     Evacuated,
-    /// ADR 0074 rung 2: the host had memory headroom, so instead of a
-    /// full snapshot+destroy the VM was PAUSED in place (park_rung=2,
-    /// session stays Evicting, harness alive in RAM). A returning
-    /// user's prompt un-pauses it in <100ms (the rung-2 ascent); a
-    /// later pressure/dwell sweep descends it via a FRESH evict op.
+    /// ADR 0074 rung 2: the host had memory headroom, so the VM is
+    /// paused in place and the session is `Parked`. A prompt resumes it;
+    /// the park reaper descends it with a new evict op.
     ParkedPaused,
     /// A re-entry guard fired; the session was NOT evacuated by this
     /// call (a concurrent op moved it first). The op completes Done.
@@ -66,14 +64,10 @@ pub enum EvictOutcome {
     CancelRequested,
 }
 
-/// ADR 0074 rung-2 park bookkeeping, run after a successful `pause`:
-/// stamp `park_rung=2`/`parked_at`, and make the STATUS say what the VM
-/// is doing. The natural path enters already `Evicting` (nominated); the
-/// admin `EvictIdle` path enters `Active`, and returning `ParkedPaused`
-/// without a transition used to leave an ACTIVE session over a frozen VM
-/// — `park_rung == 2` uniformly means `Evicting` now. (The `ensure_active`
-/// Active-arm un-park stays as the backstop for the crash window between
-/// the pause and this transition.)
+/// Record a park after a successful `pause`: move the session to
+/// `Parked`. The transition writes the rung with the status. A nominated
+/// op enters at `Evicting`; an admin eviction enters at `Active` and
+/// passes through `Evicting`, the only legal way into `Parked`.
 async fn park_paused_bookkeeping(
     ctx: &OpCtx<'_>,
     session_id: SessionId,
@@ -81,27 +75,17 @@ async fn park_paused_bookkeeping(
 ) -> Result<(), engram_core::MetaError> {
     let state = ctx.state;
     let now = state.services.clock.now_utc();
-    // ADR 0079 (review finding #6): FENCED — a fenced-out predecessor must
-    // not stamp park_rung=2 over a successor's fresh state. Ok(false) =
-    // fenced; surface it as the `fenced:` Conflict the caller already maps
-    // to `EvictOutcome::Fenced`.
-    if !state
-        .services
-        .meta
-        .fenced_set_session_park_rung(session_id, ctx.epoch, 2, Some(now))
-        .await?
-    {
-        crate::metrics::note_fenced_write();
-        return Err(engram_core::MetaError::Conflict(
-            "fenced: successor re-claimed during park bookkeeping".into(),
-        ));
-    }
-    if entry_status == SessionState::Active {
-        crate::session_ops::transition_with_fence(
+    let path: &[SessionState] = if entry_status == SessionState::Active {
+        &[SessionState::Evicting, SessionState::Parked]
+    } else {
+        &[SessionState::Parked]
+    };
+    for &to in path {
+        let from = crate::session_ops::transition_with_fence(
             state,
             session_id,
             ctx.fence(),
-            SessionState::Evicting,
+            to,
             BindingDisposition::Retain,
         )
         .await?;
@@ -109,38 +93,10 @@ async fn park_paused_bookkeeping(
             .emit_fenced(
                 session_id,
                 ctx.fence(),
-                crate::state::SessionEvent::StatusChanged {
-                    from: SessionState::Active,
-                    to: SessionState::Evicting,
-                    at: now,
-                },
+                crate::state::SessionEvent::StatusChanged { from, to, at: now },
             )
             .await;
     }
-    // ADR 0101 C: parked is a real state, not a rung stamp over
-    // Evicting — the paused-in-place VM reads `parked` (cheap to wake,
-    // intentionally retained); `evicting` is reserved for an actual
-    // descent in flight. The rung stamp above is kept as host-ledger /
-    // ascent metadata; lifecycle identity is the status.
-    crate::session_ops::transition_with_fence(
-        state,
-        session_id,
-        ctx.fence(),
-        SessionState::Parked,
-        BindingDisposition::Retain,
-    )
-    .await?;
-    let _ = state
-        .emit_fenced(
-            session_id,
-            ctx.fence(),
-            crate::state::SessionEvent::StatusChanged {
-                from: SessionState::Evicting,
-                to: SessionState::Parked,
-                at: now,
-            },
-        )
-        .await;
     Ok(())
 }
 
@@ -231,7 +187,7 @@ impl ParkView {
         let mut oldest: HashMap<HostId, &engram_core::types::Session> = HashMap::new();
         for s in parked {
             let Some(host) = s.host_id else { continue };
-            if s.park_rung != 2 || s.sandbox_id.is_none() || evicting_on.contains(&host) {
+            if s.sandbox_id.is_none() || evicting_on.contains(&host) {
                 continue;
             }
             let slot = oldest.entry(host).or_insert(s);
@@ -451,18 +407,6 @@ pub(crate) async fn run_evict_pipeline(
         return Ok(EvictOutcome::Fenced);
     }
 
-    // ADR 0074 rung descent: a parked-paused VM (park_rung == 2) being
-    // force-evicted (`allow_park = false`, the reaper's descent op) must
-    // be UN-PAUSED first so the capture pipeline (browser reap, flush,
-    // guest agent RPCs) talks to a live guest. Idempotent-from-step: a
-    // re-driven op re-issues the resume; un-pausing a running VM is a
-    // host-side no-op.
-    if session.park_rung == 2 && !allow_park {
-        if let Err(e) = state.services.host.resume(sandbox_id, ctx.fence()).await {
-            return Err(EvictError::Sandbox(e));
-        }
-    }
-
     // Step 1: take a snapshot. ADR 0007 Phase 6: backend owns its
     // staging dir; coord no longer pre-allocates one. Durability
     // flows through the chunked manifests on `SnapshotMetadata`.
@@ -475,118 +419,111 @@ pub(crate) async fn run_evict_pipeline(
     // host-side `idle_evictor` re-POSTs the candidate on the next tick,
     // a fresh SnapshotId is minted, and we leak ~4 GiB per retry, which
     // fills a host disk in minutes.
-    // ADR 0045 D5: for plain idle eviction (target Idle), split the
-    // capture from the upload — the session is user-visibly Idle as soon
-    // as the pause-side capture lands, and the chunk+upload runs in a
-    // background finalize task under the (touched) lease, with the PG
-    // snapshot row written only at finalize ("row-only-at-finalize": no
-    // half-durable rows; a finalize failure means resume falls back to
-    // the prior checkpoint — the same blast radius as an active host
-    // death). Drain/teleport (target Evacuating) keeps the composed path:
-    // the evac scanner resumes from the row, so it must be durable first.
-    // Hosts that don't support the split (pre-D5, non-FC) surface
-    // InvalidSpec and fall through to the composed path too.
-    if target_state == SessionState::Idle {
-        // ADR 0074 rung 2 (parked-paused): if the host has memory
-        // headroom, PAUSE the VM in place instead of snapshot+destroy.
-        // Frees CPU (not RAM) and lets a returning user un-pause in
-        // <100ms rather than pay a full 12.2s-p50 rebuild. The harness
-        // PROCESS stays in RAM, but the vsock link does NOT survive a
-        // long pause, and the hub can still advertise a stale handle
-        // at un-park — a forward then lands in a socket with no reader.
-        // The ADR 0108 A8 attach-signal row recall + heartbeat
-        // disagreement repair bound that damage. When the session may
-        // not park (or that cannot be read) this branch is skipped and the
-        // full eviction below runs (rung 4). Only the
-        // idle-evict path parks; drain/evac (Evacuating) always captures.
-        // `allow_park == false` is the reaper's DESCENT path (already
-        // parked, now forcing the full capture) — it must never re-park.
-        if allow_park && session_may_park(state, session_id).await.unwrap_or(false) {
-            match state.services.host.pause(sandbox_id, ctx.fence()).await {
-                Ok(()) => match park_paused_bookkeeping(ctx, session_id, entry_status).await {
-                    Ok(()) => {
-                        ::metrics::counter!(crate::metrics::EVICTION_PARKED_PAUSED_TOTAL)
-                            .increment(1);
-                        tracing::info!(session_id = %session_id, %sandbox_id,
-                                "rung-2 park: VM paused in place (host has memory headroom)");
-                        return Ok(EvictOutcome::ParkedPaused);
-                    }
-                    // Fenced mid-bookkeeping: stop silently — never
-                    // compensate (un-pause) from a fenced executor.
-                    Err(engram_core::MetaError::Conflict(msg)) if msg.starts_with("fenced:") => {
-                        return Ok(EvictOutcome::Fenced);
-                    }
-                    Err(e) => {
-                        tracing::warn!(session_id = %session_id, error = %e,
-                                "rung-2 park: bookkeeping failed; un-pausing and falling through to full eviction");
-                        let _ = state.services.host.resume(sandbox_id, ctx.fence()).await;
-                        // Fenced compensation (review finding #6): a no-op
-                        // if a successor re-claimed — never wipe its rung.
-                        if matches!(
-                            state
-                                .services
-                                .meta
-                                .fenced_set_session_park_rung(session_id, ctx.epoch, 0, None)
-                                .await,
-                            Ok(false)
-                        ) {
-                            crate::metrics::note_fenced_write();
-                        }
-                    }
-                },
-                Err(engram_core::SandboxError::InvalidSpec(_)) => {
-                    // Backend can't pause (VZ/Process): fall through to
-                    // the full eviction below.
+    // ADR 0045 D5: the capture is split from the upload. The host owns
+    // the chunk + upload as a finalize job, and the PG snapshot row is
+    // written only at finalize: a finalize failure means that resume
+    // falls back to the prior checkpoint, the same loss as a host death
+    // under an active session. A host that cannot split (not
+    // Firecracker) returns InvalidSpec, and the composed path below runs.
+
+    // ADR 0074 rung 2 (parked-paused): if the host has memory
+    // headroom, PAUSE the VM in place instead of snapshot+destroy.
+    // Frees CPU (not RAM) and lets a returning user un-pause in
+    // <100ms rather than pay a full 12.2s-p50 rebuild. The harness
+    // PROCESS stays in RAM, but the vsock link does NOT survive a
+    // long pause, and the hub can still advertise a stale handle
+    // at un-park — a forward then lands in a socket with no reader.
+    // The ADR 0108 A8 attach-signal row recall + heartbeat
+    // disagreement repair bound that damage. When the session may
+    // not park (or that cannot be read) this branch is skipped and the
+    // full eviction below runs (rung 4). Only the
+    // idle-evict path parks; drain/evac (Evacuating) always captures.
+    // `allow_park == false` is the reaper's DESCENT path (already
+    // parked, now forcing the full capture) — it must never re-park.
+    if allow_park && session_may_park(state, session_id).await.unwrap_or(false) {
+        match state.services.host.pause(sandbox_id, ctx.fence()).await {
+            Ok(()) => match park_paused_bookkeeping(ctx, session_id, entry_status).await {
+                Ok(()) => {
+                    ::metrics::counter!(crate::metrics::EVICTION_PARKED_PAUSED_TOTAL).increment(1);
+                    tracing::info!(session_id = %session_id, %sandbox_id,
+                            "rung-2 park: VM paused in place (host has memory headroom)");
+                    return Ok(EvictOutcome::ParkedPaused);
                 }
-                // ADR 0091: TRANSIENT refusal — the host declined the park
-                // because a capture (usually the periodic checkpoint, 600s
-                // cadence) holds the sandbox's capture lock. Pre-fix this
-                // fell through to a full 15-19 min eviction on EVERY
-                // overlap (4/4 observed in the 2026-07-11 campaign, since
-                // any session >10 min old overlaps a checkpoint window).
-                // Skip like the checkpoint driver's own skip posture: the
-                // detector re-nominates next tick and the park succeeds
-                // once the capture drains.
-                Err(engram_core::SandboxError::Unavailable(msg)) => {
-                    tracing::info!(session_id = %session_id, %sandbox_id, %msg,
-                        "rung-2 park: host busy (capture in flight); retrying next nomination");
-                    return Ok(EvictOutcome::Skipped {
-                        reason: "park deferred: capture in flight on the host",
-                    });
+                // Fenced mid-bookkeeping: stop silently — never
+                // compensate (un-pause) from a fenced executor.
+                Err(engram_core::MetaError::Conflict(msg)) if msg.starts_with("fenced:") => {
+                    return Ok(EvictOutcome::Fenced);
                 }
                 Err(e) => {
-                    tracing::warn!(session_id = %session_id, error = %e, error_kind = ?e,
-                        "rung-2 park: pause failed; falling through to full eviction");
+                    tracing::warn!(session_id = %session_id, error = %e,
+                            "rung-2 park: bookkeeping failed; un-pausing and falling through to full eviction");
+                    let _ = state.services.host.resume(sandbox_id, ctx.fence()).await;
                 }
+            },
+            Err(engram_core::SandboxError::InvalidSpec(_)) => {
+                // Backend can't pause (VZ/Process): fall through to
+                // the full eviction below.
+            }
+            // ADR 0091: TRANSIENT refusal — the host declined the park
+            // because a capture (usually the periodic checkpoint, 600s
+            // cadence) holds the sandbox's capture lock. Pre-fix this
+            // fell through to a full 15-19 min eviction on EVERY
+            // overlap (4/4 observed in the 2026-07-11 campaign, since
+            // any session >10 min old overlaps a checkpoint window).
+            // Skip like the checkpoint driver's own skip posture: the
+            // detector re-nominates next tick and the park succeeds
+            // once the capture drains.
+            Err(engram_core::SandboxError::Unavailable(msg)) => {
+                tracing::info!(session_id = %session_id, %sandbox_id, %msg,
+                    "rung-2 park: host busy (capture in flight); retrying next nomination");
+                return Ok(EvictOutcome::Skipped {
+                    reason: "park deferred: capture in flight on the host",
+                });
+            }
+            Err(e) => {
+                tracing::warn!(session_id = %session_id, error = %e, error_kind = ?e,
+                    "rung-2 park: pause failed; falling through to full eviction");
             }
         }
-        // ADR 0065: reap the ephemeral in-guest browser stack before the eviction
-        // snapshot so a live Chrome is never frozen into it (re-lazy-started on
-        // the next EnsureBrowser after resume). Best-effort; never blocks eviction.
-        let _ = state.services.host.stop_browser(sandbox_id).await;
-        // ADR 0085: same for the IDE — a live code-server's listeners would
-        // resurrect wedged after restore (issue #567's lesson); the next
-        // EnsureIde re-lazy-starts it. Best-effort; never blocks eviction.
-        let _ = state.services.host.stop_ide(sandbox_id).await;
-        match state
+    }
+    // A row that came down from `Parked` and does not park again
+    // reaches the capture with its VM paused. The capture stops the
+    // browser and the IDE through the guest agent, so the VM resumes
+    // first. A re-driven op resumes again, a no-op on a running VM.
+    if session.vm_paused() {
+        state
             .services
             .host
-            .snapshot_begin(sandbox_id, ctx.fence())
+            .resume(sandbox_id, ctx.fence())
             .await
-        {
-            Ok(snapshot_id) => {
-                return finish_eviction_d5(ctx, session_id, sandbox_id, snapshot_id, entry_status)
-                    .await;
-            }
-            Err(engram_core::SandboxError::InvalidSpec(reason)) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    %reason,
-                    "snapshot_begin unsupported; using the composed eviction pipeline",
-                );
-            }
-            Err(e) => return Err(EvictError::Sandbox(e)),
+            .map_err(EvictError::Sandbox)?;
+    }
+    // ADR 0065: reap the ephemeral in-guest browser stack before the eviction
+    // snapshot so a live Chrome is never frozen into it (re-lazy-started on
+    // the next EnsureBrowser after resume). Best-effort; never blocks eviction.
+    let _ = state.services.host.stop_browser(sandbox_id).await;
+    // ADR 0085: same for the IDE — a live code-server's listeners would
+    // resurrect wedged after restore (issue #567's lesson); the next
+    // EnsureIde re-lazy-starts it. Best-effort; never blocks eviction.
+    let _ = state.services.host.stop_ide(sandbox_id).await;
+    match state
+        .services
+        .host
+        .snapshot_begin(sandbox_id, ctx.fence())
+        .await
+    {
+        Ok(snapshot_id) => {
+            return finish_eviction_d5(ctx, session_id, sandbox_id, snapshot_id, entry_status)
+                .await;
         }
+        Err(engram_core::SandboxError::InvalidSpec(reason)) => {
+            tracing::debug!(
+                session_id = %session_id,
+                %reason,
+                "snapshot_begin unsupported; using the composed eviction pipeline",
+            );
+        }
+        Err(e) => return Err(EvictError::Sandbox(e)),
     }
 
     let metadata = state
@@ -854,23 +791,6 @@ pub(crate) async fn run_evict_pipeline(
         prev, entry_status,
         "state moved under our op claim without an epoch bump"
     );
-    // The parking ladder leaves no trace in the terminal state — a
-    // descent (or a plain eviction of a never-parked session, where this
-    // is a no-op) clears the rung with the Idle flip.
-    if session.park_rung != 0 {
-        // Fenced (review finding #6): clears the rung under OUR epoch only.
-        if matches!(
-            state
-                .services
-                .meta
-                .fenced_set_session_park_rung(session_id, ctx.epoch, 0, None)
-                .await,
-            Ok(false)
-        ) {
-            crate::metrics::note_fenced_write();
-        }
-    }
-
     // Step 4 (host destroy, post-PG): now the session is Idle,
     // destroy the sandbox. Best-effort — failures don't bubble
     // because the PG state is already correct; ADR 0116 A-D5: a
@@ -1349,8 +1269,8 @@ async fn scanner_advance_one(
 /// memory snapshot whose TCP state is equally stale.
 ///
 /// `ENGRAM_PARK_DWELL_SECS` survives as an operator escape hatch: set it
-/// to re-arm a clock-based descent. The absolute ceiling remains the idle
-/// detector's hard TTL, which evicts parked sessions regardless.
+/// to re-arm a clock-based descent. The absolute ceiling is the hard TTL,
+/// which the park reaper applies from the park instant.
 fn park_dwell_cap() -> Option<chrono::Duration> {
     let secs = std::env::var("ENGRAM_PARK_DWELL_SECS")
         .ok()
@@ -1358,11 +1278,10 @@ fn park_dwell_cap() -> Option<chrono::Duration> {
     (secs > 0).then(|| chrono::Duration::seconds(secs))
 }
 
-/// ADR 0074 rungs 2-3: advance one PARKED session (park_rung >= 2). The
-/// pipeline already ran and left it deliberately at a cheaper rung; this
-/// reaper decides whether to keep holding or DESCEND to a full eviction.
+/// Advance one `Parked` session: hold the park, or DESCEND to a full
+/// eviction.
 ///
-/// Descent triggers (rung 2, parked-paused):
+/// Descent triggers:
 /// - **demand** / **pressure**: `yield_reason`, this pass's answer from
 ///   [`ParkView::yields`] — a queued session has no room, or the host is
 ///   over-reserved.
@@ -1374,9 +1293,7 @@ fn park_dwell_cap() -> Option<chrono::Duration> {
 /// un-pauses the VM as its first pipeline leg. The idempotency key is
 /// stable per park instant, so repeat ticks while the op is in flight
 /// dedup to `Duplicate`. On success the session lands at `Idle` with a
-/// durable snapshot and `park_rung` cleared, exactly like a plain idle
-/// eviction — the parking was a transparent latency optimization that
-/// left no trace in the terminal state.
+/// durable snapshot, exactly like a plain idle eviction.
 #[tracing::instrument(name = "idle_evictor.park_reaper", skip_all, fields(session_id = %session.id, park_rung = session.park_rung))]
 async fn park_reaper_advance_one(
     state: &SharedState,
@@ -1390,11 +1307,6 @@ async fn park_reaper_advance_one(
         // a `parked` row is no longer in the eviction scanner's sweep,
         // so there is no "next tick" that would repair it.
         tracing::warn!(%session_id, "park reaper: parked row has no sandbox; falling to HostLost");
-        let _ = state
-            .services
-            .meta
-            .set_session_park_rung(session_id, 0, None)
-            .await;
         match state
             .services
             .meta
@@ -1425,10 +1337,17 @@ async fn park_reaper_advance_one(
         return Ok(());
     };
 
-    // Rung 2 (parked-paused) is the only rung this reaper descends today;
-    // rung 3 (parked-local) is handled by the data-plane retention path.
+    // The status decides that the VM is paused, so a wrong rung does not
+    // stop this pass. The repair keeps the column true for other readers.
+    engram_core::soft_invariant!(
+        "parked-row-rung-not-2",
+        session.park_rung == 2,
+        "parked session {session_id} has park_rung {}",
+        session.park_rung
+    );
     if session.park_rung != 2 {
-        return Ok(());
+        state.services.meta.restamp_parked_rung(session_id).await?;
+        ::metrics::counter!(crate::metrics::EVICTION_PARK_RUNG_REPAIRED_TOTAL).increment(1);
     }
 
     // The absolute ceiling. The idle DETECTOR's hard TTL can't reach a
@@ -3605,12 +3524,11 @@ mod tests {
         );
     }
 
-    /// ADR 0074 rung 2 (parked-paused), ADR 0101 C shape: with host
-    /// memory headroom, an idle eviction PAUSES the VM in place instead
-    /// of capturing — the session lands in the real `Parked` state
-    /// (park_rung=2 kept as ascent/ledger metadata), sandbox alive,
-    /// nothing snapshotted. When the user returns, the cancel path
-    /// un-pauses and flips back to Active with the same live sandbox.
+    /// With host memory headroom, an idle eviction PAUSES the VM in
+    /// place instead of capturing: the session lands in `Parked` (the
+    /// transition writes rung 2), sandbox alive, nothing snapshotted.
+    /// When the user returns, the cancel path un-pauses and flips back
+    /// to Active with the same live sandbox.
     #[tokio::test]
     async fn parked_paused_with_headroom_then_ascends_on_cancel() {
         let session_id = engram_core::SessionId::new();
@@ -3710,12 +3628,7 @@ mod tests {
         // An hour parked — past the RETIRED 900s dwell, far short of the
         // 8h hard ceiling.
         let stale = chrono::Utc::now() - chrono::Duration::seconds(3600);
-        state
-            .services
-            .meta
-            .set_session_park_rung(session_id, 2, Some(stale))
-            .await
-            .unwrap();
+        meta.session.lock().parked_at = Some(stale);
 
         wait_for_op_lane_free(&meta, session_id).await;
         scanner_run_once(&state).await.expect("tick");
@@ -3740,11 +3653,132 @@ mod tests {
         );
     }
 
+    /// A parked session whose row holds a rung other than 2: the row a
+    /// build that wrote the rung apart from the status could leave. The
+    /// status says the VM is paused, so the park and the rung agree
+    /// again after the test parks it.
+    async fn parked_with_rung(
+        rung: i16,
+    ) -> (
+        TempDir,
+        SharedState,
+        Arc<MiniMeta>,
+        engram_core::SessionId,
+        engram_core::SandboxId,
+    ) {
+        let session_id = engram_core::SessionId::new();
+        let sandbox_root = TempDir::new().unwrap();
+        let (state, meta) = build_state_and_meta(evicting_session(session_id), sandbox_root.path());
+        let sandbox_id = state.services.host.create(process_spec()).await.unwrap();
+        state
+            .services
+            .meta
+            .fenced_assign_sandbox(session_id, 0, Some(sandbox_id), None)
+            .await
+            .unwrap();
+        let host_id = state.host_registry.host_of(sandbox_id).expect("routed");
+        meta.session.lock().host_id = Some(host_id);
+        seed_host_with_free_ram(&meta, host_id, 60_000);
+        let op = drive_evict(&state, session_id, true, false).await;
+        assert_eq!(op.state, OpState::Done);
+        wait_for_op_lane_free(&meta, session_id).await;
+        {
+            let mut s = meta.session.lock();
+            assert_eq!(s.status, SessionState::Parked);
+            s.park_rung = rung;
+        }
+        (sandbox_root, state, meta, session_id, sandbox_id)
+    }
+
+    /// The stuck session: `parked` with rung 1 and no evict op. The
+    /// ascent read the rung, took the session for a nomination with
+    /// nothing to cancel, and deferred every resume.
+    #[tokio::test]
+    async fn a_parked_row_with_a_wrong_rung_still_wakes() {
+        for rung in [0, 1] {
+            let (_root, state, meta, session_id, _sandbox_id) = parked_with_rung(rung).await;
+
+            crate::api::snapshot::ensure_active(&state, session_id)
+                .await
+                .unwrap_or_else(|e| panic!("rung {rung}: the resume deferred: {e:?}"));
+
+            let s = meta.session.lock().clone();
+            assert_eq!(s.status, SessionState::Active, "rung {rung}");
+            assert_eq!((s.park_rung, s.parked_at), (0, None), "rung {rung}");
+        }
+    }
+
+    /// A descent keeps rung 2 until its settle. With the descent op done
+    /// and the VM not destroyed yet, an ascent that read only the rung
+    /// resumed that VM and put an Active row over it.
+    #[tokio::test]
+    async fn ascent_refuses_the_settle_window_of_a_descent() {
+        let (_root, state, meta, session_id, sandbox_id) = parked_with_rung(2).await;
+        // The descent ran: `Evicting` from `Parked`, no evict op queued.
+        meta.session
+            .lock()
+            .enter(SessionState::Evicting, chrono::Utc::now());
+        assert!(meta.session.lock().vm_paused());
+
+        let ascended = crate::api::snapshot::try_cancel_nominated_eviction(&state, session_id)
+            .await
+            .unwrap();
+
+        assert!(!ascended, "no queued evict to cancel: the capture ran");
+        assert_eq!(meta.session.lock().status, SessionState::Evicting);
+        assert!(
+            state
+                .services
+                .host
+                .list()
+                .await
+                .unwrap()
+                .contains(&sandbox_id),
+            "the VM was still alive: the liveness probe alone admits it"
+        );
+    }
+
+    /// The park reaper repairs the rung of a `parked` row and still
+    /// holds the park.
+    #[tokio::test]
+    async fn the_park_reaper_repairs_a_wrong_rung() {
+        let (_root, state, meta, _session_id, _sandbox_id) = parked_with_rung(1).await;
+
+        scanner_run_once(&state).await.expect("tick");
+
+        let s = meta.session.lock().clone();
+        assert_eq!(s.status, SessionState::Parked, "the park holds");
+        assert_eq!(s.park_rung, 2, "the reaper repaired the rung");
+        assert!(s.parked_at.is_some());
+    }
+
+    /// The reaper does not skip a `parked` row with a wrong rung: at the
+    /// hard ceiling it descends like every other park.
+    #[tokio::test]
+    async fn a_parked_row_with_a_wrong_rung_still_descends() {
+        let (_root, state, meta, _session_id, _sandbox_id) = parked_with_rung(1).await;
+        meta.session.lock().parked_at = Some(
+            chrono::Utc::now()
+                - chrono::Duration::seconds(
+                    crate::idle_detector::DEFAULT_HARD_TTL_SECS as i64 + 60,
+                ),
+        );
+
+        scanner_run_once(&state).await.expect("tick");
+
+        let m = meta.clone();
+        wait_for("descended to Idle", move || {
+            m.session.lock().status == SessionState::Idle
+        })
+        .await;
+        assert_eq!(meta.session.lock().park_rung, 0);
+    }
+
     /// The absolute ceiling (ADR 0074: "hard TTL remains the absolute
     /// ceiling"). With the dwell clock retired, the reaper owns it — the
-    /// idle DETECTOR can't reach a parked session (it scans `Active`; a
-    /// parked one is `Evicting`), so without this an abandoned park would
-    /// hold RAM until pressure arrived.
+    /// idle DETECTOR can't reach a parked session (it scans `Active`
+    /// rows), so without this an abandoned park would hold RAM until
+    /// pressure arrived.
     #[tokio::test]
     async fn abandoned_park_descends_at_the_hard_ceiling() {
         let session_id = engram_core::SessionId::new();
@@ -3772,12 +3806,7 @@ mod tests {
         // Parked past the 8h hard ceiling with nobody returning.
         let ancient = chrono::Utc::now()
             - chrono::Duration::seconds(crate::idle_detector::DEFAULT_HARD_TTL_SECS as i64 + 60);
-        state
-            .services
-            .meta
-            .set_session_park_rung(session_id, 2, Some(ancient))
-            .await
-            .unwrap();
+        meta.session.lock().parked_at = Some(ancient);
 
         wait_for_op_lane_free(&meta, session_id).await;
         scanner_run_once(&state).await.expect("tick");
@@ -4250,11 +4279,10 @@ mod tests {
         );
     }
 
-    /// ADR 0074: a parked row (park_rung >= 2) must NOT be re-driven
-    /// through the eviction pipeline by the scanner — that would bump
-    /// evict_attempts every tick and eventually fall the session to
-    /// HostLost. The scanner routes it to the reaper instead, which (in
-    /// dwell + headroom) leaves it parked untouched.
+    /// The scanner does not drive a parked row through the eviction
+    /// pipeline: that would bump evict_attempts every tick and fall the
+    /// session to HostLost. The reaper owns it, and with headroom holds
+    /// the park.
     #[tokio::test]
     async fn parked_row_is_not_re_evicted_by_scanner() {
         let session_id = engram_core::SessionId::new();
@@ -4271,22 +4299,15 @@ mod tests {
         let host_id = state.host_registry.host_of(sandbox_id).expect("routed");
         meta.session.lock().host_id = Some(host_id); // headroom resolves via PG now
         seed_host_with_free_ram(&meta, host_id, 60_000);
-        // Freshly parked (within dwell) with headroom → the reaper holds.
-        state
-            .services
-            .meta
-            .set_session_park_rung(session_id, 2, Some(chrono::Utc::now()))
-            .await
-            .unwrap();
+        // Freshly parked with headroom → the reaper holds.
+        meta.session
+            .lock()
+            .enter(SessionState::Parked, chrono::Utc::now());
 
         scanner_run_once(&state).await.expect("tick");
 
         let s = meta.session.lock().clone();
-        assert_eq!(
-            s.status,
-            SessionState::Evicting,
-            "still parked, not evicted"
-        );
+        assert_eq!(s.status, SessionState::Parked, "still parked, not evicted");
         assert_eq!(s.park_rung, 2);
         assert!(
             state
@@ -4484,9 +4505,8 @@ mod tests {
             host_registry,
         ));
 
-        // Create + bind a real sandbox so the rung-2 ascent's `resume`
-        // routes to our hanging host, and stamp park_rung=2 so the ascent
-        // takes the un-pause path.
+        // Create + bind a real sandbox so the un-park's `resume` routes
+        // to our hanging host, and park the row so the ascent resumes it.
         let sandbox_id = state.services.host.create(process_spec()).await.unwrap();
         state
             .services
@@ -4494,10 +4514,9 @@ mod tests {
             .fenced_assign_sandbox(session_id, 0, Some(sandbox_id), None)
             .await
             .unwrap();
-        {
-            let mut s = meta.session.lock();
-            s.park_rung = 2;
-        }
+        meta.session
+            .lock()
+            .enter(SessionState::Parked, chrono::Utc::now());
 
         let op = match state
             .services

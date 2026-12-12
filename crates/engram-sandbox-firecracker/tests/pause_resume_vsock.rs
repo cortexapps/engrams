@@ -148,9 +148,13 @@ async fn vsock_delivers_after_plain_pause_resume() {
     assert_eq!(exit, Some(0));
 
     // ---- 4. Plain pause → resume (the rung-2 park/un-pause cycle) ----
+    // The VMM is the source of the run state a capture reads.
+    assert!(!backend.is_paused(sandbox_id).await.expect("run state"));
     backend.pause(sandbox_id).await.expect("pause");
+    assert!(backend.is_paused(sandbox_id).await.expect("run state"));
     tokio::time::sleep(Duration::from_millis(200)).await;
     backend.resume(sandbox_id).await.expect("resume");
+    assert!(!backend.is_paused(sandbox_id).await.expect("run state"));
 
     // ---- 5. The property: vsock still delivers after the un-pause ----
     // Pre-fix this never completes (the RX gate is armed with nothing to

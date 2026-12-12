@@ -451,6 +451,14 @@ impl FirecrackerClient {
         self.patch_vm_state(VmState::Resumed).await
     }
 
+    /// `GET /`: whether the VMM holds the VM paused.
+    pub async fn is_paused(&self) -> Result<bool, SandboxError> {
+        let raw = self.request_with_body::<()>("GET", "/", None).await?;
+        let info: InstanceInfo =
+            serde_json::from_slice(&raw).map_err(|e| vm_err(format!("parse GET /: {e}")))?;
+        Ok(info.state == InstanceState::Paused)
+    }
+
     // ---- transport --------------------------------------------------
 
     /// One-shot PUT helper for endpoints that just acknowledge with 204.
@@ -787,6 +795,21 @@ pub enum VmState {
 #[derive(Debug, Serialize)]
 struct VmStatePatch {
     state: VmState,
+}
+
+/// The part of the `GET /` response the backend reads.
+#[derive(Debug, Deserialize)]
+struct InstanceInfo {
+    state: InstanceState,
+}
+
+/// The run state Firecracker reports for its VM.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+enum InstanceState {
+    #[serde(rename = "Not started")]
+    NotStarted,
+    Paused,
+    Running,
 }
 
 /// `PUT /actions` payload. PascalCase matches Firecracker's expected
@@ -1248,6 +1271,20 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"state\":\"Running\"}";
         let body = parse_response("GET", "/", raw).unwrap();
         assert_eq!(body, b"{\"state\":\"Running\"}");
+    }
+
+    #[test]
+    fn instance_info_reads_every_state_firecracker_reports() {
+        let state = |name: &str| {
+            let body = format!(
+                r#"{{"id":"vm","state":"{name}","vmm_version":"1.0.0","app_name":"Firecracker"}}"#
+            );
+            serde_json::from_str::<InstanceInfo>(&body).map(|i| i.state)
+        };
+        assert_eq!(state("Paused").unwrap(), InstanceState::Paused);
+        assert_eq!(state("Running").unwrap(), InstanceState::Running);
+        assert_eq!(state("Not started").unwrap(), InstanceState::NotStarted);
+        assert!(state("Halted").is_err(), "an unknown state is an error");
     }
 
     #[test]

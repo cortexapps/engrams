@@ -55,10 +55,7 @@ pub enum SessionState {
     Unreachable,
     /// ADR 0101 C: the VM is PAUSED IN PLACE on its host — sandbox and
     /// host stay bound, guest RAM stays resident (rung-2 park, ADR
-    /// 0074). Un-park is ~1s (resume the paused VM, no restore). This
-    /// used to be spelled `Evicting && park_rung == 2`, which conflated
-    /// "intentionally retained, cheap to wake" with "a descent is
-    /// underway" — sessions read `evicting` for up to the 8h hard TTL.
+    /// 0074). Un-park is ~1s (resume the paused VM, no restore).
     /// Descent (pressure / hard TTL / operator) is an explicit
     /// `Parked → Evicting` nomination keyed by `parked_at`.
     Parked,
@@ -208,8 +205,7 @@ impl SessionState {
     /// Evicting    -> Active (ADR 0074 rung-1 cancel: the user came back
     ///                 before capture began; lease-guarded)
     /// Evicting    -> Parked (rung-2 park: VM paused in place instead of
-    ///                 captured — ADR 0101 C makes this a real state
-    ///                 instead of a park_rung stamp)
+    ///                 captured, ADR 0101 C)
     ///              | Idle (eviction pipeline success — ADR 0101 C: only
     ///                once the recoverable PG snapshot row exists)
     ///              | HostLost (scanner exhausted retries; host died
@@ -279,6 +275,23 @@ impl SessionState {
             // lie about recoverability of the un-captured tail).
             Parked => matches!(target, Active | Evicting | HostLost | Dead | Completed),
             Failed | Completed | Dead => false,
+        }
+    }
+
+    /// The park rung (ADR 0074) of a row in `self` that arrived from
+    /// `from`. The stores write it in the same statement as the status,
+    /// so the two columns cannot disagree:
+    ///
+    /// - `Parked` is rung 2: the VM is paused in place.
+    /// - `Evicting` from `Parked` keeps rung 2: a descent starts with the
+    ///   VM still paused.
+    /// - `Evicting` from another state is rung 1: nominated, VM untouched.
+    /// - Every other state is rung 0.
+    pub const fn park_rung_from(&self, from: Self) -> i16 {
+        match (self, from) {
+            (Self::Parked, _) | (Self::Evicting, Self::Parked) => 2,
+            (Self::Evicting, _) => 1,
+            _ => 0,
         }
     }
 
@@ -614,19 +627,18 @@ pub struct Session {
     /// than by the last state transition.
     #[serde(default)]
     pub last_event_at: Option<DateTime<Utc>>,
-    /// ADR 0074 parking ladder: which rung this session's sandbox is
-    /// currently parked at. `0` = not parked (normal). `1` = nominated
-    /// for eviction (still Active, cancellable). `2` = parked-paused
-    /// (VM paused in place, sandbox bound, un-pause to ascend). `3` =
-    /// parked-local (data plane retained on-host after destroy). The
-    /// coordinator reads this on the cancel/ascent path to choose how
-    /// to bring the session back (un-pause vs. resume vs. rebuild).
+    /// ADR 0074 parking ladder rung, a function of the status path
+    /// ([`SessionState::park_rung_from`]) that every status write stamps:
+    /// `0` = not parked, `1` = nominated for eviction (`Evicting`, VM
+    /// untouched), `2` = the VM is paused in place (`Parked`, or
+    /// `Evicting` on the way down from `Parked`). Read it through
+    /// [`Self::vm_paused`].
     #[serde(default)]
     pub park_rung: i16,
-    /// ADR 0074: when this session entered its current parking rung.
-    /// Drives the rung-2 dwell cap (reclaim a paused VM's RAM if the
-    /// user hasn't returned within the cap) and rung-3 retention
-    /// accounting. `None` when `park_rung == 0`.
+    /// When the session entered `Parked`; kept through the descent
+    /// (`Parked → Evicting`), `None` in every other state. Orders the
+    /// parks that yield under pressure, bounds a park by the hard TTL,
+    /// and keys the descent op.
     #[serde(default)]
     pub parked_at: Option<DateTime<Utc>>,
     /// Session titles: the latest harness-suggested (LLM-generated) title for
@@ -641,6 +653,33 @@ pub struct Session {
     /// map and does not validate it again.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+impl Session {
+    /// Whether this row says its VM is paused in place: a `Parked`
+    /// session, or an `Evicting` one that came down from `Parked`.
+    /// The status decides for `Parked`; the rung only separates the two
+    /// shapes of `Evicting`.
+    pub fn vm_paused(&self) -> bool {
+        match self.status {
+            SessionState::Parked => true,
+            SessionState::Evicting => self.park_rung == 2,
+            _ => false,
+        }
+    }
+
+    /// Move to `to` at `now` with the park columns a transition carries
+    /// ([`SessionState::park_rung_from`]). The in-memory twin of the
+    /// stores' status write; it does not check legality.
+    pub fn enter(&mut self, to: SessionState, now: DateTime<Utc>) {
+        self.park_rung = to.park_rung_from(self.status);
+        self.parked_at = match to {
+            SessionState::Parked => Some(now),
+            _ if self.park_rung == 2 => self.parked_at,
+            _ => None,
+        };
+        self.status = to;
+    }
 }
 
 #[cfg(test)]
@@ -1096,5 +1135,70 @@ mod tests {
         assert_eq!(back.id, original.id);
         assert_eq!(back.image, original.image);
         assert_eq!(back.mode, original.mode);
+    }
+
+    fn session_in(status: SessionState) -> Session {
+        Session {
+            id: SessionId::new(),
+            status,
+            host_id: None,
+            sandbox_id: None,
+            image: "img".into(),
+            mode: SessionMode::Agent,
+            created_at: Utc::now(),
+            last_active_at: Utc::now(),
+            last_event_at: None,
+            park_rung: 0,
+            parked_at: None,
+            suggested_title: None,
+        }
+    }
+
+    #[test]
+    fn the_park_rung_follows_the_status_path() {
+        use SessionState::*;
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(5);
+        let mut s = session_in(Active);
+
+        s.enter(Evicting, t0);
+        assert_eq!((s.park_rung, s.parked_at), (1, None), "nominated");
+        assert!(!s.vm_paused());
+
+        s.enter(Parked, t0);
+        assert_eq!((s.park_rung, s.parked_at), (2, Some(t0)), "parked");
+        assert!(s.vm_paused());
+
+        s.enter(Evicting, t1);
+        assert_eq!((s.park_rung, s.parked_at), (2, Some(t0)), "descent");
+        assert!(s.vm_paused());
+
+        s.enter(Idle, t1);
+        assert_eq!((s.park_rung, s.parked_at), (0, None), "evicted");
+        assert!(!s.vm_paused());
+    }
+
+    #[test]
+    fn every_state_outside_the_ladder_is_rung_zero() {
+        for from in all_states() {
+            for to in all_states() {
+                let rung = to.park_rung_from(from);
+                match to {
+                    SessionState::Parked => assert_eq!(rung, 2),
+                    SessionState::Evicting => assert!(rung == 1 || rung == 2),
+                    _ => assert_eq!(rung, 0, "{from:?} -> {to:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_parked_row_reads_paused_whatever_its_rung() {
+        let mut s = session_in(SessionState::Parked);
+        s.park_rung = 1;
+        assert!(s.vm_paused());
+        let mut s = session_in(SessionState::Active);
+        s.park_rung = 2;
+        assert!(!s.vm_paused());
     }
 }

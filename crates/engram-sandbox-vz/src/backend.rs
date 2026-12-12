@@ -847,6 +847,14 @@ impl SandboxBackend for VzBackend {
         vm.resume().await.map_err(SandboxError::from)
     }
 
+    async fn is_paused(&self, id: SandboxId) -> Result<bool, SandboxError> {
+        let vm = {
+            let live = self.sandboxes.get(&id).ok_or(SandboxError::NotFound)?;
+            live.vm.clone()
+        };
+        Ok(vm.state().await == objc2_virtualization::VZVirtualMachineState::Paused)
+    }
+
     async fn snapshot_hold(
         &self,
         id: SandboxId,

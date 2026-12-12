@@ -812,14 +812,6 @@ pub async fn heartbeat(
                         .await
                     {
                         Ok(Some(indices)) => {
-                            // Best-effort rung clear (the park stamp is
-                            // ascent/ledger metadata; lifecycle already
-                            // settled above).
-                            let _ = state
-                                .services
-                                .meta
-                                .set_session_park_rung(adv.session_id, 0, None)
-                                .await;
                             for (idx, event) in indices.into_iter().zip(events) {
                                 state.events.publish(
                                     adv.session_id,
