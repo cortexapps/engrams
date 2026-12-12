@@ -268,17 +268,25 @@ impl HttpCoordClient {
         .await
     }
 
-    /// POST /api/v1/hosts/forge
+    /// POST /api/v1/hosts/:id/sessions/:session_id/sandboxes/:sandbox_id/credential-control
     ///
-    /// ADR 0023 split-mode forge forwarding. The host-agent reads the
-    /// in-guest `ForgeRequest` off the forge vsock stream and proxies it
-    /// to the coord (which holds the `GitForge` + broker map), then writes
-    /// the returned `ForgeResponse` back to the guest. A transport/HTTP
-    /// failure surfaces as an `Err`; a forge-level failure (bad token,
-    /// API error) comes back inside `ForgeResponse::Error` with a 200, so
-    /// the guest helper always gets a usable reply.
-    pub async fn forge(&self, req: &ForgeRequest) -> Result<ForgeResponse, CoordError> {
-        let url = self.endpoint("/hosts/forge");
+    /// ADR 0023 split-mode forwarding. The host-agent reads the in-guest
+    /// `ForgeRequest` off the vsock stream and proxies it to the coord,
+    /// naming the calling sandbox and the session its binding store holds
+    /// for it, then writes the returned `ForgeResponse` back to the guest.
+    /// A transport/HTTP failure surfaces as an `Err`; a refusal or an
+    /// operation failure comes back inside `ForgeResponse::Error` with a
+    /// 200, so the guest always gets a usable reply.
+    pub async fn forge(
+        &self,
+        host_id: HostId,
+        session_id: SessionId,
+        sandbox_id: SandboxId,
+        req: &ForgeRequest,
+    ) -> Result<ForgeResponse, CoordError> {
+        let url = self.endpoint(&format!(
+            "/hosts/{host_id}/sessions/{session_id}/sandboxes/{sandbox_id}/credential-control"
+        ));
         let builder = self.http.post(&url);
         let resp = self
             .auth(builder, req)
@@ -288,27 +296,32 @@ impl HttpCoordClient {
         decode_json(resp, "forge").await
     }
 
-    /// POST /api/v1/hosts/upload
+    /// POST /api/v1/hosts/:id/sessions/:session_id/sandboxes/:sandbox_id/upload
     ///
     /// ADR 0026 split-mode artifact forwarding. The host-agent reads the
     /// in-guest `UploadRequest` header off the upload vsock stream, then
     /// streams the raw file body straight through to the coord (which
-    /// holds BlobStorage + the broker map) **without buffering**, and
-    /// writes the returned `UploadResponse` back to the guest. The header
-    /// rides a base64'd bincode `X-Engram-Upload` request header — keeps
-    /// the broker token out of the URL/query log and survives a unicode
-    /// caption; the body is the raw file bytes. The coord always replies
+    /// holds BlobStorage) **without buffering**, and writes the returned
+    /// `UploadResponse` back to the guest. The path names the calling
+    /// sandbox and its bound session; the header rides a base64'd bincode
+    /// `X-Engram-Upload` request header (it survives a unicode caption);
+    /// the body is the raw file bytes. The coord always replies
     /// 200 with an `UploadResponse` (upload-level failures are
     /// `UploadResponse::Error`), so the guest helper gets a usable reply.
     pub async fn upload_artifact<R>(
         &self,
+        host_id: HostId,
+        session_id: SessionId,
+        sandbox_id: SandboxId,
         header: &UploadRequest,
         body: R,
     ) -> Result<UploadResponse, CoordError>
     where
         R: tokio::io::AsyncRead + Send + 'static,
     {
-        let url = self.endpoint("/hosts/upload");
+        let url = self.endpoint(&format!(
+            "/hosts/{host_id}/sessions/{session_id}/sandboxes/{sandbox_id}/upload"
+        ));
         let encoded = base64::engine::general_purpose::STANDARD.encode(
             bincode::serialize(header).map_err(|e| CoordError::Decode {
                 error: e.to_string(),

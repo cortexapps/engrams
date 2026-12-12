@@ -66,12 +66,7 @@ pub(crate) struct BootInputs {
     pub spec_env: HashMap<String, String>,
     /// The resolved harness to spawn. `None` for dev-VM / harness-less
     /// images — a readiness-probe `AgentSpec` is synthesized from
-    /// `session_env`. The per-spawn forge/upload broker tokens are NOT
-    /// injected here: minting is a per-spawn, not a durable, write, so it's
-    /// deferred to `boot_on_reserved_host`'s overlapped env/egress leg
-    /// (issue #535 (c)) — the FK it needs (`sessions.id`) has been
-    /// satisfiable since `reserve_and_persist_create` committed, well
-    /// before `prepare_inner` even returns this struct.
+    /// `session_env`.
     pub agent: Option<AgentSpec>,
     /// The durable session env agentd applies to harness, `/exec`, and
     /// the shell. Used to synthesize the readiness-probe agent when
@@ -209,7 +204,7 @@ pub(crate) async fn boot_on_reserved_host(
         base_snapshot_id,
         base_snapshot: record,
         spec_env,
-        mut agent,
+        agent,
         session_env,
         egress_secrets,
         network,
@@ -235,17 +230,13 @@ pub(crate) async fn boot_on_reserved_host(
     // of serializing them behind the restore RPC.
     //
     // - Restore leg: `restore_base_on_host` — the ~0.4-0.7s VM-side work.
-    // - Env/egress leg: mint the per-spawn forge/upload broker token
-    //   (`inject_harness_env`) + resolve the integration policy's Plane-B
-    //   injections (`resolve_inject_entries`, which can round-trip an
-    //   external provider API for a mint-mode connector). BOTH need only
-    //   `session_id` / `image_ref` / `integration_policy` — none of them
-    //   touch the sandbox, and the session row has existed (at `pending`)
-    //   since `reserve_and_persist_create` committed, well before this
-    //   function ever ran, so the broker-token FK has been satisfiable the
-    //   whole time. This is where the external mint round trip moves OFF
-    //   the serial tail (fully-lazy minting at first proxied use is
-    //   explicitly out of scope — this is overlap only).
+    // - Egress leg: resolve the inject entries (`resolve_inject_entries`,
+    //   which can round-trip an external provider API for a mint-mode
+    //   connector). It needs only `session_id` / `image_ref` /
+    //   `integration_policy` and never touches the sandbox. This is where
+    //   the external mint round trip moves OFF the serial tail (fully-lazy
+    //   minting at first proxied use is explicitly out of scope — this is
+    //   overlap only).
     //
     // A restore failure discards whatever the env/egress leg produced —
     // cheap, and no different from today's "resolve then maybe fail later"
@@ -285,12 +276,8 @@ pub(crate) async fn boot_on_reserved_host(
         selected_mounts,
         fence,
     );
-    let env_egress_leg = async {
-        if let Some(a) = agent.as_mut() {
-            crate::api::sessions::inject_harness_env(state, session_id, &mut a.env).await?;
-        }
-        resolve_inject_entries(state, session_id, integration_policy.as_ref(), &image_ref).await
-    };
+    let env_egress_leg =
+        resolve_inject_entries(state, session_id, integration_policy.as_ref(), &image_ref);
     // Issue #535 correction: neither `coord_prepare` nor `coord_finalize`
     // covers this join itself — `coord_finalize` only starts once it
     // returns (below) — so a slow env/egress leg (an external mint-mode

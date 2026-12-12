@@ -29,7 +29,6 @@ pub(crate) mod hosts;
 pub(crate) mod interrupt;
 pub(crate) mod prompt;
 pub(crate) mod registries;
-pub(crate) mod session_auth;
 pub(crate) mod session_files;
 // `pub(crate)`: `boot_materializer` (ADR 0116) reuses the slot/harness
 // resolvers (`resolve_selected_skills`, `resolve_harness_mount`, …) from
@@ -63,8 +62,14 @@ pub fn router(state: SharedState) -> Router {
         // ADR 0116 A-D2: the host's SIGTERM-ladder handoff belt (the
         // operator's authoritative declaration rides app-gRPC instead).
         .route("/hosts/{id}/handoff", post(host_http::handoff))
-        .route("/hosts/forge", post(forge::forge_forward))
-        .route("/hosts/upload", post(upload::upload_forward))
+        .route(
+            "/hosts/{id}/sessions/{session_id}/sandboxes/{sandbox_id}/credential-control",
+            post(forge::forge_forward),
+        )
+        .route(
+            "/hosts/{id}/sessions/{session_id}/sandboxes/{sandbox_id}/upload",
+            post(upload::upload_forward),
+        )
         .route(
             "/hosts/{id}/auth/resolve-registry",
             post(host_http::resolve_registry_auth),
@@ -100,20 +105,11 @@ pub fn router(state: SharedState) -> Router {
             auth::require_bearer,
         ));
 
-    // ADR 0023 in-session credential seam. Authenticated in-handler by
-    // the per-session credential-broker token (not the deployment
-    // bearer), so it lives OUTSIDE the `internal` bearer layer — the
-    // in-guest client holds only its session-scoped token.
-    let forge_seam = Router::new().route(
-        "/sessions/{id}/credential-control",
-        post(forge::credential_control),
-    );
-
     // `/healthz` + `/readyz` stay at root so k8s + the GCP LB health
     // checks don't have to know the `/api/v1` prefix.
     Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
-        .nest("/api/v1", forge_seam.merge(internal))
+        .nest("/api/v1", internal)
         .with_state(state)
 }

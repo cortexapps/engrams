@@ -12,8 +12,7 @@
 //!   the same fan-out under a real gRPC `StreamEvents` client, with the two
 //!   publishers interleaved so their delivery order genuinely inverts. Proves
 //!   the cursor.
-//! - the rest cover the ADR 0047 stateless-coordinator contract and the
-//!   broker-token FK ordering.
+//! - the rest cover the ADR 0047 stateless-coordinator contract.
 //!
 //! `#[ignore]`'d by default — requires Postgres reachable at the URL
 //! pointed to by `ENGRAM_TEST_DATABASE_URL` (the local
@@ -539,13 +538,13 @@ async fn append_session_event_fires_pg_notify() {
 
 /// ADR 0047: the stateless-coordinator contract, end to end against one
 /// shared Postgres — what one replica writes (heartbeat scheduling
-/// state, a durable cordon, a teleport pin, a sealed broker token), any
+/// state, a durable cordon, a teleport pin), any
 /// other replica reads on its next decision. Two `PostgresStore`s stand
 /// in for two coord pods; a unique image digest isolates the candidate
 /// pool from any other host rows in the shared test database.
 #[tokio::test]
 #[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
-async fn cross_replica_scheduling_pins_and_tokens() {
+async fn cross_replica_scheduling_and_pins() {
     use engram_coordinator::host_registry::HostRegistry;
     use engram_coordinator::placement::{self, ScheduleContext};
     use engram_core::types::host::{HostCapacity, HostHeartbeat, HostRecord, HostStatus};
@@ -721,128 +720,4 @@ async fn cross_replica_scheduling_pins_and_tokens() {
             .dest_host_id,
         h2
     );
-
-    // --- 4. broker token sealed via A ⇒ unsealed + equal on B --------
-    let kek_a = engram_crypto::EnvVarKeyProvider::from_bytes([7u8; 32], "test:v1");
-    let kek_b = engram_crypto::EnvVarKeyProvider::from_bytes([7u8; 32], "test:v1");
-    let token = format!("tok-{}", uuid::Uuid::new_v4().simple());
-    let sealed = engram_crypto::CredCipher::new(&kek_a)
-        .seal(token.as_bytes())
-        .await
-        .expect("seal");
-    let inserted = meta_a
-        .insert_broker_token(engram_core::types::registry::SessionBrokerToken {
-            session_id,
-            wrapped_dek: sealed.wrapped_dek.clone(),
-            nonce: sealed.nonce.to_vec(),
-            ciphertext: sealed.ciphertext.clone(),
-            key_id: sealed.key_id.clone(),
-        })
-        .await
-        .expect("insert");
-    assert!(inserted, "first writer wins");
-    // A losing replica's re-insert is a clean no-op…
-    let second = meta_b
-        .insert_broker_token(engram_core::types::registry::SessionBrokerToken {
-            session_id,
-            wrapped_dek: vec![1],
-            nonce: vec![0; 12],
-            ciphertext: vec![2],
-            key_id: "loser".into(),
-        })
-        .await
-        .expect("racing insert");
-    assert!(!second, "ON CONFLICT DO NOTHING — the loser re-reads");
-    // …and B unseals the winner's token to the same plaintext.
-    let row = meta_b
-        .get_broker_token(session_id)
-        .await
-        .expect("get via B")
-        .expect("row exists");
-    let nonce: [u8; 12] = row.nonce.as_slice().try_into().expect("12-byte nonce");
-    let opened = engram_crypto::CredCipher::new(&kek_b)
-        .open(&engram_crypto::SealedCred {
-            wrapped_dek: row.wrapped_dek,
-            nonce,
-            ciphertext: row.ciphertext,
-            key_id: row.key_id,
-        })
-        .await
-        .expect("open via B");
-    assert_eq!(String::from_utf8(opened).unwrap(), token);
-    meta_b
-        .delete_broker_token(session_id)
-        .await
-        .expect("delete");
-    assert!(meta_a
-        .get_broker_token(session_id)
-        .await
-        .expect("get after delete")
-        .is_none());
-}
-
-/// Regression (ADR 0051 git-credential injection): the per-session
-/// git/upload broker token (ADR 0047, PG-backed) FKs to `sessions.id`, so it
-/// CANNOT be minted before the session row exists. The gRPC create path used
-/// to mint it inside `prepare_inner` while building the AgentSpec — BEFORE
-/// `create_session_created` committed the row — so the insert silently
-/// FK-failed (`get_or_mint_broker_token` swallows the error to `None`) and the
-/// guest got no `ENGRAM_FORGE_TOKEN`: git failed with "could not read
-/// Username". The in-memory mock store in
-/// `grpc_app.rs` enforces no FK and so can't catch this — it's pinned here
-/// against real Postgres. The fix defers `inject_harness_env` to
-/// `boot_on_reserved_host`, after the row materializes.
-#[tokio::test]
-#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
-async fn broker_token_insert_requires_session_row() {
-    let Some(db) = engram_testkit::pg::fresh_db().await else {
-        return;
-    };
-    let meta: Arc<dyn MetadataStore> = Arc::new(db.store);
-
-    // A broker token for a session whose row doesn't exist yet.
-    let orphan = engram_core::types::SessionId::new();
-    let tok = engram_core::types::registry::SessionBrokerToken {
-        session_id: orphan,
-        wrapped_dek: vec![1],
-        nonce: vec![0; 12],
-        ciphertext: vec![2],
-        key_id: "k".into(),
-    };
-
-    // No session row → the FK rejects the insert. This is the error the
-    // coordinator USED to swallow into a silent no-op; the store must surface
-    // it (not return Ok) so the caller can't mistake "FK failed" for "minted".
-    let res = meta.insert_broker_token(tok.clone()).await;
-    assert!(
-        res.is_err(),
-        "broker token insert must FK-fail without a session row, got {res:?}",
-    );
-    assert!(
-        meta.get_broker_token(orphan).await.expect("get").is_none(),
-        "a FK-rejected insert must leave no row",
-    );
-
-    // Once the session row exists (the order `boot_on_reserved_host` now
-    // guarantees), the same insert succeeds and round-trips.
-    let session_id = meta
-        .create_session(SessionSpec {
-            image: "ha-listener-test:broker-fk".into(),
-            mode: engram_core::types::session::SessionMode::Agent,
-        })
-        .await
-        .expect("create session");
-    let inserted = meta
-        .insert_broker_token(engram_core::types::registry::SessionBrokerToken { session_id, ..tok })
-        .await
-        .expect("insert after the session row exists");
-    assert!(inserted, "first writer wins once the FK target exists");
-    assert!(
-        meta.get_broker_token(session_id)
-            .await
-            .expect("get")
-            .is_some(),
-        "broker token persists once minted after the session row",
-    );
-    meta.delete_broker_token(session_id).await.expect("cleanup");
 }

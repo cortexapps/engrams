@@ -1881,6 +1881,28 @@ pub struct SandboxOwnerResponse {
     pub session_id: Option<SessionId>,
 }
 
+/// The session a guest request acts for: the non-terminal session bound to
+/// the calling sandbox on `host_id`. A guest channel request is authorized as
+/// that VM's session. It is refused when no session binds the sandbox, when
+/// the host's own binding names another session (`host_session`), or when
+/// the session the guest names (`claimed`) is another one.
+pub(crate) async fn guest_session(
+    state: &SharedState,
+    host_id: HostId,
+    sandbox_id: SandboxId,
+    host_session: Option<SessionId>,
+    claimed: SessionId,
+) -> Result<SessionId, &'static str> {
+    let owner = sandbox_owner_core(state, host_id, sandbox_id)
+        .await
+        .map_err(|_| "the calling sandbox's session could not be read")?
+        .ok_or("no session binds the calling sandbox")?;
+    if host_session.is_some_and(|s| s != owner) || claimed != owner {
+        return Err("the request names a session the calling sandbox does not serve");
+    }
+    Ok(owner)
+}
+
 #[cfg(test)]
 // tests drive a live system; wall clock/OS entropy here is input, not a decision source (ADR 0098 D1)
 #[allow(clippy::disallowed_methods)]

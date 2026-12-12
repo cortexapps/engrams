@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
-use engram_core::traits::sandbox::{ForgeSink, HarnessByteStream, HarnessSink, UploadSink};
+use engram_core::traits::sandbox::{HarnessByteStream, HarnessSink};
 use objc2::rc::Retained;
 use objc2::AnyThread;
 use objc2_foundation::NSError;
@@ -300,8 +300,8 @@ impl VsockBridge {
         queue: DispatchRetained<DispatchQueue>,
         base_path: PathBuf,
         harness_sink: Option<HarnessSink>,
-        forge_sink: Option<ForgeSink>,
-        upload_sink: Option<UploadSink>,
+        forge_sink: Option<HarnessSink>,
+        upload_sink: Option<HarnessSink>,
     ) -> Result<(Self, VsockConnector), BridgeError> {
         let device = lookup_socket_device(&queue, &vm)
             .await
@@ -337,9 +337,9 @@ impl VsockBridge {
         // Guest-initiated listeners. Each accepted connection's fd is
         // handed straight to the port's sink as a HarnessByteStream — no
         // duplex hop, no per-connection serialisation.
-        let harness_delivery: Option<ConnDelivery> = harness_sink.map(harness_delivery);
-        let forge_delivery: Option<ConnDelivery> = forge_sink.map(forge_delivery);
-        let upload_delivery: Option<ConnDelivery> = upload_sink.map(upload_delivery);
+        let harness_delivery = harness_sink.map(|s| stream_delivery(s, VSOCK_PORT_HARNESS));
+        let forge_delivery = forge_sink.map(|s| stream_delivery(s, VSOCK_PORT_FORGE));
+        let upload_delivery = upload_sink.map(|s| stream_delivery(s, VSOCK_PORT_UPLOAD));
         let ready_delivery: Option<ConnDelivery> = Some(ready_drain_delivery());
 
         for (port, delivery) in [
@@ -552,33 +552,13 @@ where
 /// so harness / upload / ready all share one consumer shape.
 type ConnDelivery = Arc<dyn Fn(OwnedFd) + Send + Sync>;
 
-/// Deliver each guest connection straight to the harness sink as a
-/// `HarnessByteStream`.
-fn harness_delivery(sink: HarnessSink) -> ConnDelivery {
+/// Deliver each guest connection straight to `sink` as a `HarnessByteStream`.
+/// One vsock connection per harness attach, credential exchange or upload
+/// (like FC), so the sink drives the whole exchange over this stream.
+fn stream_delivery(sink: HarnessSink, port: u32) -> ConnDelivery {
     Arc::new(move |fd: OwnedFd| match AsyncRawFdStream::new(fd) {
         Ok(s) => sink(Box::pin(s)),
-        Err(e) => tracing::warn!(error = %e, "vz harness conn: AsyncRawFdStream::new failed"),
-    })
-}
-
-/// ADR 0023/0096: deliver each guest forge dial straight to the forge
-/// sink. One vsock connection per credential exchange (like FC) — the
-/// sink reads the `ForgeRequest`, validates the broker token, and
-/// replies over this stream.
-fn forge_delivery(sink: ForgeSink) -> ConnDelivery {
-    Arc::new(move |fd: OwnedFd| match AsyncRawFdStream::new(fd) {
-        Ok(s) => sink(Box::pin(s)),
-        Err(e) => tracing::warn!(error = %e, "vz forge conn: AsyncRawFdStream::new failed"),
-    })
-}
-
-/// Deliver each guest connection straight to the upload sink. One vsock
-/// connection per upload (like FC), so the sink drives the whole
-/// request/response over this stream — no cross-upload serialisation.
-fn upload_delivery(sink: UploadSink) -> ConnDelivery {
-    Arc::new(move |fd: OwnedFd| match AsyncRawFdStream::new(fd) {
-        Ok(s) => sink(Box::pin(s)),
-        Err(e) => tracing::warn!(error = %e, "vz upload conn: AsyncRawFdStream::new failed"),
+        Err(e) => tracing::warn!(error = %e, port, "vz guest conn: AsyncRawFdStream::new failed"),
     })
 }
 

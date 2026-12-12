@@ -34,45 +34,27 @@ pub struct ExecRequest {
     pub wake: Option<bool>,
 }
 
-/// Resolve the image's launch env + default workdir for `id` so exec'd
-/// processes inherit the same environment + cwd the harness would get
-/// (manifest `[env]` + resolved `[secrets]` + per-request secret
-/// overrides, via [`crate::api::sessions::resolve_session_env`]).
+/// The image's default workdir for `id`. agentd holds the durable session
+/// env (image `[env]` + secrets + session id) from the bind and applies it
+/// to every exec, so exec adds only the workdir the request does not carry.
 ///
-/// This is the fix for agentless `dev_vm` sessions, whose *only* entry
-/// point is exec: agentd inherits a bare boot env (default `PATH`, no
-/// manifest env, no secrets) and a `/` cwd, and the harness-spawn path
-/// — the one place that injected the manifest env — is skipped entirely
-/// in dev-VM mode. Without this, `engram exec` in such a session sees
-/// none of the image's environment.
-///
-/// Best-effort: a session/manifest load failure degrades to
-/// request-only env (the pre-injection behaviour) and never blocks
-/// exec — the subsequent `ensure_active` / registry lookup surfaces any
-/// real "no such session" error.
-async fn session_exec_env(
-    state: &SharedState,
-    id: SessionId,
-) -> (HashMap<String, String>, Option<String>) {
-    // agentd holds the durable session env (image `[env]` + secrets +
-    // session id) from the bind and applies it to every exec, so we don't
-    // re-resolve it here (that would just duplicate what agentd already
-    // has). The exec wire env carries only the per-request upload broker
-    // token — deliberately kept out of the cached session env so it
-    // survives a coord restart — plus the manifest's default workdir.
+/// Best-effort: a session/manifest load failure degrades to no default and
+/// never blocks exec — the subsequent `ensure_active` / registry lookup
+/// surfaces any real "no such session" error.
+async fn session_exec_workdir(state: &SharedState, id: SessionId) -> Option<String> {
     let session = match state.services.meta.get_session(id).await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(
                 session_id = %id,
                 error = %e,
-                "exec: session load failed; upload/workdir injection skipped",
+                "exec: session load failed; workdir injection skipped",
             );
-            return (HashMap::new(), None);
+            return None;
         }
     };
-    let bundle = match crate::api::sessions::resume_manifest_bundle(state, &session).await {
-        Ok(b) => Some(b),
+    match crate::api::sessions::resume_manifest_bundle(state, &session).await {
+        Ok(b) => b.config.workdir,
         Err(e) => {
             tracing::warn!(
                 session_id = %id,
@@ -81,32 +63,22 @@ async fn session_exec_env(
             );
             None
         }
-    };
-    let mut env = HashMap::new();
-    // ADR 0026: the upload token doesn't need the manifest bundle — inject
-    // it unconditionally so `engram-share` works from `/exec` even when the
-    // bundle load above failed.
-    if let Err(e) = crate::api::sessions::inject_upload_env(state, id, &mut env).await {
-        tracing::warn!(session_id = %id, error = %e, "exec upload environment unavailable");
     }
-    (env, bundle.and_then(|b| b.config.workdir))
 }
 
 /// Helper: validate the request shape and produce an argv + sandbox
 /// ExecRequest. Centralised so the sync and streaming endpoints stay
 /// consistent.
 ///
-/// `base_env` is the per-request exec additions (the upload broker token;
-/// see [`session_exec_env`]) — the durable image env + secrets are held by
-/// agentd and applied *underneath* this. The request's own `env` layers on
-/// top so a caller can override a default. `ENGRAM_SESSION_ID` is injected
-/// last so neither can clobber it (agentd also carries it in session_env;
-/// setting it here keeps exec self-describing). `default_workdir` (the
+/// The durable image env + secrets are held by agentd and applied
+/// *underneath* the request's own `env`, so a caller can override a
+/// default. `ENGRAM_SESSION_ID` is injected last so the request cannot
+/// clobber it (agentd also carries it in session_env; setting it here
+/// keeps exec self-describing). `default_workdir` (the
 /// manifest `workdir`) applies only when the request doesn't carry its own.
 fn build_exec(
     req: ExecRequest,
     session: SessionId,
-    base_env: HashMap<String, String>,
     default_workdir: Option<String>,
 ) -> Result<(Vec<String>, SandboxExecRequest), ApiError> {
     let argv = match (req.command.as_ref(), req.argv.as_ref()) {
@@ -118,8 +90,7 @@ fn build_exec(
             ));
         }
     };
-    let mut env = base_env;
-    env.extend(req.env);
+    let mut env = req.env;
     env.insert("ENGRAM_SESSION_ID".into(), session.to_string());
     let sandbox_req = SandboxExecRequest {
         command: argv.clone(),
@@ -178,7 +149,7 @@ pub async fn exec_stream_core(
     ),
     ApiError,
 > {
-    let (base_env, default_workdir) = session_exec_env(state, id).await;
+    let default_workdir = session_exec_workdir(state, id).await;
     let wake = req.wake.unwrap_or(true);
     let caller_supplied_exec_id = req.exec_id.is_some();
     // Absolute positions of the first byte each stream will deliver on THIS
@@ -186,7 +157,7 @@ pub async fn exec_stream_core(
     let stdout_attach_offset = req.stdout_offset.unwrap_or(0);
     let stderr_attach_offset = req.stderr_offset.unwrap_or(0);
     let zero_offsets = stdout_attach_offset == 0 && stderr_attach_offset == 0;
-    let (argv, mut sandbox_req) = build_exec(req, id, base_env, default_workdir)?;
+    let (argv, mut sandbox_req) = build_exec(req, id, default_workdir)?;
     let requested_exec_id = sandbox_req
         .exec_id
         .clone()
@@ -706,30 +677,11 @@ mod tests {
         }
     }
 
-    fn base(env: &[(&str, &str)]) -> HashMap<String, String> {
-        env.iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
     #[test]
-    fn base_env_is_the_base_request_env_overrides_session_id_wins() {
+    fn request_env_reaches_the_host_and_session_id_wins() {
         let session = SessionId::new();
-        let (_argv, sandbox_req) = build_exec(
-            req(&[("B", "req"), ("C", "req")], None),
-            session,
-            base(&[("A", "img"), ("B", "img")]),
-            None,
-        )
-        .unwrap();
-        // base_env (per-request additions — the upload token in prod) is the
-        // base; request env overrides on collision (B); both base-only (A)
-        // and request-only (C) survive. The durable image env lives a layer
-        // below this, applied by the backend/agentd, not here.
-        assert_eq!(sandbox_req.env.get("A").map(String::as_str), Some("img"));
+        let (_argv, sandbox_req) = build_exec(req(&[("B", "req")], None), session, None).unwrap();
         assert_eq!(sandbox_req.env.get("B").map(String::as_str), Some("req"));
-        assert_eq!(sandbox_req.env.get("C").map(String::as_str), Some("req"));
-        // ENGRAM_SESSION_ID is injected last and can't be clobbered.
         assert_eq!(
             sandbox_req.env.get("ENGRAM_SESSION_ID").map(String::as_str),
             Some(session.to_string().as_str()),
@@ -739,13 +691,8 @@ mod tests {
     #[test]
     fn request_cannot_clobber_session_id() {
         let session = SessionId::new();
-        let (_argv, sandbox_req) = build_exec(
-            req(&[("ENGRAM_SESSION_ID", "evil")], None),
-            session,
-            base(&[]),
-            None,
-        )
-        .unwrap();
+        let (_argv, sandbox_req) =
+            build_exec(req(&[("ENGRAM_SESSION_ID", "evil")], None), session, None).unwrap();
         assert_eq!(
             sandbox_req.env.get("ENGRAM_SESSION_ID").map(String::as_str),
             Some(session.to_string().as_str()),
@@ -760,7 +707,7 @@ mod tests {
         request.stdout_offset = Some(123);
         request.stderr_offset = Some(456);
         request.wake = Some(false);
-        let (_argv, sandbox_req) = build_exec(request, session, base(&[]), None).unwrap();
+        let (_argv, sandbox_req) = build_exec(request, session, None).unwrap();
         assert_eq!(sandbox_req.exec_id.as_deref(), Some("exec:caller-ticket"));
         assert_eq!(sandbox_req.stdout_offset, Some(123));
         assert_eq!(sandbox_req.stderr_offset, Some(456));
@@ -771,25 +718,19 @@ mod tests {
     fn workdir_defaults_to_manifest_but_request_wins() {
         let session = SessionId::new();
         // No request workdir → the manifest default applies.
-        let (_a, with_default) = build_exec(
-            req(&[], None),
-            session,
-            base(&[]),
-            Some("/workspace".into()),
-        )
-        .unwrap();
+        let (_a, with_default) =
+            build_exec(req(&[], None), session, Some("/workspace".into())).unwrap();
         assert_eq!(with_default.workdir.as_deref(), Some("/workspace"));
         // Request workdir wins over the manifest default.
         let (_b, overridden) = build_exec(
             req(&[], Some("/tmp/here")),
             session,
-            base(&[]),
             Some("/workspace".into()),
         )
         .unwrap();
         assert_eq!(overridden.workdir.as_deref(), Some("/tmp/here"));
         // Neither set → None (sandbox's own default cwd).
-        let (_c, neither) = build_exec(req(&[], None), session, base(&[]), None).unwrap();
+        let (_c, neither) = build_exec(req(&[], None), session, None).unwrap();
         assert_eq!(neither.workdir, None);
     }
 

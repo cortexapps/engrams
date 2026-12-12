@@ -2772,13 +2772,12 @@ dependencies = [
 name = "engram-harness-codex"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "engram-core",
  "engram-harness-proto",
  "engram-harness-sdk",
- "engram-tls",
  "engram-transport",
- "reqwest",
  "serde_json",
  "tempfile",
  "tokio",

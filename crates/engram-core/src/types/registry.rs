@@ -181,20 +181,6 @@ impl From<RegistryCredential> for RegistryCredentialSummary {
 // the baker from the catalog, custom by the author's Dockerfile), so
 // there's no deployment-wide harness registry to model.
 
-/// ADR 0047: the per-session credential-broker token, KEK-sealed (same
-/// envelope shape as [`SessionSecrets`]). Minted exactly once per
-/// session; any coordinator replica unseals it to authorize a guest
-/// forge/upload request or to re-inject the env. Deleted at terminal
-/// transition (plus the table's `ON DELETE CASCADE`).
-#[derive(Clone, Debug)]
-pub struct SessionBrokerToken {
-    pub session_id: crate::SessionId,
-    pub wrapped_dek: Vec<u8>,
-    pub nonce: Vec<u8>,
-    pub ciphertext: Vec<u8>,
-    pub key_id: String,
-}
-
 /// One row in `session_secrets`: the per-request `secrets` map a
 /// dashboard / CLI client supplied at session-create time, sealed
 /// under the deployment KEK so resume can put the same env back on

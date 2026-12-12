@@ -2638,10 +2638,10 @@ impl FirecrackerBackend {
         }
     }
 
-    /// ADR 0023: per-sandbox accept loop for the in-guest forge helper
-    /// (`FORGE_VSOCK_PORT`). Mirrors `spawn_harness_listener` — binds
-    /// `<vsock_uds>_<FORGE_VSOCK_PORT>` and fires `forge_sink` for each
-    /// guest dial. Re-stood-up on resume alongside the harness listener.
+    /// ADR 0023: per-sandbox accept loop for the in-guest credential
+    /// client (`FORGE_VSOCK_PORT`). Mirrors `spawn_harness_listener` —
+    /// binds `<vsock_uds>_<FORGE_VSOCK_PORT>` and fires `forge_sink` with
+    /// this sandbox's id for each guest dial. Re-stood-up on resume alongside the harness listener.
     async fn spawn_forge_listener(
         &self,
         sandbox_id: SandboxId,
@@ -2665,9 +2665,12 @@ impl FirecrackerBackend {
                 match listener.accept().await {
                     Ok((stream, _peer)) => match sink_slot.read().clone() {
                         Some(sink) => {
-                            sink(Self::wrap_inbound_vsock_stream(
-                                &sandboxes, sandbox_id, stream, "forge",
-                            ));
+                            sink(
+                                sandbox_id,
+                                Self::wrap_inbound_vsock_stream(
+                                    &sandboxes, sandbox_id, stream, "forge",
+                                ),
+                            );
                         }
                         None => {
                             tracing::warn!(
@@ -2714,9 +2717,12 @@ impl FirecrackerBackend {
                 match listener.accept().await {
                     Ok((stream, _peer)) => match sink_slot.read().clone() {
                         Some(sink) => {
-                            sink(Self::wrap_inbound_vsock_stream(
-                                &sandboxes, sandbox_id, stream, "upload",
-                            ));
+                            sink(
+                                sandbox_id,
+                                Self::wrap_inbound_vsock_stream(
+                                    &sandboxes, sandbox_id, stream, "upload",
+                                ),
+                            );
                         }
                         None => {
                             tracing::warn!(

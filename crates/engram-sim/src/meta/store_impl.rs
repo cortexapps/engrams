@@ -4186,7 +4186,7 @@ impl MetadataStore for SimMetadataStore {
 
     // ================= panic-not-default stubs =================
     // PG-semantic methods not yet mirrored (capture/enable-job
-    // machinery, catalogs, org secrets, broker tokens, teleport,
+    // machinery, catalogs, org secrets, teleport,
     // cold base, rewind). Each panics so a newly-driven code path
     // fails loudly at the call site instead of silently observing
     // the trait's empty default. Add the method + a conformance
@@ -4424,12 +4424,6 @@ impl MetadataStore for SimMetadataStore {
         Ok(job)
     }
 
-    async fn delete_broker_token(&self, id: SessionId) -> Result<(), MetaError> {
-        self.gate()?;
-        self.db.lock().broker_tokens.remove(&id);
-        Ok(())
-    }
-
     async fn delete_host(&self, id: HostId) -> Result<DeleteHostOutcome, MetaError> {
         // The grant or dead-host transition permits deletion.
         self.gate()?;
@@ -4487,14 +4481,6 @@ impl MetadataStore for SimMetadataStore {
         _resources: &engram_core::types::image::ResourceHints,
     ) -> Result<Option<EnabledImage>, MetaError> {
         panic!("SimMeta: find_enabled_image_by_content not implemented — add it plus a conformance case (ADR 0098 D4)")
-    }
-
-    async fn get_broker_token(
-        &self,
-        id: SessionId,
-    ) -> Result<Option<engram_core::types::registry::SessionBrokerToken>, MetaError> {
-        self.gate()?;
-        Ok(self.db.lock().broker_tokens.get(&id).cloned())
     }
 
     async fn get_capture_job(&self, id: CaptureJobId) -> Result<Option<CaptureJobRow>, MetaError> {
@@ -4584,23 +4570,6 @@ impl MetadataStore for SimMetadataStore {
         &self,
     ) -> Result<std::collections::HashSet<HostId>, MetaError> {
         panic!("SimMeta: hosts_with_live_capture_jobs not implemented — add it plus a conformance case (ADR 0098 D4)")
-    }
-
-    async fn insert_broker_token(
-        &self,
-        token: engram_core::types::registry::SessionBrokerToken,
-    ) -> Result<bool, MetaError> {
-        // First-writer-wins (PG: ON CONFLICT (session_id) DO NOTHING).
-        self.gate()?;
-        let mut db = self.db.lock();
-        if let std::collections::btree_map::Entry::Vacant(slot) =
-            db.broker_tokens.entry(token.session_id)
-        {
-            slot.insert(token);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
     }
 
     async fn insert_capture_job(&self, row: NewCaptureJob) -> Result<CaptureJobRow, MetaError> {

@@ -685,8 +685,10 @@ impl HostAgent {
                 });
             let bindings = crate::bindings::BindingStore::open(self.cfg.work_dir.join("bindings"))
                 .expect("open binding store under work_dir (ADR 0073)");
-            let harness_hub =
-                std::sync::Arc::new(crate::harness::HarnessHub::new(event_sink, bindings));
+            let harness_hub = std::sync::Arc::new(crate::harness::HarnessHub::new(
+                event_sink,
+                bindings.clone(),
+            ));
             // Plumb the hub into the FC/VZ backend's vsock-accept
             // sink so inbound harness connections land on the local
             // hub's adapter loop. Without this the FC backend drops
@@ -743,20 +745,21 @@ impl HostAgent {
             }
 
             // ADR 0023 split-mode forge forwarding. The forge sink can't
-            // live on the host (it needs the coord's OAuth store + broker
-            // map), so — exactly like the harness event forwarding above
-            // — the host proxies each in-guest forge dial to the coord
-            // over HTTP: read the `ForgeRequest` off the vsock stream,
-            // POST it to `/api/hosts/forge`, write the `ForgeResponse`
-            // back. Without this the FC forge accept loop has no sink and
-            // drops every dial (guest sees "Broken pipe").
+            // live on the host (it needs the coord's OAuth store), so —
+            // exactly like the harness event forwarding above — the host
+            // proxies each in-guest dial to the coord over HTTP: read the
+            // `ForgeRequest` off the vsock stream, POST it with the calling
+            // sandbox and the session this host's binding store holds for
+            // it, and write the `ForgeResponse` back.
             let coord_client_for_forge = coord_client::HttpCoordClient::new(
                 coord_url.clone(),
                 self.cfg.coordinator_token.clone(),
             );
+            let forge_bindings = bindings.clone();
             let forge_sink: engram_core::traits::ForgeSink = std::sync::Arc::new(
-                move |mut stream| {
+                move |sandbox_id, mut stream| {
                     let cc = coord_client_for_forge.clone();
+                    let bindings = forge_bindings.clone();
                     tokio::spawn(async move {
                         let req: engram_harness_proto::ForgeRequest =
                             match engram_harness_proto::read_msg(&mut stream).await {
@@ -766,12 +769,19 @@ impl HostAgent {
                                     return;
                                 }
                             };
-                        let resp = match cc.forge(&req).await {
-                            Ok(r) => r,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "forge: forward to coord failed");
-                                engram_harness_proto::ForgeResponse::Error {
-                                    message: format!("forge forward to coord failed: {e}"),
+                        let resp = match bound_session(&bindings, sandbox_id) {
+                            None => engram_harness_proto::ForgeResponse::Error {
+                                message: "no session binds the calling sandbox".into(),
+                            },
+                            Some(session_id) => {
+                                match cc.forge(host_id, session_id, sandbox_id, &req).await {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "forge: forward to coord failed");
+                                        engram_harness_proto::ForgeResponse::Error {
+                                            message: format!("forge forward to coord failed: {e}"),
+                                        }
+                                    }
                                 }
                             }
                         };
@@ -785,7 +795,7 @@ impl HostAgent {
 
             // ADR 0026 split-mode artifact forwarding. Like forge above,
             // the upload sink can't live on the host (needs the coord's
-            // BlobStorage + broker map). But unlike forge it must NOT
+            // BlobStorage). But unlike forge it must NOT
             // buffer — a multi-hundred-MB video would OOM the host. So the
             // host is a pure byte relay: read the `UploadRequest` header
             // off the vsock, then stream the raw body straight into a
@@ -795,39 +805,59 @@ impl HostAgent {
                 coord_url.clone(),
                 self.cfg.coordinator_token.clone(),
             );
-            let upload_sink: engram_core::traits::UploadSink = std::sync::Arc::new(move |stream| {
-                let cc = coord_client_for_upload.clone();
-                tokio::spawn(async move {
-                    // Split so we can stream the body off the read half
-                    // (handed to reqwest) while keeping the write half
-                    // to reply on.
-                    let (mut read_half, mut write_half) = tokio::io::split(stream);
-                    let header: engram_harness_proto::UploadRequest =
-                        match engram_harness_proto::read_msg(&mut read_half).await {
-                            Ok(h) => h,
+            let upload_bindings = bindings;
+            let upload_sink: engram_core::traits::UploadSink = std::sync::Arc::new(
+                move |sandbox_id, stream| {
+                    let cc = coord_client_for_upload.clone();
+                    let bindings = upload_bindings.clone();
+                    tokio::spawn(async move {
+                        // Split so we can stream the body off the read half
+                        // (handed to reqwest) while keeping the write half
+                        // to reply on.
+                        let (mut read_half, mut write_half) = tokio::io::split(stream);
+                        let header: engram_harness_proto::UploadRequest =
+                            match engram_harness_proto::read_msg(&mut read_half).await {
+                                Ok(h) => h,
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "upload: malformed header from guest");
+                                    return;
+                                }
+                            };
+                        // Cap the body read at the declared size so the
+                        // guest can't over-feed the relay; the coord also
+                        // enforces MAX_ARTIFACT_BYTES while draining.
+                        let body = tokio::io::AsyncReadExt::take(read_half, header.op.size_bytes());
+                        let Some(session_id) = bound_session(&bindings, sandbox_id) else {
+                            let resp = engram_harness_proto::UploadResponse::Error {
+                                message: "no session binds the calling sandbox".into(),
+                            };
+                            if let Err(e) =
+                                engram_harness_proto::write_msg(&mut write_half, &resp).await
+                            {
+                                tracing::debug!(error = %e, "upload: response write to guest failed");
+                            }
+                            return;
+                        };
+                        let resp = match cc
+                            .upload_artifact(host_id, session_id, sandbox_id, &header, body)
+                            .await
+                        {
+                            Ok(r) => r,
                             Err(e) => {
-                                tracing::debug!(error = %e, "upload: malformed header from guest");
-                                return;
+                                tracing::warn!(error = %e, "upload: forward to coord failed");
+                                engram_harness_proto::UploadResponse::Error {
+                                    message: format!("upload forward to coord failed: {e}"),
+                                }
                             }
                         };
-                    // Cap the body read at the declared size so the
-                    // guest can't over-feed the relay; the coord also
-                    // enforces MAX_ARTIFACT_BYTES while draining.
-                    let body = tokio::io::AsyncReadExt::take(read_half, header.op.size_bytes());
-                    let resp = match cc.upload_artifact(&header, body).await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "upload: forward to coord failed");
-                            engram_harness_proto::UploadResponse::Error {
-                                message: format!("upload forward to coord failed: {e}"),
-                            }
+                        if let Err(e) =
+                            engram_harness_proto::write_msg(&mut write_half, &resp).await
+                        {
+                            tracing::debug!(error = %e, "upload: response write to guest failed");
                         }
-                    };
-                    if let Err(e) = engram_harness_proto::write_msg(&mut write_half, &resp).await {
-                        tracing::debug!(error = %e, "upload: response write to guest failed");
-                    }
-                });
-            });
+                    });
+                },
+            );
             pooled.set_upload_sink(upload_sink);
             // ADR 0015 M5: warm-pool retired. LocalHostClient is just
             // the cold-create dispatch wrapper now.
@@ -1732,6 +1762,21 @@ impl HostAgent {
 
         tracing::info!("host-agent shutting down");
         Ok(())
+    }
+}
+
+/// The session this host's durable binding store holds for a sandbox: the
+/// session a guest channel request from that sandbox acts for.
+fn bound_session(
+    bindings: &crate::bindings::BindingStore,
+    sandbox_id: engram_core::SandboxId,
+) -> Option<engram_core::SessionId> {
+    match bindings.find_by_sandbox(sandbox_id) {
+        Ok(record) => record.map(|r| r.session_id),
+        Err(e) => {
+            tracing::warn!(%sandbox_id, error = %e, "binding lookup for a guest channel failed");
+            None
+        }
     }
 }
 
