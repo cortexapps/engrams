@@ -158,6 +158,23 @@ jobs:
           fi
           python3 .github/scripts/detect-rebake-lanes.py --base "$BASE" --head HEAD
 
+      # Applied migrations are immutable: a change may add a file under
+      # deploy/migrations/ but not delete, rename or modify one. The base is
+      # the PR's merge base, the merge group's base, or the pushed commit's
+      # parent.
+      - name: Migrations are append-only
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          MQ_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) BASE="$(git merge-base "$PR_BASE" HEAD)" ;;
+            merge_group) BASE="$MQ_BASE" ;;
+            *) BASE="HEAD^" ;;
+          esac
+          .github/scripts/check-migrations-append-only.sh "$BASE" HEAD
+
       # `build-images` is gated on `images`/`images_matrix`. If either output is
       # renamed the job silently stops running and a Dockerfile change is
       # unvalidated again — the exact hole this PR closes, reopened quietly.
@@ -188,6 +205,12 @@ jobs:
             .github/scripts/detect-rebake-lanes.py --stdin <<< 'site/package.json'
           grep -qxF 'test_site=true' /tmp/lanes-site.env
           grep -qxF 'test_web=false' /tmp/lanes-site.env
+          grep -qxF 'test_rust=false' /tmp/lanes-site.env
+          # A migration-only change runs the Rust lanes (the migrator tests).
+          env GITHUB_OUTPUT=/tmp/lanes-mig.env python3 \
+            .github/scripts/detect-rebake-lanes.py --stdin \
+            <<< 'deploy/migrations/9999_example.sql'
+          grep -qxF 'test_rust=true' /tmp/lanes-mig.env
 
   # ADR 0122: the deploy templates are user-facing product surface once
   # the repo is open source — a broken chart or module is a broken

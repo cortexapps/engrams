@@ -263,7 +263,8 @@ CI_SELF_PATHS = [".github/workflows/ci.yml",
                  # touching ci.yml (ci-macos-vz.yml was folded into
                  # ci.yml; its old entry here was a dead path).
                  ".github/actions/",
-                 ".github/scripts/detect-rebake-lanes.py"]
+                 ".github/scripts/detect-rebake-lanes.py",
+                 ".github/scripts/check-migrations-append-only.sh"]
 PROTO_PATHS = ["crates/engram-protocol/proto/", "buf.gen.yaml"]
 WEB_PATHS = ["web/", "orchestrator/packages/spec-document/"]
 # The public docs + landing site (site/, Astro + Starlight). Its content is
@@ -284,7 +285,9 @@ ORCH_PATHS = ["orchestrator/",
               ".bun-version",
               "crates/engram-egress-proxy/policy/google-credential-denylist.json"]
 # A lockfile/manifest/toolchain bump recompiles the whole workspace.
-RUST_COMMON = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml"]
+# engram-postgres embeds deploy/migrations/ (`sqlx::migrate!`), outside any
+# crate directory: a migration change runs the migrator tests.
+RUST_COMMON = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "deploy/migrations/"]
 
 # ── per-image bake selectivity ─────────────────────────────────────────
 # The container-image matrix used to rebake ALL 5 images on any images-lane

@@ -338,8 +338,10 @@ and the site's CLI reference describe the user side.
 - **Applied migrations are checksum-immutable.** Never edit a migration that's already been
   applied (even a comment) — `sqlx` embeds checksums and the coordinator crashes on boot with
   a version mismatch. Add a new migration instead. Never delete or renumber one either: the
-  migrator skips applied versions it does not embed, so only the
-  `embedded_versions_have_no_new_gap` test in `engram-postgres` catches the gap that leaves.
+  migrator skips applied versions it does not embed. CI's "Migrations are append-only" step
+  fails a change that deletes, renames or modifies a file under `deploy/migrations/`, and the
+  `embedded_versions_have_no_new_gap` test in `engram-postgres` fails on a gap in the
+  embedded versions.
 - The coordinator runs migrations at boot; the orchestrator applies its own via the
   `drizzle-orm` migrator (not the `drizzle-kit` CLI — that's a devDependency stripped from the
   runtime image).
