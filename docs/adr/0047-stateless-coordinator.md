@@ -130,6 +130,10 @@ DashMap is deleted. Any replica's scanner now honors any replica's pin.
 
 ### 4. `git_broker_tokens` → `session_broker_tokens`
 
+_Amended: the per-session broker token is removed. Guest channels are
+authorized as the session of the calling VM (ADR 0023), so no coordinator
+reads or writes `session_broker_tokens`; a later release drops the table._
+
 Migration 0061 adds `session_broker_tokens` (session_id PK + the
 KEK-sealed envelope: wrapped_dek / nonce / ciphertext / key_id — the
 `session_secrets` shape). Hash-only storage was REJECTED during

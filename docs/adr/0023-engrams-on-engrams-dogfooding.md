@@ -126,8 +126,10 @@ An earlier version of this design put a per-session broker token in the guest an
 was removed when the proxy path shipped; a session from before that release was checkpointed
 and resumed on the new build.
 
-The in-session control seam (a dedicated vsock port, 1028, and a `ForgeSink`; an HTTP route
-for the ProcessBackend) remains for the session's OAuth cache operations.
+The in-session control seam (a dedicated vsock port, 1028, and a `ForgeSink`) remains for the
+session's OAuth cache operations. It is authorized by which VM is calling: the backend's per-VM
+listener names the sandbox, and the coordinator acts for the session currently bound to that
+sandbox on that host. The guest holds no credential for it.
 
 ### 4. Skills — the agent-facing discovery layer
 
