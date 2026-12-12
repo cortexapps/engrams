@@ -1306,6 +1306,239 @@ async fn session_durability_checks(ctx: &Ctx) {
     );
 }
 
+async fn claim_epoch(ctx: &Ctx, sid: SessionId) -> i64 {
+    match ctx
+        .meta
+        .op_enqueue_and_claim(sid, OpKind::Resume, serde_json::json!({}), None, "conf-pod")
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Claimed(op) => op.epoch.unwrap(),
+        other => panic!("expected a claim, got {other:?}"),
+    }
+}
+
+/// A row whose `first_active_at` is NULL though it was active: what a
+/// session that became active before the column existed looks like.
+async fn clear_first_active_at(ctx: &Ctx, sid: SessionId) {
+    match &ctx._pg {
+        Some(pg) => {
+            sqlx::query("UPDATE sessions SET first_active_at = NULL WHERE id = $1")
+                .bind(sid.as_uuid())
+                .execute(pg.store.pool())
+                .await
+                .unwrap();
+        }
+        None => ctx.sim.as_ref().unwrap().with_db_mut(|db| {
+            db.sessions.get_mut(&sid).unwrap().session.first_active_at = None;
+        }),
+    }
+}
+
+/// The first activation through each fenced path sets `first_active_at`,
+/// and `fenced_transition_session_with_events` into a terminal state sets
+/// `ended_at`.
+async fn session_clocks_on_fenced_paths(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let clocks = |id: SessionId| async move {
+        let s = meta.get_session(id).await.unwrap();
+        (s.first_active_at, s.ended_at)
+    };
+
+    let plain = meta
+        .create_session(spec("conf:fenced-plain"))
+        .await
+        .unwrap();
+    meta.transition_session_created(plain, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    let epoch = claim_epoch(ctx, plain).await;
+    ctx.clock.advance(Duration::from_secs(5));
+    let t = ctx.clock.now_utc();
+    meta.fenced_transition_session(
+        plain,
+        epoch,
+        SessionState::Active,
+        BindingDisposition::Retain,
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    assert_eq!(clocks(plain).await, (Some(t), None));
+
+    let events = meta
+        .create_session(spec("conf:fenced-events"))
+        .await
+        .unwrap();
+    meta.transition_session_created(events, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    let epoch = claim_epoch(ctx, events).await;
+    ctx.clock.advance(Duration::from_secs(5));
+    let t_active = ctx.clock.now_utc();
+    meta.fenced_transition_session_with_events(
+        events,
+        epoch,
+        SessionState::Active,
+        BindingDisposition::Retain,
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    assert_eq!(clocks(events).await, (Some(t_active), None));
+    ctx.clock.advance(Duration::from_secs(5));
+    let t_end = ctx.clock.now_utc();
+    meta.fenced_transition_session_with_events(
+        events,
+        epoch,
+        SessionState::Completed,
+        BindingDisposition::Detach,
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    assert_eq!(clocks(events).await, (Some(t_active), Some(t_end)));
+}
+
+/// `teleport_admit` (`active` → `evacuating`) touches neither clock. A
+/// `teleport_settle` back to `Active` keeps an existing `first_active_at`
+/// and sets it when it is NULL.
+async fn session_clocks_through_teleport_settle(ctx: &Ctx) {
+    use engram_core::types::teleport::TeleportSettle;
+    let settle_active = TeleportSettle {
+        error: "lost".into(),
+        session: Some(SessionState::Active),
+        entomb_source: false,
+    };
+
+    let req = teleport_admission_fixture(ctx).await;
+    let sid = req.session_id;
+    let first = ctx.meta.get_session(sid).await.unwrap().first_active_at;
+    assert!(first.is_some());
+
+    ctx.clock.advance(Duration::from_secs(5));
+    let row = admit_teleport(ctx, req.clone()).await;
+    let s = ctx.meta.get_session(sid).await.unwrap();
+    assert_eq!(s.status, SessionState::Evacuating);
+    assert_eq!((s.first_active_at, s.ended_at), (first, None));
+
+    ctx.clock.advance(Duration::from_secs(5));
+    assert!(ctx
+        .meta
+        .teleport_settle(row.id, 0, settle_active.clone())
+        .await
+        .unwrap());
+    let s = ctx.meta.get_session(sid).await.unwrap();
+    assert_eq!(s.status, SessionState::Active);
+    assert_eq!((s.first_active_at, s.ended_at), (first, None));
+
+    clear_first_active_at(ctx, sid).await;
+    // The settle detached the sandbox; admission needs a source binding.
+    ctx.meta
+        .fenced_assign_sandbox(
+            sid,
+            0,
+            Some(engram_core::SandboxId::new()),
+            Some(req.candidates[0]),
+        )
+        .await
+        .unwrap();
+    let row = admit_teleport(
+        ctx,
+        engram_core::types::teleport::TeleportAdmitRequest {
+            id: engram_core::TeleportId::new(),
+            ..req
+        },
+    )
+    .await;
+    assert_eq!(
+        ctx.meta.get_session(sid).await.unwrap().first_active_at,
+        None
+    );
+    ctx.clock.advance(Duration::from_secs(5));
+    let t = ctx.clock.now_utc();
+    assert!(ctx
+        .meta
+        .teleport_settle(row.id, 0, settle_active)
+        .await
+        .unwrap());
+    let s = ctx.meta.get_session(sid).await.unwrap();
+    assert_eq!((s.first_active_at, s.ended_at), (Some(t), None));
+}
+
+/// No store method writes the create-time fields after create: an
+/// ephemeral session with limits keeps them through every status writer it
+/// can reach, from create to `Dead`.
+async fn session_create_time_fields_survive_status_writes(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let host = durability_host(ctx, "conf-create-time").await;
+    let sid = SessionId::new();
+    meta.reserve_and_persist_create(
+        durability_ws(sid, SessionDurability::Ephemeral, Some(3600), Some(600)),
+        &[host],
+        0,
+    )
+    .await
+    .unwrap();
+    let want = (SessionDurability::Ephemeral, Some(3600), Some(600));
+    let check = |step: &'static str| async move {
+        let s = meta.get_session(sid).await.unwrap();
+        assert_eq!(
+            (s.durability, s.max_lifetime_secs, s.idle_ttl_secs),
+            want,
+            "after {step}"
+        );
+    };
+
+    meta.transition_session_created(sid, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    check("transition_session_created").await;
+    meta.transition_session(sid, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    meta.transition_session(sid, SessionState::Idle, BindingDisposition::Detach)
+        .await
+        .unwrap();
+    check("transition_session").await;
+    assert!(meta.enqueue_session_resume(sid, 0).await.unwrap());
+    check("enqueue_session_resume").await;
+    assert_eq!(
+        meta.place_queued_session(sid, 1024, 1, &[host], 0)
+            .await
+            .unwrap(),
+        Some(host)
+    );
+    check("place_queued_session").await;
+    meta.transition_session_created(sid, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    let epoch = claim_epoch(ctx, sid).await;
+    meta.fenced_transition_session_with_events(
+        sid,
+        epoch,
+        SessionState::Active,
+        BindingDisposition::Retain,
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    check("fenced_transition_session_with_events").await;
+    assert_eq!(
+        meta.mark_host_dead_if_lease_expired(host).await.unwrap(),
+        vec![(sid, SessionState::Active)]
+    );
+    check("mark_host_dead_if_lease_expired").await;
+    meta.fenced_transition_session(sid, epoch, SessionState::Dead, BindingDisposition::Detach)
+        .await
+        .unwrap()
+        .expect("fence holds");
+    check("fenced_transition_session").await;
+}
+
 /// Transition legality: illegal edges are Conflict, transitions return
 /// the PREVIOUS state, terminal states have no exits, missing rows are
 /// NotFound.
@@ -4835,6 +5068,18 @@ conformance!(
 conformance!(
     t_session_durability_checks,
     super::session_durability_checks
+);
+conformance!(
+    t_session_clocks_on_fenced_paths,
+    super::session_clocks_on_fenced_paths
+);
+conformance!(
+    t_session_clocks_through_teleport_settle,
+    super::session_clocks_through_teleport_settle
+);
+conformance!(
+    t_session_create_time_fields_survive_status_writes,
+    super::session_create_time_fields_survive_status_writes
 );
 conformance!(t_session_lifecycle, super::session_lifecycle);
 conformance!(
