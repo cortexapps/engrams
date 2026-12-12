@@ -18,7 +18,10 @@ import { integrationConnection, integrationEvent } from "../db/schema.ts";
 const DB_URL = process.env["ORCHESTRATOR_DATABASE_URL"];
 const dbReachable = DB_URL ? await checkDb() : false;
 
-const CONNECTION_ID = `test-int-events-${Date.now()}`;
+// Keys and ids take a random suffix, not a Date.now() stamp: two tests that
+// start in the same millisecond would share a stamp, and a filter by suffix
+// would then match the rows of the other test.
+const CONNECTION_ID = `test-int-events-${crypto.randomUUID()}`;
 
 describe("integration-event store (live PG)", () => {
   beforeAll(async () => {
@@ -52,7 +55,7 @@ describe("integration-event store (live PG)", () => {
 
   test.skipIf(!dbReachable)("a redelivery is a no-op on the delivery unique", async () => {
     const store = makeIntegrationEventStore();
-    const first = await store.record(input(`dup-${Date.now()}`));
+    const first = await store.record(input(`dup-${crypto.randomUUID()}`));
     expect(first.recorded).toBe(true);
     const again = await store.record({ ...input("x"), deliveryId: (await store.list(CONNECTION_ID, undefined, 1))[0]!.deliveryId });
     expect(again.recorded).toBe(false);
@@ -60,7 +63,7 @@ describe("integration-event store (live PG)", () => {
 
   test.skipIf(!dbReachable)("the sweep keeps the newest 20 per (connection, key)", async () => {
     const store = makeIntegrationEventStore();
-    const key = `retention-${Date.now()}`;
+    const key = `retention-${crypto.randomUUID()}`;
     for (let i = 0; i < INTEGRATION_EVENT_RETENTION_PER_KEY + 3; i += 1) {
       await store.record({
         ...input(`r-${key}-${i}`, key),
@@ -80,7 +83,7 @@ describe("integration-event store (live PG)", () => {
 
   test.skipIf(!dbReachable)("the sweep removes rows past the 7-day window", async () => {
     const store = makeIntegrationEventStore();
-    const key = `sweep-${Date.now()}`;
+    const key = `sweep-${crypto.randomUUID()}`;
     await store.record({ ...input(`old-${key}`, key), receivedAt: new Date(Date.now() - 8 * 24 * 3600 * 1000) });
     await store.record({ ...input(`new-${key}`, key), receivedAt: new Date() });
     const swept = await store.sweep(new Date());
@@ -91,13 +94,13 @@ describe("integration-event store (live PG)", () => {
 
   test.skipIf(!dbReachable)("observed event keys are distinct and sorted", async () => {
     const store = makeIntegrationEventStore();
-    const stamp = Date.now();
-    await store.record(input(`k1-${stamp}`, `zz-${stamp}`));
-    await store.record(input(`k2-${stamp}`, `aa-${stamp}`));
-    await store.record(input(`k3-${stamp}`, `aa-${stamp}`));
+    const suffix = crypto.randomUUID();
+    await store.record(input(`k1-${suffix}`, `zz-${suffix}`));
+    await store.record(input(`k2-${suffix}`, `aa-${suffix}`));
+    await store.record(input(`k3-${suffix}`, `aa-${suffix}`));
     const keys = await store.listObservedEventKeys(CONNECTION_ID);
-    const mine = keys.filter((k) => k.endsWith(String(stamp)));
-    expect(mine).toEqual([`aa-${stamp}`, `zz-${stamp}`]);
+    const mine = keys.filter((k) => k.endsWith(suffix));
+    expect(mine).toEqual([`aa-${suffix}`, `zz-${suffix}`]);
   });
 
   test.skipIf(!dbReachable)("connection delete cascades the ledger", async () => {
