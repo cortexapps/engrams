@@ -229,8 +229,7 @@ pub fn rendered_headers(
 ) -> Result<Vec<(String, String)>, InjectHeaderError> {
     let mut rendered: Vec<(&InjectEntry, String)> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let value =
-            engram_core::types::header_template::render(&entry.header_template, &entry.secret());
+        let value = entry.rendered_value();
         if let Some((existing_entry, existing_value)) = rendered.iter().find(|(existing, _)| {
             existing
                 .header_name
@@ -445,11 +444,14 @@ mod tests {
         let req = b"GET /octo/repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
                     Host: github.com\r\nAuthorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\n\r\n"
             .to_vec();
-        let e = entry(
-            "Authorization",
-            "Basic {basic:x-access-token}",
-            "ghs_example",
-        );
+        let e = InjectEntry {
+            purpose: CredentialPurpose::git(),
+            ..entry(
+                "Authorization",
+                "Basic {basic:x-access-token}",
+                "ghs_example",
+            )
+        };
         let out = inject_headers(req, &[&e]).unwrap();
         let s = std::str::from_utf8(&out).unwrap();
         assert_eq!(s.to_ascii_lowercase().matches("authorization:").count(), 1);

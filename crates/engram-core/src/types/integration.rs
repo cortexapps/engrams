@@ -222,7 +222,8 @@ pub struct IntegrationInject {
     pub hosts: Vec<String>,
     pub header_name: String,
     /// Rendered by [`crate::types::header_template::render`] (e.g.
-    /// `"Bearer {}"`, `"{}"`, `"Basic {basic:x-access-token}"`).
+    /// `"Bearer {}"`, `"{}"`; `"Basic {basic:x-access-token}"` only on the
+    /// coordinator's git host entry).
     pub header_template: String,
     /// A `SecretStore` reference (e.g. `"datadog-api-key"`) the coordinator
     /// resolves to a value host-side. NEVER a secret value itself. Empty when

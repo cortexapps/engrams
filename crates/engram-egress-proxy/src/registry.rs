@@ -112,7 +112,7 @@ impl std::fmt::Debug for SecretEntry {
 #[derive(Clone, Debug)]
 pub struct InjectEntry {
     pub header_name: String,
-    /// Rendered by [`engram_core::types::header_template::render`].
+    /// Rendered by [`InjectEntry::rendered_value`].
     pub header_template: String,
     /// Hosts (SNI) this injection applies to.
     pub allow: HostList,
@@ -146,9 +146,23 @@ impl InjectEntry {
             .is_some_and(|source| !self.cred.usable(source.expiry_is_hard()))
     }
 
+    /// The header value: the template rendered around the current secret for
+    /// this entry's purpose.
+    pub fn rendered_value(&self) -> String {
+        engram_core::types::header_template::render(
+            &self.header_template,
+            &self.secret(),
+            &self.purpose,
+        )
+    }
+
     /// Every form of the current secret the rendered header carries.
     pub fn secret_forms(&self) -> Vec<String> {
-        engram_core::types::header_template::secret_forms(&self.header_template, &self.secret())
+        engram_core::types::header_template::secret_forms(
+            &self.header_template,
+            &self.secret(),
+            &self.purpose,
+        )
     }
 
     /// WS4: if this is a refreshable (minted) entry within 5 min of expiry,
@@ -1240,10 +1254,7 @@ mod tests {
         e.refresh_if_stale(SessionId::new(), &r).await;
         assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(e.secret(), "fresh-token");
-        assert_eq!(
-            engram_core::types::header_template::render(&e.header_template, &e.secret()),
-            "Bearer fresh-token"
-        );
+        assert_eq!(e.rendered_value(), "Bearer fresh-token");
         assert_eq!(*r.purposes.lock(), vec![CredentialPurpose::api()]);
     }
 
@@ -1329,7 +1340,8 @@ mod tests {
             e.secret_forms(),
             engram_core::types::header_template::secret_forms(
                 "Basic {basic:x-access-token}",
-                "ghs_fresh"
+                "ghs_fresh",
+                &CredentialPurpose::git()
             )
         );
     }
