@@ -672,6 +672,9 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         if (resp.status === 401 || resp.status === 403) {
           return { ok: false, message: `${host} rejected the credential (HTTP ${resp.status})` };
         }
+        if (c.test && (resp.status < 200 || resp.status >= 300)) {
+          return { ok: false, message: `Could not verify the credential with ${host} (HTTP ${resp.status})` };
+        }
         // Body-auth providers (Slack) signal failure INSIDE a 200:
         // {"ok":false,"error":"invalid_auth"}. Judge the body, not just the
         // status, when the response parses as JSON with an explicit ok:false.
@@ -691,7 +694,11 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         } catch {
           // Not JSON — the status verdict stands.
         }
-        return { ok: true, message: `Reached ${host} · HTTP ${resp.status} · credential accepted` };
+        // A custom API can have no route at the default path. In that
+        // case the response proves only that the host is reachable.
+        const reached = `Reached ${host} · HTTP ${resp.status}`;
+        if (!c.test) return { ok: true, message: `${reached} · no credential test configured` };
+        return { ok: true, message: `${reached} · credential accepted` };
       } catch (err) {
         const message = err instanceof ConnectError ? err.rawMessage : String(err);
         return { ok: false, message };
