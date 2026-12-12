@@ -398,6 +398,7 @@ impl std::error::Error for StringError {}
 /// A program the network code runs. The host-agent runtime image
 /// (`docker/host-agent.Dockerfile`) must carry each one; a unit test
 /// checks that the image installs the package that ships it.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostBin {
     Ip,
@@ -405,6 +406,7 @@ enum HostBin {
     Restore(Family),
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl HostBin {
     #[cfg(test)]
     const ALL: [HostBin; 5] = [
