@@ -56,7 +56,7 @@ data:
   {{- end }}
   ENGRAM_GCP_PROJECT_ID: {{ .Values.secrets.gcpProjectId | quote }}
   {{- end }}
-  # Git forge (ADR 0023). `none` disables the seam; `github` needs an App
+  # GitHub App (ADR 0023). `none` leaves it to the org secrets; `github` needs an App
   # ID (non-secret, here) + a private key (a Secret — see deployment.yaml).
   ENGRAM_GIT_FORGE: {{ .Values.forge.provider | quote }}
   {{- if eq .Values.forge.provider "github" }}

@@ -1,7 +1,8 @@
 # ADR 0023: Engrams on engrams — dogfooding the product plane
 
 Status: 2026-05-29 — **Accepted.** P1 (the dogfood loop) is shipped; see the commit chain and
-the one design divergence below. The micro-VM substrate is mature (ADRs 0019–0022). This
+the one design divergence below. Amended: git credentials are injected at the egress proxy (§3);
+the askpass path is removed. The micro-VM substrate is mature (ADRs 0019–0022). This
 ADR opens the *product* plane: the surfaces that turn engrams from a sandbox orchestrator into
 a product an org actually drives — git handoff, integrations (Slack/Linear), identity — and
 the dev loop where we build those surfaces by **running agents inside engrams sessions**. P1
@@ -107,33 +108,26 @@ converge on one answer: **Coder** injects `GIT_ASKPASS` and fetches a server-hel
 demand ("the workspace stores no long-lived secret"); **Gitpod** mounts a `gp` credential
 helper for "temporary credentials"; **Codespaces** registers `gh` as the helper; **OpenHands**
 stores tokens server-side and refreshes lazily. The shape: **the control plane is the token
-authority and holds the only durable secret (the App private key); the sandbox holds nothing
-durable and fetches a fresh credential on demand via a `GIT_ASKPASS` helper; refresh is lazy
-and server-side.** We adopt it.
+authority and holds the only durable secret (the App private key); refresh is lazy and
+server-side.** We adopt it, and go one step further: the sandbox holds no git credential at
+all.
 
-Mechanism — the **in-session forge seam**: a coord HTTP surface
-(`GET /sessions/:id/git-credential`, `POST /sessions/:id/pull-request`) authorized by a
-**per-session broker token** (the only engram credential placed in the guest — session-scoped,
-least-privilege, the cloud-metadata-server identity model). `git push` is stock git; the
-askpass supplies a fresh token transparently per op, so **token expiry is invisible in-guest**.
-Two transports:
+Mechanism — **the egress proxy injects the credential.** git smart-HTTP is
+header-authenticated: the session's host proxy adds `Authorization` (git's Basic
+`x-access-token` form of the installation token) to the git requests the session's
+capabilities cover, so git gets no 401 and never asks for a credential. The coordinator
+derives those entries from the capabilities on every boot, resume and teleport, and the proxy
+asks the coordinator for a fresh token shortly before the old one expires, so **token expiry
+is invisible in-guest**. The guest holds no git credential and no credential configuration
+(ADR 0056, "git credentials at the egress proxy").
 
-- **ProcessBackend / `--mode=all`** — the guest shares host networking; it hits the coord
-  forge API on loopback directly.
-- **Firecracker** (the priority for product features) — reuse the **proven guest→host harness
-  vsock channel** (port 1026, `engram-harness-proto` framing): add
-  `GuestRequest::{FetchGitCredential, CreatePullRequest}` ⇄ `GuestResponse`, handled host-side
-  and forwarded to the coord forge API. No new vsock port, no per-backend plumbing.
-  _(Shipped differently — a dedicated forge vsock port + a `ForgeSink`; see the divergence note
-  under Status.)_
+An earlier version of this design put a per-session broker token in the guest and had a
+`GIT_ASKPASS` helper fetch the installation token from the coordinator per git operation. It
+was removed when the proxy path shipped; a session from before that release was checkpointed
+and resumed on the new build.
 
-Short-lived creds in-guest are acceptable (single-org trusted-tenant assumption — DESIGN.md),
-so the egress-proxy secret-substitution approach is **dropped** (not deferred): it's an
-exfiltration-prevention pattern, orthogonal to expiry, absent on ProcessBackend, and would
-require Basic-auth-aware MITM substitution for git's base64 `Authorization: Basic` headers.
-
-The forge seam is the **general mechanism for handing a short-lived, mediated capability to an
-in-session agent** — Slack/Linear integrations ride the same seam later.
+The in-session control seam (a dedicated vsock port, 1028, and a `ForgeSink`; an HTTP route
+for the ProcessBackend) remains for the session's OAuth cache operations.
 
 ### 4. Skills — the agent-facing discovery layer
 
