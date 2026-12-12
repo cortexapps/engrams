@@ -1,10 +1,10 @@
--- The header values an API caller gives in the typed session policy of a
--- session create, sealed under the deployment KEK with the same envelope
--- as session_secrets, plus associated data that binds each row to its
--- session id. The plaintext is a JSON map from the key that the
--- session's integration policy names (IntegrationInject.session_value) to
--- the header value. The values are kept apart from session_secrets because
--- that map is replayed into the guest env, and these must never reach it.
+-- The values that a session policy's `session_value` inject entries name,
+-- taken out of the create request's `secrets` and sealed under the
+-- deployment KEK with the same envelope as session_secrets, plus associated
+-- data that binds each row to its session id. The plaintext is a JSON map
+-- from that key to the header value. The values are kept apart from
+-- session_secrets because that map is replayed into the guest env, and these
+-- must never reach it.
 --
 -- Invariant: a session in a terminal state (completed, failed, dead) has
 -- no row here. The store deletes the row in the transaction of every status

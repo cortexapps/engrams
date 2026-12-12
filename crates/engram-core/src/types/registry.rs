@@ -209,8 +209,8 @@ pub struct SessionBrokerToken {
 ///
 /// A row in `session_credential_values` has the same envelope, and its
 /// AEAD associated data binds it to its session id. The plaintext is the
-/// JSON map of the header values an API caller gave in the typed session
-/// policy at create, keyed by `IntegrationInject::session_value`.
+/// JSON map of the values that the session policy's `session_value` entries
+/// name, taken out of the create request's `secrets`.
 #[derive(Clone, Debug)]
 pub struct SessionSecrets {
     pub session_id: crate::SessionId,

@@ -214,16 +214,17 @@ pub struct IntegrationInject {
     /// Mutually exclusive with `secret_ref`. NEVER a value.
     #[serde(default)]
     pub mint_source: Option<CredentialMintSource>,
-    /// The key of a header value the API caller supplied at create. The
-    /// coordinator holds the value KEK-sealed per session and resolves the
-    /// key host-side. Only the typed create field writes this source; it is
-    /// mutually exclusive with `secret_ref` and `mint_source`. NEVER a value.
+    /// A key of the create request's `secrets` map whose value is this
+    /// entry's whole header value. At create the coordinator takes the value
+    /// out of `secrets` (so it never enters the guest env) and seals it per
+    /// session; it resolves the key host-side. Mutually exclusive with
+    /// `secret_ref` and `mint_source`. NEVER a value.
     #[serde(default)]
     pub session_value: Option<String>,
-    /// When a static value stops being valid. After this instant the egress
-    /// proxy refuses every request this entry covers instead of sending the
-    /// value. `None` = no expiry. Not used with `mint_source`, whose expiry
-    /// comes from each mint.
+    /// When a `session_value` stops being valid. After this instant the
+    /// egress proxy refuses every request this entry covers instead of
+    /// sending the value. `None` = no expiry. Only a `session_value` entry
+    /// may set it.
     #[serde(default)]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Request shapes this injection gates + applies to. Empty = any.

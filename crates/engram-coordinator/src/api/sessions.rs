@@ -1380,7 +1380,7 @@ async fn prepare_inner(
     capabilities: Vec<String>,
     // ADR 0056 (B′): the orchestrator-compiled integration policy, if any.
     integration_policy: Option<engram_core::types::IntegrationPolicy>,
-    // The typed session policy's credential values, still to be sealed (create only).
+    // The values named by `session_value` entries, still to be sealed (create only).
     credential_values: Option<crate::session_credentials::CredentialValues>,
     // ADR 0062: the selected harness name (catalog key) — resolved to the dyn_0
     // catalog mount + argv, and persisted so queue/resume can reconstruct it.

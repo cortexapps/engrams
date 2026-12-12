@@ -11,8 +11,8 @@
 //!      static-mapped fake upstream.
 //!   3. Placeholder substitution — the upstream sees the real
 //!      secret value, the in-VM env never had it.
-//!   4. Header inject — a static credential, as a typed session policy
-//!      gives it, reaches the upstream; no guest process holds its value.
+//!   4. Header inject — a per-session static credential reaches the
+//!      upstream; no guest process holds its value.
 //!
 //! Heavy: bakes a debian-slim rootfs with curl, builds a substrate
 //! that includes the engram CA, boots an FC microVM, configures

@@ -58,7 +58,7 @@ pub struct SessionCreateWriteSet {
     /// KEK-sealed BEFORE this call — async crypto has no place inside a DB
     /// transaction. `None` when there are no per-request secret overrides.
     pub sealed_secrets: Option<SessionSecrets>,
-    /// The header values of the typed session policy, KEK-sealed before this
+    /// The values named by the policy's `session_value` entries, KEK-sealed before this
     /// call like `sealed_secrets`. `None` when the request gave none.
     pub sealed_credential_values: Option<SessionSecrets>,
     /// ADR 0056: profile-granted capabilities, already parsed + validated.
@@ -3280,7 +3280,7 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Option<SessionSecrets>, MetaError>;
     async fn delete_session_secrets(&self, session_id: SessionId) -> Result<(), MetaError>;
 
-    /// The sealed header values of the session's typed session policy
+    /// The sealed values named by the session policy's `session_value` entries
     /// (`session_credential_values`), or `None` when the create gave none or
     /// the session is terminal. The row is written inside
     /// `reserve_and_persist_create`'s transaction and deleted by the store

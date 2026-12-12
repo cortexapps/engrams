@@ -125,7 +125,7 @@ pub(crate) struct BootInputs {
     /// inner`'s shared shape; nothing downstream of `boot_prepared` reads it
     /// any more.
     pub deferred_session_secrets: Option<HashMap<String, String>>,
-    /// The typed session policy's PLAINTEXT credential values, carried like
+    /// The PLAINTEXT values named by the policy's `session_value` entries, carried like
     /// `deferred_session_secrets`: `boot_prepared` takes and seals them into
     /// the write set. The boot reads the sealed row, never this field.
     pub credential_values: Option<crate::session_credentials::CredentialValues>,
