@@ -278,10 +278,10 @@ mod guest_policy;
 
 use guest_policy::REDIRECTED;
 pub use guest_policy::{
-    guest_chain_rules, is_jump_to, parse_save, policy_drift, restore_script, Drift, Family,
-    GuestPorts, InstalledPolicy, OwnedChain, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN,
-    GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN, GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN,
-    GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
+    guest_chain_rules, is_jump_to, is_owned_chain, is_owned_comment, parse_save, policy_drift,
+    restore_script, sweep, Drift, Family, GuestPorts, InstalledPolicy, OwnedChain, Sweep,
+    GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN,
+    GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 
 /// Name prefix of a guest TAP: a cold-path TAP in the host root netns,
@@ -637,7 +637,8 @@ const RESTORE_ATTEMPTS: u32 = 4;
 
 /// Apply the host-wide guest network policy. Idempotent, and declarative
 /// across restarts: the owned chains are rebuilt from the current
-/// arguments, and the rules of the earlier ruleset shape are removed.
+/// arguments, and every owned rule and chain the current policy does
+/// not define is removed (see [`sweep`]).
 /// Returns the installed policy, which [`reassert_guest_policy`] keeps
 /// in place.
 #[cfg(target_os = "linux")]
