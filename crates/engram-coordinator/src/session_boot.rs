@@ -666,13 +666,11 @@ fn map_restore_error(e: engram_core::SandboxError) -> ApiError {
     }
 }
 
-/// Issue #535 (c): the SANDBOX-INDEPENDENT half of what `build_egress_
-/// policy` used to compute inline — `injects` (`resolve_inject_entries`,
-/// which can round-trip an external mint provider) and `observes` are both
-/// resolved by the overlapped env/egress leg in `boot_on_reserved_host`,
-/// concurrently with the restore RPC, since neither needs a `sandbox_id`.
-/// This function is the remaining sandbox-DEPENDENT half: fetch `guest_ip`
-/// and assemble the final policy. `None` when the backend exposes no guest
+/// The sandbox-dependent half of the session egress policy: fetch `guest_ip`
+/// and assemble the final policy. The sandbox-independent half (`injects`,
+/// which can call an external mint provider, and `observes`) is resolved by
+/// the overlapped env/egress leg in `boot_on_reserved_host`, at the same time
+/// as the restore RPC. `None` when the backend exposes no guest
 /// IP (process backend / some VZ configs) — the caller synthesizes an
 /// unspecified-IP fallback.
 struct ResolvedEgressPolicy {
@@ -1311,10 +1309,6 @@ pub(crate) async fn refresh_inject_header(
         .await?;
     Ok(mint_inject_header(state, session_id, source, &caps).await)
 }
-
-// ADR 0057: `egress_secret_entries` (manifest-secret → egress pairing) is
-// retired — the per-secret broker entries are built in
-// `crate::api::sessions::resolve_policy_secrets` from the session policy.
 
 #[cfg(test)]
 mod capture_egress_tests {

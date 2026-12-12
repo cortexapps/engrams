@@ -24,9 +24,8 @@ pub(crate) const DEFAULT_DISK_GIB: u32 = 20;
 // design; the disk-only recovery flavor now overlays the session's persisted
 // slot selections (`materialize_cold_boot`).
 
-/// ADR 0057: resolve the session policy's secrets into (env additions, broker
-/// egress entries). The image manifest no longer declares secrets — the
-/// profile-compiled policy is the sole source.
+/// Resolve the session policy's secrets into (env additions, broker egress
+/// entries). The session policy is the only source of secrets.
 ///
 /// Each secret's `secret_ref` is resolved via the composed `SecretStore` (the
 /// org-secret backend layered ahead of the deployment one). A `literal` secret
@@ -104,8 +103,7 @@ pub(crate) async fn resolve_explicit_secret_ref(
 /// Pure: install one resolved secret value into the env (`literal`) or as a
 /// broker placeholder + egress entry. The placeholder written to the env is the
 /// SAME string put on the entry (built once here), so broker substitution
-/// authenticates by construction — what used to be a cross-module coupling
-/// (`apply_secrets_to_env` ⇄ `egress_secret_entries`) is now one function.
+/// authenticates by construction.
 fn install_policy_secret(
     env: &mut HashMap<String, String>,
     entries: &mut Vec<engram_core::types::egress::EgressSecretEntry>,
@@ -1416,10 +1414,9 @@ async fn prepare_inner(
     // per session and resolved from the catalog below (`resolve_harness`). The
     // image's `[harness]` block, if any legacy one survives, is ignored here.
 
-    // -------- ADR 0057: resolve the session policy's secrets --------
-    // The image manifest no longer declares secrets; the profile-compiled
-    // policy is the sole source. Literal secrets fold into the guest env;
-    // broker secrets become egress substitution entries (placeholder in env).
+    // -------- Resolve the session policy's secrets --------
+    // Literal secrets fold into the guest env; broker secrets become egress
+    // substitution entries (placeholder in env).
     let secret_ctx = SecretContext {
         repo: &image_repo,
         image_tag: &image_tag,
@@ -1447,9 +1444,9 @@ async fn prepare_inner(
     // the queue path (empty identity_env, no Literal overrides) keeps exactly
     // today's behavior.
     let mut deferred_map: HashMap<String, String> = HashMap::new();
-    // Per-request `secrets` overrides are literal env injected verbatim (and
-    // sealed for resume). ADR 0057: no manifest `secret_mode` gate any more —
-    // an override is inherently a literal value the caller supplied.
+    // Per-request `secrets` overrides are literal env, injected verbatim and
+    // sealed for resume. The values that inject entries name are already
+    // gone from this map (`session_credentials::take`).
     if let Some(overrides) = secret_overrides.as_ref() {
         for (name, value) in overrides {
             spec_env.insert(name.clone(), value.clone());
@@ -1489,11 +1486,8 @@ async fn prepare_inner(
     // runs, the row has existed since `reserve_and_persist_create` committed
     // the whole write-set transactionally (issue #535 (b)), so the FK it
     // mints against (`session_broker_tokens` → `sessions.id`) is always
-    // satisfiable. This used to be a hazard here (the pre-#535 shape minted
-    // straight off `prepare_inner`, before any row existed at all — the
-    // git-credential-injection regression on the gRPC create path); it's
-    // dead by construction now, not by convention. The git config rides
-    // `BootInputs` so the deferred injection can stamp the forge owner.
+    // satisfiable. The git config rides `BootInputs` so the deferred
+    // injection can stamp the forge owner.
     // ADR 0062: resolve the per-session harness from the catalog → the AgentSpec
     // the backend execs + the `dyn_0` mount carrying the current catalog
     // generation. `None` for a dev VM (no harness, dyn_0 stays sentinel).
