@@ -614,13 +614,27 @@ where
                 }
             }
             completed = active.next(), if !active.is_empty() => {
-                if let Some(Err(error)) = completed {
-                    tracing::warn!(
-                        %error,
-                        %context.session_id,
-                        target = context.sni,
-                        "HTTP/2 stream forwarding failed",
-                    );
+                match completed {
+                    // The stream already got its denial response, so this is
+                    // the policy working, as on the HTTP/1 path.
+                    Some(Err(error)) if policy_denial_status(&error).is_some() => {
+                        tracing::info!(
+                            %error,
+                            %context.session_id,
+                            target = context.sni,
+                            outcome = "denied",
+                            "egress rejected an HTTP/2 stream by policy",
+                        );
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(
+                            %error,
+                            %context.session_id,
+                            target = context.sni,
+                            "HTTP/2 stream forwarding failed",
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1244,8 +1258,10 @@ fn inject_h2_headers(
     for (name, value) in inject::rendered_headers(entries)? {
         let name = http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| InterceptError::InvalidInjectedHeader(name.clone()))?;
-        let value = http::HeaderValue::from_str(&value)
+        let mut value = http::HeaderValue::from_str(&value)
             .map_err(|_| InterceptError::InvalidInjectedHeader(name.to_string()))?;
+        // HPACK then never adds the credential to the dynamic table.
+        value.set_sensitive(true);
         headers.remove(&name);
         headers.insert(name, value);
     }
@@ -3060,6 +3076,110 @@ mod hardening_tests {
 
         release_slow.notify_waiters();
         assert_eq!(slow_response.await.unwrap().status(), 200);
+        drop(guest);
+        guest_connection.abort();
+        upstream.abort();
+        proxy.abort();
+    }
+
+    /// A static session credential on HTTP/2: the upstream gets the host's
+    /// value in place of the guest's header, and once `expires_at` passes, a
+    /// new stream on the same connection gets a 403 and never reaches the
+    /// upstream.
+    #[tokio::test]
+    async fn h2_static_credential_is_injected_then_refused_after_expiry() {
+        const VALUE: &str = "Basic c2Vzc2lvbi12YWx1ZQ==";
+        let (guest_io, proxy_guest_io) = tokio::io::duplex(64 * 1024);
+        let (proxy_upstream_io, upstream_io) = tokio::io::duplex(64 * 1024);
+        let expires_at = crate::time_source::wall_now() + chrono::Duration::milliseconds(500);
+
+        let proxy = tokio::spawn(async move {
+            let inject = InjectEntry {
+                header_name: "X-Session-Credential".into(),
+                header_template: "{}".into(),
+                allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+                policy: RequestPolicy::default(),
+                mint_source: None,
+                cred: RefreshableCred::new(VALUE.into(), Some(expires_at)),
+            };
+            run_h2(
+                proxy_guest_io,
+                proxy_upstream_io,
+                StreamContext {
+                    sni: "git.example.test",
+                    port: 443,
+                    secrets: &[],
+                    injects: &[&inject],
+                    observes: &[],
+                    foreign_placeholders: &[],
+                    session_id: SessionId::new(),
+                    sink: None,
+                    refresher: None,
+                },
+            )
+            .await
+        });
+
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        let upstream = tokio::spawn(async move {
+            let mut server = h2::server::handshake(upstream_io).await.unwrap();
+            while let Some(Ok((request, mut respond))) = server.accept().await {
+                let values: Vec<String> = request
+                    .headers()
+                    .get_all("x-session-credential")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect();
+                seen_tx
+                    .send((request.uri().path().to_string(), values))
+                    .unwrap();
+                respond
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+            }
+        });
+
+        let (mut guest, guest_connection) = h2::client::handshake(guest_io).await.unwrap();
+        let guest_connection = tokio::spawn(guest_connection);
+        let request = |path: &str| {
+            http::Request::builder()
+                .method("GET")
+                .uri(format!("https://git.example.test{path}"))
+                .header("x-session-credential", "guest-chosen-value")
+                .body(())
+                .unwrap()
+        };
+
+        guest = guest.ready().await.unwrap();
+        let (before, _) = guest.send_request(request("/before"), true).unwrap();
+        assert_eq!(before.await.unwrap().status(), 200);
+        assert_eq!(
+            seen_rx.recv().await.unwrap(),
+            ("/before".to_string(), vec![VALUE.to_string()])
+        );
+
+        let wait = (expires_at - crate::time_source::wall_now())
+            .to_std()
+            .unwrap_or_default();
+        tokio::time::sleep(wait + std::time::Duration::from_millis(50)).await;
+
+        guest = guest.ready().await.unwrap();
+        let (after, _) = guest.send_request(request("/after"), true).unwrap();
+        let after = after.await.unwrap();
+        assert_eq!(after.status(), 403);
+        let mut body = after.into_body();
+        let mut denial = Vec::new();
+        while let Some(data) = body.data().await {
+            denial.extend_from_slice(&data.unwrap());
+        }
+        let denial = String::from_utf8(denial).unwrap();
+        assert!(denial.contains("expired"), "{denial}");
+        assert!(!denial.contains(VALUE), "{denial}");
+        assert!(
+            seen_rx.try_recv().is_err(),
+            "nothing reaches the upstream after expiry"
+        );
+
         drop(guest);
         guest_connection.abort();
         upstream.abort();
