@@ -216,9 +216,10 @@ fn compile(
     Ok((policy, values))
 }
 
-/// The credential's parsed and normalized hosts. Each must be covered by the
-/// session's allowlist: an exact host by any matching entry, a wildcard only
-/// by the same wildcard.
+/// The credential's parsed and normalized hosts. Each is an exact host name
+/// covered by the session's allowlist. A wildcard is refused: the guest
+/// picks the TLS server name, so a value sent to `*.example.test` would also
+/// go to any name under it that someone else controls.
 fn credential_hosts(
     credential: &HeaderCredential,
     allowed: &HostList,
@@ -233,11 +234,13 @@ fn credential_hosts(
     let mut hosts = Vec::with_capacity(credential.hosts.len());
     for raw in &credential.hosts {
         let (spec, normalized) = parse_host(raw, &format!("{field}.hosts"))?;
-        let covered = match &spec {
-            HostSpec::Exact(host) => allowed.matches(host),
-            HostSpec::Wildcard { .. } => allowed.specs.contains(&spec),
+        let HostSpec::Exact(host) = &spec else {
+            return Err(bad(format!(
+                "{field}.hosts: `{raw}` is a wildcard; a credential goes only to exact \
+                 host names"
+            )));
         };
-        if !covered {
+        if !allowed.matches(host) {
             return Err(bad(format!(
                 "{field}.hosts: `{normalized}` is not covered by egress.allow_hosts"
             )));
@@ -489,11 +492,24 @@ mod tests {
         };
         assert!(ok(&["git.example.test"], "git.example.test"));
         assert!(ok(&["*.example.test"], "git.example.test"));
-        assert!(ok(&["*.example.test"], "*.example.test"));
         assert!(!ok(&["git.example.test"], "api.example.test"));
-        assert!(!ok(&["git.example.test"], "*.example.test"));
         assert!(!ok(&["*.example.test"], "a.b.example.test"));
         assert!(!ok(&[], "git.example.test"));
+    }
+
+    /// The guest picks the TLS server name, so a wildcard would send the value
+    /// to any name under it.
+    #[test]
+    fn credential_hosts_are_exact_names() {
+        let message = compile_err(&egress(
+            &["*.example.test"],
+            vec![credential(
+                &["*.example.test"],
+                "Authorization",
+                "Bearer t1",
+            )],
+        ));
+        assert!(message.contains("wildcard"), "{message}");
     }
 
     #[test]
@@ -586,15 +602,6 @@ mod tests {
             vec![
                 credential(&["git.example.test"], "Authorization", "Bearer t1"),
                 credential(&["GIT.example.test"], "authorization", "Bearer t2"),
-            ],
-        ));
-        assert!(message.contains("egress.credentials[0]"), "{message}");
-        // A wildcard and an exact host it matches overlap.
-        let message = compile_err(&egress(
-            &["*.example.test"],
-            vec![
-                credential(&["*.example.test"], "Authorization", "Bearer t1"),
-                credential(&["git.example.test"], "Authorization", "Bearer t2"),
             ],
         ));
         assert!(message.contains("egress.credentials[0]"), "{message}");

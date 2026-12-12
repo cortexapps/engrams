@@ -826,6 +826,19 @@ X-Injected: 1",
             "",
             "control character",
         ),
+        (
+            app::SessionEgress {
+                allow_hosts: vec!["*.example.test".into()],
+                credentials: vec![app::HeaderCredential {
+                    hosts: vec!["*.example.test".into()],
+                    header_name: "Authorization".into(),
+                    header_value: "Bearer t1".into(),
+                    expires_at: None,
+                }],
+            },
+            "",
+            "wildcard",
+        ),
     ];
     for (egress, policy_json, expected) in cases {
         let err = client

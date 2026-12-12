@@ -407,9 +407,11 @@ export const SessionEgressSchema: GenMessage<SessionEgress> = /*@__PURE__*/
  */
 export type HeaderCredential = Message<"engram.app.v1.HeaderCredential"> & {
   /**
-   * Host patterns this header goes to. Each one must also be covered by
-   * `SessionEgress.allow_hosts` (a wildcard only by the same wildcard). At
-   * least one, at most 16.
+   * The exact host names this header goes to. A wildcard is not accepted
+   * here, because the program in the session chooses the host name it
+   * connects to: a wildcard would send the value to any name under it,
+   * including one that someone else controls. Each name must also be
+   * allowed by `SessionEgress.allow_hosts`. At least one, at most 16.
    *
    * @generated from field: repeated string hosts = 1;
    */
