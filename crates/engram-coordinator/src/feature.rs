@@ -12,6 +12,7 @@
 
 use engram_core::types::integration::{CredentialMintSource, IntegrationPolicy};
 use engram_core::types::session::Session;
+use engram_core::SessionId;
 
 use crate::api::sessions::CreateSessionRequest;
 use crate::error::ApiError;
@@ -76,7 +77,8 @@ const FEATURE_ENV: &[(&str, Feature)] = &[
 
 /// Refuse to boot when the environment configures a feature this build does
 /// not include: the build would ignore that configuration. `var` reads one
-/// variable; an empty value counts as unset.
+/// variable; an empty value counts as unset. Public because the coordinator
+/// binary (`src/main.rs`, its own crate target) runs it before migrations.
 pub fn check_env(var: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     match FEATURE_ENV.iter().find(|(name, feature)| {
         !feature.enabled() && var(name).is_some_and(|v| !v.trim().is_empty())
@@ -120,7 +122,8 @@ impl Needs<'_> {
     }
 }
 
-/// The parts of a policy that need a feature: each mint authority.
+/// The parts of a policy that need a feature: each inject credential and
+/// each minted tunnel.
 fn policy_needs(policy: &IntegrationPolicy) -> impl Iterator<Item = (Feature, &'static str)> + '_ {
     let IntegrationPolicy {
         injects,
@@ -136,10 +139,17 @@ fn policy_needs(policy: &IntegrationPolicy) -> impl Iterator<Item = (Feature, &'
         // injects and tunnels above.
         guest_services: _,
     } = policy;
+    // A static inject names a connector secret, which only the org-secret
+    // store holds; an entry with neither a source nor a ref is skipped at boot.
     let injects = injects
         .iter()
-        .filter_map(|inject| inject.mint_source.as_ref())
-        .map(|source| (mint_source_feature(source), "a minted inject credential"));
+        .filter_map(|inject| match &inject.mint_source {
+            Some(source) => Some((mint_source_feature(source), "a minted inject credential")),
+            None if !inject.secret_ref.trim().is_empty() => {
+                Some((Feature::Integrations, "a static inject credential"))
+            }
+            None => None,
+        });
     let tunnels = tunnels
         .iter()
         .filter_map(|tunnel| tunnel.mint_source.as_ref())
@@ -174,9 +184,13 @@ fn create_needs(req: &CreateSessionRequest) -> Needs<'_> {
         selected_skills,
         // Applies only to `prompt`.
         harness_mode: _,
+        // An identifier only.
         requested_session_id: _,
+        // Every build boots images.
         image: _,
+        // Literal values for the guest env; nothing to resolve or mint.
         secrets: _,
+        // Host-proxy routing between the session's own ports.
         apps: _,
     } = req;
     let harness = [
@@ -195,8 +209,9 @@ fn create_needs(req: &CreateSessionRequest) -> Needs<'_> {
     }
 }
 
-/// Refuse to boot, restore, or move a stored session that needs a feature
-/// this build does not include. A build with every feature reads nothing.
+/// Refuse to boot, restore, move, prompt, or exec into a stored session that
+/// needs a feature this build does not include. A build with every feature
+/// reads nothing.
 pub(crate) async fn check_stored(state: &SharedState, session: &Session) -> Result<(), ApiError> {
     if Feature::ALL.iter().all(|feature| feature.enabled()) {
         return Ok(());
@@ -213,6 +228,16 @@ pub(crate) async fn check_stored(state: &SharedState, session: &Session) -> Resu
         policy: policy.as_ref(),
     }
     .check()
+}
+
+/// [`check_stored`] for a caller that holds only the session id. A build with
+/// every feature reads nothing.
+pub(crate) async fn check_stored_by_id(state: &SharedState, id: SessionId) -> Result<(), ApiError> {
+    if Feature::ALL.iter().all(|feature| feature.enabled()) {
+        return Ok(());
+    }
+    let session = state.services.meta.get_session(id).await?;
+    check_stored(state, &session).await
 }
 
 #[cfg(test)]
@@ -303,14 +328,25 @@ mod tests {
     }
 
     #[test]
-    fn static_injects_and_unminted_tunnels_need_no_feature() {
+    fn static_injects_need_integrations_and_unminted_tunnels_need_nothing() {
         let mut req = request();
         req.integration_policy = Some(IntegrationPolicy {
             injects: vec![inject(None)],
             tunnels: vec![tunnel(None)],
             ..Default::default()
         });
-        assert!(needs(&req).is_empty());
+        assert_eq!(needs(&req), vec![Feature::Integrations]);
+
+        let mut invalid = inject(None);
+        invalid.secret_ref = String::new();
+        req.integration_policy = Some(IntegrationPolicy {
+            injects: vec![invalid],
+            ..Default::default()
+        });
+        assert!(
+            needs(&req).is_empty(),
+            "boot skips an inject with no source"
+        );
     }
 
     #[test]

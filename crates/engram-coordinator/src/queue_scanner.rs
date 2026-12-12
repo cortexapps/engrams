@@ -323,6 +323,8 @@ pub async fn run_once(
                             // Skip this one; don't starve the rest on a transient.
                             continue;
                         }
+                        // Not FIFO: this build never places the head, so
+                        // younger sessions may place ahead of it.
                         PlaceOutcome::FeatureDisabled => continue,
                         PlaceOutcome::ImageGone => {
                             // `place_create` already terminally failed the

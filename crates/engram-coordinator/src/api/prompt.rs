@@ -119,6 +119,7 @@ pub(crate) async fn send_prompt_core(
             session.status.as_str()
         )));
     }
+    crate::feature::check_stored(state, &session).await?;
 
     let prompt_text = text;
 
@@ -495,6 +496,10 @@ mod tests {
     /// survives as the sole recorded event, it proves the emit happens
     /// unconditionally up front rather than being contingent on a successful
     /// delivery.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn prompt_received_is_recorded_before_any_auto_resume_runs() {
         // The idempotent accept writes the receipt + echo atomically at
@@ -539,6 +544,10 @@ mod tests {
     /// chase a prompt that is already riding the spawn. The row stays
     /// the at-least-once backstop: it comes due on its own if the boot
     /// dies before the stamp.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn rides_boot_accepts_durably_without_minting_a_deliver_op() {
         use engram_core::types::session_op::OpKind;
@@ -631,6 +640,10 @@ mod tests {
     /// A caller-supplied `prompt_id` (the web's client-minted id) is carried
     /// verbatim into the receipt — not re-minted — so it joins cleanly
     /// against the same id's `run_started` event.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn prompt_received_carries_the_caller_supplied_prompt_id() {
         let id = SessionId::new();
@@ -712,6 +725,10 @@ mod tests {
     /// the receipt + user echo, before the enqueue) and rides the outbox
     /// Prompt payload so the deliver verb can forward it on
     /// `HarnessCommand::Prompt.mode`.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn declared_harness_mode_emits_the_event_and_rides_the_outbox_payload() {
         let id = SessionId::new();
@@ -745,6 +762,10 @@ mod tests {
 
     /// No mode → no `harness_mode_changed` event and no `mode` key in the
     /// payload (the wire field stays `None`, meaning "no change").
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn absent_harness_mode_leaves_no_mode_trace() {
         let id = SessionId::new();

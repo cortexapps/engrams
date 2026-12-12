@@ -453,7 +453,7 @@ pub(crate) enum ObservedResume {
 fn api_error_from_op_failure(msg: &str) -> ApiError {
     if let Some(rest) = msg.strip_prefix("gone: ") {
         ApiError::Gone(rest.to_string())
-    } else if let Some(rest) = msg.strip_prefix("feature_disabled: ") {
+    } else if let Some(rest) = msg.strip_prefix(crate::session_verbs::FEATURE_DISABLED_TAG) {
         ApiError::FeatureDisabled(rest.to_string())
     } else {
         ApiError::Conflict(msg.to_string())

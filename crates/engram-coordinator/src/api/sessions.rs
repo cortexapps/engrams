@@ -28,20 +28,18 @@ pub(crate) const DEFAULT_DISK_GIB: u32 = 20;
 /// egress entries). The image manifest no longer declares secrets — the
 /// profile-compiled policy is the sole source.
 ///
-/// Each secret's `secret_ref` is resolved via the composed `SecretStore` (the
-/// org-secret backend layered ahead of the deployment one). A `literal` secret
-/// is placed in the guest env; a `broker` secret installs a per-session
-/// placeholder in the env + an egress entry the proxy substitutes on the
-/// secret's `allow_hosts` (the guest never holds the value). A ref that doesn't
-/// resolve is skipped + warn-logged — the session still boots, that one secret
-/// is just absent (mirrors `resolve_inject_entries`).
+/// Each secret's `secret_ref` is resolved via the session `SecretStore`. A
+/// `literal` secret is placed in the guest env; a `broker` secret installs a
+/// per-session placeholder in the env + an egress entry the proxy substitutes
+/// on the secret's `allow_hosts` (the guest never holds the value). A ref
+/// that does not resolve, or a store error, fails the call, which blocks
+/// launch and resume.
 ///
 /// Issue #535 (c): the per-secret `SecretStore` round trips are independent
 /// (no secret's resolution depends on another's), so they run concurrently
 /// via `join_all` instead of one-at-a-time — the result folds back into the
 /// SAME order-insensitive (env map + entries vec) shape a serial loop would
 /// have produced.
-/// Missing secrets and store errors block launch and resume.
 pub(crate) async fn resolve_policy_secrets(
     state: &SharedState,
     policy: Option<&engram_core::types::IntegrationPolicy>,

@@ -38,17 +38,21 @@ pub async fn dispatch(ctx: &OpCtx<'_>) -> OpOutcome {
     }
 }
 
+/// The prefix of a failed op's error when the build lacks a feature the
+/// session needs. The observe path maps it back to `FeatureDisabled`.
+pub(crate) const FEATURE_DISABLED_TAG: &str = "feature_disabled: ";
+
 /// Map a pipeline `ApiError` into the verb outcome. `Conflict` /
 /// `Unavailable` are retryable (requeue with backoff); `Gone` and
 /// `FeatureDisabled` are terminal and tagged (`gone:`,
 /// `feature_disabled:`) so the bounded-observe entry points can return
 /// the same error to the caller; everything else is terminal.
-pub(crate) fn outcome_from_api_error(e: ApiError) -> OpOutcome {
+fn outcome_from_api_error(e: ApiError) -> OpOutcome {
     match e {
         ApiError::Conflict(m) => OpOutcome::Retry(m),
         ApiError::Unavailable(m) => OpOutcome::Retry(m),
         ApiError::Gone(m) => OpOutcome::Failed(format!("gone: {m}")),
-        ApiError::FeatureDisabled(m) => OpOutcome::Failed(format!("feature_disabled: {m}")),
+        ApiError::FeatureDisabled(m) => OpOutcome::Failed(format!("{FEATURE_DISABLED_TAG}{m}")),
         other => OpOutcome::Failed(other.to_string()),
     }
 }
@@ -282,6 +286,11 @@ async fn resume(ctx: &OpCtx<'_>) -> OpOutcome {
 /// alone: their scanners own recovery. Best-effort and self-fencing —
 /// the fenced transition no-ops if a successor re-claimed the session.
 async fn demote_session_past_resume_streak_budget(ctx: &OpCtx<'_>, reason: &str) {
+    // A feature refusal says nothing about the session: a build with the
+    // feature can resume it.
+    if reason.starts_with(FEATURE_DISABLED_TAG) {
+        return;
+    }
     let state = ctx.state;
     let id = ctx.op.session_id;
     let target = match state.services.meta.get_session(id).await {
@@ -427,9 +436,8 @@ async fn resume_inner(ctx: &OpCtx<'_>) -> OpOutcome {
         }
         Err(e) => return OpOutcome::Retry(format!("get_session: {e}")),
     };
-    // At the `dispatch` step, before any side effect, so a refusal leaves
-    // the session where it is and does not count toward the resume
-    // failure streak.
+    // Before any side effect: a refusal leaves the session where it is,
+    // and `demote_session_past_resume_streak_budget` ignores it.
     if let Err(e) = crate::feature::check_stored(state, &session).await {
         return outcome_from_api_error(e);
     }
@@ -965,6 +973,28 @@ async fn deliver(ctx: &OpCtx<'_>) -> OpOutcome {
             ::metrics::counter!(crate::metrics::OUTBOX_DROPPED_BUDGET_TOTAL).increment(1);
             continue;
         }
+        // A session this build cannot serve: retire the row with a visible
+        // event instead of minting resume ops the build refuses.
+        if let Err(ApiError::FeatureDisabled(reason)) =
+            crate::feature::check_stored(state, &session).await
+        {
+            tracing::warn!(session_id = %id, prompt_id = %row.prompt_id, %reason,
+                "deliver op: retiring a row this build cannot deliver");
+            if let Err(e) = state
+                .services
+                .meta
+                .append_session_event(
+                    id,
+                    "prompt_undeliverable",
+                    serde_json::json!({ "reason": reason, "prompt_id": row.prompt_id }),
+                )
+                .await
+            {
+                tracing::warn!(session_id = %id, error = %e, "prompt_undeliverable event failed");
+            }
+            let _ = state.services.meta.outbox_ack(&row.prompt_id).await;
+            continue;
+        }
         let deliverable = match session.status {
             // ADR 0074 rung-2 backstop (`ensure_active`'s Active arm):
             // Active + park_rung == 2 is the pause-landed-but-park-
@@ -1412,10 +1442,11 @@ async fn create_boot(ctx: &OpCtx<'_>) -> OpOutcome {
     let Some(host_id) = session.host_id else {
         return OpOutcome::Failed("placed queued session has no bound host".into());
     };
-    // A refusal fails this op only: the session stays `pending` on its
-    // host, and the pending-orphan sweep offers it to the next build.
+    // A refusal spends the boot retry budget, so a build with the feature
+    // can still take the op; then the session fails visibly and its host
+    // reservation is released.
     if let Err(e) = crate::feature::check_stored(state, &session).await {
-        return outcome_from_api_error(e);
+        return create_boot_retry_or_fail(ctx, format!("feature check: {e}")).await;
     }
 
     if !ctx.step("prepare").await {
@@ -1905,6 +1936,38 @@ mod tests {
         );
     }
 
+    /// A feature refusal at budget minus one does not demote: a build with
+    /// the feature can still resume the session.
+    #[tokio::test]
+    async fn resume_streak_ignores_a_feature_refusal() {
+        let id = SessionId::new();
+        let (state, mini, _local) = crate::state::tests::build_state_for_session(idle_session(id));
+        for _ in 0..(RESUME_FAILURE_STREAK_BUDGET - 1) {
+            seed_finished_resume(&state, id, "restore", OpState::Failed).await;
+        }
+        let op = claim_running_resume(&state, id).await;
+        let ctx = crate::session_ops::OpCtx {
+            state: &state,
+            epoch: op.epoch.unwrap(),
+            op: &op,
+        };
+        let OpOutcome::Failed(reason) = outcome_from_api_error(ApiError::FeatureDisabled(
+            "an agent-mode session needs the `harness` feature".into(),
+        )) else {
+            panic!("a feature refusal is a terminal op failure");
+        };
+
+        demote_session_past_resume_streak_budget(&ctx, &reason).await;
+
+        let after = state.services.meta.get_session(id).await.unwrap();
+        assert_eq!(after.status, SessionState::Idle);
+        assert!(!mini
+            .events
+            .lock()
+            .iter()
+            .any(|e| e.kind == "session_unresumable"));
+    }
+
     /// Dispatch-step terminal failures are routing arms (Evacuating /
     /// scanner-owned states), not real restore attempts — a history of
     /// them must not poison the budget.
@@ -2134,6 +2197,10 @@ mod tests {
     /// a `_ => false` deliverable arm plus a fallback list without
     /// `Parked` left the deliver op spinning until pressure or the 8h
     /// TTL descended the session.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn deliver_on_parked_wakes_or_enqueues_resume() {
         use engram_core::types::sandbox::{CpuLimit, DiskLimit, MemoryLimit, SandboxSpec};

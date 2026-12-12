@@ -233,7 +233,6 @@ pub(crate) async fn admit_for_rpc(
 pub(crate) async fn drive(ctx: &OpCtx<'_>) -> OpOutcome {
     match drive_inner(ctx).await {
         Ok(out) => out,
-        Err(e @ ApiError::FeatureDisabled(_)) => crate::session_verbs::outcome_from_api_error(e),
         Err(e) => OpOutcome::Retry(e.to_string()),
     }
 }
@@ -269,13 +268,19 @@ async fn drive_inner(ctx: &OpCtx<'_>) -> Result<OpOutcome, ApiError> {
                 .get("reason")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or(TeleportReason::RetireHost);
-            if !matches!(
-                steps::admit(ctx, None, reason).await?,
-                TeleportAdmitOutcome::Admitted(_)
-            ) {
-                return Ok(OpOutcome::Done);
+            match steps::admit(ctx, None, reason).await {
+                Ok(TeleportAdmitOutcome::Admitted(_)) => continue,
+                Ok(_) => return Ok(OpOutcome::Done),
+                // Handled like no fit: the session stays on its source, and
+                // a retiring host keeps it as a visible blocker that the
+                // planner tries again each tick.
+                Err(ApiError::FeatureDisabled(why)) => {
+                    tracing::warn!(session_id = %ctx.op.session_id, reason = %why,
+                        "teleport: this build cannot move the session; it stays on its source");
+                    return Ok(OpOutcome::Done);
+                }
+                Err(e) => return Err(e),
             }
-            continue;
         };
         if !ctx.step(row.phase.as_str()).await {
             return Ok(OpOutcome::Done);

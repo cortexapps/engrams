@@ -914,8 +914,9 @@ pub(crate) async fn resolve_inject_entries(
     Ok(out)
 }
 
-/// A build without `integrations` refuses a minted inject at create and
-/// before a stored session boots, so none reaches here.
+/// Create and the stored-session checks refuse a minted inject first. A move
+/// that a build with `integrations` admitted can still reach here; the error
+/// keeps that move on retry for such a build to finish.
 #[cfg(not(feature = "integrations"))]
 async fn minted_inject_entry(
     _state: &SharedState,
