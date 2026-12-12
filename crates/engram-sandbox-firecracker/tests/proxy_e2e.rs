@@ -457,6 +457,7 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
             allow: engram_egress_proxy::HostList::from_manifest(&[TEST_HOST.into()], &[]).unwrap(),
             policy: engram_egress_proxy::RequestPolicy::default(),
             mint_source: None,
+            purpose: Default::default(),
             cred: engram_egress_proxy::RefreshableCred::new(
                 INJECTED_VALUE.into(),
                 Some(chrono::Utc::now() + chrono::Duration::hours(1)),
