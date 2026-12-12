@@ -7585,26 +7585,6 @@ impl MetadataStore for PostgresStore {
 
     // ---- session integration policy (ADR 0056 B′) ----
 
-    async fn bind_session_integration_policy(
-        &self,
-        session_id: SessionId,
-        policy_json: &str,
-    ) -> Result<(), MetaError> {
-        sqlx::query(
-            r#"
-            INSERT INTO session_integration_policy (session_id, policy_json)
-            VALUES ($1, $2)
-            ON CONFLICT (session_id) DO UPDATE SET policy_json = EXCLUDED.policy_json
-            "#,
-        )
-        .bind(session_id.as_uuid())
-        .bind(policy_json)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(())
-    }
-
     async fn get_session_integration_policy(
         &self,
         session_id: SessionId,

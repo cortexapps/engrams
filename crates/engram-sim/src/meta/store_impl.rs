@@ -4154,19 +4154,6 @@ impl MetadataStore for SimMetadataStore {
             .unwrap_or_default())
     }
 
-    async fn bind_session_integration_policy(
-        &self,
-        session_id: SessionId,
-        policy_json: &str,
-    ) -> Result<(), MetaError> {
-        self.gate()?;
-        self.db
-            .lock()
-            .session_integration_policy
-            .insert(session_id, policy_json.to_string());
-        Ok(())
-    }
-
     async fn get_session_integration_policy(
         &self,
         session_id: SessionId,

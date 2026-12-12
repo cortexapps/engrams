@@ -64,7 +64,7 @@ pub struct SessionCreateWriteSet {
     /// ADR 0056: profile-granted capabilities, already parsed + validated.
     pub capabilities: Vec<Capability>,
     /// ADR 0056 (B′): the compiled integration policy, pre-serialized to
-    /// JSON (mirrors `bind_session_integration_policy`'s wire shape).
+    /// JSON, stored verbatim in `session_integration_policy`.
     pub integration_policy_json: Option<String>,
     /// ADR 0077 phase 3: the session's boot inputs as ONE persisted
     /// document — `selected_skills` (the TODO(P1-D) fix), `selected_harness`
@@ -3322,17 +3322,8 @@ pub trait MetadataStore: Send + Sync {
     //
     // The orchestrator-compiled per-session policy, persisted verbatim as its
     // JSON string so the queued re-prepare + resume can rebuild the egress
-    // injects without the orchestrator. One blob per session (upsert). Default
-    // impls (no-op / None) so test doubles compile; `PostgresStore` is the
-    // authority.
-    async fn bind_session_integration_policy(
-        &self,
-        session_id: SessionId,
-        policy_json: &str,
-    ) -> Result<(), MetaError> {
-        let _ = (session_id, policy_json);
-        Ok(())
-    }
+    // injects without the orchestrator. One blob per session, written by
+    // `reserve_and_persist_create`'s transaction.
     async fn get_session_integration_policy(
         &self,
         session_id: SessionId,

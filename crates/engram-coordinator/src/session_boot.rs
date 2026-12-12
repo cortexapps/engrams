@@ -1312,12 +1312,6 @@ pub(crate) async fn refresh_inject_header(
     Ok(mint_inject_header(state, session_id, source, &caps).await)
 }
 
-// Issue #535 (b): `persist_integration_policy` (ADR 0056 B′) retired — the
-// compiled policy is now serialized once in `boot_prepared` and persisted by
-// `reserve_and_persist_create`'s transaction, alongside the row and every
-// other satellite. `MetadataStore::bind_session_integration_policy` stays on
-// the trait (still directly exercised by the checkpoint/reconcile PG tests).
-
 // ADR 0057: `egress_secret_entries` (manifest-secret → egress pairing) is
 // retired — the per-secret broker entries are built in
 // `crate::api::sessions::resolve_policy_secrets` from the session policy.

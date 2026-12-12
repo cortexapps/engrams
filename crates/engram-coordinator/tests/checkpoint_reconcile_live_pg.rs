@@ -811,15 +811,18 @@ async fn session_capabilities_bind_get_round_trip() {
     );
 }
 
-/// ADR 0056 Phase 3b-2: the compiled integration policy round-trips through
-/// `session_integration_policy` (upsert + JSON verbatim), so a queued
-/// re-prepare / resume can re-resolve its inject refs without the orchestrator.
+/// The compiled integration policy reads back from
+/// `session_integration_policy` verbatim, so a queued re-prepare / resume can
+/// re-resolve its inject refs without the orchestrator. The create write set
+/// is the only writer; the test writes the row the same way.
 #[tokio::test]
 #[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
 async fn session_integration_policy_round_trip() {
-    let Some(meta) = pg().await else {
+    let Some(db) = engram_testkit::pg::fresh_db().await else {
         return;
     };
+    let pool = db.store.pool().clone();
+    let meta: Arc<dyn MetadataStore> = Arc::new(db.store);
     let (session_id, _sandbox) = seed_active(&meta).await;
 
     // Absent → None.
@@ -830,13 +833,12 @@ async fn session_integration_policy_round_trip() {
         .is_none());
 
     let json = r#"{"injects":[{"hosts":["api.datadoghq.com"],"header_name":"DD-API-KEY","header_template":"{}","secret_ref":"datadog-api-key","methods":["GET"],"path_globs":["/api/v2/logs*"]}]}"#;
-    meta.bind_session_integration_policy(session_id, json)
+    sqlx::query("INSERT INTO session_integration_policy (session_id, policy_json) VALUES ($1, $2)")
+        .bind(session_id.as_uuid())
+        .bind(json)
+        .execute(&pool)
         .await
-        .expect("bind");
-    // Upsert: a re-bind replaces, no error.
-    meta.bind_session_integration_policy(session_id, json)
-        .await
-        .expect("re-bind");
+        .expect("write policy row");
 
     let got = meta
         .get_session_integration_policy(session_id)
