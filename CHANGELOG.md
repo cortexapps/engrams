@@ -12,6 +12,12 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Upgrade notes
 
+- **A coordinator of 0.13.0 does not start on the upgraded database.** This release
+  contains a schema migration (0129). A 0.13.0 coordinator stops at startup on a database
+  that has a migration it does not know, so a 0.13.0 pod that restarts during the upgrade,
+  and a rollback to 0.13.0, stop at startup. From this release on, an older coordinator
+  that contains this change starts on a newer schema: it accepts applied migrations that it
+  does not know. ([#1891])
 - **Sessions cannot reach private addresses through the egress proxy.** The proxy now
   refuses to connect to an allow-listed host whose name resolves to a loopback, private
   (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package
@@ -82,11 +88,6 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Fixed
 
-- An older coordinator did not start on a database that a newer coordinator had migrated,
-  so a pod of the old build that restarted during a rolling upgrade, and every coordinator
-  after a rollback across a migration, stopped at startup. The coordinator now accepts
-  applied migrations that it does not know. Only a build that has this change starts on a
-  newer schema, so a rollback to a release before this one still stops at startup. ([#1891])
 - The chunk sweep walked no shards when reading the pinned manifests took its whole mark
   budget, and its delete pass read every pinned manifest again before almost every batch. The
   mark budget now starts after that read and every sweep walks at least one group of shards,
