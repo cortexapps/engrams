@@ -722,7 +722,7 @@ async fn create_session_unknown_image_is_invalid_argument() {
             harness: None,
             harness_mode: None,
             labels: Default::default(),
-            egress: None,
+            policy: None,
         })
         .await
         .expect_err("non-enabled image must error");
@@ -775,23 +775,36 @@ async fn create_session_invalid_labels_is_invalid_argument() {
     server.abort();
 }
 
-fn git_egress(value: &str, expires_at: Option<String>) -> app::SessionEgress {
-    app::SessionEgress {
-        allow_hosts: vec!["git.example.test".into()],
-        credentials: vec![app::HeaderCredential {
+fn timestamp(at: chrono::DateTime<Utc>) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: at.timestamp(),
+        nanos: at.timestamp_subsec_nanos() as i32,
+    }
+}
+
+fn git_policy(value: &str, expires_at: Option<prost_types::Timestamp>) -> app::SessionPolicy {
+    app::SessionPolicy {
+        network: Some(app::NetworkPolicy {
+            default: app::NetworkDefault::Deny as i32,
+            allow_hosts: vec!["git.example.test".into()],
+        }),
+        credentials: vec![app::Credential {
             hosts: vec!["git.example.test".into()],
             header_name: "Authorization".into(),
-            header_value: value.into(),
-            expires_at,
+            r#match: None,
+            source: Some(app::credential::Source::StaticHeader(app::StaticHeader {
+                value: value.into(),
+                expires_at,
+            })),
         }],
     }
 }
 
-/// The typed egress field is a create-time contract: each violation is
+/// The typed policy is a create-time contract: each violation is
 /// InvalidArgument, checked before the image lookup, and no message echoes
-/// the header value.
+/// the credential value.
 #[tokio::test]
-async fn create_session_invalid_egress_is_invalid_argument() {
+async fn create_session_invalid_policy_is_invalid_argument() {
     let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
     let (addr, server) = serve(state).await;
     let channel = dial(addr).await;
@@ -800,57 +813,62 @@ async fn create_session_invalid_egress_is_invalid_argument() {
         bearer(TEST_TOKEN),
     );
 
-    let past = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
-    let mut uncovered = git_egress("Bearer t1", None);
-    uncovered.allow_hosts = vec!["pkg.example.test".into()];
+    let past = timestamp(Utc::now() - chrono::Duration::minutes(1));
+    let mut uncovered = git_policy("Bearer t1", None);
+    uncovered.network.as_mut().unwrap().allow_hosts = vec!["pkg.example.test".into()];
+    let mut wildcard = git_policy("Bearer t1", None);
+    wildcard.network.as_mut().unwrap().allow_hosts = vec!["*.example.test".into()];
+    wildcard.credentials[0].hosts = vec!["*.example.test".into()];
+    let mut no_source = git_policy("Bearer t1", None);
+    no_source.credentials[0].source = None;
+    let mut allow_all = git_policy("Bearer t1", None);
+    allow_all.network.as_mut().unwrap().default = app::NetworkDefault::Allow as i32;
+    let mut bad_match = git_policy("Bearer t1", None);
+    bad_match.credentials[0].r#match = Some(app::RequestMatch {
+        methods: vec![],
+        path_globs: vec!["no-slash".into()],
+    });
     let cases = [
         // One request may not carry two policy sources.
         (
-            git_egress("Bearer t1", None),
+            git_policy("Bearer t1", None),
             r#"{"network":{"allow_hosts":["git.example.test"]}}"#,
             "not both",
         ),
         (
-            git_egress("Bearer t1", Some("tomorrow".into())),
+            git_policy(
+                "Bearer t1",
+                Some(prost_types::Timestamp {
+                    seconds: 0,
+                    nanos: -1,
+                }),
+            ),
             "",
-            "RFC 3339",
+            "not a valid time",
         ),
-        (git_egress("Bearer t1", Some(past)), "", "expires_at"),
+        (git_policy("Bearer t1", Some(past)), "", "expires_at"),
         (uncovered, "", "not covered"),
         (
-            git_egress(
-                "Bearer t1
-X-Injected: 1",
-                None,
-            ),
+            git_policy("Bearer t1\r\nX-Injected: 1", None),
             "",
             "visible ASCII",
         ),
-        (
-            app::SessionEgress {
-                allow_hosts: vec!["*.example.test".into()],
-                credentials: vec![app::HeaderCredential {
-                    hosts: vec!["*.example.test".into()],
-                    header_name: "Authorization".into(),
-                    header_value: "Bearer t1".into(),
-                    expires_at: None,
-                }],
-            },
-            "",
-            "wildcard",
-        ),
+        (wildcard, "", "wildcard"),
+        (no_source, "", "no source"),
+        (allow_all, "", "ALLOW"),
+        (bad_match, "", "path_globs"),
     ];
-    for (egress, policy_json, expected) in cases {
+    for (policy, policy_json, expected) in cases {
         let err = client
             .create_session(app::CreateSessionRequest {
                 image_uri: "localhost:5001/never-enabled:warm".into(),
                 mode: "dev_vm".into(),
                 integration_policy_json: policy_json.into(),
-                egress: Some(egress),
+                policy: Some(policy),
                 ..Default::default()
             })
             .await
-            .expect_err("invalid egress must error");
+            .expect_err("an invalid policy must error");
         assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
         assert!(err.message().contains(expected), "{expected}: {err:?}");
         assert!(!err.message().contains("Bearer t1"), "{err:?}");
@@ -874,11 +892,11 @@ X-Injected: 1",
     server.abort();
 }
 
-/// A create with typed egress persists a policy that names the value by key
-/// and a sealed row that holds it. Neither the persisted policy, the sealed
+/// A create with a typed policy persists a policy that names the value by
+/// key and a sealed row that holds it. Neither the persisted policy, the sealed
 /// row, GetSession, nor the event log shows the value.
 #[tokio::test]
-async fn create_session_with_egress_seals_the_value() {
+async fn create_session_with_a_typed_policy_seals_the_value() {
     const VALUE: &str = "Basic dXNlcjpzZWNyZXQtdDE=";
     let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
     stage_enabled_image(meta.as_ref(), "localhost:5001/demo:warm").await;
@@ -889,16 +907,16 @@ async fn create_session_with_egress_seals_the_value() {
         bearer(TEST_TOKEN),
     );
 
-    let expires_at = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let expires_at = timestamp(Utc::now() + chrono::Duration::hours(1));
     let created = client
         .create_session(app::CreateSessionRequest {
             image_uri: "localhost:5001/demo:warm".into(),
             mode: "dev_vm".into(),
-            egress: Some(git_egress(VALUE, Some(expires_at))),
+            policy: Some(git_policy(VALUE, Some(expires_at))),
             ..Default::default()
         })
         .await
-        .expect("create with egress")
+        .expect("create with a typed policy")
         .into_inner();
     // No host is registered, so the session queues with its write set
     // committed.

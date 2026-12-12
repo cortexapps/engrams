@@ -542,11 +542,11 @@ pub struct CreateSessionRequest {
     /// them.
     #[serde(skip)]
     pub labels: engram_core::types::labels::SessionLabels,
-    /// The typed per-session allowlist and header credentials. Only the
-    /// app-gRPC adapter sets it. Mutually exclusive with
-    /// `integration_policy` (see `session_egress::compose`).
+    /// The typed session policy: network access and per-session
+    /// credentials. Only the app-gRPC adapter sets it. Mutually exclusive
+    /// with `integration_policy` (see `session_policy::compose`).
     #[serde(skip)]
-    pub egress: Option<crate::session_egress::SessionEgress>,
+    pub typed_policy: Option<crate::session_policy::SessionPolicy>,
 }
 
 #[derive(Serialize)]
@@ -782,7 +782,7 @@ async fn boot_prepared(
         None => None,
     };
     let sealed_credential_values = match inputs.credential_values.take() {
-        Some(values) => Some(crate::session_egress::seal(state, session_id, &values).await?),
+        Some(values) => Some(crate::session_policy::seal(state, session_id, &values).await?),
         None => None,
     };
     let integration_policy_json = match inputs.integration_policy.as_ref() {
@@ -1018,9 +1018,9 @@ pub(crate) async fn prepare_from_grpc(
     identity_env: HashMap<String, String>,
     req: &CreateSessionRequest,
 ) -> Result<crate::session_boot::PreparedBoot, ApiError> {
-    let (integration_policy, credential_values) = crate::session_egress::compose(
+    let (integration_policy, credential_values) = crate::session_policy::compose(
         req.integration_policy.clone(),
-        req.egress.as_ref(),
+        req.typed_policy.as_ref(),
         state.services.clock.now_utc(),
     )?;
     // Issue #535 (a): the cache always resolves the soft-delete-TOLERANT
@@ -1380,8 +1380,8 @@ async fn prepare_inner(
     capabilities: Vec<String>,
     // ADR 0056 (B′): the orchestrator-compiled integration policy, if any.
     integration_policy: Option<engram_core::types::IntegrationPolicy>,
-    // The typed egress field's header values, still to be sealed (create only).
-    credential_values: Option<crate::session_egress::HeaderValues>,
+    // The typed session policy's credential values, still to be sealed (create only).
+    credential_values: Option<crate::session_policy::CredentialValues>,
     // ADR 0062: the selected harness name (catalog key) — resolved to the dyn_0
     // catalog mount + argv, and persisted so queue/resume can reconstruct it.
     selected_harness: Option<String>,

@@ -3,6 +3,7 @@ syntax = "proto3";
 package engram.app.v1;
 
 import "engram/app/v1/oauth.proto";
+import "google/protobuf/timestamp.proto";
 
 // The orchestrator-facing app contract (ADR 0051 §2.3, rev 2026-06-10).
 // The caller is a single trusted service (bearer-authed); there is no
@@ -238,40 +239,59 @@ message CreateSessionRequest {
   //   - a value is at most 255 bytes and has no control characters.
   // A violation is INVALID_ARGUMENT.
   map<string, string> labels = 16;
-  // This session's own network allowlist and the HTTP headers the host adds
-  // to the session's requests. Unset = the session's network comes from
-  // `integration_policy_json`, or is deny-all. Setting this field and a
-  // non-empty `integration_policy_json` in one request is INVALID_ARGUMENT:
-  // a session's policy has one source. Fixed at create; header values are
-  // stored encrypted, never enter the guest, and are never returned.
-  SessionEgress egress = 17;
+  // The session's typed policy: its network access and the credentials the
+  // host adds to its requests. Unset = the session's policy comes from
+  // `integration_policy_json`, or the session has no network access.
+  // Setting this field and a non-empty `integration_policy_json` in one
+  // request is INVALID_ARGUMENT: a session's policy has one source. The
+  // policy is fixed at create. Credential values are stored encrypted, never
+  // enter the session, and are never returned.
+  SessionPolicy policy = 17;
 }
 
-// One session's network allowlist and header credentials.
+// What one session can reach and which credentials the host adds to its
+// requests.
 //
 // A host name is a DNS name such as `git.example.test`: ASCII letters,
 // digits, hyphens, and dots, with no port, path, IP address, or trailing
 // dot. Matching ignores case.
-message SessionEgress {
-  // Hosts the session can reach over TLS. An entry is a host name or a
-  // host name with one leading wildcard label (`*.example.test`, which
-  // matches `a.example.test` but not `example.test` or `a.b.example.test`).
-  // The selected harness's own hosts are added to this list. At most 64
-  // entries.
-  repeated string allow_hosts = 1;
-  // Headers the host adds to the session's HTTPS requests. At most 16.
-  repeated HeaderCredential credentials = 2;
+message SessionPolicy {
+  NetworkPolicy network = 1;
+  // At most 16.
+  repeated Credential credentials = 2;
 }
 
-// One header the host adds to every HTTPS request the session sends to
-// `hosts`. A header of the same name that the guest sends is replaced. The
-// guest never sees `header_value`.
-message HeaderCredential {
-  // The exact host names this header goes to. A wildcard is not accepted
-  // here, because the program in the session chooses the host name it
-  // connects to: a wildcard would send the value to any name under it,
-  // including one that someone else controls. Each name must also be
-  // allowed by `SessionEgress.allow_hosts`. At least one, at most 16.
+// The hosts a session can reach over TLS.
+message NetworkPolicy {
+  // What happens to a host that `allow_hosts` does not list.
+  NetworkDefault default = 1;
+  // Hosts the session can reach when `default` denies. An entry is a host
+  // name or a host name with one leading wildcard label (`*.example.test`,
+  // which matches `a.example.test` but not `example.test` or
+  // `a.b.example.test`). The hosts that the session's agent program needs
+  // are added to this list. At most 64.
+  repeated string allow_hosts = 2;
+}
+
+enum NetworkDefault {
+  // Unset: the same as NETWORK_DEFAULT_DENY.
+  NETWORK_DEFAULT_UNSPECIFIED = 0;
+  // Only the hosts in `allow_hosts` can be reached.
+  NETWORK_DEFAULT_DENY = 1;
+  // Every host can be reached.
+  NETWORK_DEFAULT_ALLOW = 2;
+}
+
+// One credential the host adds, as an HTTP header, to the session's HTTPS
+// requests to `hosts`. A header of the same name that the session sends is
+// replaced. The session never sees the credential's value.
+message Credential {
+  // The exact host names this credential goes to. A wildcard is not
+  // accepted here, because the program in the session chooses the host name
+  // it connects to: a wildcard would send the value to any name under it,
+  // including one that someone else controls. When the network default
+  // denies, each name must also be allowed by `NetworkPolicy.allow_hosts`.
+  // At least one, at most 16.
   repeated string hosts = 1;
   // An HTTP field name, for example `Authorization`, of at most 128 bytes.
   // Pseudo-headers, connection-level and framing headers (`Host`,
@@ -279,14 +299,39 @@ message HeaderCredential {
   // `Expect`, `HTTP2-Settings`, `Accept-Encoding`, and the method-override
   // headers are not accepted.
   string header_name = 2;
+  // The requests that get the header. Unset = every request to `hosts`.
+  // When set, a request to `hosts` that it does not match is refused with
+  // HTTP 403 and does not reach the host.
+  RequestMatch match = 3;
+  // Where the credential's value comes from.
+  oneof source {
+    StaticHeader static_header = 10;
+  }
+}
+
+// A set of HTTP requests, by method and path.
+message RequestMatch {
+  // HTTP methods, for example `GET` or `POST`. Matching ignores case.
+  // Empty = every method. At most 16.
+  repeated string methods = 1;
+  // Patterns matched against the whole request path, query included. `*`
+  // matches any run of characters, including `/`. A pattern that starts
+  // with `segment:` makes `*` stop at `/`, and `segment-path:` also ignores
+  // the query. After any prefix, a pattern starts with `/`. Empty = every
+  // path. At most 32, each at most 512 bytes.
+  repeated string path_globs = 2;
+}
+
+// A header value that the caller gives at create.
+message StaticHeader {
   // The full header value, for example `Basic dXNlcjp0b2tlbg==` or
   // `Bearer t1-0123`. From 8 to 8192 bytes of visible ASCII characters,
   // space, and tab, with no space or tab at the start or the end.
-  string header_value = 3;
-  // Optional RFC 3339 time after which the host stops adding the header and
-  // refuses the session's requests to `hosts` instead of sending them
-  // without it. Must be in the future at create. Unset = no expiry.
-  optional string expires_at = 4;
+  string value = 1;
+  // Optional time after which the host stops adding the header and refuses
+  // the session's requests to the credential's hosts instead of sending
+  // them without it. Must be in the future at create. Unset = no expiry.
+  google.protobuf.Timestamp expires_at = 2;
 }
 
 // ADR 0118: one app's RESOLVED public address. Distinct from the declaration

@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(true)
         .file_descriptor_set_path(&descriptor_path)
         // Carries a credential: `src/app.rs` writes a Debug that redacts it.
-        .skip_debug([".engram.app.v1.HeaderCredential"])
+        .skip_debug([".engram.app.v1.StaticHeader"])
         .compile_protos(&protos, &includes)?;
     Ok(())
 }

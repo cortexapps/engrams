@@ -82,6 +82,52 @@ pub fn check_static_header(name: &str, value: &str) -> Result<(), StaticHeaderEr
     Ok(())
 }
 
+pub const MAX_MATCH_METHODS: usize = 16;
+pub const MAX_MATCH_PATH_GLOBS: usize = 32;
+pub const MAX_MATCH_PATH_GLOB_BYTES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestMatchError {
+    /// More methods or patterns than the limits.
+    Count,
+    /// A method that is not an HTTP method token.
+    Method,
+    /// A path pattern that is empty, too long, does not start with `/` after
+    /// its prefix, or has a byte other than visible ASCII.
+    PathGlob,
+}
+
+/// The rule for a request match an API caller gives, in the shape
+/// [`crate::registry::RequestPolicy`] gates: methods compared without case,
+/// and path patterns with an optional `segment:` or `segment-path:` prefix.
+pub fn check_request_match(
+    methods: &[String],
+    path_globs: &[String],
+) -> Result<(), RequestMatchError> {
+    if methods.len() > MAX_MATCH_METHODS || path_globs.len() > MAX_MATCH_PATH_GLOBS {
+        return Err(RequestMatchError::Count);
+    }
+    if methods
+        .iter()
+        .any(|m| m.is_empty() || m.len() > 32 || http::Method::from_bytes(m.as_bytes()).is_err())
+    {
+        return Err(RequestMatchError::Method);
+    }
+    for glob in path_globs {
+        let pattern = glob
+            .strip_prefix("segment-path:")
+            .or_else(|| glob.strip_prefix("segment:"))
+            .unwrap_or(glob);
+        if glob.len() > MAX_MATCH_PATH_GLOB_BYTES
+            || !pattern.starts_with('/')
+            || !glob.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(RequestMatchError::PathGlob);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InjectHeaderError {
     /// Multiple policy entries covered one request but resolved the same header
@@ -234,6 +280,35 @@ fn strip_named_headers(prefix: &[u8], insert_at: usize, entries: &[&InjectEntry]
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn request_match_rule() {
+        use super::{check_request_match as check, RequestMatchError as E};
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            check(
+                &s(&["GET", "post"]),
+                &s(&["/repos/*", "segment:/a/*", "segment-path:/b"])
+            ),
+            Ok(())
+        );
+        assert_eq!(check(&[], &[]), Ok(()));
+        for methods in [&["GET POST"][..], &[""], &["G\u{e9}T"]] {
+            assert_eq!(check(&s(methods), &[]), Err(E::Method), "{methods:?}");
+        }
+        for glob in [
+            "",
+            "repos/*",
+            "segment:repos",
+            "/a b",
+            "/\u{e9}",
+            &format!("/{}", "a".repeat(512)),
+        ] {
+            assert_eq!(check(&[], &s(&[glob])), Err(E::PathGlob), "{glob}");
+        }
+        assert_eq!(check(&s(&["GET"; 17]), &[]), Err(E::Count));
+        assert_eq!(check(&[], &s(&["/a"; 33])), Err(E::Count));
+    }
+
     #[test]
     fn static_header_rule() {
         use super::{check_static_header as check, StaticHeaderError as E};

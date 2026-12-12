@@ -125,10 +125,10 @@ pub(crate) struct BootInputs {
     /// inner`'s shared shape; nothing downstream of `boot_prepared` reads it
     /// any more.
     pub deferred_session_secrets: Option<HashMap<String, String>>,
-    /// The typed egress field's PLAINTEXT header values, carried like
+    /// The typed session policy's PLAINTEXT credential values, carried like
     /// `deferred_session_secrets`: `boot_prepared` takes and seals them into
     /// the write set. The boot reads the sealed row, never this field.
-    pub credential_values: Option<crate::session_egress::HeaderValues>,
+    pub credential_values: Option<crate::session_policy::CredentialValues>,
     /// The create-time initial prompt. Read ONCE by `create_session_core`
     /// (right after the session row commits) to enqueue it onto the durable
     /// outbox via `send_prompt_core` — the same path every follow-up uses
@@ -851,7 +851,7 @@ pub(crate) async fn resolve_inject_entries(
     // Opened only when an entry names one, so other sessions pay no KEK call.
     let session_values = if policy.injects.iter().any(|i| i.session_value.is_some()) {
         Some(
-            crate::session_egress::load(state, session_id)
+            crate::session_policy::load(state, session_id)
                 .await?
                 .ok_or_else(|| {
                     ApiError::Internal(
@@ -1490,17 +1490,23 @@ mod credential_tests {
         );
         let state = crate::test_support::sim_state(meta.clone(), clock.clone());
         let expires_at = clock.now_utc() + chrono::Duration::hours(1);
-        let egress = crate::session_egress::SessionEgress {
-            allow_hosts: vec!["git.example.test".into()],
-            credentials: vec![crate::session_egress::HeaderCredential {
+        let typed = crate::session_policy::SessionPolicy {
+            network: crate::session_policy::TypedNetwork {
+                default: engram_core::types::image::NetworkDefault::Deny,
+                allow_hosts: vec!["git.example.test".into()],
+            },
+            credentials: vec![crate::session_policy::Credential {
                 hosts: vec!["git.example.test".into()],
                 header_name: "Authorization".into(),
-                header_value: "Basic dXNlcjp0MQ==".into(),
-                expires_at: Some(expires_at),
+                request_match: None,
+                source: crate::session_policy::CredentialSource::StaticHeader {
+                    value: "Basic dXNlcjp0MQ==".into(),
+                    expires_at: Some(expires_at),
+                },
             }],
         };
         let (policy, values) =
-            crate::session_egress::compose(None, Some(&egress), clock.now_utc()).unwrap();
+            crate::session_policy::compose(None, Some(&typed), clock.now_utc()).unwrap();
         let policy = policy.unwrap();
         let session = SessionId::from(uuid::Uuid::from_u128(11));
 
@@ -1510,7 +1516,7 @@ mod credential_tests {
             Err(ApiError::Internal(_))
         ));
 
-        let sealed = crate::session_egress::seal(&state, session, &values.unwrap())
+        let sealed = crate::session_policy::seal(&state, session, &values.unwrap())
             .await
             .unwrap();
         assert!(!sealed

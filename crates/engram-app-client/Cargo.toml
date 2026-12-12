@@ -14,6 +14,8 @@ engram-tls.workspace = true
 bytes.workspace = true
 futures.workspace = true
 prost.workspace = true
+# `google.protobuf.Timestamp` in the app protos (the session policy).
+prost-types.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

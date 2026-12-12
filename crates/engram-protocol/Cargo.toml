@@ -20,6 +20,8 @@ chrono.workspace = true
 dashmap.workspace = true
 futures.workspace = true
 prost.workspace = true
+# `google.protobuf.Timestamp` in the app protos.
+prost-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

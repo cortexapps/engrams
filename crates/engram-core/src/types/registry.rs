@@ -209,7 +209,7 @@ pub struct SessionBrokerToken {
 ///
 /// A row in `session_credential_values` has the same envelope: the
 /// plaintext is the JSON map of the header values an API caller gave
-/// in the typed egress field at create, keyed by
+/// in the typed session policy at create, keyed by
 /// `IntegrationInject::session_value`.
 #[derive(Clone, Debug)]
 pub struct SessionSecrets {
