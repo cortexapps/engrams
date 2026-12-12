@@ -63,8 +63,10 @@ pub struct SessionEgressPolicy {
     /// Exact host-side tunnels. No credential value crosses this wire.
     #[serde(default)]
     pub tunnels: Vec<SessionTunnel>,
-    /// Image's secret delivery mode. The proxy uses this to decide
-    /// whether to MITM (`Broker`) or just SNI-filter (`Literal`).
+    /// Not read by the host: the proxy decides per connection, from
+    /// `secrets`, `injects` and `observes`, whether to intercept or only
+    /// filter by SNI. The field stays because this type crosses the wire as
+    /// positional bincode (see `apps` below).
     pub secret_mode: SecretMode,
     /// ADR 0118: the session's own apps, so the proxy can recognise one of this
     /// guest's public hostnames at SNI-peek time and splice the connection
