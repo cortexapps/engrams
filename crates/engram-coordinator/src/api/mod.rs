@@ -100,16 +100,14 @@ pub fn router(state: SharedState) -> Router {
             auth::require_bearer,
         ));
 
-    // ADR 0023 in-session forge seam. Authenticated in-handler by
+    // ADR 0023 in-session credential seam. Authenticated in-handler by
     // the per-session credential-broker token (not the deployment
-    // bearer), so these live OUTSIDE the `internal` bearer layer — the
-    // in-guest helper holds only its session-scoped token.
-    let forge_seam = Router::new()
-        .route("/sessions/{id}/git-credential", get(forge::git_credential))
-        .route(
-            "/sessions/{id}/credential-control",
-            post(forge::credential_control),
-        );
+    // bearer), so it lives OUTSIDE the `internal` bearer layer — the
+    // in-guest client holds only its session-scoped token.
+    let forge_seam = Router::new().route(
+        "/sessions/{id}/credential-control",
+        post(forge::credential_control),
+    );
 
     // `/healthz` + `/readyz` stay at root so k8s + the GCP LB health
     // checks don't have to know the `/api/v1` prefix.

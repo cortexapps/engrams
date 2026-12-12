@@ -42,12 +42,6 @@ service OAuthCredentialService {
   // Service-account JWT-bearer grant for connector subjects. The coordinator
   // signs a new assertion from the sealed key ref and principal before expiry.
   rpc GrantServiceAccount(GrantServiceAccountRequest) returns (GrantServiceAccountResponse);
-
-  // Internal credential-control operations. Callers must additionally present
-  // the session's broker token; the coordinator derives subject/provider from
-  // the session binding and never accepts them from the harness.
-  rpc FetchSessionCredential(FetchSessionCredentialRequest) returns (FetchSessionCredentialResponse);
-  rpc UpdateSessionCredential(UpdateSessionCredentialRequest) returns (UpdateSessionCredentialResponse);
 }
 
 enum OauthSubjectKind {
@@ -281,28 +275,4 @@ message CompleteRedirectFlowRequest {
 
 message CompleteRedirectFlowResponse {
   OAuthCredentialMeta credential = 1;
-}
-
-message FetchSessionCredentialRequest {
-  string session_id = 1;
-  string broker_token = 2;
-}
-
-message FetchSessionCredentialResponse {
-  string provider = 1;
-  int64 version = 2;
-  bytes opaque_bundle = 3;
-}
-
-message UpdateSessionCredentialRequest {
-  string session_id = 1;
-  string broker_token = 2;
-  int64 expected_version = 3;
-  bytes opaque_bundle = 4;
-}
-
-message UpdateSessionCredentialResponse {
-  string provider = 1;
-  int64 version = 2;
-  bytes opaque_bundle = 3;
 }

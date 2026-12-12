@@ -1,12 +1,10 @@
-//! GitHub App [`GitForge`] (ADR 0023).
+//! GitHub App mint engine (ADRs 0023, 0056).
 //!
 //! Authenticates as a GitHub App: sign a short-lived RS256 JWT with the
 //! app private key, exchange it for a repo-scoped **installation access
-//! token** (~1h), and use that token for git credentials + the pull
-//! request API. Installation tokens are lazily cached and re-minted
-//! shortly before expiry, so the coordinator hands the in-session
-//! `GIT_ASKPASS` helper a fresh credential on every request without a
-//! round-trip per git op.
+//! token** (~1h), and use that token for git and the REST API. The egress
+//! proxy injects it; the guest never holds it. Installation tokens are
+//! lazily cached and re-minted shortly before expiry.
 //!
 //! The app private key is the only long-lived secret and never leaves
 //! the coordinator.
@@ -39,7 +37,7 @@ const API_VERSION: &str = "2022-11-28";
 /// permission key is the resource, except `pulls` → `pull_requests` and
 /// `variables` → `actions_variables`, and the level is the highest granted
 /// (read < write < admin). Returns an empty map when no `github:` cap is
-/// bound; the caller then requests the default scopes.
+/// bound; the caller then requests only `metadata: read`.
 fn permissions_for_caps(caps: &[Capability]) -> BTreeMap<String, String> {
     let rank = |l: &str| match l {
         "admin" => 3,
@@ -332,9 +330,8 @@ impl GitHubApp {
 }
 
 impl GitHubApp {
-    /// Mint an installation token scoped to `caps` — the
-    /// `ScopedCredential::Basic` the git askpass helper wields. Shared by
-    /// [`Integration::mint_credential`] and the mediated PR action.
+    /// Mint an installation token scoped to `caps`, as the
+    /// `ScopedCredential::Basic` git's smart-HTTP form takes.
     async fn mint_basic(
         &self,
         caps: &[Capability],
@@ -399,12 +396,12 @@ impl GitHubApp {
                 _ => permissions, // unknown grant — request as-is; 422 fallback covers it
             }
         };
-        // Permissions are computed from the bound caps; an empty set (a
-        // capability-less profile) falls back to the historical default scopes
-        // so existing forge-bound sessions are unaffected. `repositories` is
-        // added only when every cap names one (else installation-wide).
+        // Permissions are computed from the bound caps. A mint with no
+        // capability (the connector test) gets only `metadata: read`, enough to
+        // prove the credentials work. `repositories` is added only when every
+        // cap names one (else installation-wide).
         let permissions_json = if permissions.is_empty() {
-            serde_json::json!({ "contents": "write", "pull_requests": "write" })
+            serde_json::json!({ "metadata": "read" })
         } else {
             serde_json::to_value(&permissions)
                 .map_err(|e| IntegrationError::Protocol(format!("permissions json: {e}")))?
@@ -429,7 +426,7 @@ impl GitHubApp {
         // without `secrets`) poisons the WHOLE request, breaking git push + the API
         // alike. Clamp to the installation's actual grant and retry once, so the
         // capabilities the App can satisfy still work and only the over-broad ones
-        // drop out. (`permissions.is_empty()` uses the default scopes below — nothing
+        // drop out. (`permissions.is_empty()` requests only `metadata: read` — nothing
         // to clamp.)
         let resp = if resp.status().as_u16() == 422 && !permissions.is_empty() {
             let granted = self
@@ -500,15 +497,6 @@ impl Integration for GitHubApp {
         caps: &[Capability],
         hint: &CredentialHint,
     ) -> Result<ScopedCredential, IntegrationError> {
-        // served_host is our git host (github.com), NOT the API endpoint
-        // (api.github.com); a caller that hands us the API host is mismatched.
-        if let Some(h) = hint.served_host.as_deref().filter(|s| !s.is_empty()) {
-            if !h.eq_ignore_ascii_case(GITHUB_HOST) {
-                return Err(IntegrationError::InvalidSpec(format!(
-                    "github integration does not serve host `{h}`"
-                )));
-            }
-        }
         self.mint_basic(caps, hint.owner.as_deref().filter(|s| !s.is_empty()))
             .await
     }
@@ -530,12 +518,6 @@ impl Integration for GitHubApp {
             });
         }
         engram_core::traits::default_inject_header(cred)
-    }
-
-    /// github is a git forge served at `github.com` (ADR 0056 P2). De-hardcodes
-    /// the forge wiring.
-    fn git_forge_host(&self) -> Option<String> {
-        Some(GITHUB_HOST.to_string())
     }
 }
 
@@ -646,7 +628,7 @@ mod tests {
 
     #[test]
     fn empty_caps_yield_empty_permissions() {
-        // The caller falls back to the default scopes for an empty set.
+        // The caller requests only `metadata: read` for an empty set.
         assert!(permissions_for_caps(&[]).is_empty());
     }
 

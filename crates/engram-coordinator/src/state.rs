@@ -934,8 +934,8 @@ pub struct AppState {
     /// counter and the policy knob (`grace_ticks`). Invoked on
     /// every inbound `NotifyKind::Heartbeat` in `api/hosts.rs`.
     pub reconciler: crate::reconcile::Reconciler,
-    /// ADR 0023/0047: per-session credential-broker tokens (session →
-    /// expected bearer). PURE READ-THROUGH CACHE over the KEK-sealed
+    /// ADR 0047: per-session broker tokens for the upload and
+    /// credential-control channels (session → expected bearer). PURE READ-THROUGH CACHE over the KEK-sealed
     /// `session_broker_tokens` PG rows (the authority — minted
     /// first-writer-wins, so the token is stable for the session's
     /// lifetime on every replica). A miss loads + unseals from PG;

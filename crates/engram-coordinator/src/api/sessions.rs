@@ -1477,14 +1477,13 @@ async fn prepare_inner(
         Some(deferred_map)
     };
 
-    // The forge/upload broker-token injection is NOT done here: minting is a
+    // The upload broker-token injection is NOT done here: minting is a
     // per-spawn, not a durable, write, so it's deferred to `boot_on_reserved_
     // host`'s overlapped env/egress leg (issue #535 (c)) — by the time that
     // runs, the row has existed since `reserve_and_persist_create` committed
     // the whole write-set transactionally (issue #535 (b)), so the FK it
     // mints against (`session_broker_tokens` → `sessions.id`) is always
-    // satisfiable. The git config rides `BootInputs` so the deferred
-    // injection can stamp the forge owner.
+    // satisfiable.
     // ADR 0062: resolve the per-session harness from the catalog → the AgentSpec
     // the backend execs + the `dyn_0` mount carrying the current catalog
     // generation. `None` for a dev VM (no harness, dyn_0 stays sentinel).
@@ -1720,12 +1719,6 @@ pub(crate) async fn delete_session_core(
     .await
 }
 
-/// ADR 0023: when a forge is configured and the image declares `[git]`,
-/// mint a per-session credential-broker token (stored in
-/// `state.git_broker_tokens`) and inject the forge env so the in-session
-/// `GIT_ASKPASS` helper can fetch credentials + open PRs. No-op when no
-/// forge is configured or the image has no `[git]` block. Re-minting on
-/// resume is fine — the latest token wins.
 /// Mint-or-reuse the session's broker token (stored in
 /// `state.git_broker_tokens`). Idempotent: a later call from the
 /// `/exec` path returns the SAME token rather than orphaning a fresh
@@ -1846,9 +1839,9 @@ fn loopback_endpoint(state: &SharedState) -> Option<String> {
     }
 }
 
-/// Every env a freshly-spawned harness needs beyond `session_env`:
-/// the forge broker token (git-gated) and the artifact-upload token
-/// (universal — the `engram-share` skill is baked into every image).
+/// Every env a freshly-spawned harness needs beyond `session_env`: the
+/// artifact-upload and credential-broker token (the `engram-share` skill is
+/// baked into every image).
 ///
 /// This is THE injector for both harness-spawn paths — session
 /// create and resume's harness rebuild. One shared entry point keeps
@@ -1859,81 +1852,13 @@ pub(crate) async fn inject_harness_env(
     session_id: SessionId,
     env: &mut HashMap<String, String>,
 ) -> Result<(), ApiError> {
-    inject_forge_env(state, session_id, env).await?;
-    // ADR 0026: artifact-upload token, injected for every image
-    // (not git-gated) so the baked `engram-share` skill always works.
-    inject_upload_env(state, session_id, env).await?;
-    Ok(())
-}
-
-pub(crate) async fn inject_forge_env(
-    state: &SharedState,
-    session_id: SessionId,
-    env: &mut HashMap<String, String>,
-) -> Result<(), ApiError> {
-    // ADR 0056 P2: forge env is injected when the session holds a capability for a
-    // provider that (a) resolves a mint engine AND (b) declares a git-forge host
-    // (`Integration::git_forge_host`). De-hardcodes the old `"github"` literal — any
-    // git-forge integration (github today; gitlab/gitea later) gets the askpass env.
-    // The manifest `[git]` block is retired — git binding rides the profile's caps.
-    let caps = state
-        .services
-        .meta
-        .get_session_capabilities(session_id)
-        .await?;
-    // The session's bound caps that belong to a git-forge provider.
-    let mut git_caps: Vec<&engram_core::types::Capability> = Vec::new();
-    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for provider in caps.iter().map(|c| c.provider.as_str()) {
-        if !seen.insert(provider) {
-            continue;
-        }
-        let is_git_forge = state
-            .integrations
-            .resolve(provider, &state.services.secrets)
-            .await
-            .and_then(|e| e.git_forge_host())
-            .is_some();
-        if is_git_forge {
-            git_caps.extend(caps.iter().filter(|c| c.provider == provider));
-        }
-    }
-    if git_caps.is_empty() {
-        return Ok(());
-    }
-    let token = get_or_mint_broker_token(state, session_id)
-        .await
-        .ok_or_else(|| ApiError::Internal("session broker token resolution failed".into()))?;
-    env.insert("ENGRAM_FORGE_TOKEN".into(), token);
-    // Owner hint: the org segment of the first git-forge capability that scopes a
-    // resource (`github:contents:write@owner/repo` → `owner`). Omitted otherwise —
-    // the single-installation App resolves the installation without it.
-    if let Some(owner) = git_caps.iter().find_map(|c| {
-        c.resource
-            .as_deref()
-            .and_then(|r| r.split('/').next())
-            .filter(|o| !o.is_empty())
-    }) {
-        env.insert("ENGRAM_FORGE_OWNER".into(), owner.to_string());
-    }
-    // Where the in-guest helper reaches the forge endpoints. HostTcp
-    // (ProcessBackend / `--mode=all`): the guest shares host networking,
-    // so it hits the coord on loopback. Vsock (Firecracker): the helper
-    // uses the agentd forge-request bridge instead (ADR 0023 §5), so no
-    // HTTP URL is injected here.
-    if let Some(ep) = loopback_endpoint(state) {
-        env.insert("ENGRAM_FORGE_ENDPOINT".into(), ep);
-    }
-    Ok(())
+    inject_upload_env(state, session_id, env).await
 }
 
 /// ADR 0026: inject the artifact-upload env so the in-guest
-/// `engram-share` helper can stream files out. Unlike
-/// [`inject_forge_env`] this is **NOT git-gated** — every image gets it
-/// (the skill is baked unconditionally). Reuses the same per-session
-/// broker token (a distinct env name, same secret value); the upload
-/// auth check (`session_auth::authorize_broker_token`) doesn't require a
-/// forge to be configured.
+/// `engram-share` helper can stream files out. Every image gets it (the
+/// skill is baked unconditionally). The same per-session broker token
+/// also authorizes the credential-control channel.
 pub(crate) async fn inject_upload_env(
     state: &SharedState,
     session_id: SessionId,

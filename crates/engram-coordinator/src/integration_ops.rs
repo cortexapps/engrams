@@ -227,10 +227,7 @@ async fn apply_credential(
                 .await
                 .ok_or_else(|| "mint credentials are not configured".to_string())?
         };
-        let hint = CredentialHint {
-            served_host: None,
-            owner: None,
-        };
+        let hint = CredentialHint { owner: None };
         let scoped = engine
             .mint_credential(&[], &hint)
             .await
@@ -276,10 +273,7 @@ async fn mint_scoped(state: &SharedState, provider: &str) -> Result<ScopedCreden
         .resolve(provider, &state.services.secrets)
         .await
         .ok_or_else(|| "mint credentials are not configured".to_string())?;
-    let hint = CredentialHint {
-        served_host: None,
-        owner: None,
-    };
+    let hint = CredentialHint { owner: None };
     engine
         .mint_credential(&[], &hint)
         .await

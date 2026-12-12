@@ -1249,12 +1249,7 @@ async fn mint_inject_header(
         .iter()
         .find_map(|c| c.resource.as_deref())
         .map(|r| r.split('/').next().unwrap_or(r).to_string());
-    let hint = engram_core::traits::CredentialHint {
-        // API injection: the integration's served-host check (e.g. github.com, NOT
-        // api.github.com) skips on None — see the ADR 0056 amendment + #404.
-        served_host: None,
-        owner,
-    };
+    let hint = engram_core::traits::CredentialHint { owner };
     let cred = match engine.mint_credential(&scoped, &hint).await {
         Ok(c) => c,
         Err(e) => {

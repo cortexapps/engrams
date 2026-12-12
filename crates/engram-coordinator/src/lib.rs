@@ -347,10 +347,10 @@ pub async fn run_with_registry_and_local(
         state.services.host.set_harness_sink(sink);
     }
 
-    // ADR 0023: register a ForgeSink so per-VM forge vsock dials are
-    // served by the coord's GitForge (Firecracker path). ProcessBackend's
-    // default no-op is fine — its in-guest helper hits the HTTP forge
-    // endpoint on loopback.
+    // ADR 0023: register a ForgeSink so per-VM credential-control vsock
+    // dials are served by the coord (Firecracker path). ProcessBackend's
+    // default no-op is fine — its in-guest client hits the HTTP
+    // credential-control route on loopback.
     {
         let forge_state = state.clone();
         let sink: engram_core::traits::ForgeSink = std::sync::Arc::new(move |stream| {
