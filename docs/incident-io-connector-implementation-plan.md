@@ -70,8 +70,8 @@ specification](https://api.incident.io/v1/openapiV3.json) on the implementation 
 | `incidents:read` | GET | `/v2/incidents`, `/v2/incidents/*`, `/v1/severities`, `/v1/severities/*`, `/v1/incident_statuses`, `/v1/incident_statuses/*` |
 | `incidents:create` | POST | `/v2/incidents` |
 | `incidents:write` | POST | `/v2/incidents/*/actions/edit`, `/v2/incident_updates` |
-| `escalations:respond` | POST | `/v2/escalations/*/actions/respond` |
-| `oncall:read` | GET | `/v2/schedules`, `/v2/schedules/*`, `/v2/schedule_entries`, `/v2/escalations`, `/v2/escalations/*`, `/v2/escalation_paths`, `/v2/escalation_paths/*`, `/v2/users`, `/v2/users/*` |
+| `escalations:respond` | POST | `/v3/escalations/*/actions/respond` |
+| `oncall:read` | GET | `/v2/schedules`, `/v2/schedules/*`, `/v2/schedule_entries`, `/v3/escalations`, `/v3/escalations/*`, `/v3/escalation_paths`, `/v3/escalation_paths/*`, `/v2/users`, `/v2/users/*` |
 | `catalog:read` | GET | `/v3/catalog_types`, `/v3/catalog_types/*`, `/v3/catalog_entries`, `/v3/catalog_entries/*` |
 | `incident_history:read` | GET | `/v2/incident_alerts`, `/v2/incident_timeline_items`, `/v2/incident_updates`, `/v3/follow_ups`, `/v3/follow_ups/*`, `/v1/postmortem_documents`, `/v1/postmortem_documents/*`, `/v1/postmortem_documents/*/content` |
 

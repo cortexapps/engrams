@@ -190,13 +190,15 @@ exit 97
         entry = self.get("/v3/catalog_entries/CE1")
         owner = entry["catalog_entry"]["attribute_values"]["CA1"]["value"]["literal"]
         self.assertEqual(self.get(f"/v2/users/{owner}")["user"]["id"], "U2")
-        path = self.get("/v2/escalation_paths/EP1")["escalation_path"]
+        path = self.get("/v3/escalation_paths/EP1")["escalation_path"]
         self.assertEqual(path["current_responders"][0]["id"], owner)
 
     def test_schedule_entries_preserve_scheduled_and_final(self) -> None:
-        entries = self.get("/v2/schedule_entries", "schedule_id=S1",
-                           "entry_window_start=2026-01-01T00:00:00+00:00",
-                           "entry_window_end=2026-01-02T00:00:00+00:00")["schedule_entries"]
+        page = self.get("/v2/schedule_entries", "schedule_id=S1",
+                        "entry_window_start=2026-01-01T00:00:00+00:00",
+                        "entry_window_end=2026-01-02T00:00:00+00:00")
+        self.assertNotIn("pagination_meta", page)
+        entries = page["schedule_entries"]
         self.assertEqual(entries["scheduled"][0]["user"]["id"], "U1")
         self.assertEqual(entries["final"][0]["user"]["id"], "U2")
         self.assertEqual(self.server.calls, [(
@@ -208,13 +210,44 @@ exit 97
             },
         )])
 
+    def test_schedule_entries_continue_with_the_opaque_window_start(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+
+        path = "/v2/schedule_entries"
+        end = "2026-01-03T00:00:00+00:00"
+        first = self.get(path, "schedule_id=S1", "entry_window_start=2026-01-01T00:00:00Z",
+                         f"entry_window_end={end}")
+        self.assertEqual([entry["user"]["id"] for entry in first["schedule_entries"]["final"]], ["U2"])
+        meta = first["pagination_meta"]
+        cursor = meta["after"]
+        next_page = urlsplit(meta["after_url"])
+        self.assertEqual((next_page.scheme, next_page.netloc, next_page.path),
+                         ("https", "api.incident.io", path))
+        next_query = {"schedule_id": ["S1"], "entry_window_start": [cursor], "entry_window_end": [end]}
+        self.assertEqual(parse_qs(next_page.query), next_query)
+
+        second = self.get(path, "schedule_id=S1", f"entry_window_start={cursor}", f"entry_window_end={end}")
+        self.assertEqual(self.server.calls[-1], ("GET", path, next_query))
+        entries = second["schedule_entries"]
+        self.assertEqual(entries["scheduled"], entries["final"])
+        self.assertEqual(entries["overrides"], [])
+        self.assertEqual([entry["user"]["id"] for entry in entries["final"]], ["U1"])
+        self.assertNotIn("pagination_meta", second)
+
+        for start, limit in (("unknown+cursor/=", end), (cursor, "2026-01-02T00:00:00Z")):
+            with self.subTest(start=start, end=limit):
+                self.assert_error(self.run_inc(
+                    "GET", path, "--field", "schedule_id=S1",
+                    "--field", f"entry_window_start={start}", "--field", f"entry_window_end={limit}",
+                ), 422)
+
     def test_related_list_and_detail_routes_return_the_same_record(self) -> None:
         cases = [
             ("/v1/severities", "severities", "severity", "SV1", []),
             ("/v1/incident_statuses", "incident_statuses", "incident_status", "ST1", []),
             ("/v2/schedules", "schedules", "schedule", "S1", []),
-            ("/v2/escalations", "escalations", "escalation", "E1", []),
-            ("/v2/escalation_paths", "escalation_paths", "escalation_path", "EP1", []),
+            ("/v3/escalations", "escalations", "escalation", "E1", []),
+            ("/v3/escalation_paths", "escalation_paths", "escalation_path", "EP1", []),
             ("/v2/users", "users", "user", "U2", []),
             ("/v3/catalog_types", "catalog_types", "catalog_type", "CT1", []),
             ("/v3/catalog_entries", "catalog_entries", "catalog_entry", "CE1",
@@ -242,7 +275,7 @@ exit 97
     def test_read_key_cannot_mutate(self) -> None:
         before = self.get("/v2/incidents")
         for path in ("/v2/incidents", "/v2/incidents/I1/actions/edit",
-                     "/v2/incident_updates", "/v2/escalations/E1/actions/respond"):
+                     "/v2/incident_updates", "/v3/escalations/E1/actions/respond"):
             with self.subTest(path=path):
                 self.assert_error(self.run_inc("POST", path, "--input", "-", body={}), 403)
         self.assertEqual(self.get("/v2/incidents"), before)
@@ -274,6 +307,25 @@ exit 97
                                            "--input", "-", body=payload), status)
         self.assertEqual(self.get("/v2/incidents/I1"), before)
 
+    def test_unsupported_or_malformed_writes_cannot_look_successful(self) -> None:
+        self.env["FIXTURE_KEY"] = "mock-write"
+        path = "/v3/escalations/E1/actions/respond"
+        before = self.get("/v2/incidents/I1")
+        for route, body in [
+            ("/v2/incidents", {"idempotency_key": "invalid", "visibility": "public", "incident_type_id": []}),
+            ("/v2/incidents/I1/actions/edit", {"incident": {"name": "Changed", "call_url": 42},
+                                               "notify_incident_channel": False}),
+            ("/v2/incident_updates", {"incident_id": ["I1"], "idempotency_key": "invalid", "message": "Test"}),
+            (path, {"response": "ack", "snooze_details": {}}),
+            (path, {"response": "snooze", "snooze_details": {"snooze_until": "2026-01-01T02:00:00Z",
+                                                            "reason": True}}),
+        ]:
+            with self.subTest(route=route, body=body):
+                self.assert_error(self.run_inc("POST", route, "--input", "-", body=body), 422)
+        self.assertEqual(self.get("/v2/incidents/I1"), before)
+        self.assertEqual(len(self.get("/v2/incidents")["incidents"]), 2)
+        self.assertEqual(self.get("/v3/escalations/E1")["escalation"]["status"], "triggered")
+
     def test_lost_mutation_response_does_not_retry(self) -> None:
         self.env["FIXTURE_KEY"] = "mock-write"
         self.server.drop_next_response = True
@@ -301,18 +353,33 @@ exit 97
         self.assert_error(self.run_inc("GET", f"/v2/incidents/{created['id']}"), 404)
         self.assertNotIn(created, self.get("/v2/incidents")["incidents"])
 
+    def test_escalation_urgency_selects_the_on_call_branch(self) -> None:
+        escalation = self.get("/v3/escalations/E1")["escalation"]
+        urgency_id = escalation["urgency"]["id"]
+        self.assertEqual(self.get("/v3/escalations", f"urgency[one_of]={urgency_id}")["escalations"],
+                         [escalation])
+        self.assertEqual(self.get("/v3/escalations", f"urgency[not_in]={urgency_id}")["escalations"], [])
+        path = self.get("/v3/escalation_paths")["escalation_paths"][0]
+        self.assertEqual(path["id"], escalation["escalation_path_id"])
+        branch = path["path"][0]["if_else"]
+        condition = branch["conditions"][0]
+        self.assertEqual(condition["subject"]["reference"], "escalation.urgency")
+        self.assertEqual(condition["param_bindings"][0]["array_value"], [{"literal": urgency_id}])
+        target = branch["then_path"][0]["level"]["targets"][0]
+        self.assertEqual((target["id"], target["interruption_level"]), ("S1", "high"))
+
     def test_service_key_can_snooze_and_acknowledge(self) -> None:
         self.env["FIXTURE_KEY"] = "mock-write"
-        path = "/v2/escalations/E1/actions/respond"
+        path = "/v3/escalations/E1/actions/respond"
         for response in ({"response": "nack"}, {"response": "snooze"},
                          {"response": "snooze", "snooze_details": {"snooze_until": "bad"}}):
             self.assert_error(self.run_inc("POST", path, "--input", "-", body=response), 422)
-        self.assertEqual(self.get("/v2/escalations/E1")["escalation"]["status"], "triggered")
+        self.assertEqual(self.get("/v3/escalations/E1")["escalation"]["status"], "triggered")
         self.assertIsNone(self.post(path, {"response": "snooze", "snooze_details": {
             "snooze_until": "2026-01-01T02:00:00Z"}}))
-        self.assertEqual(self.get("/v2/escalations/E1")["escalation"]["status"], "snoozed")
+        self.assertEqual(self.get("/v3/escalations/E1")["escalation"]["status"], "snoozed")
         self.assertIsNone(self.post(path, {"response": "ack"}))
-        self.assertEqual(self.get("/v2/escalations/E1")["escalation"]["status"], "acked")
+        self.assertEqual(self.get("/v3/escalations/E1")["escalation"]["status"], "acked")
 
 
 if __name__ == "__main__":

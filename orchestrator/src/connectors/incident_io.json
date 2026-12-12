@@ -54,7 +54,7 @@
     },
     {
       "grants": ["escalations:respond"],
-      "match": { "method": "POST", "path": "segment-path:/v2/escalations/*/actions/respond" }
+      "match": { "method": "POST", "path": "segment-path:/v3/escalations/*/actions/respond" }
     },
     {
       "grants": ["oncall:read"],
@@ -70,19 +70,19 @@
     },
     {
       "grants": ["oncall:read"],
-      "match": { "method": "GET", "path": "segment-path:/v2/escalations" }
+      "match": { "method": "GET", "path": "segment-path:/v3/escalations" }
     },
     {
       "grants": ["oncall:read"],
-      "match": { "method": "GET", "path": "segment-path:/v2/escalations/*" }
+      "match": { "method": "GET", "path": "segment-path:/v3/escalations/*" }
     },
     {
       "grants": ["oncall:read"],
-      "match": { "method": "GET", "path": "segment-path:/v2/escalation_paths" }
+      "match": { "method": "GET", "path": "segment-path:/v3/escalation_paths" }
     },
     {
       "grants": ["oncall:read"],
-      "match": { "method": "GET", "path": "segment-path:/v2/escalation_paths/*" }
+      "match": { "method": "GET", "path": "segment-path:/v3/escalation_paths/*" }
     },
     {
       "grants": ["oncall:read"],
@@ -146,6 +146,6 @@
     "binSource": "bundled",
     "dummyEnv": { "INCIDENT_API_KEY": "x-engrams-managed" },
     "credentialDelivery": "inject",
-    "doc": "Use `inc` to call the incident.io API. The proxy supplies the API key. `INCIDENT_API_KEY` is a managed placeholder. Authentication requires no login. Each request requires the matching grant on your profile.\n\nList incidents with `inc api GET /v2/incidents --field 'status_category[one_of]=live' --field page_size=10`. For on-call windows, use `inc api GET /v2/schedule_entries --field schedule_id=ID --field entry_window_start=START --field entry_window_end=END`. Use RFC 3339 timestamps. The response includes separate scheduled and final entries.\n\nSend a JSON mutation body on stdin with `inc api POST PATH --input -`. `incidents:create` can create incidents with invite-only visibility. `incidents:write` can edit fields the API key permits and post incident updates. `escalations:respond` can respond to escalations, including snooze.\n\nUse an `idempotency_key` in the JSON body for incident creation and incident updates. Reuse the same key if you repeat the same operation. If the response to an incident edit or escalation response is lost, treat the outcome as unresolved until a read confirms the current state. The CLI makes one request and returns the provider body."
+    "doc": "Use `inc` to call the incident.io API. The proxy supplies the API key. `INCIDENT_API_KEY` is a managed placeholder. Authentication requires no login. Each request requires the matching grant on your profile.\n\nList incidents with `inc api GET /v2/incidents --field 'status_category[one_of]=live' --field page_size=10`. For on-call windows, use `inc api GET /v2/schedule_entries --field schedule_id=ID --field entry_window_start=START --field entry_window_end=END`. Use RFC 3339 timestamps for the first window. For the next page, use pagination_meta.after as entry_window_start and keep the end unchanged. Read schedule_entries.final for effective coverage. Use /v3/escalations and /v3/escalation_paths for escalation details.\n\nSend a JSON mutation body on stdin with `inc api POST PATH --input -`. `incidents:create` can create incidents, including invite-only incidents if the key permits. `incidents:write` can edit fields the API key permits and post incident updates. `escalations:respond` can respond to escalations, including snooze.\n\nUse an `idempotency_key` in the JSON body for incident creation and incident updates. Reuse the same key if you repeat the same operation. If the response to an incident edit or escalation response is lost, treat the outcome as unresolved until a read confirms the current state. The CLI makes one request and returns the provider body."
   }
 }

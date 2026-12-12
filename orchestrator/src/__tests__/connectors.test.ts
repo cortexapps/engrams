@@ -763,15 +763,15 @@ describe("on-disk registry", () => {
         "POST /v2/incidents/*/actions/edit",
         "POST /v2/incident_updates",
       ],
-      "escalations:respond": ["POST /v2/escalations/*/actions/respond"],
+      "escalations:respond": ["POST /v3/escalations/*/actions/respond"],
       "oncall:read": [
         "GET /v2/schedules",
         "GET /v2/schedules/*",
         "GET /v2/schedule_entries",
-        "GET /v2/escalations",
-        "GET /v2/escalations/*",
-        "GET /v2/escalation_paths",
-        "GET /v2/escalation_paths/*",
+        "GET /v3/escalations",
+        "GET /v3/escalations/*",
+        "GET /v3/escalation_paths",
+        "GET /v3/escalation_paths/*",
         "GET /v2/users",
         "GET /v2/users/*",
       ],
@@ -798,8 +798,11 @@ describe("on-disk registry", () => {
       .toEqual(Object.keys(expectedRoutes).sort());
 
     const grants = Object.entries(expectedRoutes);
-    for (const [grant, routes] of grants) {
-      const selection = [`incident_io:${grant}`];
+    // Check every combination, including grants that share a path but use different methods.
+    for (let mask = 1; mask < 2 ** grants.length; mask++) {
+      const selected = grants.filter((_, bit) => mask & (1 << bit));
+      const selection = selected.map(([grant]) => `incident_io:${grant}`);
+      const routes = selected.flatMap(([, paths]) => paths);
       const policy = compileIntegrationPolicy(selection, reg);
       const compiledRoutes = policy.injects.flatMap((inject) =>
         inject.methods.flatMap((method) => inject.path_globs.map((path) => `${method} ${path}`)),
@@ -813,13 +816,6 @@ describe("on-disk registry", () => {
           header_template: "Bearer {}",
           secret_ref: "incident_io.api_key",
         });
-      }
-
-      if (routes[0]!.startsWith("POST ")) {
-        const otherWriteRoutes = grants
-          .filter(([otherGrant, otherRoutes]) => otherGrant !== grant && otherRoutes[0]!.startsWith("POST "))
-          .flatMap(([, otherRoutes]) => otherRoutes.map((route) => route.replace(" /", " segment-path:/")));
-        for (const route of otherWriteRoutes) expect(compiledRoutes).not.toContain(route);
       }
 
       const cli = compileCliIntegrations(selection, reg);

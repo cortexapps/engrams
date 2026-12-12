@@ -38,13 +38,16 @@ curl -fsS -H 'Authorization: Bearer mock-read' "$base/v2/incidents/1"
 Use only the synthetic keys above. The read key rejects writes. The write
 key can also create, edit, post an update, acknowledge, and snooze. Both
 keys exclude existing private incidents. Use Ctrl+C to stop the server.
-Restart it to discard all changes.
+Restart it to discard all changes. The fixture rejects unsupported write
+fields. It models names, summaries, severity and status changes, simple
+incident creation, updates, and escalation responses. It does not model
+custom fields or organization-specific transition rules.
 
 | Fixture | Expected result |
 | --- | --- |
 | Incidents | `I1` is live and `I2` is in triage. The default list excludes test incident `I3` and private incident `I4`. |
 | Incident history | `I1` has an alert, a timeline item, an update, follow-up `F1`, and post-mortem `P1`. |
-| On-call | For 1 January 2026 UTC, schedule `S1` assigns `U1`. An override puts `U2` on call. Escalation `E1` uses path `EP1`. |
+| On-call | For 1 January 2026 UTC, schedule `S1` assigns `U1`. An override puts `U2` on call. The next day is on a second page. Escalation `E1` uses the high-urgency branch of path `EP1`. |
 | Catalog | Type `CT1` has service entry `CE1`. The owner is `U2`. |
 
 For local HTTPS, pass `--cert` and `--key` with a test certificate and

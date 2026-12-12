@@ -71,8 +71,11 @@ the same filters to get the next page.
 
 With `oncall:read`, list schedules with `inc api GET /v2/schedules`. For a known
 schedule, call `GET /v2/schedule_entries` with `schedule_id`, `entry_window_start`,
-and `entry_window_end` passed with `--field`. Use RFC 3339 timestamps for the window
-and read `schedule_entries.final` for the effective entries after overrides.
+and `entry_window_end` passed with `--field`. Use RFC 3339 timestamps for the first
+request. If the response contains `pagination_meta.after`, pass its value unchanged
+as `entry_window_start` and keep the original `schedule_id` and `entry_window_end`.
+Repeat until the response omits `pagination_meta`. Read `schedule_entries.final`
+on each page for the effective entries after overrides.
 
 Run `inc --help` for syntax, or `engrams-integrations` to see the available
 integrations. For operation parameters and provider permissions, see the

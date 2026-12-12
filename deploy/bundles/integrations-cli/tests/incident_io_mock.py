@@ -114,21 +114,29 @@ class IncidentServer(HTTPServer):
                 self.replays[retry] = deepcopy(result)
             return self.replays[retry]
         if match := re.fullmatch(r"/v2/incidents/([^/]+)/actions/edit", path):
-            if not isinstance(body.get("notify_incident_channel"), bool) or not isinstance(body.get("incident"), dict):
+            if (set(body) != {"incident", "notify_incident_channel"}
+                    or not isinstance(body["notify_incident_channel"], bool)
+                    or not isinstance(body["incident"], dict)):
                 return invalid("incident")
             return self.change(path, body["incident"], match[1])
-        if match := re.fullmatch(r"/v2/escalations/([^/]+)/actions/respond", path):
+        if match := re.fullmatch(r"/v3/escalations/([^/]+)/actions/respond", path):
             escalation = next((e for e in self.records.escalations if e["id"] == match[1]), None)
             if not escalation:
                 return error(404, "not_found")
             details = body.get("snooze_details")
-            if body.get("response") == "ack":
-                escalation["status"] = "acked"
-            elif body.get("response") == "snooze" and isinstance(details, dict):
+            if body.keys() - {"response", "snooze_details"}:
+                return invalid("response")
+            if "snooze_details" in body:
+                if (not isinstance(details, dict) or details.keys() - {"snooze_until", "reason"}
+                        or not isinstance(details.get("reason", ""), str)):
+                    return invalid("snooze_details")
                 try:
                     timestamp(details.get("snooze_until"))
                 except (TypeError, ValueError):
                     return invalid("snooze_until")
+            if body.get("response") == "ack":
+                escalation["status"] = "acked"
+            elif body.get("response") == "snooze" and details:
                 escalation["status"] = "snoozed"
             else:
                 return invalid("response")
@@ -138,6 +146,14 @@ class IncidentServer(HTTPServer):
     def change(self, path: str, body: dict, ref: str = "") -> tuple[int, dict]:
         create = path == "/v2/incidents"
         update = path == "/v2/incident_updates"
+        # Reject options the fixture cannot model instead of silently dropping them.
+        fields = {"name", "summary", "severity_id", "incident_status_id"}
+        if create:
+            fields.update({"idempotency_key", "visibility", "mode"})
+        if update:
+            fields = {"idempotency_key", "incident_id", "message", "to_severity_id", "to_incident_status_id"}
+        if body.keys() - fields:
+            return invalid("unsupported fixture field")
         if create:
             if body.get("visibility") not in ("public", "private"):
                 return invalid("visibility")
@@ -150,7 +166,9 @@ class IncidentServer(HTTPServer):
                 ref = body.get("incident_id")
                 if not isinstance(body.get("message", ""), str):
                     return invalid("message")
-                if not ref or not any(body.get(k) for k in ("message", "to_incident_status_id", "to_severity_id")):
+                if not isinstance(ref, str) or not ref:
+                    return invalid("incident_id")
+                if not any(body.get(k) for k in ("message", "to_incident_status_id", "to_severity_id")):
                     return invalid("incident_update")
             row = self.find(ref)
             if not row:

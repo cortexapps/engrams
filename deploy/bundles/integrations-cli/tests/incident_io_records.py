@@ -100,22 +100,33 @@ class Records:
         ]
         self.escalations = [
             {"id": "E1", "title": "Service outage", "description": "Primary pager notification",
-             "escalation_path_id": "EP1", "status": "triggered", "priority": {"name": "High"},
+             "escalation_path_id": "EP1", "status": "triggered", "urgency": {"id": "EU1", "name": "High"},
              "creator": {"user": self._user("U1")}, "events": [],
              "related_incidents": [self.alerts[0]["incident"]],
              "related_alerts": [self.alerts[0]["alert"]],
              **TIMESTAMPS},
         ]
+
+        def level(interruption: str) -> dict:
+            return {"id": f"EP1-{interruption}", "type": "level", "level": {
+                "ack_mode": "all", "time_to_ack_seconds": 300, "targets": [
+                    {"id": "S1", "type": "schedule", "schedule_mode": "currently_on_call",
+                     "interruption_level": interruption},
+                ],
+            }}
+
+        # Only the v3 API lists paths that branch on urgency.
         self.escalation_paths = [
             {"id": "EP1", "name": "Primary escalation", "kind": "standalone", "team_ids": [],
-             "current_responders": [self._user("U2")], "path": [
-                 {"id": "EP1L1", "type": "level", "level": {
-                     "ack_mode": "all", "targets": [
-                         {"id": "S1", "type": "schedule", "schedule_mode": "currently_on_call",
-                          "urgency": "high"},
-                     ], "time_to_ack_seconds": 300,
-                 }},
-             ]},
+             "current_responders": [{"id": "U2", "name": self._user("U2")["name"]}],
+             "path": [{"id": "EP1-condition", "type": "if_else", "if_else": {
+                 "conditions": [{
+                     "subject": {"label": "Urgency", "reference": "escalation.urgency"},
+                     "operation": {"label": "is one of", "value": "one_of"},
+                     "param_bindings": [{"array_value": [{"literal": "EU1"}]}],
+                 }],
+                 "then_path": [level("high")], "else_path": [level("low")],
+             }}]},
         ]
         self.catalog_types = [
             {"id": "CT1", "name": "Service", "description": "Service ownership",
@@ -154,8 +165,8 @@ class Records:
             "/v1/incident_statuses": ("incident_statuses", "incident_status", self.statuses, 0),
             "/v1/severities": ("severities", "severity", self.severities, 0),
             "/v2/schedules": ("schedules", "schedule", self.schedules, 10000),
-            "/v2/escalations": ("escalations", "escalation", self.escalations, 50),
-            "/v2/escalation_paths": ("escalation_paths", "escalation_path", self.escalation_paths, 25),
+            "/v3/escalations": ("escalations", "escalation", self.escalations, 50),
+            "/v3/escalation_paths": ("escalation_paths", "escalation_path", self.escalation_paths, 25),
             "/v2/users": ("users", "user", self.users, 10000),
             "/v3/catalog_types": ("catalog_types", "catalog_type", self.catalog_types, 0),
             "/v2/incident_alerts": ("incident_alerts", None, self.alerts, 50),
@@ -169,32 +180,49 @@ class Records:
         return {key: user[key] for key in ("id", "name", "role")}
 
     def _schedule_entries(self, query: Query) -> tuple[int, dict] | None:
+        from urllib.parse import urlencode
+
         schedule_id = _value(query, "schedule_id")
         if not schedule_id:
             return invalid("schedule_id")
         if schedule_id != "S1":
             return None
 
-        window: list[datetime] = []
-        for field, default in [("entry_window_start", START), ("entry_window_end", END)]:
-            try:
-                endpoint = timestamp(_value(query, field, default))
-            except ValueError:
-                return invalid(field)
-            window.append(endpoint)
-        start, end = window
+        cursor = "next+page/2="
+        boundary = timestamp(END)
+        start_value = _value(query, "entry_window_start", START)
+        end_value = _value(query, "entry_window_end", END)
+        try:
+            start = boundary if start_value == cursor else timestamp(start_value)
+        except ValueError:
+            return invalid("entry_window_start")
+        try:
+            end = timestamp(end_value)
+        except ValueError:
+            return invalid("entry_window_end")
         if start >= end:
             return invalid("entry_window_end")
 
-        scheduled = []
-        overrides = []
-        if start < timestamp(END) and end > timestamp(START):
+        entries: dict[str, list[dict]] = {"scheduled": [], "overrides": [], "final": []}
+        payload: dict = {"schedule_entries": entries}
+        if start < boundary and end > timestamp(START):
             scheduled = [{"start_at": START, "end_at": END, "entry_id": "SE1", "user": self._user("U1")}]
             overrides = [{"start_at": START, "end_at": END, "entry_id": "SE2", "user": self._user("U2")}]
-        return 200, {
-            "schedule_entries": {"scheduled": scheduled, "overrides": overrides, "final": overrides},
-            "pagination_meta": {"after": "", "after_url": ""},
-        }
+            entries.update(scheduled=scheduled, overrides=overrides, final=overrides)
+            if end > boundary:
+                params = urlencode({
+                    "schedule_id": schedule_id, "entry_window_start": cursor, "entry_window_end": end_value,
+                })
+                payload["pagination_meta"] = {
+                    "after": cursor,
+                    "after_url": f"https://api.incident.io/v2/schedule_entries?{params}",
+                }
+        else:
+            second_end = "2026-01-03T00:00:00Z"
+            if start < timestamp(second_end) and end > boundary:
+                scheduled = [{"start_at": END, "end_at": second_end, "user": self._user("U1")}]
+                entries.update(scheduled=scheduled, final=scheduled)
+        return 200, payload
 
     def _catalog(self, path: str, query: Query) -> tuple[int, dict] | None:
         catalog_type = self.catalog_types[0]
@@ -245,11 +273,13 @@ class Records:
                 return invalid("incident_id")
             if path == "/v3/follow_ups" and not _filter(query, "incident_mode", "standard"):
                 rows = []
-            if path == "/v2/escalations":
+            if path == "/v3/escalations":
                 rows = [
                     row for row in rows
                     if _filter(query, "status[one_of]", row["status"])
                     and row["status"] not in query.get("status[not_in]", [])
+                    and _filter(query, "urgency[one_of]", row["urgency"]["id"])
+                    and row["urgency"]["id"] not in query.get("urgency[not_in]", [])
                     and _filter(query, "incident[one_of]", row["related_incidents"][0]["id"])
                     and row["related_incidents"][0]["id"] not in query.get("incident[not_in]", [])
                 ]
