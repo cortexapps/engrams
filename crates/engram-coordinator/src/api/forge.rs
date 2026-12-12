@@ -17,8 +17,8 @@
 //!
 //! ADR 0056 P3 folded PR-open onto the egress inject+observe plane, so this
 //! seam carries ONLY the git credential, for the askpass helper. git
-//! smart-HTTP is header-authenticated, and a session with a git-forge
-//! capability gets the credential from the egress proxy instead: git sees no
+//! smart-HTTP is header-authenticated, and a session with a GitHub API
+//! credential gets it on the git host from the egress proxy instead: git sees no
 //! 401 and never calls the helper.
 
 use std::sync::Arc;

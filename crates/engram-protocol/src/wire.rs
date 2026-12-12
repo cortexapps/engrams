@@ -178,8 +178,7 @@ use serde::{Deserialize, Serialize};
 // v39 (ADR 0127): `CredentialMintSource` gains the trailing `Federated`
 // variant. Every existing encoding is unchanged, but a v38 host cannot decode
 // a policy that carries the new variant, so the roll is lockstep.
-// v40: `CredentialMintSource::Connection` gains `owner` and
-// `EgressInjectEntry` gains the trailing `purpose`, for the git host
+// v40: `EgressInjectEntry` gains the trailing `purpose`, for the git host
 // credential the egress proxy injects. Lockstep coordinator and host roll.
 pub const WIRE_VERSION: u32 = 40;
 

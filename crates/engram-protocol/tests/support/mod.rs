@@ -92,12 +92,11 @@ use engram_core::{SandboxId, SessionId};
 pub fn credential_mint_source() -> impl Strategy<Value = CredentialMintSource> {
     fn shapes(sample: CredentialMintSource) -> BoxedStrategy<CredentialMintSource> {
         match sample {
-            CredentialMintSource::Connection { .. } => (s(), s(), proptest::option::of(s()))
+            CredentialMintSource::Connection { .. } => (s(), s())
                 .prop_map(
-                    |(connection_id, provider, owner)| CredentialMintSource::Connection {
+                    |(connection_id, provider)| CredentialMintSource::Connection {
                         connection_id,
                         provider,
-                        owner,
                     },
                 )
                 .boxed(),
@@ -132,7 +131,6 @@ pub fn credential_mint_source() -> impl Strategy<Value = CredentialMintSource> {
         shapes(CredentialMintSource::Connection {
             connection_id: String::new(),
             provider: String::new(),
-            owner: None,
         }),
         shapes(CredentialMintSource::OauthConnector {
             connection_id: String::new(),

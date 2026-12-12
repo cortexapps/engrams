@@ -936,7 +936,6 @@ async fn near_expiry_inject_is_reminted_before_forwarding() {
             engram_core::types::integration::CredentialMintSource::Connection {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
-                owner: None,
             },
         ),
         purpose: Default::default(),
@@ -2022,7 +2021,7 @@ async fn h2_intercept_denies_a_grpc_credential_method() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
 }
 
-// ---- git host credentials: the Basic form, fail closed, credential-free entries ----
+// ---- git host credentials: the Basic form, fail closed ----
 
 const GIT_TOKEN: &str = "ghs_example";
 /// `base64("x-access-token:ghs_example")`.
@@ -2032,44 +2031,22 @@ fn github_connection() -> engram_core::types::integration::CredentialMintSource 
     engram_core::types::integration::CredentialMintSource::Connection {
         connection_id: "github-default".into(),
         provider: "github".into(),
-        owner: None,
     }
 }
 
-/// A git host entry for the ref advertisement of `octo`'s repositories.
+/// A git host entry: every request to the host carries the credential.
 fn git_entry(secret: &str) -> InjectEntry {
     InjectEntry {
         header_name: "Authorization".into(),
         header_template: "Basic {basic:x-access-token}".into(),
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
-        policy: RequestPolicy {
-            methods: vec!["GET".into()],
-            path_globs: vec!["segment:/octo/*/info/refs?service=git-upload-pack".into()],
-            graphql: None,
-        },
+        policy: RequestPolicy::default(),
         mint_source: Some(github_connection()),
         purpose: engram_core::types::integration::CredentialPurpose::git(),
         cred: RefreshableCred::new(
             secret.into(),
             Some(chrono::Utc::now() + chrono::Duration::hours(1)),
         ),
-    }
-}
-
-/// Permits archive downloads and adds no header.
-fn credential_free_entry() -> InjectEntry {
-    InjectEntry {
-        header_name: String::new(),
-        header_template: String::new(),
-        allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
-        policy: RequestPolicy {
-            methods: vec!["GET".into()],
-            path_globs: vec!["/*/*/archive/*".into()],
-            graphql: None,
-        },
-        mint_source: None,
-        purpose: Default::default(),
-        cred: RefreshableCred::new(String::new(), None),
     }
 }
 
@@ -2181,43 +2158,6 @@ async fn h1_unavailable_minted_credential_answers_503_and_sends_nothing() {
     );
     assert!(received.contains("\"error\":\"egress_policy_denied\""));
     assert!(captured.lock().is_empty(), "upstream must see nothing");
-}
-
-#[tokio::test]
-async fn h1_credential_free_entry_forwards_the_request_unchanged() {
-    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let upstream_addr = fake_upstream(captured.clone()).await;
-    let (outcome, received) = run_h1(
-        vec![git_entry(GIT_TOKEN), credential_free_entry()],
-        upstream_addr,
-        b"GET /cli/cli/archive/v1.tar.gz HTTP/1.1\r\nHost: fake-upstream\r\n\
-          Accept-Encoding: gzip\r\n\r\n",
-    )
-    .await;
-    outcome.unwrap();
-    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 200 OK\r\n"));
-    let captured = String::from_utf8_lossy(&captured.lock()).to_string();
-    assert!(authorization_lines(captured.as_bytes()).is_empty());
-    // Nothing to redact, so the response may stay compressed.
-    assert!(captured.contains("Accept-Encoding: gzip\r\n"), "{captured}");
-}
-
-#[tokio::test]
-async fn h1_credential_free_entry_does_not_widen_the_gate() {
-    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let upstream_addr = fake_upstream(captured.clone()).await;
-    let (outcome, received) = run_h1(
-        vec![git_entry(GIT_TOKEN), credential_free_entry()],
-        upstream_addr,
-        b"GET /other/repo/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: fake-upstream\r\n\r\n",
-    )
-    .await;
-    assert!(
-        matches!(outcome, Err(InterceptError::RequestRejected { .. })),
-        "{outcome:?}"
-    );
-    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 403 Forbidden\r\n"));
-    assert!(captured.lock().is_empty());
 }
 
 /// Open an h2 guest connection through `intercept::run` and send one GET.

@@ -90,12 +90,12 @@ pub fn inject_headers(
 
 /// Render and coalesce the host-side headers for one authorized request. Both
 /// HTTP adapters use this function so conflict handling cannot drift by
-/// protocol. An entry that injects no header adds nothing.
+/// protocol.
 pub fn rendered_headers(
     entries: &[&InjectEntry],
 ) -> Result<Vec<(String, String)>, InjectHeaderError> {
     let mut rendered: Vec<(&InjectEntry, String)> = Vec::with_capacity(entries.len());
-    for entry in entries.iter().filter(|entry| entry.injects_header()) {
+    for entry in entries {
         let value =
             engram_core::types::header_template::render(&entry.header_template, &entry.secret());
         if let Some((existing_entry, existing_value)) = rendered.iter().find(|(existing, _)| {
@@ -151,7 +151,7 @@ fn strip_named_headers(prefix: &[u8], insert_at: usize, entries: &[&InjectEntry]
         };
         let drop = entries
             .iter()
-            .any(|e| e.injects_header() && e.header_name.as_bytes().eq_ignore_ascii_case(name));
+            .any(|e| e.header_name.as_bytes().eq_ignore_ascii_case(name));
         if !drop {
             out.extend_from_slice(&prefix[i..line_end + 2]); // keep, incl. CRLF
         }
@@ -251,17 +251,6 @@ mod tests {
         assert!(!s.contains("Z3Vlc3Q6Z3Vlc3Q="));
     }
 
-    /// An entry with no header permits the request and leaves the guest's own
-    /// headers alone.
-    #[test]
-    fn an_entry_without_a_header_adds_and_strips_nothing() {
-        let req = b"GET /o/r/archive/v1.tar.gz HTTP/1.1\r\nHost: github.com\r\n\
-                    Authorization: Bearer guest\r\n\r\n"
-            .to_vec();
-        let e = entry("", "", "");
-        assert_eq!(inject_headers(req.clone(), &[&e]).unwrap(), req);
-    }
-
     #[test]
     fn coalesces_identical_case_insensitive_headers() {
         let req = b"POST /graphql HTTP/1.1\r\nHost: api.github.com\r\n\r\n".to_vec();
@@ -293,7 +282,6 @@ mod tests {
             engram_core::types::integration::CredentialMintSource::Connection {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
-                owner: None,
             },
         );
         let mut second = entry("authorization", "Bearer {}", "second-mint");

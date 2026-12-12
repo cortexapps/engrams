@@ -1241,8 +1241,10 @@ fn inject_h2_headers(
     for (name, value) in inject::rendered_headers(entries)? {
         let name = http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| InterceptError::InvalidInjectedHeader(name.clone()))?;
-        let value = http::HeaderValue::from_str(&value)
+        let mut value = http::HeaderValue::from_str(&value)
             .map_err(|_| InterceptError::InvalidInjectedHeader(name.to_string()))?;
+        // Keeps the credential out of the HPACK dynamic table.
+        value.set_sensitive(true);
         headers.remove(&name);
         headers.insert(name, value);
     }

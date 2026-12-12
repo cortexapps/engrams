@@ -124,14 +124,13 @@ pub struct EgressSecretEntry {
 /// request policy (`methods` + `path_globs`), the proxy adds
 /// `header_name: <header_template rendered around secret>` (see
 /// [`crate::types::header_template`]). The guest never holds the secret.
-/// Empty `methods`/`path_globs` = any. An empty `header_name` permits the
-/// request and adds nothing. A minted entry with an empty `secret` has no
-/// credential yet, and the proxy refuses its requests until a refresh gives
-/// one.
+/// Empty `methods`/`path_globs` = any. A minted entry with an empty
+/// `secret`, or one past `expires_at`, has no usable credential: the proxy
+/// refuses its requests until a refresh gives one.
 ///
 /// Positional bincode on the coordinator-host wire: a new field here changes
 /// the bytes of every policy that carries an inject.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressInjectEntry {
     pub secret: String,
     pub header_name: String,
@@ -170,6 +169,25 @@ pub struct EgressInjectEntry {
     /// renders.
     #[serde(default)]
     pub purpose: CredentialPurpose,
+}
+
+impl std::fmt::Debug for EgressInjectEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressInjectEntry")
+            .field("secret", &"[redacted]")
+            .field("header_name", &self.header_name)
+            .field("header_template", &self.header_template)
+            .field("allow_hosts", &self.allow_hosts)
+            .field("allow_host_patterns", &self.allow_host_patterns)
+            .field("methods", &self.methods)
+            .field("path_globs", &self.path_globs)
+            .field("graphql_operation", &self.graphql_operation)
+            .field("graphql_field", &self.graphql_field)
+            .field("mint_source", &self.mint_source)
+            .field("expires_at", &self.expires_at)
+            .field("purpose", &self.purpose)
+            .finish()
+    }
 }
 
 /// ADR 0056 Phase 4: one resolved response-observation spec the host proxy

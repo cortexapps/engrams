@@ -120,8 +120,7 @@ pub trait Integration: Send + Sync {
     /// ADR 0056 P2: if this provider is a **git forge**, the host its remotes
     /// live at (e.g. `github.com`). The guest's askpass helper and the
     /// coordinator's forge-env injection key off this host, not a literal
-    /// `"github"`, and a git-purpose mint checks it as the served host.
-    /// `None` for non-git providers (the default).
+    /// `"github"`. `None` for non-git providers (the default).
     fn git_forge_host(&self) -> Option<String> {
         None
     }
@@ -233,15 +232,19 @@ pub struct MintKindDescriptor {
     /// Build the engine from resolved field values. Pure (no I/O) — the
     /// coordinator resolves the values first.
     pub build: fn(&ResolvedFields) -> Result<Arc<dyn Integration>, IntegrationError>,
-    /// For a git forge: the git host inject entries a session's capabilities
-    /// of this provider give. The coordinator adds them to every egress policy
-    /// it builds; they are never stored. Pure, and needs no configured engine,
-    /// so a forge without credentials still gates its git host.
-    pub git_injects: Option<GitInjects>,
+    /// For a git forge: each API host it serves with the git host beside it.
+    /// A session credential for the API host is also injected on the git host.
+    pub git_hosts: &'static [GitHost],
 }
 
-/// Derives a git forge's git host inject entries from a session's capabilities.
-pub type GitInjects = fn(&[Capability]) -> Vec<crate::types::IntegrationInject>;
+/// A forge's git host beside one of its API hosts, and the Basic user git's
+/// smart-HTTP form of the credential carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitHost {
+    pub api_host: &'static str,
+    pub host: &'static str,
+    pub basic_user: &'static str,
+}
 
 #[cfg(test)]
 mod inject_header_tests {

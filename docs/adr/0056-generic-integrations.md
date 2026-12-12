@@ -574,20 +574,20 @@ genuine pre-effect-mediation exception (per the original Decision).
 
 git smart-HTTP is header-authenticated: git calls a credential helper only after a
 401. When the egress proxy injects `Authorization` on the first request, git gets no
-401 and calls no helper. GitHub accepts an installation token on its git endpoints
-only in the Basic form `x-access-token:<token>`; the API host takes `Bearer`.
+401 and calls no helper. GitHub takes the Basic form `x-access-token:<token>` on its
+git endpoints; the API host takes `Bearer`.
 
-The git host entries are derived, not stored: on every egress policy build (boot,
-resume, teleport) the coordinator asks each git forge's mint kind
-(`MintKindDescriptor::git_injects`) for the entries the session's capabilities give.
-Each owner a capability names gets fetch, push and Git LFS entries for its
-repositories, with a mint source that fixes the owner (a mint for an owner the
-session holds no capability for is refused) and the `git` purpose: the proxy gets the
-raw token and renders it with the template `Basic {basic:x-access-token}`
-(`engram_core::types::header_template`). Fetch from any repository and release
-assets, archives and raw files pass with no credential; every other `github.com`
-request, a push to another owner included, is refused. A git entry whose mint fails
-stays without a credential, and the proxy answers its requests with 503.
+The git host uses the session's GitHub credential. On every egress policy build (boot,
+resume, teleport) the coordinator adds, for each credential the session's policy
+injects on a forge's API host, one entry for the forge's git host with the same
+credential source, rendered by the template `Basic {basic:x-access-token}`
+(`engram_core::types::header_template`). The pair of hosts comes from the forge's mint
+kind (`MintKindDescriptor::git_hosts`). The entry matches every request to the git
+host; GitHub decides what the credential may read or push. Nothing is stored, and a
+session whose policy has no credential for the API host, or whose network policy does
+not reach the git host, gets no git host entry. A minted git host credential is minted
+on the first request, not at boot or resume; until a mint succeeds, or after the token
+expires, the proxy answers the git host's requests with 503.
 
 The askpass seam stays until its removal: the trait declares its git-remote host(s),
 the guest's `git` credential config is wired from that declaration, not hardcoded to

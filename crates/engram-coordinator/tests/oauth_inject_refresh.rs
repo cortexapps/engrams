@@ -78,6 +78,18 @@ async fn fixture() -> Fixture {
     )
     .await
     .unwrap();
+    // The refresh route mints only a source the session's policy holds.
+    let policy = json!({
+        "injects": [
+            {"hosts": ["api.linear.app"], "header_name": "Authorization",
+             "header_template": "Bearer {}", "mint_source": oauth_connector_body()["mint_source"]},
+            {"hosts": ["api.linear.app"], "header_name": "Authorization",
+             "header_template": "Bearer {}", "mint_source": oauth_user_body()["mint_source"]},
+        ]
+    });
+    meta.bind_session_integration_policy(session_id, &policy.to_string())
+        .await
+        .unwrap();
     let cfg = CoordinatorConfig {
         allow_insecure_internal_auth: true,
         ..Default::default()
@@ -140,19 +152,19 @@ async fn seed_bundle_for(fx: &Fixture, key: OAuthCredentialKey, bundle: &Connect
         .expect("seed credential");
 }
 
-async fn refresh_call(fx: &Fixture) -> (StatusCode, Value) {
-    refresh_call_with(
-        fx,
-        json!({
-            "mint_source": {
-                "oauth_connector": {
-                    "connection_id": "conn-linear",
-                    "provider": "linear",
-                }
+fn oauth_connector_body() -> Value {
+    json!({
+        "mint_source": {
+            "oauth_connector": {
+                "connection_id": "conn-linear",
+                "provider": "linear",
             }
-        }),
-    )
-    .await
+        }
+    })
+}
+
+async fn refresh_call(fx: &Fixture) -> (StatusCode, Value) {
+    refresh_call_with(fx, oauth_connector_body()).await
 }
 
 async fn refresh_call_with(fx: &Fixture, body: Value) -> (StatusCode, Value) {
