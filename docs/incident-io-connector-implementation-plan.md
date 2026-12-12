@@ -82,6 +82,11 @@ documents a v3 replacement.
 
 #### Native checks
 
+Use the [local incident.io mock](../deploy/bundles/integrations-cli/tests/README.md)
+to test the CLI against synthetic records. Its optional OpenAPI check compares
+the successful responses and covered routes with the provider schema and
+connector seed. Record the guest proxy and live provider checks separately.
+
 - [ ] **Check the registry and computed policy.** Confirm the name, category,
   fixed host, identity probe, CLI environment, and complete grant table.
   Confirm each compiled grant uses the correct bearer template and secret
