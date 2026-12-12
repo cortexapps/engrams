@@ -56,8 +56,8 @@ struct RefreshInjectRequest {
     purpose: CredentialPurpose,
 }
 
-/// WS4: the coord's re-minted inject credential — the fresh rendered
-/// header value the proxy substitutes, plus its new expiry.
+/// WS4: the coord's re-minted inject credential, in the form the entry
+/// stores (see `RefreshedInject`), plus its new expiry.
 #[derive(Deserialize)]
 pub(crate) struct RefreshInjectResponse {
     #[allow(dead_code)] // part of the coord's reply shape; the proxy substitutes by entry
@@ -143,26 +143,9 @@ impl SlimCoordClient {
     }
 
     /// POST /api/v1/hosts/:id/sessions/:session_id/inject/refresh —
-    /// re-mint a near-expiry inject credential (WS4). The proxy
-    /// awaits this on the request path.
-    pub(crate) async fn refresh_inject(
-        &self,
-        host_id: HostId,
-        session_id: SessionId,
-        mint_source: &engram_core::types::integration::CredentialMintSource,
-    ) -> Result<RefreshInjectResponse, CoordError> {
-        let url = self.endpoint(&format!(
-            "/hosts/{host_id}/sessions/{session_id}/inject/refresh"
-        ));
-        let req = RefreshInjectRequest {
-            mint_source: mint_source.clone(),
-            purpose: CredentialPurpose::api(),
-        };
-        self.post_json(url, &req).await
-    }
-
-    /// Same route, arbitrary purpose: the Cloud SQL connection
-    /// credentials (`cloud_sql_admin` / `cloud_sql_login`).
+    /// mint a credential for `purpose`: an inject refresh (WS4), which
+    /// the proxy awaits on the request path, or a Cloud SQL connection
+    /// credential (`cloud_sql_admin` / `cloud_sql_login`).
     pub(crate) async fn mint_connection_credential(
         &self,
         host_id: HostId,
@@ -212,10 +195,11 @@ impl InjectRefresher for CoordInjectRefresher {
         &self,
         session_id: SessionId,
         mint_source: &engram_core::types::integration::CredentialMintSource,
+        purpose: CredentialPurpose,
     ) -> Option<RefreshedInject> {
         match self
             .coord
-            .refresh_inject(self.host_id, session_id, mint_source)
+            .mint_connection_credential(self.host_id, session_id, mint_source, purpose)
             .await
         {
             Ok(resp) => Some(RefreshedInject {

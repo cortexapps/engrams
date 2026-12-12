@@ -121,7 +121,7 @@ pub(crate) fn take(
 /// Would `other` set `entry`'s header on one of `entry`'s (exact) hosts? A
 /// connection mint renders its own header name when it mints, so it counts
 /// as setting every header.
-fn sets_same_header(entry: &IntegrationInject, other: &IntegrationInject) -> bool {
+pub(crate) fn sets_same_header(entry: &IntegrationInject, other: &IntegrationInject) -> bool {
     let header_known = !matches!(
         other.mint_source,
         Some(CredentialMintSource::Connection { .. })

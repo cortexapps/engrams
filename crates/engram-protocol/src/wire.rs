@@ -178,7 +178,9 @@ use serde::{Deserialize, Serialize};
 // v39 (ADR 0127): `CredentialMintSource` gains the trailing `Federated`
 // variant. Every existing encoding is unchanged, but a v38 host cannot decode
 // a policy that carries the new variant, so the roll is lockstep.
-pub const WIRE_VERSION: u32 = 39;
+// v40: `EgressInjectEntry` gains the trailing `purpose`, for the git host
+// credential the egress proxy injects. Lockstep coordinator and host roll.
+pub const WIRE_VERSION: u32 = 40;
 
 /// Whether a host-agent build can adopt the microVMs the previous build left
 /// running (ADR 0126). Two builds with the same number can reattach each

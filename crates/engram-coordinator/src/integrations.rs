@@ -132,6 +132,16 @@ impl IntegrationBroker {
         self.eager.contains_key(provider) || self.by_provider.contains_key(provider)
     }
 
+    /// The git host a forge serves beside `api_host`, from the forge's mint
+    /// kind, whether or not its engine is configured.
+    pub fn git_host(&self, api_host: &str) -> Option<engram_core::traits::GitHost> {
+        self.by_provider
+            .values()
+            .flat_map(|d| d.git_hosts)
+            .find(|g| g.api_host.eq_ignore_ascii_case(api_host))
+            .copied()
+    }
+
     /// Build a broker holding a single eager integration (no mint-kind registry).
     /// The common test shape — the eager engine is the only provider.
     pub fn with(integration: Arc<dyn Integration>) -> Self {
@@ -273,6 +283,7 @@ mod tests {
                     token: token.clone(),
                 }) as Arc<dyn Integration>)
             },
+            git_hosts: &[],
         }
     }
 

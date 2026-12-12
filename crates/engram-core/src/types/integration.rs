@@ -92,6 +92,12 @@ impl CredentialPurpose {
         Self::new("api")
     }
 
+    /// Git smart-HTTP on the provider's git host. The minted credential goes
+    /// to the egress proxy raw, and the inject template renders it.
+    pub fn git() -> Self {
+        Self::new("git")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -195,13 +201,14 @@ pub struct IntegrationSecret {
 
 /// One Plane-B injection: on an outbound request to `hosts` matching the
 /// request policy (`methods` + `path_globs`), the proxy injects
-/// `header_name: <header_template with "{}" → the resolved secret>`. The
+/// `header_name: <header_template rendered around the resolved secret>`. The
 /// `secret_ref` is resolved by the coordinator's `SecretStore` host-side.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationInject {
     pub hosts: Vec<String>,
     pub header_name: String,
-    /// `{}` is replaced by the resolved secret (e.g. `"Bearer {}"`, `"{}"`).
+    /// Rendered by [`crate::types::header_template::render`] (e.g.
+    /// `"Bearer {}"`, `"{}"`, `"Basic {basic:x-access-token}"`).
     pub header_template: String,
     /// A `SecretStore` reference (e.g. `"datadog-api-key"`) the coordinator
     /// resolves to a value host-side. NEVER a secret value itself. Empty when

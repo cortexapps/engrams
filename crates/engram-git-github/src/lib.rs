@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use engram_core::error::IntegrationError;
 use engram_core::traits::{
-    CredentialHint, Integration, MintFieldKind, MintFieldSchema, MintKindDescriptor,
+    CredentialHint, GitHost, Integration, MintFieldKind, MintFieldSchema, MintKindDescriptor,
     ResolvedFields, ScopedCredential,
 };
 use engram_core::types::Capability;
@@ -29,6 +29,8 @@ use serde::{Deserialize, Serialize};
 
 const GITHUB_API: &str = "https://api.github.com";
 const GITHUB_HOST: &str = "github.com";
+/// The Basic user of a token on GitHub's git smart-HTTP.
+const GITHUB_GIT_USER: &str = "x-access-token";
 const API_VERSION: &str = "2022-11-28";
 
 /// ADR 0056 (Plane A): compute the GitHub App `permissions` object from the
@@ -478,7 +480,7 @@ impl GitHubApp {
             .await
             .map_err(|e| IntegrationError::Protocol(format!("token json: {e}")))?;
         let scoped = ScopedCredential::Basic {
-            username: "x-access-token".to_string(),
+            username: GITHUB_GIT_USER.to_string(),
             password: tr.token,
             expires_at: tr.expires_at,
         };
@@ -512,8 +514,9 @@ impl Integration for GitHubApp {
     }
 
     /// The github installation token is canonically a **bearer** for the REST API
-    /// (the `Basic{username:"x-access-token", …}` shape exists for the git askpass
-    /// helper). Inject it as `Authorization: Bearer <token>` so the same minted
+    /// (git smart-HTTP takes the `Basic{username:"x-access-token", …}` shape,
+    /// which a git-purpose inject renders from the raw token). Inject it as
+    /// `Authorization: Bearer <token>` so the same minted
     /// credential authenticates API calls on the egress inject plane (ADR 0056
     /// amendment) — and as a worked example of a per-provider header override.
     fn inject_header(
@@ -529,8 +532,8 @@ impl Integration for GitHubApp {
         engram_core::traits::default_inject_header(cred)
     }
 
-    /// github is a git forge served at `github.com`; its clone/push needs the
-    /// askpass credential-helper seam (ADR 0056 P2). De-hardcodes the forge wiring.
+    /// github is a git forge served at `github.com` (ADR 0056 P2). De-hardcodes
+    /// the forge wiring.
     fn git_forge_host(&self) -> Option<String> {
         Some(GITHUB_HOST.to_string())
     }
@@ -582,6 +585,11 @@ pub fn github_app_descriptor() -> MintKindDescriptor {
                 required: true,
             },
         ],
+        git_hosts: &[GitHost {
+            api_host: "api.github.com",
+            host: GITHUB_HOST,
+            basic_user: GITHUB_GIT_USER,
+        }],
         build: |fields: &ResolvedFields| {
             let app_id = fields.get("app_id").ok_or_else(|| {
                 IntegrationError::InvalidSpec("github_app mint: missing app_id".into())

@@ -155,8 +155,8 @@ pub fn request_line(prefix: &[u8]) -> Option<(String, String)> {
     Some((method.to_string(), path.to_string()))
 }
 
-/// Add each entry's `header_name: <template with {} → secret>` line after
-/// the request line. HTTP/1.1: headers follow the request line, so
+/// Add each entry's `header_name: <rendered template>` line after the request
+/// line. HTTP/1.1: headers follow the request line, so
 /// inserting right after the first CRLF is always valid and leaves
 /// `Content-Length` / the body untouched. Entries are assumed already
 /// gated by the caller (their `RequestPolicy` allowed this request).
@@ -206,7 +206,8 @@ pub fn rendered_headers(
 ) -> Result<Vec<(String, String)>, InjectHeaderError> {
     let mut rendered: Vec<(&InjectEntry, String)> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let value = entry.header_template.replace("{}", &entry.secret());
+        let value =
+            engram_core::types::header_template::render(&entry.header_template, &entry.secret());
         if let Some((existing_entry, existing_value)) = rendered.iter().find(|(existing, _)| {
             existing
                 .header_name
@@ -328,6 +329,7 @@ mod tests {
             allow: HostList::from_manifest(&["api.datadoghq.com".into()], &[]).unwrap(),
             policy: RequestPolicy::default(),
             mint_source: None,
+            purpose: Default::default(),
             cred: crate::registry::RefreshableCred::new(secret.into(), None),
         }
     }
@@ -385,6 +387,24 @@ mod tests {
         assert!(std::str::from_utf8(&out)
             .unwrap()
             .contains("Authorization: Bearer tok123\r\n"));
+    }
+
+    /// git smart-HTTP accepts only the Basic form of an installation token.
+    #[test]
+    fn renders_basic_from_the_raw_secret_and_replaces_the_guest_header() {
+        let req = b"GET /octo/repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+                    Host: github.com\r\nAuthorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\n\r\n"
+            .to_vec();
+        let e = entry(
+            "Authorization",
+            "Basic {basic:x-access-token}",
+            "ghs_example",
+        );
+        let out = inject_headers(req, &[&e]).unwrap();
+        let s = std::str::from_utf8(&out).unwrap();
+        assert_eq!(s.to_ascii_lowercase().matches("authorization:").count(), 1);
+        assert!(s.contains("Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hzX2V4YW1wbGU=\r\n"));
+        assert!(!s.contains("Z3Vlc3Q6Z3Vlc3Q="));
     }
 
     #[test]
