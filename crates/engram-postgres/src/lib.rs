@@ -343,11 +343,13 @@ fn session_status_set(status: &str, now: &str) -> String {
 
 /// The `UPDATE` that `transition_session` and its fenced twins commit after
 /// their legality checks: `$1` id, `$2` target status, `$3` now, `$4`
-/// detach the binding; `fence` extends the `WHERE`. Entering `evicting`
+/// detach the binding, and when `fenced`, `$5` the expected
+/// `current_epoch`. Entering `evicting`
 /// resets its retry count. Entering `queued` sets `queued_at` and keeps an
 /// existing `queue_origin` (default `create`), so the queue scan can decode
 /// the row.
-fn session_transition_update(fence: &str) -> String {
+fn session_transition_update(fenced: bool) -> String {
+    let fence = if fenced { "AND current_epoch = $5" } else { "" };
     format!(
         "UPDATE sessions
             SET {status},
@@ -2954,7 +2956,7 @@ impl MetadataStore for PostgresStore {
                 target.as_str()
             )));
         }
-        sqlx::query(&session_transition_update(""))
+        sqlx::query(&session_transition_update(false))
             .bind(id.as_uuid())
             .bind(target.as_str())
             .bind(self.clock.now_utc())
@@ -8254,7 +8256,7 @@ impl MetadataStore for PostgresStore {
                 to.as_str()
             )));
         }
-        let n = sqlx::query(&session_transition_update("AND current_epoch = $5"))
+        let n = sqlx::query(&session_transition_update(true))
             .bind(session_id.as_uuid())
             .bind(to.as_str())
             .bind(self.clock.now_utc())
@@ -8339,7 +8341,7 @@ impl MetadataStore for PostgresStore {
             )));
         }
         let now = self.clock.now_utc();
-        let n = sqlx::query(&session_transition_update("AND current_epoch = $5"))
+        let n = sqlx::query(&session_transition_update(true))
             .bind(session_id.as_uuid())
             .bind(to.as_str())
             .bind(now)
