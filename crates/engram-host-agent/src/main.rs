@@ -418,11 +418,9 @@ async fn main() -> Result<(), HostAgentError> {
             fc_cfg.guest_otel_endpoint = std::env::var("ENGRAM_GUEST_OTEL_ENDPOINT")
                 .ok()
                 .filter(|s| !s.trim().is_empty());
-            // The egress proxy is mandatory (issue #240): always
-            // plumb the matching TCP/443 port into the FC config so
-            // iptables installs the REDIRECT rule (and the matching
-            // default-deny on FORWARD + udp/tcp 53 DNS REDIRECT).
-            // The DNS-redirect port is wired from the same `--egress-dns-port`
+            // The egress proxy is mandatory: the guest policy REDIRECTs
+            // guest tcp/443 and udp/tcp 53 to these listeners and admits
+            // nothing else. The DNS-redirect port is wired from the same `--egress-dns-port`
             // flag the proxy binds (below), so the iptables `:53 -> dns` REDIRECT
             // and the proxy's DNS listener can never drift. Defaults to 5353.
             fc_cfg.egress_proxy_port = Some(cli.egress_proxy_port);
@@ -487,7 +485,7 @@ async fn main() -> Result<(), HostAgentError> {
             let guest_policy = fc.host_startup().await.map_err(|e| {
                 HostAgentError::Config(format!(
                     "FC host_startup (guest network policy): {e}. The host-agent needs \
-                     root or CAP_NET_ADMIN, and iptables, iptables-restore and ip on PATH."
+                     root or CAP_NET_ADMIN, and the iptables and iproute2 programs on PATH."
                 ))
             })?;
             if let Some(policy) = guest_policy {
