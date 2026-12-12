@@ -1523,33 +1523,52 @@ mod credential_tests {
             .ciphertext
             .windows(b"dXNlcjp0MQ==".len())
             .any(|w| w == b"dXNlcjp0MQ=="));
-        meta.reserve_and_persist_create(
-            engram_core::traits::SessionCreateWriteSet {
-                session_id: session,
-                spec: engram_core::types::SessionSpec {
-                    image: "test/image:v1".into(),
-                    mode: Default::default(),
-                },
-                mem_budget_mib: 1024,
-                cpu_budget_vcpus: 1,
-                sealed_secrets: None,
-                sealed_credential_values: Some(sealed),
-                capabilities: Vec::new(),
-                integration_policy_json: Some(serde_json::to_string(&policy).unwrap()),
-                runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
-                    Vec::new(),
-                    None,
-                    None,
-                    Vec::new(),
-                ),
-                oauth_binding: None,
-                labels: Default::default(),
-            },
-            &[],
-            0,
-        )
-        .await
-        .unwrap();
+        let write_set =
+            |session_id: SessionId, sealed: engram_core::types::registry::SessionSecrets| {
+                engram_core::traits::SessionCreateWriteSet {
+                    session_id,
+                    spec: engram_core::types::SessionSpec {
+                        image: "test/image:v1".into(),
+                        mode: Default::default(),
+                    },
+                    mem_budget_mib: 1024,
+                    cpu_budget_vcpus: 1,
+                    sealed_secrets: None,
+                    sealed_credential_values: Some(sealed),
+                    capabilities: Vec::new(),
+                    integration_policy_json: Some(serde_json::to_string(&policy).unwrap()),
+                    runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                    ),
+                    oauth_binding: None,
+                    labels: Default::default(),
+                }
+            };
+        meta.reserve_and_persist_create(write_set(session, sealed.clone()), &[], 0)
+            .await
+            .unwrap();
+
+        // The row is bound to its session: the same bytes stored under
+        // another session's id do not open.
+        let other = SessionId::from(uuid::Uuid::from_u128(12));
+        let copied = engram_core::types::registry::SessionSecrets {
+            session_id: other,
+            ..sealed
+        };
+        meta.reserve_and_persist_create(write_set(other, copied), &[], 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            crate::session_policy::load(&state, other).await,
+            Err(ApiError::Internal(_))
+        ));
+        assert!(matches!(
+            resolve_inject_entries(&state, other, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
 
         let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
             .await

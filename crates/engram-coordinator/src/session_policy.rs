@@ -335,14 +335,28 @@ fn bad(message: String) -> ApiError {
     ApiError::BadRequest(message)
 }
 
+/// The associated data that binds a sealed row to its session: a row copied
+/// to another session's id does not open.
+fn sealed_row_binding(session_id: SessionId) -> Vec<u8> {
+    let mut aad = b"session_credential_values:".to_vec();
+    aad.extend_from_slice(session_id.as_uuid().as_bytes());
+    aad
+}
+
 /// Seal the session's credential values for `session_credential_values`.
 pub(crate) async fn seal(
     state: &SharedState,
     session_id: SessionId,
     values: &CredentialValues,
 ) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
-    crate::api::sessions::seal_session_json(state, session_id, values, "session credential values")
-        .await
+    crate::api::sessions::seal_session_json(
+        state,
+        session_id,
+        values,
+        &sealed_row_binding(session_id),
+        "session credential values",
+    )
+    .await
 }
 
 /// Open the session's sealed credential values, or `None` when it has none.
@@ -357,8 +371,13 @@ pub(crate) async fn load(
         .await?
     {
         Some(row) => Ok(Some(
-            crate::api::sessions::open_session_json(state, row, "session credential values")
-                .await?,
+            crate::api::sessions::open_session_json(
+                state,
+                row,
+                &sealed_row_binding(session_id),
+                "session credential values",
+            )
+            .await?,
         )),
         None => Ok(None),
     }

@@ -155,23 +155,25 @@ pub(crate) async fn seal_session_secrets(
     session_id: SessionId,
     overrides: &HashMap<String, String>,
 ) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
-    seal_session_json(state, session_id, overrides, "session secrets").await
+    seal_session_json(state, session_id, overrides, &[], "session secrets").await
 }
 
 /// Seal `value`, JSON-encoded, under the deployment KEK into the
-/// per-session envelope. `what` names the value in errors; the value itself
-/// never appears in one.
+/// per-session envelope. `aad` is authenticated but not stored (see
+/// `CredCipher::seal_with_aad`); [`open_session_json`] needs the same bytes.
+/// `what` names the value in errors; the value itself never appears in one.
 pub(crate) async fn seal_session_json<T: Serialize>(
     state: &SharedState,
     session_id: SessionId,
     value: &T,
+    aad: &[u8],
     what: &str,
 ) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
     let plaintext = serde_json::to_vec(value)
         .map_err(|e| ApiError::Internal(format!("serialize {what}: {e}")))?;
     let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
     let sealed = cipher
-        .seal(&plaintext)
+        .seal_with_aad(&plaintext, aad)
         .await
         .map_err(|e| ApiError::Internal(format!("seal {what}: {e}")))?;
     Ok(engram_core::types::registry::SessionSecrets {
@@ -188,6 +190,7 @@ pub(crate) async fn seal_session_json<T: Serialize>(
 pub(crate) async fn open_session_json<T: serde::de::DeserializeOwned>(
     state: &SharedState,
     row: engram_core::types::registry::SessionSecrets,
+    aad: &[u8],
     what: &str,
 ) -> Result<T, ApiError> {
     let nonce: [u8; 12] = row
@@ -203,7 +206,7 @@ pub(crate) async fn open_session_json<T: serde::de::DeserializeOwned>(
     };
     let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
     let plaintext = cipher
-        .open(&sealed)
+        .open_with_aad(&sealed, aad)
         .await
         .map_err(|e| ApiError::Internal(format!("open {what}: {e}")))?;
     serde_json::from_slice(&plaintext)
@@ -466,7 +469,7 @@ pub(crate) async fn load_session_secrets(
 ) -> Result<Option<HashMap<String, String>>, ApiError> {
     match state.services.meta.get_session_secrets(session_id).await? {
         Some(row) => Ok(Some(
-            open_session_json(state, row, "session secrets").await?,
+            open_session_json(state, row, &[], "session secrets").await?,
         )),
         None => Ok(None),
     }
