@@ -432,7 +432,7 @@ pub struct SpawnHarnessRequest {
     /// exec/shell processes still inherit the session env.
     pub argv: Vec<String>,
     /// Harness-only extras (initial prompt, dial address, working-dir
-    /// key, forge broker token), merged on top of `session_env` for
+    /// key, upload broker token), merged on top of `session_env` for
     /// the harness child. Additive; duplicate keys take this value.
     #[serde(default)]
     pub env: HashMap<String, String>,

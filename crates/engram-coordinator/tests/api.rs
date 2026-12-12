@@ -138,48 +138,6 @@ async fn build_forge_app() -> (
 }
 
 #[tokio::test]
-async fn forge_git_credential_gated_by_broker_token() {
-    let (app, sid, _forge) = build_forge_app().await;
-    let uri = format!("/api/v1/sessions/{sid}/git-credential");
-
-    // No token → 401.
-    let resp = app
-        .clone()
-        .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-
-    // Wrong token → 401.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::get(&uri)
-                .header("authorization", "Bearer wrong")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-
-    // Valid broker token → 200 + the minted credential.
-    let resp = app
-        .oneshot(
-            Request::get(&uri)
-                .header("authorization", "Bearer broker-tok-123")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v = body_json(resp.into_body()).await;
-    assert_eq!(v["username"], "x-access-token");
-    assert_eq!(v["password"], "ghs_test_xyz");
-}
-
-#[tokio::test]
 async fn forge_forward_runs_the_core_for_split_hosts() {
     // ADR 0023 split-mode forwarding: an FC host can't run the forge sink
     // locally, so it POSTs the in-guest ForgeRequest (with its broker
@@ -187,7 +145,8 @@ async fn forge_forward_runs_the_core_for_split_hosts() {
     // vsock path would produce.
     let (app, sid, _forge) = build_forge_app().await;
 
-    // Valid broker token in the body → a minted credential.
+    // A valid broker token in the body runs the core: the retired git
+    // credential op is answered with an error, never a credential.
     let req = engram_harness_proto::ForgeRequest {
         session_id: sid,
         broker_token: "broker-tok-123".to_string(),
@@ -210,11 +169,9 @@ async fn forge_forward_runs_the_core_for_split_hosts() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let v = body_json(resp.into_body()).await;
-    assert!(
-        v["Credential"]["password"]
-            .as_str()
-            .is_some_and(|p| !p.is_empty()),
-        "expected a minted credential, got {v:?}",
+    assert_eq!(
+        v["Error"]["message"], "git credentials are injected by the egress proxy",
+        "got {v:?}"
     );
 
     // Wrong broker token → ForgeResponse::Error (200, error in the body),

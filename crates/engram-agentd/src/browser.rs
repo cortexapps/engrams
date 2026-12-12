@@ -1250,7 +1250,7 @@ sys.exit(0)
     fn browser_env_drops_secrets_keeps_allowlisted() {
         let mut env = HashMap::new();
         // Secrets / arbitrary session keys — every one must be dropped.
-        env.insert("ENGRAM_FORGE_TOKEN".into(), "secret".into());
+        env.insert("GITHUB_TOKEN".into(), "secret".into());
         env.insert("ENGRAM_UPLOAD_TOKEN".into(), "secret".into());
         env.insert("ANTHROPIC_API_KEY".into(), "sk-secret".into());
         env.insert("AWS_SECRET_ACCESS_KEY".into(), "secret".into());
@@ -1266,7 +1266,7 @@ sys.exit(0)
         let scrubbed = browser_env(&env);
 
         for secret in [
-            "ENGRAM_FORGE_TOKEN",
+            "GITHUB_TOKEN",
             "ENGRAM_UPLOAD_TOKEN",
             "ANTHROPIC_API_KEY",
             "AWS_SECRET_ACCESS_KEY",

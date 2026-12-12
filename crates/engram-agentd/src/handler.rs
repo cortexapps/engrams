@@ -586,7 +586,7 @@ where
     // and the interactive shell get, so `engram exec cargo build` sees the
     // same sccache/secret env an agent would. The request's own env layers
     // on top: a caller can override an image default, and per-request
-    // credentials (the forge broker token) ride in here.
+    // credentials (the upload broker token) ride in here.
     let session_env = supervisor.session_env();
     for (k, v) in &session_env {
         cmd.env(k, v);

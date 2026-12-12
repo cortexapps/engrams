@@ -57,17 +57,16 @@ async fn session_exec_env(
     // agentd holds the durable session env (image `[env]` + secrets +
     // session id) from the bind and applies it to every exec, so we don't
     // re-resolve it here (that would just duplicate what agentd already
-    // has). The exec wire env carries only the per-request forge broker
-    // token — a short-lived credential deliberately kept out of the cached
-    // session env so it's minted fresh and survives a coord restart — plus
-    // the manifest's default workdir.
+    // has). The exec wire env carries only the per-request upload broker
+    // token — deliberately kept out of the cached session env so it
+    // survives a coord restart — plus the manifest's default workdir.
     let session = match state.services.meta.get_session(id).await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(
                 session_id = %id,
                 error = %e,
-                "exec: session load failed; forge/workdir injection skipped",
+                "exec: session load failed; upload/workdir injection skipped",
             );
             return (HashMap::new(), None);
         }
@@ -78,20 +77,15 @@ async fn session_exec_env(
             tracing::warn!(
                 session_id = %id,
                 error = %e,
-                "exec: manifest bundle load failed; forge/workdir injection skipped",
+                "exec: manifest bundle load failed; workdir injection skipped",
             );
             None
         }
     };
     let mut env = HashMap::new();
-    if bundle.is_some() {
-        if let Err(e) = crate::api::sessions::inject_forge_env(state, id, &mut env).await {
-            tracing::warn!(session_id = %id, error = %e, "exec forge environment unavailable");
-        }
-    }
-    // ADR 0026: upload token is not git-gated and doesn't need the
-    // manifest bundle — inject it unconditionally so `engram-share`
-    // works from `/exec` even when the bundle load above failed.
+    // ADR 0026: the upload token doesn't need the manifest bundle — inject
+    // it unconditionally so `engram-share` works from `/exec` even when the
+    // bundle load above failed.
     if let Err(e) = crate::api::sessions::inject_upload_env(state, id, &mut env).await {
         tracing::warn!(session_id = %id, error = %e, "exec upload environment unavailable");
     }
@@ -102,7 +96,7 @@ async fn session_exec_env(
 /// ExecRequest. Centralised so the sync and streaming endpoints stay
 /// consistent.
 ///
-/// `base_env` is the per-request exec additions (the forge broker token;
+/// `base_env` is the per-request exec additions (the upload broker token;
 /// see [`session_exec_env`]) — the durable image env + secrets are held by
 /// agentd and applied *underneath* this. The request's own `env` layers on
 /// top so a caller can override a default. `ENGRAM_SESSION_ID` is injected
@@ -728,7 +722,7 @@ mod tests {
             None,
         )
         .unwrap();
-        // base_env (per-request additions — the forge token in prod) is the
+        // base_env (per-request additions — the upload token in prod) is the
         // base; request env overrides on collision (B); both base-only (A)
         // and request-only (C) survive. The durable image env lives a layer
         // below this, applied by the backend/agentd, not here.

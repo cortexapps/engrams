@@ -3,7 +3,7 @@
 //! reserved bundle slot, resolved from the staged `current.json`),
 //! snapshot and warm or cold restore of caller-provided disks, the SHELL
 //! tab, the port relay, egress steering, crash detection, pause and
-//! resume, the forge credential broker, and the browser bundle.
+//! resume, and the browser bundle.
 //!
 //! # Gating
 //!
@@ -30,7 +30,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use engram_core::traits::sandbox::SandboxBackend;
@@ -40,10 +39,7 @@ use engram_core::types::sandbox::{
 use engram_core::types::snapshot::SnapshotMetadata;
 use engram_core::SandboxError;
 use engram_core::SandboxId;
-use engram_harness_proto::{
-    read_msg, write_msg, ForgeOp, ForgeRequest, ForgeResponse, RelayAck, RelayConnect,
-    PROXY_PORT_VSOCK_PORT,
-};
+use engram_harness_proto::{read_msg, write_msg, RelayAck, RelayConnect, PROXY_PORT_VSOCK_PORT};
 use engram_sandbox_vz::{VzBackend, VzConfig};
 use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -822,111 +818,6 @@ async fn e2e_vz_pause_freezes_and_resume_revives() {
     let (out, code) = exec(&backend, id, "echo post-resume").await;
     assert_eq!(code, Some(0), "post-resume exec; out={out}");
     assert!(out.contains("post-resume"), "post-resume stdout: {out}");
-
-    backend.destroy(id).await.expect("destroy");
-}
-
-/// The in-guest forge credential broker over vsock 1028. Registers a
-/// `ForgeSink` that echoes the broker token back inside the minted
-/// password, runs `engram-agentd forge-credential` inside the guest (the
-/// helper git invokes in real sessions), and asserts the round-trip:
-///
-///   guest `engram-agentd forge-credential`
-///     → dials AF_VSOCK host:1028
-///     → VZ vsock bridge listener → our ForgeSink
-///     → sink reads the `ForgeRequest`, writes a `ForgeResponse`
-///     → agentd prints the credential password to stdout
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "live VZ boot: run via `just vz-e2e` (macOS + codesigned + staged artifacts)"]
-async fn e2e_vz_forge_credential_round_trips() {
-    let env = match vz_preflight() {
-        Some(e) => e,
-        None => return,
-    };
-    let work = tempfile::tempdir().expect("workdir");
-    let backend = backend(&env, work.path());
-
-    // Echo the broker token back inside the password so the assertion
-    // proves the in-guest env → ForgeRequest plumbing is intact
-    // (mirrors the FC test's sink).
-    let sink: engram_core::traits::sandbox::ForgeSink = Arc::new(move |mut stream| {
-        tokio::spawn(async move {
-            let req: ForgeRequest = match read_msg(&mut stream).await {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("forge sink: read failed: {e}");
-                    return;
-                }
-            };
-            let resp = match req.op {
-                ForgeOp::FetchCredential { .. } => ForgeResponse::Credential {
-                    username: "x-access-token".into(),
-                    password: format!("ghs_canned_{}", req.broker_token),
-                },
-                ForgeOp::FetchOAuthCredential
-                | ForgeOp::UpdateOAuthCredential { .. }
-                | ForgeOp::ReportOAuthCredentialBroken { .. } => ForgeResponse::Error {
-                    message: "unexpected OAuth request".into(),
-                },
-            };
-            let _ = write_msg(&mut stream, &resp).await;
-        });
-    });
-    backend.set_forge_sink(sink);
-
-    let id = SandboxId::new();
-    backend
-        .create(id, spec(&session_rootfs(&env, work.path(), id)))
-        .await
-        .expect("create");
-    await_agent(&backend, id).await;
-
-    // The exec'd helper needs the session env the harness normally
-    // carries: the session id, the broker token, and the transport pin.
-    let mut exec_env = HashMap::new();
-    exec_env.insert(
-        "ENGRAM_SESSION_ID".to_string(),
-        engram_core::types::ids::SessionId::new().to_string(),
-    );
-    exec_env.insert("ENGRAM_FORGE_TOKEN".to_string(), "tok-abc123".to_string());
-    exec_env.insert("ENGRAM_TRANSPORT".to_string(), "vsock".to_string());
-    let req = ExecRequest {
-        command: vec![
-            "/run/engram/engram-agentd".into(),
-            "forge-credential".into(),
-            "--host".into(),
-            "github.com".into(),
-        ],
-        stdin: None,
-        env: exec_env,
-        workdir: None,
-        timeout: Some(Duration::from_secs(15)),
-        exec_id: None,
-        stdout_offset: None,
-        stderr_offset: None,
-        wake: None,
-    };
-    let mut stream = backend.exec_stream(id, req).await.expect("exec_stream");
-    let mut out = String::new();
-    let mut err = String::new();
-    let mut code = None;
-    while let Some(ev) = stream.events.next().await {
-        match ev {
-            ExecEvent::Stdout(b) => out.push_str(&String::from_utf8_lossy(&b)),
-            ExecEvent::Stderr(b) => err.push_str(&String::from_utf8_lossy(&b)),
-            ExecEvent::Exit(c) => {
-                code = c;
-                break;
-            }
-            ExecEvent::Refused(reason) => panic!("exec refused: {reason}"),
-        }
-    }
-    assert_eq!(code, Some(0), "forge-credential exit (stderr: {err})");
-    assert_eq!(
-        out, "ghs_canned_tok-abc123",
-        "guest forge-credential should print the credential the sink minted \
-         (stderr: {err})",
-    );
 
     backend.destroy(id).await.expect("destroy");
 }

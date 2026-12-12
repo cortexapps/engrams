@@ -660,25 +660,20 @@ pub struct CheckpointAck {
 
 // ---- Session credential-control bridge (ADRs 0023, 0106) ---------------
 //
-// A *separate* guest→host channel from the harness one above: the
-// in-guest `GIT_ASKPASS` helper dials the host on `FORGE_VSOCK_PORT`,
-// sends one [`ForgeRequest`], reads one [`ForgeResponse`], and closes.
-// The host validates the per-session broker token, mints a fresh git
-// credential via the provider [`Integration`], and replies. Same
-// 4-byte-length + bincode framing (`read_msg`/`write_msg`).
-//
-// ADR 0056 P3 folded API access + PR-open onto the egress inject+observe
-// plane. ADR 0107 reuses this isolated, one-shot, session-authenticated
-// transport for opaque OAuth cache fetch/CAS without adding another VMM port.
+// A *separate* guest→host channel from the harness one above: an in-guest
+// client dials the host on `FORGE_VSOCK_PORT`, sends one [`ForgeRequest`],
+// reads one [`ForgeResponse`], and closes. Same 4-byte-length + bincode
+// framing (`read_msg`/`write_msg`). It carries the session's opaque OAuth
+// cache fetch/CAS (ADR 0107). git credentials are not on it: the egress
+// proxy injects them.
 
-/// Vsock port the in-guest forge helper dials (guest→host). Distinct
+/// Vsock port the in-guest credential client dials (guest→host). Distinct
 /// from the harness channel (1026), agentd exec (1024), and agentd
 /// ready (1027) ports so the host can demux at accept time.
 pub const FORGE_VSOCK_PORT: u32 = 1028;
 
-/// One-shot request from an in-guest forge helper to the host.
-/// Authenticated by the per-session credential-broker token (injected
-/// into the guest as `ENGRAM_FORGE_TOKEN`).
+/// One-shot request from an in-guest credential client to the host.
+/// Authenticated by the per-session credential-broker token.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ForgeRequest {
     pub session_id: SessionId,
@@ -690,8 +685,9 @@ pub struct ForgeRequest {
 /// stable for already-baked guests; new operations are trailing variants.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ForgeOp {
-    /// Mint a fresh git credential for `host` (optionally scoping the
-    /// installation to `owner`). The reply is [`ForgeResponse::Credential`].
+    /// Retired: the egress proxy injects git credentials. Kept because the
+    /// enum is positional bincode and a guest resumed from an earlier build
+    /// can still send it; the host answers [`ForgeResponse::Error`].
     FetchCredential { host: String, owner: Option<String> },
     /// Fetch the OAuth credential bound to this session. The caller cannot
     /// select a provider or subject; both come from the durable binding.
@@ -717,15 +713,13 @@ pub enum ForgeOp {
 /// The host's reply to a [`ForgeRequest`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ForgeResponse {
-    Credential {
-        username: String,
-        password: String,
-    },
+    /// Retired with [`ForgeOp::FetchCredential`] and never sent. Kept for the
+    /// positions of the variants after it, which a guest resumed from an
+    /// earlier build decodes.
+    Credential { username: String, password: String },
     /// Auth failure, unknown session, no forge configured, or a
     /// provider error — `message` is safe to surface to the guest.
-    Error {
-        message: String,
-    },
+    Error { message: String },
     OAuthCredential {
         provider: String,
         version: i64,

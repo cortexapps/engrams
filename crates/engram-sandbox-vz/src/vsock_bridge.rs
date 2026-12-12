@@ -38,10 +38,7 @@
 //!   becomes its own `VZVirtioSocketConnection`, whose fd we hand
 //!   straight to the sink as a `HarnessByteStream`. Upload is one vsock
 //!   connection per upload and forge one per credential exchange —
-//!   exactly like FC. (Forge was the one FC channel this bridge lacked
-//!   until ADR 0096: in-guest `engram-agentd forge-credential` dials
-//!   died on connection-refused, silently breaking git-credential
-//!   brokering on every VZ session.)
+//!   exactly like FC.
 //! - **Ready (1027), guest→host:** agentd (on the vsock transport) dials
 //!   the readiness port at startup and writes one `AgentReady` frame
 //!   (fire-and-forget). We register a listener that drains and drops it,

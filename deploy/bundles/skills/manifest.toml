@@ -8,8 +8,7 @@
 # create the coordinator resolves the "skills" name to its staged content sha,
 # assigns a reserved slot, and `patch_drive`s it into a dynamic mount
 # (`/opt/engram/dyn/<i>`). The in-squashfs `mount.json` declares the skills +
-# the wrapper bins agentd symlinks onto PATH + the `git-askpass` the
-# agentd-written `/etc/gitconfig` references (by its resolved slot path). The
-# guest mount path is dynamic, not fixed here.
+# the wrapper bins agentd symlinks onto PATH. The guest mount path is dynamic,
+# not fixed here.
 name = "skills"
-description = "Built-in skill helpers: engram-share / git-askpass + SKILL.md."
+description = "Built-in skill helpers: engram-share + SKILL.md."

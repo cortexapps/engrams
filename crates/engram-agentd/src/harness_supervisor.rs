@@ -158,11 +158,10 @@ impl HarnessSupervisor {
         // EBUSY = resume path (drive unswapped, mount still correct) — kept.
         crate::remount::remount_and_log();
 
-        // The forge broker token rides `req.env` (per-spawn extras), NOT
-        // `session_env` (coord keeps it out of the cached env), so both the
-        // swap kill-switch below and the bundle activation gate on the
-        // union — otherwise the forge-gated askpass/gitconfig (and any
-        // `requires_env` skill) would never wire.
+        // Per-spawn extras ride `req.env`, NOT `session_env` (coord keeps
+        // them out of the cached env), so both the swap kill-switch below
+        // and the bundle activation gate on the union — otherwise a
+        // `requires_env` skill gated on one would never wire.
         let mut gate_env = req.session_env.clone();
         gate_env.extend(req.env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
@@ -219,7 +218,7 @@ impl HarnessSupervisor {
         for (k, v) in &req.session_env {
             cmd.env(k, v);
         }
-        // Harness-only extras layered on top (forge broker token, initial
+        // Harness-only extras layered on top (upload broker token, initial
         // prompt, dial address). The working directory rides in on a
         // reserved env key (see `engram_harness_proto::HARNESS_CWD_ENV`
         // for why it's not a wire-struct field). Pull it out so it sets

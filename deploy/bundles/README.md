@@ -13,12 +13,12 @@ trees at the same `dyn/<i>` paths and runs the same activation.
 ## Bundles
 
 Each skill bundle ships a `mount.json` (the activation contract: `kind`, the
-skills it carries + their PATH wrapper bins + any `requires_env` gate, an
-optional `provides_askpass`). Wrappers are **position-independent** — they
+skills it carries + their PATH wrapper bins + any `requires_env` gate).
+Wrappers are **position-independent** — they
 self-locate their runtime from `$0`, never a fixed mount path.
 
-- **`skills/`** — the built-in skill wrappers (`engram-share`, `git-askpass`)
-  + their `SKILL.md`. The unpacked tree *is* this directory.
+- **`skills/`** — the built-in skill wrapper (`engram-share`) + the skills'
+  `SKILL.md`. The unpacked tree *is* this directory.
   Selected by name `skills`.
 - **`browser/`** (ADR 0065) — the shared live browser: chromium (full UI) + Xvfb
   + x11vnc + openbox + Node + Microsoft's `@playwright/cli` (pointed at that

@@ -31,22 +31,14 @@ fn main() -> ExitCode {
         return run_exec_wrapper_mode();
     }
 
-    // ADR 0023: in-guest forge client mode. `engram-agentd
-    // forge-credential` (GIT_ASKPASS) dials the host's forge vsock port and
-    // exits, rather than running the exec server. Intercept before
-    // telemetry/runtime setup. (ADR 0056 P3 retired `forge-pull-request`.)
+    // ADR 0026: in-guest artifact share. `engram-share` runs
+    // `engram-agentd share-file --file <path>`, dialing the host's upload
+    // vsock port and streaming the file out, rather than running the exec
+    // server. Intercept before telemetry/runtime setup.
     {
         let mut argv = std::env::args().skip(1);
-        if let Some(sub) = argv.next() {
-            if sub == "forge-credential" {
-                return engram_agentd::forge::run(&sub, argv.collect());
-            }
-            // ADR 0026: in-guest artifact share. `engram-share` runs
-            // `engram-agentd share-file --file <path>`, dialing the
-            // host's upload vsock port and streaming the file out.
-            if sub == "share-file" {
-                return engram_agentd::share::run(argv.collect());
-            }
+        if argv.next().as_deref() == Some("share-file") {
+            return engram_agentd::share::run(argv.collect());
         }
     }
 

@@ -1,10 +1,8 @@
 //! Per-session broker-token authentication for guest requests.
 
-use axum::http::HeaderMap;
-
 use engram_core::types::ids::SessionId;
 
-use crate::auth::{constant_time_eq, extract_bearer_token};
+use crate::auth::constant_time_eq;
 use crate::state::SharedState;
 
 /// Read through the token cache to the sealed metadata row, then compare.
@@ -28,31 +26,5 @@ pub(crate) async fn authorize_broker_token(
                 "broker token read-through failed during authorize; denying");
             false
         }
-    }
-}
-
-/// Extract a `Bearer <token>` value from the `Authorization` header.
-pub(crate) fn bearer(headers: &HeaderMap) -> Option<String> {
-    let v = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    extract_bearer_token(v).map(str::to_string)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::http::{header::AUTHORIZATION, HeaderValue};
-
-    #[test]
-    fn bearer_extracts_only_bearer_scheme() {
-        let mut h = HeaderMap::new();
-        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok123"));
-        assert_eq!(bearer(&h).as_deref(), Some("tok123"));
-        assert!(bearer(&HeaderMap::new()).is_none());
-        let mut basic = HeaderMap::new();
-        basic.insert(AUTHORIZATION, HeaderValue::from_static("Basic tok123"));
-        assert!(bearer(&basic).is_none());
     }
 }

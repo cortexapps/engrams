@@ -1126,13 +1126,7 @@ async fn mint_inject_header(
         );
         return None;
     };
-    let hint = engram_core::traits::CredentialHint {
-        // The integration's served-host check (e.g. github.com, NOT
-        // api.github.com) applies to a git credential and skips on None — see
-        // the ADR 0056 amendment + #404.
-        served_host: if git { engine.git_forge_host() } else { None },
-        owner,
-    };
+    let hint = engram_core::traits::CredentialHint { owner };
     let cred = match engine.mint_credential(&scoped, &hint).await {
         Ok(c) => c,
         Err(e) => {

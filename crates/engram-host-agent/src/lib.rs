@@ -743,7 +743,7 @@ impl HostAgent {
             }
 
             // ADR 0023 split-mode forge forwarding. The forge sink can't
-            // live on the host (it needs the coord's GitForge + broker
+            // live on the host (it needs the coord's OAuth store + broker
             // map), so — exactly like the harness event forwarding above
             // — the host proxies each in-guest forge dial to the coord
             // over HTTP: read the `ForgeRequest` off the vsock stream,
