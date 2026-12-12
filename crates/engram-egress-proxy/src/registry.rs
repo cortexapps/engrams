@@ -72,7 +72,7 @@ pub struct SessionState {
     pub apps: Vec<AppEndpoint>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SecretEntry {
     /// `engram_ph_<sess>_<hash>`. Embedded by `apply_secrets_to_env`
     /// in the guest's environment; substituted on outbound traffic
@@ -83,6 +83,17 @@ pub struct SecretEntry {
     /// Hosts the real value may be substituted on. SNI matched against
     /// this list at MITM time.
     pub allow: HostList,
+}
+
+/// `Debug` never shows `real_value`.
+impl std::fmt::Debug for SecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretEntry")
+            .field("placeholder", &self.placeholder)
+            .field("real_value", &"<redacted>")
+            .field("allow", &self.allow)
+            .finish()
+    }
 }
 
 /// ADR 0056 (Plane B): a credential the proxy injects host-side. The
@@ -205,11 +216,22 @@ pub struct RefreshableCred {
     failure_backoff_until: RwLock<Option<DateTime<Utc>>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CredState {
     secret: String,
     /// `None` for a static secret (never refreshed).
     expires_at: Option<DateTime<Utc>>,
+}
+
+/// `Debug` never shows `secret`, so every type that holds a credential
+/// (`RefreshableCred`, `InjectEntry`, `Decision`) prints without it.
+impl std::fmt::Debug for CredState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredState")
+            .field("secret", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl RefreshableCred {
@@ -270,10 +292,20 @@ pub trait InjectRefresher: Send + Sync {
 /// WS4: the result of an [`InjectRefresher::refresh`] — the fresh rendered header
 /// value + its new expiry. `header_name` is unchanged across a refresh (same
 /// scheme), so it isn't carried here.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RefreshedInject {
     pub secret: String,
     pub expires_at: DateTime<Utc>,
+}
+
+/// `Debug` never shows `secret`.
+impl std::fmt::Debug for RefreshedInject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshedInject")
+            .field("secret", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// ADR 0059: a GraphQL operation type. The body-parsed operation must equal this
@@ -968,6 +1000,26 @@ mod tests {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.result.clone()
         }
+    }
+
+    #[test]
+    fn debug_output_never_shows_a_secret() {
+        let s = state();
+        let entry = mint_entry("minted-secret", Some(Utc::now()));
+        let refreshed = RefreshedInject {
+            secret: "refreshed-secret".into(),
+            expires_at: Utc::now(),
+        };
+        let decision = s.decide("api.datadoghq.com");
+        assert!(matches!(decision, Decision::Intercept { .. }));
+        let shown = format!(
+            "{s:?} {entry:?} {:?} {refreshed:?} {decision:?} {:?}",
+            entry.cred, s.secrets[0]
+        );
+        for secret in ["sk-real", "dd-secret", "minted-secret", "refreshed-secret"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("<redacted>"));
     }
 
     fn mint_entry(secret: &str, expires_at: Option<DateTime<Utc>>) -> InjectEntry {
