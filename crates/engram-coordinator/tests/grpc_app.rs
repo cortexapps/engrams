@@ -711,8 +711,8 @@ async fn session_get_bad_uuid_and_not_found_mapping() {
 }
 
 /// CreateSession against an image that is not enabled returns
-/// InvalidArgument (the image gate runs before any sandbox work).
-/// Replaces REST `create_session_with_unknown_image_returns_400`.
+/// InvalidArgument (the image gate runs before any sandbox work), in each
+/// mode the build serves.
 #[tokio::test]
 async fn create_session_unknown_image_is_invalid_argument() {
     let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
@@ -723,30 +723,37 @@ async fn create_session_unknown_image_is_invalid_argument() {
         bearer(TEST_TOKEN),
     );
 
-    let err = client
-        .create_session(app::CreateSessionRequest {
-            capabilities: Vec::new(),
-            integration_policy_json: String::new(),
-            requested_session_id: None,
-            selected_skills: Vec::new(),
-            apps: Vec::new(),
-            image_uri: "localhost:5001/never-enabled:warm".into(),
-            mode: "dev_vm".into(),
-            prompt: None,
-            harness_env: HashMap::new(),
-            secrets: HashMap::new(),
-            oauth_credential: None,
-            prompt_id: None,
-            harness: None,
-            harness_mode: None,
-        })
-        .await
-        .expect_err("non-enabled image must error");
-    assert_eq!(
-        err.code(),
-        tonic::Code::InvalidArgument,
-        "non-enabled image → InvalidArgument: {err:?}"
-    );
+    let modes: &[&str] = if cfg!(feature = "harness") {
+        &["dev_vm", "agent"]
+    } else {
+        &["dev_vm"]
+    };
+    for mode in modes {
+        let err = client
+            .create_session(app::CreateSessionRequest {
+                capabilities: Vec::new(),
+                integration_policy_json: String::new(),
+                requested_session_id: None,
+                selected_skills: Vec::new(),
+                apps: Vec::new(),
+                image_uri: "localhost:5001/never-enabled:warm".into(),
+                mode: (*mode).into(),
+                prompt: None,
+                harness_env: HashMap::new(),
+                secrets: HashMap::new(),
+                oauth_credential: None,
+                prompt_id: None,
+                harness: None,
+                harness_mode: None,
+            })
+            .await
+            .expect_err("non-enabled image must error");
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "{mode}: non-enabled image → InvalidArgument: {err:?}"
+        );
+    }
 
     server.abort();
 }

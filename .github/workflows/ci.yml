@@ -376,12 +376,12 @@ jobs:
       # workspace steps above build it only with every feature. Clippy also
       # type-checks, so this step keeps each other valid feature set, test
       # targets included, compiling and warning-free. `catalog` implies
-      # `harness`; `oauth` implies `integrations`.
+      # `harness`; `oauth` implies `integrations`. `harness` gates no item, so
+      # a set with it compiles the same as the set without it.
       - name: cargo clippy engram-coordinator, each feature set
         if: always()
         run: |
-          for features in "" harness catalog integrations harness,integrations \
-            catalog,integrations oauth harness,oauth; do
+          for features in "" catalog integrations catalog,integrations oauth; do
             echo "::group::features: ${features:-none}"
             cargo clippy -p engram-coordinator --all-targets --no-default-features \
               --features "$features" -- -D warnings
@@ -552,7 +552,7 @@ jobs:
         if: always()
         run: |
           cargo nextest run -p engram-coordinator --no-default-features \
-            --lib --test grpc_app --no-fail-fast
+            --lib --bins --test grpc_app --no-fail-fast
 
       # Postgres-gated ignored tests — the FC `#[ignore]` set needs KVM
       # so we don't try to run them here. Scoping by `--test` keeps us
