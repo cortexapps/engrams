@@ -112,9 +112,17 @@ impl GuestPorts {
     }
 }
 
+/// The address family of a ruleset: `iptables` or `ip6tables`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6,
+}
+
 /// A chain the host-agent owns, jumped to from position 1 of `hook`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct OwnedChain {
+    pub family: Family,
     pub table: &'static str,
     pub hook: &'static str,
     pub name: &'static str,
@@ -125,6 +133,7 @@ pub struct OwnedChain {
 /// address does not route back out the interface it came in on: a guest
 /// cannot use another guest's address, or any address it does not own.
 pub const GUEST_RAW_CHAIN: OwnedChain = OwnedChain {
+    family: Family::V4,
     table: "raw",
     hook: "PREROUTING",
     name: "ENGRAM-GUEST-RAW",
@@ -132,6 +141,7 @@ pub const GUEST_RAW_CHAIN: OwnedChain = OwnedChain {
 
 /// The REDIRECTs of the guest services to the host listeners.
 pub const GUEST_NAT_CHAIN: OwnedChain = OwnedChain {
+    family: Family::V4,
     table: "nat",
     hook: "PREROUTING",
     name: "ENGRAM-GUEST-NAT",
@@ -144,6 +154,7 @@ pub const GUEST_NAT_CHAIN: OwnedChain = OwnedChain {
 /// the host opened, connections the guest NAT chain REDIRECTed to a
 /// listener, and the OTLP export to the guest's own gateway address.
 pub const GUEST_LOCAL_CHAIN: OwnedChain = OwnedChain {
+    family: Family::V4,
     table: "mangle",
     hook: "INPUT",
     name: "ENGRAM-GUEST-LOCAL",
@@ -155,6 +166,7 @@ pub const GUEST_LOCAL_CHAIN: OwnedChain = OwnedChain {
 /// guest. A FORWARD ACCEPT that kube-proxy or a CNI puts in filter
 /// never sees these packets.
 pub const GUEST_TRANSIT_CHAIN: OwnedChain = OwnedChain {
+    family: Family::V4,
     table: "mangle",
     hook: "FORWARD",
     name: "ENGRAM-GUEST-TRANSIT",
@@ -163,6 +175,7 @@ pub const GUEST_TRANSIT_CHAIN: OwnedChain = OwnedChain {
 /// The same admits as [`GUEST_LOCAL_CHAIN`], as ACCEPTs in filter INPUT,
 /// so that a node whose INPUT policy is DROP still delivers them.
 pub const GUEST_INPUT_CHAIN: OwnedChain = OwnedChain {
+    family: Family::V4,
     table: "filter",
     hook: "INPUT",
     name: "ENGRAM-GUEST-INPUT",
@@ -170,20 +183,42 @@ pub const GUEST_INPUT_CHAIN: OwnedChain = OwnedChain {
 
 /// The same drops as [`GUEST_TRANSIT_CHAIN`], in filter FORWARD.
 pub const GUEST_FORWARD_CHAIN: OwnedChain = OwnedChain {
+    family: Family::V4,
     table: "filter",
     hook: "FORWARD",
     name: "ENGRAM-GUEST-FORWARD",
 };
 
-/// The owned chains, grouped by table in the order the restore applies
-/// the tables.
-pub const OWNED_CHAINS: [&OwnedChain; 6] = [
+/// Drops every IPv6 packet from a guest. Guest interfaces have IPv6
+/// disabled, which already drops these; this is the second layer, for
+/// an interface whose `disable_ipv6` something resets. raw runs before
+/// every other table, so it covers both INPUT and FORWARD.
+pub const GUEST_RAW6_CHAIN: OwnedChain = OwnedChain {
+    family: Family::V6,
+    table: "raw",
+    hook: "PREROUTING",
+    name: "ENGRAM-GUEST-RAW",
+};
+
+/// Drops every IPv6 packet forwarded to a guest.
+pub const GUEST_TRANSIT6_CHAIN: OwnedChain = OwnedChain {
+    family: Family::V6,
+    table: "mangle",
+    hook: "FORWARD",
+    name: "ENGRAM-GUEST-TRANSIT",
+};
+
+/// The owned chains, grouped by family and table in the order the
+/// restores apply the tables.
+pub const OWNED_CHAINS: [&OwnedChain; 8] = [
     &GUEST_RAW_CHAIN,
     &GUEST_NAT_CHAIN,
     &GUEST_LOCAL_CHAIN,
     &GUEST_TRANSIT_CHAIN,
     &GUEST_INPUT_CHAIN,
     &GUEST_FORWARD_CHAIN,
+    &GUEST_RAW6_CHAIN,
+    &GUEST_TRANSIT6_CHAIN,
 ];
 
 /// Comment on each hook-to-chain jump.
@@ -269,6 +304,12 @@ pub fn guest_chain_rules(ports: &GuestPorts) -> Vec<(&'static OwnedChain, String
             }
         }
     }
+    for iface in &ifaces {
+        out.push((&GUEST_RAW6_CHAIN, format!("-i {iface} -j DROP")));
+    }
+    for iface in &ifaces {
+        out.push((&GUEST_TRANSIT6_CHAIN, format!("-o {iface} -j DROP")));
+    }
     out
 }
 
@@ -348,33 +389,44 @@ fn is_old_shape(table: &str, line: &str) -> bool {
     })
 }
 
-/// The `iptables-restore --noflush` input that installs `rules` over the
-/// live ruleset `save` (an `iptables-save` output). For each table: each
+/// The `iptables-restore --noflush` (or `ip6tables-restore`) input that
+/// installs the `family` part of `rules` over the live ruleset `save`
+/// (the `iptables-save` output of that family). For each table: each
 /// owned chain is declared, which flushes it, then refilled; every jump
 /// to an owned chain and every rule of the earlier shape in `save` is
 /// deleted; then one jump goes in at position 1 of each hook. Each table
 /// commits as one transaction, so a guest packet never sees a half-built
 /// chain or a hook without its jump.
-pub fn restore_script(rules: &[(&'static OwnedChain, String)], save: &str) -> String {
+pub fn restore_script(
+    family: Family,
+    rules: &[(&'static OwnedChain, String)],
+    save: &str,
+) -> String {
     let saved = parse_save(save);
-    let mut tables: Vec<&str> = OWNED_CHAINS.iter().map(|c| c.table).collect();
+    let owned: Vec<&OwnedChain> = OWNED_CHAINS
+        .iter()
+        .copied()
+        .filter(|c| c.family == family)
+        .collect();
+    let mut tables: Vec<&str> = owned.iter().map(|c| c.table).collect();
     tables.dedup();
     let mut script = String::new();
     for table in tables {
-        let chains: Vec<&OwnedChain> = OWNED_CHAINS
-            .iter()
-            .copied()
-            .filter(|c| c.table == table)
-            .collect();
+        let chains: Vec<&OwnedChain> = owned.iter().copied().filter(|c| c.table == table).collect();
         script.push_str(&format!("*{table}\n"));
         for chain in &chains {
             script.push_str(&format!(":{} - [0:0]\n", chain.name));
         }
-        for (chain, rule) in rules.iter().filter(|(c, _)| c.table == table) {
+        for (chain, rule) in rules
+            .iter()
+            .filter(|(c, _)| c.family == family && c.table == table)
+        {
             script.push_str(&format!("-A {} {rule}\n", chain.name));
         }
         for line in saved.get(table).into_iter().flatten() {
-            if chains.iter().any(|c| is_jump_to(line, c)) || is_old_shape(table, line) {
+            if chains.iter().any(|c| is_jump_to(line, c))
+                || (family == Family::V4 && is_old_shape(table, line))
+            {
                 script.push_str(&line.replacen("-A ", "-D ", 1));
                 script.push('\n');
             }
@@ -572,7 +624,7 @@ COMMIT
 
     #[test]
     fn restore_script_rebuilds_chains_and_moves_each_jump_to_the_top() {
-        let script = restore_script(&guest_chain_rules(&ports()), SAVE);
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), SAVE);
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines.iter().filter(|l| **l == "COMMIT").count(), 4);
         let at = |want: &str| {
@@ -583,7 +635,7 @@ COMMIT
         };
         let (raw, nat, mangle, filter) = (at("*raw"), at("*nat"), at("*mangle"), at("*filter"));
         assert!(raw < nat && nat < mangle && mangle < filter);
-        for chain in OWNED_CHAINS {
+        for chain in OWNED_CHAINS.iter().filter(|c| c.family == Family::V4) {
             at(&format!(":{} - [0:0]", chain.name));
             at(&format!(
                 "-I {} 1 -m comment --comment engram-guest-isolation -j {}",
@@ -625,6 +677,36 @@ COMMIT
             .position(|l| l.contains("-j REDIRECT --to-ports 8443"))
             .unwrap();
         assert!(nat < redirect && redirect < mangle);
+    }
+
+    /// The IPv6 restore holds only the IPv6 chains: every IPv6 packet
+    /// from a guest is dropped in raw, and every one to a guest in mangle.
+    #[test]
+    fn the_ipv6_layer_drops_all_guest_traffic() {
+        let rules = guest_chain_rules(&ports());
+        let save6 = "*raw\n-A PREROUTING -m comment --comment engram-guest-isolation \
+                     -j ENGRAM-GUEST-RAW\nCOMMIT\n*mangle\nCOMMIT\n";
+        assert_eq!(
+            restore_script(Family::V6, &rules, save6),
+            "*raw\n\
+             :ENGRAM-GUEST-RAW - [0:0]\n\
+             -A ENGRAM-GUEST-RAW -i tap-engr-+ -j DROP\n\
+             -A ENGRAM-GUEST-RAW -i vh-engr-+ -j DROP\n\
+             -D PREROUTING -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-RAW\n\
+             -I PREROUTING 1 -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-RAW\n\
+             COMMIT\n\
+             *mangle\n\
+             :ENGRAM-GUEST-TRANSIT - [0:0]\n\
+             -A ENGRAM-GUEST-TRANSIT -o tap-engr-+ -j DROP\n\
+             -A ENGRAM-GUEST-TRANSIT -o vh-engr-+ -j DROP\n\
+             -I FORWARD 1 -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-TRANSIT\n\
+             COMMIT\n"
+        );
+        let v4 = restore_script(Family::V4, &rules, SAVE);
+        assert!(
+            !v4.contains("-A ENGRAM-GUEST-RAW -i tap-engr-+ -j DROP\n"),
+            "{v4}"
+        );
     }
 
     #[test]

@@ -282,9 +282,9 @@ mod guest_policy;
 
 use guest_policy::REDIRECTED;
 pub use guest_policy::{
-    guest_chain_rules, is_jump_to, parse_save, restore_script, GuestPorts, OwnedChain,
-    GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW_CHAIN,
-    GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
+    guest_chain_rules, is_jump_to, parse_save, restore_script, Family, GuestPorts, OwnedChain,
+    GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN,
+    GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 
 /// Name prefix of a guest TAP: a cold-path TAP in the host root netns,
@@ -401,19 +401,27 @@ impl std::error::Error for StringError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostBin {
     Ip,
-    IptablesSave,
-    IptablesRestore,
+    Save(Family),
+    Restore(Family),
 }
 
 impl HostBin {
     #[cfg(test)]
-    const ALL: [HostBin; 3] = [HostBin::Ip, HostBin::IptablesSave, HostBin::IptablesRestore];
+    const ALL: [HostBin; 5] = [
+        HostBin::Ip,
+        HostBin::Save(Family::V4),
+        HostBin::Save(Family::V6),
+        HostBin::Restore(Family::V4),
+        HostBin::Restore(Family::V6),
+    ];
 
     fn name(self) -> &'static str {
         match self {
             HostBin::Ip => "ip",
-            HostBin::IptablesSave => "iptables-save",
-            HostBin::IptablesRestore => "iptables-restore",
+            HostBin::Save(Family::V4) => "iptables-save",
+            HostBin::Save(Family::V6) => "ip6tables-save",
+            HostBin::Restore(Family::V4) => "iptables-restore",
+            HostBin::Restore(Family::V6) => "ip6tables-restore",
         }
     }
 
@@ -422,7 +430,7 @@ impl HostBin {
     fn package(self) -> &'static str {
         match self {
             HostBin::Ip => "iproute2",
-            HostBin::IptablesSave | HostBin::IptablesRestore => "iptables",
+            HostBin::Save(_) | HostBin::Restore(_) => "iptables",
         }
     }
 }
@@ -455,10 +463,11 @@ async fn run_cmd(bin: HostBin, args: &[&str]) -> Result<(), NetError> {
 #[cfg(target_os = "linux")]
 const XTABLES_WAIT_SECS: &str = "10";
 
-/// The live ruleset of the calling netns, as `iptables-save` prints it.
+/// The live `family` ruleset of the calling netns, as `iptables-save`
+/// prints it.
 #[cfg(target_os = "linux")]
-async fn iptables_save() -> Result<String, NetError> {
-    let bin = HostBin::IptablesSave;
+async fn iptables_save(family: Family) -> Result<String, NetError> {
+    let bin = HostBin::Save(family);
     let out = host_command(bin)
         .output()
         .await
@@ -491,17 +500,26 @@ fn disable_ipv6(iface: &str) -> Result<(), NetError> {
 }
 
 /// Install the guest policy (see [`guest_chain_rules`]) over the live
-/// ruleset in one `iptables-restore`.
+/// ruleset: one `iptables-restore`, then one `ip6tables-restore` when
+/// the kernel has IPv6.
 #[cfg(target_os = "linux")]
 async fn install_guest_policy(ports: &GuestPorts) -> Result<(), NetError> {
-    let save = iptables_save().await?;
-    restore_iptables(
-        &["--noflush", "-w", XTABLES_WAIT_SECS],
-        &restore_script(&guest_chain_rules(ports), &save),
-        None,
-    )
-    .await
-    .map_err(name_missing_rpfilter)
+    let rules = guest_chain_rules(ports);
+    for family in [Family::V4, Family::V6] {
+        if family == Family::V6 && !std::path::Path::new("/proc/sys/net/ipv6").exists() {
+            continue;
+        }
+        let save = iptables_save(family).await?;
+        restore_iptables(
+            family,
+            &["--noflush", "-w", XTABLES_WAIT_SECS],
+            &restore_script(family, &rules, &save),
+            None,
+        )
+        .await
+        .map_err(name_missing_rpfilter)?;
+    }
+    Ok(())
 }
 
 /// Name the kernel module when `iptables-restore` fails because it
@@ -1015,6 +1033,7 @@ async fn provision_netns_inner(
     ns_setup?;
 
     restore_iptables(
+        Family::V4,
         &["-w", XTABLES_WAIT_SECS],
         &format!(
             "{}{}",
@@ -1159,13 +1178,14 @@ fn create_persistent_tap(tap: &str) -> Result<(), NetError> {
 /// Firecracker spawn does, so no `ip netns exec` process runs.
 #[cfg(target_os = "linux")]
 async fn restore_iptables(
+    family: Family,
     args: &[&str],
     script: &str,
     netns: Option<&str>,
 ) -> Result<(), NetError> {
     use tokio::io::AsyncWriteExt;
 
-    let bin = HostBin::IptablesRestore;
+    let bin = HostBin::Restore(family);
     let cmd = match netns {
         Some(ns) => format!("{} {} (in {ns})", bin.name(), args.join(" ")),
         None => format!("{} {}", bin.name(), args.join(" ")),
@@ -1305,6 +1325,7 @@ pub async fn harden_reattached_netns(setup: &NetnsSetup) -> Result<(), NetError>
         Err(e) => Err(NetError::Io(format!("open netns {ns_path}"), e)),
     };
     let filter = restore_iptables(
+        Family::V4,
         &["-w", XTABLES_WAIT_SECS],
         &netns_filter_script(&setup.tap_name, setup.vm_cidr.guest()),
         Some(&ns_path),

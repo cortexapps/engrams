@@ -14,9 +14,10 @@
 
 use engram_core::SandboxId;
 use engram_sandbox_firecracker::net::{
-    harden_reattached_netns, host_startup, netns_filter_script, netns_name_for, provision_netns,
-    tap_name_for, teardown_netns, veth_names_for, NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN,
-    GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
+    harden_reattached_netns, host_startup, is_jump_to, netns_filter_script, netns_name_for,
+    parse_save, provision_netns, tap_name_for, teardown_netns, veth_names_for, Family,
+    NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN,
+    GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN, GUEST_TRANSIT6_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 use parking_lot::Mutex;
 
@@ -41,8 +42,19 @@ fn require_root() -> bool {
     true
 }
 
+fn tool(family: Family) -> &'static str {
+    match family {
+        Family::V4 => "iptables",
+        Family::V6 => "ip6tables",
+    }
+}
+
 fn iptables(args: &[&str]) -> std::process::Output {
-    std::process::Command::new("iptables")
+    xtables(Family::V4, args)
+}
+
+fn xtables(family: Family, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(tool(family))
         .args(args)
         .output()
         .expect("spawn iptables")
@@ -62,7 +74,11 @@ fn must_iptables(line: &str) {
 /// `iptables -t <table> -S <chain>` rule lines (the `-P`/`-N` header
 /// lines dropped).
 fn rules(table: &str, chain: &str) -> Vec<String> {
-    let out = iptables(&["-t", table, "-S", chain]);
+    family_rules(Family::V4, table, chain)
+}
+
+fn family_rules(family: Family, table: &str, chain: &str) -> Vec<String> {
+    let out = xtables(family, &["-t", table, "-S", chain]);
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| l.starts_with("-A "))
@@ -70,38 +86,50 @@ fn rules(table: &str, chain: &str) -> Vec<String> {
         .collect()
 }
 
-fn iptables_save() -> String {
-    String::from_utf8(
-        std::process::Command::new("iptables-save")
-            .output()
-            .expect("iptables-save")
-            .stdout,
-    )
-    .expect("utf8")
+fn save(family: Family) -> String {
+    let out = std::process::Command::new(format!("{}-save", tool(family)))
+        .output()
+        .expect("iptables-save");
+    String::from_utf8(out.stdout).expect("utf8")
 }
 
-/// Delete every rule with an `engram-` comment (the hook jumps among
-/// them), then the owned chains, so each test starts clean.
+fn iptables_save() -> String {
+    save(Family::V4)
+}
+
+/// Comments of the rules these tests add themselves.
+const TEST_COMMENTS: [&str; 6] = [
+    "engram-test-other-agent",
+    "engram-default-deny",
+    "engram-proxy-input",
+    "engram-host-input",
+    "engram-masq",
+    "engram-proxy-redirect",
+];
+
+/// Delete what these tests and `host_startup` add: the jumps to the
+/// owned chains, the owned chains, and the rules with a test comment.
 fn cleanup() {
-    let mut table = "filter".to_string();
-    for line in iptables_save().lines() {
-        if let Some(t) = line.strip_prefix('*') {
-            table = t.trim().to_string();
-            continue;
+    for family in [Family::V4, Family::V6] {
+        for (table, lines) in parse_save(&save(family)) {
+            for line in lines {
+                let jump = OWNED_CHAINS
+                    .iter()
+                    .any(|c| c.family == family && c.table == table && is_jump_to(&line, c));
+                let tagged = TEST_COMMENTS
+                    .iter()
+                    .any(|m| line.split_whitespace().any(|w| w == *m));
+                if jump || tagged {
+                    let mut argv = vec!["-t", &table, "-D"];
+                    argv.extend(line["-A ".len()..].split_whitespace());
+                    let _ = xtables(family, &argv);
+                }
+            }
         }
-        let Some(rest) = line.strip_prefix("-A ") else {
-            continue;
-        };
-        if !line.contains("engram-") {
-            continue;
+        for chain in OWNED_CHAINS.iter().filter(|c| c.family == family) {
+            let _ = xtables(family, &["-t", chain.table, "-F", chain.name]);
+            let _ = xtables(family, &["-t", chain.table, "-X", chain.name]);
         }
-        let mut argv = vec!["-t", &table, "-D"];
-        argv.extend(rest.split_whitespace());
-        let _ = iptables(&argv);
-    }
-    for chain in OWNED_CHAINS {
-        let _ = iptables(&["-t", chain.table, "-F", chain.name]);
-        let _ = iptables(&["-t", chain.table, "-X", chain.name]);
     }
 }
 
@@ -109,7 +137,7 @@ fn cleanup() {
 /// other rule of the hook jumps there.
 fn assert_jump_on_top() {
     for chain in OWNED_CHAINS {
-        let hook = rules(chain.table, chain.hook);
+        let hook = family_rules(chain.family, chain.table, chain.hook);
         let jumps: Vec<usize> = hook
             .iter()
             .enumerate()
@@ -119,7 +147,8 @@ fn assert_jump_on_top() {
         assert_eq!(
             jumps,
             vec![0],
-            "{} {} must hold exactly one jump to {}, at position 1; rules:\n{}",
+            "{:?} {} {} must hold exactly one jump to {}, at position 1; rules:\n{}",
+            chain.family,
             chain.table,
             chain.hook,
             chain.name,
@@ -167,8 +196,12 @@ async fn guest_chains_jump_from_the_top_of_each_hook_and_reapply_cleanly() {
             mine.last().is_some_and(|l| l.ends_with("-j DROP")),
             "{iface}: the DROP comes last: {mine:?}"
         );
-        assert!(mine.iter().any(|l| l.contains("--dport 9443 ") && l.ends_with("-j ACCEPT")));
-        assert!(mine.iter().any(|l| l.contains("--dport 4317 ") && l.ends_with("-j ACCEPT")));
+        assert!(mine
+            .iter()
+            .any(|l| l.contains("--dport 9443 ") && l.ends_with("-j ACCEPT")));
+        assert!(mine
+            .iter()
+            .any(|l| l.contains("--dport 4317 ") && l.ends_with("-j ACCEPT")));
     }
     assert_eq!(
         input.len(),
@@ -177,6 +210,14 @@ async fn guest_chains_jump_from_the_top_of_each_hook_and_reapply_cleanly() {
     );
     assert_eq!(rules("filter", GUEST_FORWARD_CHAIN.name).len(), 4);
     assert_eq!(rules("mangle", GUEST_TRANSIT_CHAIN.name).len(), 4);
+    assert_eq!(
+        family_rules(Family::V6, "raw", GUEST_RAW6_CHAIN.name).len(),
+        2
+    );
+    assert_eq!(
+        family_rules(Family::V6, "mangle", GUEST_TRANSIT6_CHAIN.name).len(),
+        2
+    );
     assert_eq!(
         rules("mangle", GUEST_LOCAL_CHAIN.name).len(),
         2 * 6,
