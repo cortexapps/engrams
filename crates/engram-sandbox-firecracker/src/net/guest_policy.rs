@@ -531,13 +531,11 @@ const TABLE_ORDER: [&str; 5] = ["raw", "nat", "mangle", "filter", "security"];
 /// [`sweep`] selects is deleted; then one jump goes in at position 1 of
 /// each hook. Each table commits as one transaction, so a guest packet
 /// never sees a half-built chain, a hook without its jump, or a rule of
-/// an earlier build next to the current ones. `skip` names swept rules
-/// (their `-A` lines) and chains the restore leaves in place.
+/// an earlier build next to the current ones.
 pub fn restore_script(
     family: Family,
     rules: &[(&'static OwnedChain, String)],
     save: &str,
-    skip: &[String],
 ) -> String {
     let mut swept = sweep(family, save);
     let owned: Vec<&OwnedChain> = OWNED_CHAINS
@@ -570,18 +568,16 @@ pub fn restore_script(
         {
             script.push_str(&format!("-A {} {rule}\n", chain.name));
         }
-        for line in stale.rules.iter().filter(|l| !skip.contains(l)) {
+        for line in &stale.rules {
             script.push_str(&line.replacen("-A ", "-D ", 1));
             script.push('\n');
         }
         // Every flush before any delete: a retired chain may jump to
         // another retired chain.
-        let stale_chains: Vec<&String> =
-            stale.chains.iter().filter(|c| !skip.contains(c)).collect();
-        for chain in &stale_chains {
+        for chain in &stale.chains {
             script.push_str(&format!("-F {chain}\n"));
         }
-        for chain in &stale_chains {
+        for chain in &stale.chains {
             script.push_str(&format!("-X {chain}\n"));
         }
         for chain in &chains {
@@ -593,18 +589,6 @@ pub fn restore_script(
         script.push_str("COMMIT\n");
     }
     script
-}
-
-/// The swept rule (as its `-A` line) or chain that line `n` (counted
-/// from 1) of a [`restore_script`] output deletes, if it deletes one.
-pub fn swept_item_at(script: &str, n: usize) -> Option<String> {
-    let line = script.lines().nth(n.checked_sub(1)?)?;
-    if let Some(rest) = line.strip_prefix("-D ") {
-        return Some(format!("-A {rest}"));
-    }
-    line.strip_prefix("-F ")
-        .or_else(|| line.strip_prefix("-X "))
-        .map(str::to_string)
 }
 
 /// The owned chain bodies as `iptables-save` printed them right after
@@ -645,9 +629,6 @@ pub enum Drift {
     /// A table holds owned rules or chains that the current policy does
     /// not define.
     Leftover(Family, String),
-    /// A swept rule or chain the restore could not delete; the install
-    /// went on without deleting it.
-    Unremovable(String),
 }
 
 impl std::fmt::Display for Drift {
@@ -666,7 +647,6 @@ impl std::fmt::Display for Drift {
                 )
             }
             Drift::Ipv6Enabled(iface) => write!(f, "{iface}: IPv6 is enabled"),
-            Drift::Unremovable(item) => write!(f, "could not delete {item}"),
             Drift::Leftover(family, table) => write!(
                 f,
                 "{family:?} {table}: owned rules the current policy does not define"
@@ -928,7 +908,7 @@ COMMIT
 
     #[test]
     fn restore_script_rebuilds_chains_and_moves_each_jump_to_the_top() {
-        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), SAVE, &[]);
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), SAVE);
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines.iter().filter(|l| **l == "COMMIT").count(), 4);
         let at = |want: &str| {
@@ -991,7 +971,7 @@ COMMIT
         let save6 = "*raw\n-A PREROUTING -m comment --comment engram-guest-isolation \
                      -j ENGRAM-GUEST-RAW\nCOMMIT\n*mangle\nCOMMIT\n";
         assert_eq!(
-            restore_script(Family::V6, &rules, save6, &[]),
+            restore_script(Family::V6, &rules, save6),
             "*raw\n\
              :ENGRAM-GUEST-RAW - [0:0]\n\
              -A ENGRAM-GUEST-RAW -i tap-engr-+ -j DROP\n\
@@ -1006,7 +986,7 @@ COMMIT
              -I FORWARD 1 -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-TRANSIT\n\
              COMMIT\n"
         );
-        let v4 = restore_script(Family::V4, &rules, SAVE, &[]);
+        let v4 = restore_script(Family::V4, &rules, SAVE);
         assert!(
             !v4.contains("-A ENGRAM-GUEST-RAW -i tap-engr-+ -j DROP\n"),
             "{v4}"
@@ -1018,7 +998,7 @@ COMMIT
         let mut save4 = String::new();
         let mut save6 = String::new();
         for (family, out) in [(Family::V4, &mut save4), (Family::V6, &mut save6)] {
-            let script = restore_script(family, &guest_chain_rules(&ports()), "", &[]);
+            let script = restore_script(family, &guest_chain_rules(&ports()), "");
             for line in script.lines() {
                 // The restore inserts each jump at 1, which `-A` here
                 // stands for: nothing else is in the hooks.
@@ -1206,7 +1186,7 @@ COMMIT
             rule_count(PER_VM_CHAINS) - 2 + 1,
             "{picked:#?}"
         );
-        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), PER_VM_CHAINS, &[]);
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), PER_VM_CHAINS);
         let flush = script
             .find("-F engram-sb-0123456789ab\n-X engram-sb-0123456789ab")
             .unwrap();
@@ -1222,7 +1202,7 @@ COMMIT
         assert_eq!(selected(FOREIGN), Vec::<String>::new());
         let mixed = format!("{FOREIGN}{PRE_OWNED_CHAINS}");
         assert_eq!(selected(&mixed).len(), rule_count(PRE_OWNED_CHAINS));
-        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), &mixed, &[]);
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), &mixed);
         for line in FOREIGN.lines().filter(|l| l.starts_with("-A ")) {
             assert!(
                 !script.contains(&line.replacen("-A ", "-D ", 1)),
@@ -1344,7 +1324,7 @@ COMMIT
 -A ENGRAM-GUEST-OLD-B -j DROP
 COMMIT
 ";
-        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), save, &[]);
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), save);
         let last_flush = script.rfind("\n-F ").unwrap();
         let first_delete = script.find("\n-X ").unwrap();
         assert!(last_flush < first_delete, "{script}");
@@ -1352,35 +1332,5 @@ COMMIT
             assert!(script.contains(&format!("-F {chain}\n")), "{chain}");
             assert!(script.contains(&format!("-X {chain}\n")), "{chain}");
         }
-    }
-
-    /// A deletion the restore fails on maps back to its swept item, which
-    /// the next restore leaves out; nothing else changes.
-    #[test]
-    fn a_failed_deletion_maps_back_and_can_be_skipped() {
-        let rules = guest_chain_rules(&ports());
-        let script = restore_script(Family::V4, &rules, PER_VM_CHAINS, &[]);
-        let n = script
-            .lines()
-            .position(|l| l.starts_with("-D INPUT -s 10.200.0.4/30 -m comment"))
-            .unwrap()
-            + 1;
-        let item = swept_item_at(&script, n).unwrap();
-        assert!(item.starts_with("-A INPUT -s 10.200.0.4/30"), "{item}");
-        let without = restore_script(
-            Family::V4,
-            &rules,
-            PER_VM_CHAINS,
-            std::slice::from_ref(&item),
-        );
-        assert!(!without.contains(&item.replacen("-A ", "-D ", 1)));
-        assert_eq!(without.lines().count(), script.lines().count() - 1);
-        // A line of the current policy maps to nothing.
-        let install = script
-            .lines()
-            .position(|l| l.starts_with("-A ENGRAM-GUEST-RAW"))
-            .unwrap()
-            + 1;
-        assert_eq!(swept_item_at(&script, install), None);
     }
 }

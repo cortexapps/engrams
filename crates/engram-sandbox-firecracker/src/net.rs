@@ -279,9 +279,9 @@ mod guest_policy;
 use guest_policy::REDIRECTED;
 pub use guest_policy::{
     guest_chain_rules, is_jump_to, is_owned_chain, is_owned_comment, parse_save, policy_drift,
-    restore_script, sweep, swept_item_at, Drift, Family, GuestPorts, InstalledPolicy, OwnedChain,
-    Sweep, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN,
-    GUEST_RAW6_CHAIN, GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
+    restore_script, sweep, Drift, Family, GuestPorts, InstalledPolicy, OwnedChain, Sweep,
+    GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN,
+    GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 
 /// Name prefix of a guest TAP: a cold-path TAP in the host root netns,
@@ -530,75 +530,45 @@ async fn save_both() -> Result<(String, Option<String>), NetError> {
 
 /// Install the guest policy (see [`guest_chain_rules`]) over the live
 /// ruleset: one `iptables-restore`, then one `ip6tables-restore` when
-/// the kernel has IPv6. Returns the chains as installed, and each swept
-/// rule or chain the restore could not delete.
-///
-/// A restore that fails on one deletion of the sweep is run once more
-/// without it, so a leftover rule that does not read back as valid
-/// input cannot stop a node from serving. A failure anywhere else, the
-/// current policy included, fails the install as before.
+/// the kernel has IPv6, each built from a fresh save and applied as one
+/// transaction. A failure is retried `RESTORE_ATTEMPTS` times with
+/// backoff, then fails the install, with the error naming the family,
+/// table and input line the restore failed on. Returns the chains as
+/// installed.
 #[cfg(target_os = "linux")]
-async fn install_guest_policy(
-    ports: &GuestPorts,
-) -> Result<(InstalledPolicy, Vec<String>), NetError> {
+async fn install_guest_policy(ports: &GuestPorts) -> Result<InstalledPolicy, NetError> {
     let rules = guest_chain_rules(ports);
-    let mut skipped = Vec::new();
     for family in [Family::V4, Family::V6] {
         if family == Family::V6 && !has_ipv6() {
             continue;
         }
         let mut attempt = 1;
-        let mut skip: Vec<String> = Vec::new();
         loop {
-            let mut script = String::new();
             let result = async {
                 let save = iptables_save(family).await?;
-                script = restore_script(family, &rules, &save, &skip);
                 restore_iptables(
                     family,
                     &["--noflush", "-w", XTABLES_WAIT_SECS],
-                    &script,
+                    &restore_script(family, &rules, &save),
                     None,
                 )
                 .await
             }
             .await;
-            let unremovable = match &result {
-                Err(NetError::Failed { stderr, .. }) if skip.is_empty() => {
-                    let error = stderr.split("\n--- input ---\n").next().unwrap_or("");
-                    failed_line(error).and_then(|n| swept_item_at(&script, n))
-                }
-                _ => None,
-            };
-            if let Some(item) = unremovable {
-                tracing::warn!(
-                    rule = %item,
-                    "guest network policy: could not delete a rule of an earlier build; \
-                     installing without deleting it"
-                );
-                skip.push(item);
-                continue;
-            }
             match result {
-                Ok(()) => {
-                    skipped.extend(skip);
-                    break;
-                }
+                Ok(()) => break,
                 Err(e) if attempt < RESTORE_ATTEMPTS => {
                     tracing::warn!(attempt, error = %e, "guest network policy restore failed; retrying");
                     tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1)))
                         .await;
                     attempt += 1;
                 }
-                Err(e) => return Err(name_missing_rpfilter(e)),
+                Err(e) => return Err(name_failed_input(family, name_missing_rpfilter(e))),
             }
         }
     }
     let (save4, save6) = save_both().await?;
-    Ok((
-        InstalledPolicy::from_saves(&save4, save6.as_deref()),
-        skipped,
-    ))
+    Ok(InstalledPolicy::from_saves(&save4, save6.as_deref()))
 }
 
 /// The restore input line `iptables-restore` names in its error: "Error
@@ -663,6 +633,56 @@ fn name_missing_rpfilter(e: NetError) -> NetError {
     }
 }
 
+/// One line naming where a policy restore of `family` failed: the
+/// table and the input line `iptables-restore` reported, or, when the
+/// error names no line, that it does not.
+#[cfg(any(target_os = "linux", test))]
+fn restore_failure_line(family: Family, stderr: &str) -> String {
+    let family = match family {
+        Family::V4 => "IPv4",
+        Family::V6 => "IPv6",
+    };
+    let (error, input) = stderr
+        .split_once("\n--- input ---\n")
+        .unwrap_or((stderr, ""));
+    let lines: Vec<&str> = input.lines().collect();
+    let Some(n) = failed_line(error) else {
+        return format!(
+            "{family} guest policy restore failed; the error names no input line: {}",
+            error.trim()
+        );
+    };
+    let Some(line) = n.checked_sub(1).and_then(|i| lines.get(i)) else {
+        return format!(
+            "{family} guest policy restore failed at input line {n}, past the input: {}",
+            error.trim()
+        );
+    };
+    let table = lines[..n - 1]
+        .iter()
+        .rev()
+        .find_map(|l| l.strip_prefix('*'))
+        .unwrap_or("?");
+    format!("{family} guest policy restore failed in table {table}, input line {n}: {line}")
+}
+
+/// Put [`restore_failure_line`] first in a failed restore's error.
+#[cfg(any(target_os = "linux", test))]
+fn name_failed_input(family: Family, e: NetError) -> NetError {
+    match e {
+        NetError::Failed {
+            cmd,
+            status,
+            stderr,
+        } => NetError::Failed {
+            cmd,
+            status,
+            stderr: format!("{}\n{stderr}", restore_failure_line(family, &stderr)),
+        },
+        other => other,
+    }
+}
+
 /// Attempts at one policy restore before startup fails. The xtables
 /// lock wait (`-w`) covers a held lock; a retry covers a restore that
 /// another agent's concurrent change makes fail.
@@ -697,7 +717,7 @@ pub async fn host_startup(
     // earlier build made; new ones get IPv6 disabled at provision.
     disable_guest_ipv6().await?;
     let ports = GuestPorts::new(proxy_port, dns_port, guest_gateway_port, guest_otel_port);
-    let (installed, _skipped) = install_guest_policy(&ports).await?;
+    let installed = install_guest_policy(&ports).await?;
     Ok(GuestPolicy { ports, installed })
 }
 
@@ -749,9 +769,7 @@ pub async fn reassert_guest_policy(policy: &mut GuestPolicy) -> Result<Vec<Drift
     let (save4, save6) = save_both().await?;
     let mut drift = policy_drift(&policy.installed, &save4, save6.as_deref());
     if !drift.is_empty() {
-        let (installed, unremovable) = install_guest_policy(&policy.ports).await?;
-        policy.installed = installed;
-        drift.extend(unremovable.into_iter().map(Drift::Unremovable));
+        policy.installed = install_guest_policy(&policy.ports).await?;
     }
     drift.extend(
         disable_guest_ipv6()
@@ -2026,6 +2044,50 @@ mod tests {
                 "{error}: {other}"
             );
         }
+    }
+
+    /// The error that stops startup names the family, the table and the
+    /// input line, for a deletion, a chain delete, a line of the current
+    /// policy and an error that names no line.
+    #[test]
+    fn a_failed_restore_names_its_input_line() {
+        let input = "\n--- input ---\n*nat\n-D POSTROUTING -m comment --comment engram-masq -j MASQUERADE\n\
+                     COMMIT\n*filter\n:ENGRAM-GUEST-INPUT - [0:0]\n-A ENGRAM-GUEST-INPUT -i tap-engr-+ -j DROP\n\
+                     -X engram-sb-0123456789ab\nCOMMIT\n";
+        let at = |n: usize| {
+            restore_failure_line(Family::V4, &format!("Error occurred at line: {n}{input}"))
+        };
+        assert_eq!(
+            at(2),
+            "IPv4 guest policy restore failed in table nat, input line 2: \
+             -D POSTROUTING -m comment --comment engram-masq -j MASQUERADE"
+        );
+        assert_eq!(
+            at(7),
+            "IPv4 guest policy restore failed in table filter, input line 7: \
+             -X engram-sb-0123456789ab"
+        );
+        assert_eq!(
+            at(6),
+            "IPv4 guest policy restore failed in table filter, input line 6: \
+             -A ENGRAM-GUEST-INPUT -i tap-engr-+ -j DROP"
+        );
+        let none = restore_failure_line(Family::V6, &format!("Bad argument `x'{input}"));
+        assert_eq!(
+            none,
+            "IPv6 guest policy restore failed; the error names no input line: Bad argument `x'"
+        );
+        let named = name_failed_input(
+            Family::V4,
+            NetError::Failed {
+                cmd: "iptables-restore".into(),
+                status: 1,
+                stderr: format!("iptables-restore: line 2 failed{input}"),
+            },
+        );
+        let text = named.to_string();
+        let first = text.find("table nat, input line 2").unwrap();
+        assert!(first < text.find("--- input ---").unwrap(), "{text}");
     }
 
     #[test]
