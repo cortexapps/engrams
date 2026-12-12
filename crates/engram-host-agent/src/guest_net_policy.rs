@@ -66,7 +66,12 @@ pub async fn run_once(state: &mut State) -> Outcome {
     outcome
 }
 
+/// Start the periodic check. Both counters export from here at zero, so a
+/// host that runs the policy and has repaired nothing reads 0, not an
+/// absent series.
 pub fn spawn(policy: GuestPolicy) -> tokio::task::JoinHandle<()> {
+    metrics::counter!(crate::metrics::GUEST_NET_POLICY_REPAIRS_TOTAL).absolute(0);
+    metrics::counter!(crate::metrics::GUEST_NET_POLICY_REASSERT_FAILURES_TOTAL).absolute(0);
     tokio::spawn(async move {
         let mut state = State::new(policy);
         let mut tick = engram_core::periodic(INTERVAL);

@@ -278,10 +278,10 @@ mod guest_policy;
 
 use guest_policy::REDIRECTED;
 pub use guest_policy::{
-    guest_chain_rules, is_jump_to, parse_save, policy_drift, restore_script, Drift, Family,
-    GuestPorts, InstalledPolicy, OwnedChain, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN,
-    GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN, GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN,
-    GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
+    guest_chain_rules, is_jump_to, is_owned_chain, is_owned_comment, parse_save, policy_drift,
+    restore_script, sweep, swept_item_at, Drift, Family, GuestPorts, InstalledPolicy, OwnedChain,
+    Sweep, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN,
+    GUEST_RAW6_CHAIN, GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 
 /// Name prefix of a guest TAP: a cold-path TAP in the host root netns,
@@ -530,29 +530,60 @@ async fn save_both() -> Result<(String, Option<String>), NetError> {
 
 /// Install the guest policy (see [`guest_chain_rules`]) over the live
 /// ruleset: one `iptables-restore`, then one `ip6tables-restore` when
-/// the kernel has IPv6. Returns the chains as installed.
+/// the kernel has IPv6. Returns the chains as installed, and each swept
+/// rule or chain the restore could not delete.
+///
+/// A restore that fails on one deletion of the sweep is run once more
+/// without it, so a leftover rule that does not read back as valid
+/// input cannot stop a node from serving. A failure anywhere else, the
+/// current policy included, fails the install as before.
 #[cfg(target_os = "linux")]
-async fn install_guest_policy(ports: &GuestPorts) -> Result<InstalledPolicy, NetError> {
+async fn install_guest_policy(
+    ports: &GuestPorts,
+) -> Result<(InstalledPolicy, Vec<String>), NetError> {
     let rules = guest_chain_rules(ports);
+    let mut skipped = Vec::new();
     for family in [Family::V4, Family::V6] {
         if family == Family::V6 && !has_ipv6() {
             continue;
         }
         let mut attempt = 1;
+        let mut skip: Vec<String> = Vec::new();
         loop {
+            let mut script = String::new();
             let result = async {
                 let save = iptables_save(family).await?;
+                script = restore_script(family, &rules, &save, &skip);
                 restore_iptables(
                     family,
                     &["--noflush", "-w", XTABLES_WAIT_SECS],
-                    &restore_script(family, &rules, &save),
+                    &script,
                     None,
                 )
                 .await
             }
             .await;
+            let unremovable = match &result {
+                Err(NetError::Failed { stderr, .. }) if skip.is_empty() => {
+                    let error = stderr.split("\n--- input ---\n").next().unwrap_or("");
+                    failed_line(error).and_then(|n| swept_item_at(&script, n))
+                }
+                _ => None,
+            };
+            if let Some(item) = unremovable {
+                tracing::warn!(
+                    rule = %item,
+                    "guest network policy: could not delete a rule of an earlier build; \
+                     installing without deleting it"
+                );
+                skip.push(item);
+                continue;
+            }
             match result {
-                Ok(()) => break,
+                Ok(()) => {
+                    skipped.extend(skip);
+                    break;
+                }
                 Err(e) if attempt < RESTORE_ATTEMPTS => {
                     tracing::warn!(attempt, error = %e, "guest network policy restore failed; retrying");
                     tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1)))
@@ -564,7 +595,10 @@ async fn install_guest_policy(ports: &GuestPorts) -> Result<InstalledPolicy, Net
         }
     }
     let (save4, save6) = save_both().await?;
-    Ok(InstalledPolicy::from_saves(&save4, save6.as_deref()))
+    Ok((
+        InstalledPolicy::from_saves(&save4, save6.as_deref()),
+        skipped,
+    ))
 }
 
 /// The restore input line `iptables-restore` names in its error: "Error
@@ -637,7 +671,8 @@ const RESTORE_ATTEMPTS: u32 = 4;
 
 /// Apply the host-wide guest network policy. Idempotent, and declarative
 /// across restarts: the owned chains are rebuilt from the current
-/// arguments, and the rules of the earlier ruleset shape are removed.
+/// arguments, and every owned rule and chain the current policy does
+/// not define is removed (see [`sweep`]).
 /// Returns the installed policy, which [`reassert_guest_policy`] keeps
 /// in place.
 #[cfg(target_os = "linux")]
@@ -662,7 +697,7 @@ pub async fn host_startup(
     // earlier build made; new ones get IPv6 disabled at provision.
     disable_guest_ipv6().await?;
     let ports = GuestPorts::new(proxy_port, dns_port, guest_gateway_port, guest_otel_port);
-    let installed = install_guest_policy(&ports).await?;
+    let (installed, _skipped) = install_guest_policy(&ports).await?;
     Ok(GuestPolicy { ports, installed })
 }
 
@@ -714,7 +749,9 @@ pub async fn reassert_guest_policy(policy: &mut GuestPolicy) -> Result<Vec<Drift
     let (save4, save6) = save_both().await?;
     let mut drift = policy_drift(&policy.installed, &save4, save6.as_deref());
     if !drift.is_empty() {
-        policy.installed = install_guest_policy(&policy.ports).await?;
+        let (installed, unremovable) = install_guest_policy(&policy.ports).await?;
+        policy.installed = installed;
+        drift.extend(unremovable.into_iter().map(Drift::Unremovable));
     }
     drift.extend(
         disable_guest_ipv6()

@@ -221,8 +221,50 @@ pub const OWNED_CHAINS: [&OwnedChain; 8] = [
     &GUEST_TRANSIT6_CHAIN,
 ];
 
+/// The literal behind [`OWNED_PREFIX`], for `concat!`.
+macro_rules! owned_prefix {
+    () => {
+        "engram-"
+    };
+}
+
+/// The prefix of every netfilter name the host-agent writes: each rule
+/// comment it writes outside its own chains (`engram-…`) and, in capitals,
+/// each chain (`ENGRAM-…`). Every build has named its rules this way, so a
+/// rule or chain named so is the host-agent's, and the install deletes
+/// each one the current policy does not define.
+pub const OWNED_PREFIX: &str = owned_prefix!();
+
+/// [`OWNED_PREFIX`] in capitals: the prefix of the chains.
+const OWNED_CHAIN_PREFIX: &str = "ENGRAM-";
+
 /// Comment on each hook-to-chain jump.
-const GUEST_JUMP_COMMENT: &str = "engram-guest-isolation";
+const GUEST_JUMP_COMMENT: &str = concat!(owned_prefix!(), "guest-isolation");
+
+/// True when `name` is `prefix` followed by one or more ASCII letters,
+/// digits and hyphens: the shape of every comment the host-agent writes
+/// on a rule outside its own chains, and of every chain it creates.
+fn owned_word(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// True for a rule comment the host-agent writes. Other components'
+/// comments never match: kube-proxy's always hold `/` (namespace/service),
+/// even for a namespace named with the prefix, and the NodeLocal DNS and
+/// cloud metadata comments hold spaces or `:`.
+pub fn is_owned_comment(comment: &str) -> bool {
+    owned_word(comment, OWNED_PREFIX)
+}
+
+/// True for a chain the host-agent creates: the prefix in capitals (the
+/// current chains) or in lower case (the per-VM chains of the first
+/// build). Other components' chains start with their own names (`KUBE-`,
+/// `DOCKER`, `cali-`, `CILIUM_`).
+pub fn is_owned_chain(name: &str) -> bool {
+    owned_word(name, OWNED_CHAIN_PREFIX) || owned_word(name, OWNED_PREFIX)
+}
 
 /// What a guest may deliver to the host, as matches for one interface
 /// pattern: replies to flows the host opened (the shell tunnel to the
@@ -313,43 +355,6 @@ pub fn guest_chain_rules(ports: &GuestPorts) -> Vec<(&'static OwnedChain, String
     out
 }
 
-/// Rule comments of the earlier ruleset shape, by `(table, chain)`: the
-/// rules it put in the hooks themselves. The restore deletes them.
-const OLD_SHAPE_COMMENTS: &[(&str, &str, &[&str])] = &[
-    (
-        "nat",
-        "PREROUTING",
-        &[
-            "engram-proxy-redirect",
-            "engram-dns-redirect",
-            "engram-guest-gateway-redirect",
-            "engram-metadata-redirect",
-        ],
-    ),
-    (
-        "filter",
-        "INPUT",
-        &[
-            "engram-proxy-input",
-            "engram-proxy-dns-input",
-            "engram-guest-gateway-input",
-            "engram-proxy-metadata-input",
-            "engram-guest-otlp-input",
-            "engram-host-input",
-        ],
-    ),
-    (
-        "filter",
-        "FORWARD",
-        &[
-            "engram-isolate-vm-vm",
-            "engram-host-lan",
-            "engram-default-deny",
-        ],
-    ),
-    ("nat", "POSTROUTING", &["engram-masq"]),
-];
-
 /// The `-A` lines of an `iptables-save` output, by table, in order.
 pub fn parse_save(save: &str) -> BTreeMap<String, Vec<String>> {
     let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -382,37 +387,179 @@ pub fn is_jump_to(line: &str, chain: &OwnedChain) -> bool {
         && words.windows(2).any(|w| w == ["-j", chain.name])
 }
 
-/// True when `line` of `table` is a rule of the earlier ruleset shape.
-fn is_old_shape(table: &str, line: &str) -> bool {
-    OLD_SHAPE_COMMENTS.iter().any(|(t, c, comments)| {
-        *t == table && chain_of(line) == Some(c) && comments.iter().any(|m| line.contains(m))
-    })
+/// The words of an `iptables-save` rule line. A double-quoted argument
+/// (a comment or a log prefix with spaces) is one word, without its
+/// quotes; `\"` inside it is a quote.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut in_word) = (false, false);
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => word.extend(chars.next()),
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                }
+                in_word = false;
+            }
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
+    }
+    out
 }
+
+/// The argument of the `-m comment --comment` match of a rule line. Text
+/// inside another option's quoted argument is never read as a comment.
+fn comment_of(words: &[String]) -> Option<&str> {
+    words
+        .windows(4)
+        .find(|w| w[0] == "-m" && w[1] == "comment" && w[2] == "--comment")
+        .map(|w| w[3].as_str())
+}
+
+/// The target of a rule line: `-j` (jump) or `-g` (goto).
+fn target_of(words: &[String]) -> Option<&str> {
+    words
+        .windows(2)
+        .find(|w| w[0] == "-j" || w[0] == "-g")
+        .map(|w| w[1].as_str())
+}
+
+/// The chains declared in an `iptables-save` output, by table.
+fn saved_chains(save: &str) -> BTreeMap<String, Vec<String>> {
+    let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut table = String::new();
+    for line in save.lines() {
+        if let Some(t) = line.strip_prefix('*') {
+            table = t.trim().to_string();
+        } else if let Some(decl) = line.strip_prefix(':') {
+            if let Some(name) = decl.split_whitespace().next() {
+                tables
+                    .entry(table.clone())
+                    .or_default()
+                    .push(name.to_string());
+            }
+        }
+    }
+    tables
+}
+
+/// What the install deletes from one table: owned rules outside the
+/// owned chains, and owned chains the current policy does not define.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Sweep {
+    /// `-A` lines, as `iptables-save` printed them.
+    pub rules: Vec<String>,
+    pub chains: Vec<String>,
+}
+
+/// Select, from the `family` ruleset `save`, every rule and chain the
+/// host-agent owns that the current policy does not define:
+/// - a rule in a chain the host-agent does not own whose comment has the
+///   owned prefix, or which jumps to an owned chain (this includes the
+///   current jumps, which the install puts back at position 1);
+/// - an owned chain that is not one of the current owned chains. Its
+///   rules go with it.
+///
+/// The rules inside the current owned chains are not selected: the
+/// install replaces them wholesale.
+pub fn sweep(family: Family, save: &str) -> BTreeMap<String, Sweep> {
+    select(family, &parse_save(save), &saved_chains(save))
+}
+
+/// [`sweep`] over a ruleset already parsed into rule lines and chain
+/// declarations by table.
+fn select(
+    family: Family,
+    rules: &BTreeMap<String, Vec<String>>,
+    chains: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Sweep> {
+    let current = |table: &str, name: &str| {
+        OWNED_CHAINS
+            .iter()
+            .any(|c| c.family == family && c.table == table && c.name == name)
+    };
+    let mut out: BTreeMap<String, Sweep> = BTreeMap::new();
+    for (table, lines) in rules {
+        for line in lines {
+            let words = words(line);
+            let Some(chain) = words.get(1) else {
+                continue;
+            };
+            let owned = comment_of(&words).is_some_and(is_owned_comment)
+                || target_of(&words).is_some_and(is_owned_chain);
+            if !is_owned_chain(chain) && owned {
+                out.entry(table.clone())
+                    .or_default()
+                    .rules
+                    .push(line.clone());
+            }
+        }
+    }
+    for (table, names) in chains {
+        for chain in names {
+            if is_owned_chain(chain) && !current(table, chain) {
+                out.entry(table.clone())
+                    .or_default()
+                    .chains
+                    .push(chain.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The tables in the order the restore applies them.
+const TABLE_ORDER: [&str; 5] = ["raw", "nat", "mangle", "filter", "security"];
 
 /// The `iptables-restore --noflush` (or `ip6tables-restore`) input that
 /// installs the `family` part of `rules` over the live ruleset `save`
 /// (the `iptables-save` output of that family). For each table: each
-/// owned chain is declared, which flushes it, then refilled; every jump
-/// to an owned chain and every rule of the earlier shape in `save` is
-/// deleted; then one jump goes in at position 1 of each hook. Each table
-/// commits as one transaction, so a guest packet never sees a half-built
-/// chain or a hook without its jump.
+/// owned chain is declared, which flushes it, then refilled; everything
+/// [`sweep`] selects is deleted; then one jump goes in at position 1 of
+/// each hook. Each table commits as one transaction, so a guest packet
+/// never sees a half-built chain, a hook without its jump, or a rule of
+/// an earlier build next to the current ones. `skip` names swept rules
+/// (their `-A` lines) and chains the restore leaves in place.
 pub fn restore_script(
     family: Family,
     rules: &[(&'static OwnedChain, String)],
     save: &str,
+    skip: &[String],
 ) -> String {
-    let saved = parse_save(save);
+    let mut swept = sweep(family, save);
     let owned: Vec<&OwnedChain> = OWNED_CHAINS
         .iter()
         .copied()
         .filter(|c| c.family == family)
         .collect();
-    let mut tables: Vec<&str> = owned.iter().map(|c| c.table).collect();
-    tables.dedup();
+    let mut tables: Vec<String> = TABLE_ORDER
+        .iter()
+        .filter(|t| owned.iter().any(|c| c.table == **t) || swept.contains_key(**t))
+        .map(|t| t.to_string())
+        .collect();
+    tables.extend(
+        swept
+            .keys()
+            .filter(|t| !TABLE_ORDER.contains(&t.as_str()))
+            .cloned(),
+    );
     let mut script = String::new();
     for table in tables {
         let chains: Vec<&OwnedChain> = owned.iter().copied().filter(|c| c.table == table).collect();
+        let stale = swept.remove(&table).unwrap_or_default();
         script.push_str(&format!("*{table}\n"));
         for chain in &chains {
             script.push_str(&format!(":{} - [0:0]\n", chain.name));
@@ -423,13 +570,19 @@ pub fn restore_script(
         {
             script.push_str(&format!("-A {} {rule}\n", chain.name));
         }
-        for line in saved.get(table).into_iter().flatten() {
-            if chains.iter().any(|c| is_jump_to(line, c))
-                || (family == Family::V4 && is_old_shape(table, line))
-            {
-                script.push_str(&line.replacen("-A ", "-D ", 1));
-                script.push('\n');
-            }
+        for line in stale.rules.iter().filter(|l| !skip.contains(l)) {
+            script.push_str(&line.replacen("-A ", "-D ", 1));
+            script.push('\n');
+        }
+        // Every flush before any delete: a retired chain may jump to
+        // another retired chain.
+        let stale_chains: Vec<&String> =
+            stale.chains.iter().filter(|c| !skip.contains(c)).collect();
+        for chain in &stale_chains {
+            script.push_str(&format!("-F {chain}\n"));
+        }
+        for chain in &stale_chains {
+            script.push_str(&format!("-X {chain}\n"));
         }
         for chain in &chains {
             script.push_str(&format!(
@@ -440,6 +593,18 @@ pub fn restore_script(
         script.push_str("COMMIT\n");
     }
     script
+}
+
+/// The swept rule (as its `-A` line) or chain that line `n` (counted
+/// from 1) of a [`restore_script`] output deletes, if it deletes one.
+pub fn swept_item_at(script: &str, n: usize) -> Option<String> {
+    let line = script.lines().nth(n.checked_sub(1)?)?;
+    if let Some(rest) = line.strip_prefix("-D ") {
+        return Some(format!("-A {rest}"));
+    }
+    line.strip_prefix("-F ")
+        .or_else(|| line.strip_prefix("-X "))
+        .map(str::to_string)
 }
 
 /// The owned chain bodies as `iptables-save` printed them right after
@@ -477,6 +642,12 @@ pub enum Drift {
     ChainChanged(&'static OwnedChain),
     /// A guest interface has IPv6 enabled.
     Ipv6Enabled(String),
+    /// A table holds owned rules or chains that the current policy does
+    /// not define.
+    Leftover(Family, String),
+    /// A swept rule or chain the restore could not delete; the install
+    /// went on without deleting it.
+    Unremovable(String),
 }
 
 impl std::fmt::Display for Drift {
@@ -495,6 +666,11 @@ impl std::fmt::Display for Drift {
                 )
             }
             Drift::Ipv6Enabled(iface) => write!(f, "{iface}: IPv6 is enabled"),
+            Drift::Unremovable(item) => write!(f, "could not delete {item}"),
+            Drift::Leftover(family, table) => write!(
+                f,
+                "{family:?} {table}: owned rules the current policy does not define"
+            ),
         }
     }
 }
@@ -518,8 +694,9 @@ fn chain_body(saved: &BTreeMap<String, Vec<String>>, chain: &OwnedChain) -> Vec<
 
 /// How the live rulesets differ from `installed`: for each owned chain,
 /// whether the jump is still the first rule of its hook, and whether the
-/// chain still holds exactly the installed rules. `save6` is `None` on a
-/// kernel without IPv6.
+/// chain still holds exactly the installed rules; and for each table,
+/// whether it holds owned rules or chains beyond those. `save6` is `None`
+/// on a kernel without IPv6.
 pub fn policy_drift(installed: &InstalledPolicy, save4: &str, save6: Option<&str>) -> Vec<Drift> {
     let saved4 = parse_save(save4);
     let saved6 = save6.map(parse_save);
@@ -545,6 +722,25 @@ pub fn policy_drift(installed: &InstalledPolicy, save4: &str, save6: Option<&str
             .get(&(chain.family, chain.table, chain.name));
         if want != Some(&chain_body(saved, chain)) {
             drift.push(Drift::ChainChanged(chain));
+        }
+    }
+    for (family, save, saved) in [
+        (Family::V4, Some(save4), Some(&saved4)),
+        (Family::V6, save6, saved6.as_ref()),
+    ] {
+        let (Some(save), Some(saved)) = (save, saved) else {
+            continue;
+        };
+        for (table, stale) in select(family, saved, &saved_chains(save)) {
+            let jumps_only = stale.chains.is_empty()
+                && stale.rules.iter().all(|l| {
+                    OWNED_CHAINS
+                        .iter()
+                        .any(|c| c.family == family && c.table == table && is_jump_to(l, c))
+                });
+            if !jumps_only {
+                drift.push(Drift::Leftover(family, table));
+            }
         }
     }
     drift
@@ -732,7 +928,7 @@ COMMIT
 
     #[test]
     fn restore_script_rebuilds_chains_and_moves_each_jump_to_the_top() {
-        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), SAVE);
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), SAVE, &[]);
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines.iter().filter(|l| **l == "COMMIT").count(), 4);
         let at = |want: &str| {
@@ -760,7 +956,7 @@ COMMIT
                 )
         );
         at("-D PREROUTING -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-RAW");
-        // The earlier shape is deleted; other agents' rules are not.
+        // An earlier build's rules are deleted; other components' are not.
         at("-D PREROUTING -i tap-engr-+ -p tcp -m tcp --dport 443 -m comment --comment engram-proxy-redirect -j REDIRECT --to-ports 9443");
         at("-D POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -m comment --comment engram-masq -j MASQUERADE");
         at("-D FORWARD -m comment --comment engram-default-deny -s 10.200.0.0/16 -j DROP");
@@ -795,7 +991,7 @@ COMMIT
         let save6 = "*raw\n-A PREROUTING -m comment --comment engram-guest-isolation \
                      -j ENGRAM-GUEST-RAW\nCOMMIT\n*mangle\nCOMMIT\n";
         assert_eq!(
-            restore_script(Family::V6, &rules, save6),
+            restore_script(Family::V6, &rules, save6, &[]),
             "*raw\n\
              :ENGRAM-GUEST-RAW - [0:0]\n\
              -A ENGRAM-GUEST-RAW -i tap-engr-+ -j DROP\n\
@@ -810,7 +1006,7 @@ COMMIT
              -I FORWARD 1 -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-TRANSIT\n\
              COMMIT\n"
         );
-        let v4 = restore_script(Family::V4, &rules, SAVE);
+        let v4 = restore_script(Family::V4, &rules, SAVE, &[]);
         assert!(
             !v4.contains("-A ENGRAM-GUEST-RAW -i tap-engr-+ -j DROP\n"),
             "{v4}"
@@ -822,7 +1018,7 @@ COMMIT
         let mut save4 = String::new();
         let mut save6 = String::new();
         for (family, out) in [(Family::V4, &mut save4), (Family::V6, &mut save6)] {
-            let script = restore_script(family, &guest_chain_rules(&ports()), "");
+            let script = restore_script(family, &guest_chain_rules(&ports()), "", &[]);
             for line in script.lines() {
                 // The restore inserts each jump at 1, which `-A` here
                 // stands for: nothing else is in the hooks.
@@ -898,53 +1094,293 @@ COMMIT
         assert!(!is_jump_to("-N ENGRAM-GUEST-FORWARD", &GUEST_FORWARD_CHAIN));
     }
 
-    /// An in-place roll removes every rule the earlier ruleset shape put
-    /// in the hooks themselves.
-    #[test]
-    fn the_earlier_shape_is_recognised() {
-        for (table, line) in [
-            (
-                "filter",
-                "-A FORWARD -m comment --comment engram-isolate-vm-vm -j DROP",
-            ),
-            (
-                "filter",
-                "-A FORWARD -m comment --comment engram-host-lan -j DROP",
-            ),
-            (
-                "filter",
-                "-A INPUT -p tcp -m comment --comment engram-host-input -j DROP",
-            ),
-            (
-                "filter",
-                "-A INPUT -m comment --comment engram-proxy-input -j ACCEPT",
-            ),
-            (
-                "filter",
-                "-A INPUT -m comment --comment engram-proxy-metadata-input -j ACCEPT",
-            ),
-            (
-                "nat",
-                "-A PREROUTING -m comment --comment engram-metadata-redirect -j REDIRECT",
-            ),
-            (
-                "nat",
-                "-A PREROUTING -m comment --comment engram-dns-redirect -j REDIRECT",
-            ),
-            (
-                "nat",
-                "-A POSTROUTING -m comment --comment engram-masq -j MASQUERADE",
-            ),
-        ] {
-            assert!(is_old_shape(table, line), "{table}: {line}");
+    /// The rules the last build before the owned chains wrote, as
+    /// `iptables-save` prints them (its default pool and ports).
+    const PRE_OWNED_CHAINS: &str = "\
+*nat
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -d 169.254.169.254/32 -i vh-engr-+ -p tcp -m tcp --dport 80 -m comment --comment engram-guest-gateway-redirect -j REDIRECT --to-ports 13338
+-A PREROUTING -d 169.254.169.254/32 -i tap-engr-+ -p tcp -m tcp --dport 80 -m comment --comment engram-guest-gateway-redirect -j REDIRECT --to-ports 13338
+-A PREROUTING -i tap-engr-+ -p tcp -m tcp --dport 443 -m comment --comment engram-proxy-redirect -j REDIRECT --to-ports 8443
+-A PREROUTING -i vh-engr-+ -p tcp -m tcp --dport 443 -m comment --comment engram-proxy-redirect -j REDIRECT --to-ports 8443
+-A PREROUTING -i tap-engr-+ -p udp -m udp --dport 53 -m comment --comment engram-dns-redirect -j REDIRECT --to-ports 5353
+-A PREROUTING -i vh-engr-+ -p tcp -m tcp --dport 53 -m comment --comment engram-dns-redirect -j REDIRECT --to-ports 5353
+-A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -m comment --comment engram-masq -j MASQUERADE
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+-A INPUT -s 10.200.0.0/16 -p tcp -m tcp --dport 13338 -m comment --comment engram-guest-gateway-input -j ACCEPT
+-A INPUT -s 10.200.0.0/16 -p udp -m udp --dport 5353 -m comment --comment engram-proxy-dns-input -j ACCEPT
+-A INPUT -s 10.200.0.0/16 -p tcp -m tcp --dport 8443 -m comment --comment engram-proxy-input -j ACCEPT
+-A INPUT -s 10.200.0.0/16 -p tcp -m tcp --dport 4317 -m comment --comment engram-guest-otlp-input -j ACCEPT
+-A INPUT -s 10.200.0.0/16 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment engram-host-input-established -j ACCEPT
+-A INPUT -s 10.200.0.0/16 -m comment --comment engram-host-input -j DROP
+-A FORWARD -s 10.200.0.0/16 -d 10.200.0.0/16 -m comment --comment engram-isolate-vm-vm -j DROP
+-A FORWARD -s 10.200.0.0/16 -d 10.0.0.0/8 -m comment --comment engram-host-lan -j DROP
+-A FORWARD -s 10.200.0.0/16 -m comment --comment engram-default-deny -j DROP
+COMMIT
+";
+
+    /// The first build's shape: a chain per VM, named with the owned
+    /// prefix in lower case, and public-resolver accepts in FORWARD.
+    const PER_VM_CHAINS: &str = "\
+*nat
+:POSTROUTING ACCEPT [0:0]
+-A POSTROUTING -s 10.200.0.4/30 ! -d 10.200.0.0/16 -m comment --comment engram-sb-0123456789ab-masq -j MASQUERADE
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:engram-sb-0123456789ab - [0:0]
+-A INPUT -s 10.200.0.4/30 -d 10.200.0.5/32 -p icmp -m comment --comment engram-sb-0123456789ab-icmp -j ACCEPT
+-A INPUT -s 10.200.0.4/30 -m comment --comment engram-sb-0123456789ab-host-input -j DROP
+-A FORWARD -s 10.200.0.0/16 -d 10.200.0.0/16 -m comment --comment engram-isolate-vm-vm -j DROP
+-A FORWARD -s 10.200.0.4/30 -m comment --comment engram-sb-0123456789ab -j engram-sb-0123456789ab
+-A FORWARD -s 10.200.0.0/16 -d 1.1.1.1/32 -p udp -m udp --dport 53 -m comment --comment engram-dns -j ACCEPT
+-A engram-sb-0123456789ab -d 10.0.0.0/8 -m comment --comment engram-sb-0123456789ab-lan -j DROP
+-A engram-sb-0123456789ab -m comment --comment engram-sb-0123456789ab-deny -j DROP
+COMMIT
+";
+
+    /// Other components' rules: kube-proxy (including a Service in a
+    /// namespace named with the owned prefix), NodeLocal DNS, Docker and
+    /// a node firewall.
+    const FOREIGN: &str = "\
+*raw
+:PREROUTING ACCEPT [0:0]
+-A PREROUTING -d 169.254.20.10/32 -p udp -m udp --dport 53 -m comment --comment \"NodeLocal DNS Cache: skip conntrack\" -j NOTRACK
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+:KUBE-SERVICES - [0:0]
+:KUBE-SVC-ABCDEFGHIJKLMNOP - [0:0]
+:DOCKER - [0:0]
+-A PREROUTING -m comment --comment \"kubernetes service portals\" -j KUBE-SERVICES
+-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+-A KUBE-SERVICES -d 10.96.0.10/32 -p tcp -m comment --comment \"engram-system/engram-api:http cluster IP\" -m tcp --dport 80 -j KUBE-SVC-ABCDEFGHIJKLMNOP
+-A KUBE-SVC-ABCDEFGHIJKLMNOP -m comment --comment engram-system/engram-api:http -j DNAT --to-destination 10.0.0.5:8080
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:DOCKER-USER - [0:0]
+:KUBE-FIREWALL - [0:0]
+-A INPUT -d 169.254.20.10/32 -p udp -m udp --dport 53 -m comment --comment \"NodeLocal DNS Cache: allow DNS traffic\" -j ACCEPT
+-A INPUT -j KUBE-FIREWALL
+-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT
+-A FORWARD -j DOCKER-USER
+-A FORWARD -m comment --comment \"kubernetes forwarding rules\" -j KUBE-FORWARD
+COMMIT
+";
+
+    /// Every rule and chain an `iptables-save` holds, by table.
+    fn selected(save: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (table, s) in sweep(Family::V4, save) {
+            out.extend(s.rules.iter().map(|r| format!("{table} {r}")));
+            out.extend(s.chains.iter().map(|c| format!("{table} chain {c}")));
         }
-        assert!(!is_old_shape(
-            "filter",
-            "-A INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-INPUT"
-        ));
-        assert!(!is_old_shape(
-            "nat",
-            "-A FORWARD -m comment --comment engram-masq -j DROP"
-        ));
+        out
+    }
+
+    fn rule_count(save: &str) -> usize {
+        save.lines().filter(|l| l.starts_with("-A ")).count()
+    }
+
+    #[test]
+    fn the_sweep_selects_every_rule_of_the_last_build_before_owned_chains() {
+        let picked = selected(PRE_OWNED_CHAINS);
+        assert_eq!(picked.len(), rule_count(PRE_OWNED_CHAINS), "{picked:#?}");
+    }
+
+    #[test]
+    fn the_sweep_selects_the_first_builds_per_vm_chains_and_rules() {
+        let picked = selected(PER_VM_CHAINS);
+        // Every rule outside the per-VM chain, and the chain itself (its
+        // rules go with it).
+        assert!(picked.contains(&"filter chain engram-sb-0123456789ab".to_string()));
+        assert_eq!(
+            picked.len(),
+            rule_count(PER_VM_CHAINS) - 2 + 1,
+            "{picked:#?}"
+        );
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), PER_VM_CHAINS, &[]);
+        let flush = script
+            .find("-F engram-sb-0123456789ab\n-X engram-sb-0123456789ab")
+            .unwrap();
+        let jump = script.find("-D FORWARD -s 10.200.0.4/30").unwrap();
+        assert!(
+            jump < flush,
+            "the jump to a chain goes before the chain:\n{script}"
+        );
+    }
+
+    #[test]
+    fn the_sweep_never_selects_another_components_rules() {
+        assert_eq!(selected(FOREIGN), Vec::<String>::new());
+        let mixed = format!("{FOREIGN}{PRE_OWNED_CHAINS}");
+        assert_eq!(selected(&mixed).len(), rule_count(PRE_OWNED_CHAINS));
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), &mixed, &[]);
+        for line in FOREIGN.lines().filter(|l| l.starts_with("-A ")) {
+            assert!(
+                !script.contains(&line.replacen("-A ", "-D ", 1)),
+                "deleted a foreign rule: {line}"
+            );
+        }
+    }
+
+    /// After an install, the live ruleset holds only the current policy:
+    /// the sweep selects nothing but the current jumps, which the install
+    /// moves back to position 1, and the re-assert sees no leftover.
+    #[test]
+    fn the_sweep_leaves_the_current_policy_alone() {
+        let (save4, save6) = installed_save();
+        for (family, save) in [(Family::V4, &save4), (Family::V6, &save6)] {
+            for (table, s) in sweep(family, save) {
+                assert!(s.chains.is_empty(), "{family:?} {table}: {:?}", s.chains);
+                for rule in &s.rules {
+                    assert!(
+                        OWNED_CHAINS.iter().any(|c| is_jump_to(rule, c)),
+                        "{family:?} {table}: {rule}"
+                    );
+                }
+            }
+        }
+        let installed = InstalledPolicy::from_saves(&save4, Some(&save6));
+        let with_leftover = format!("{save4}{PRE_OWNED_CHAINS}");
+        assert!(policy_drift(&installed, &with_leftover, Some(&save6))
+            .contains(&Drift::Leftover(Family::V4, "filter".into())));
+    }
+
+    /// Every rule the current policy renders is in an owned chain, every
+    /// owned chain and the jump comment carry the owned prefix, so a
+    /// later build's sweep recognises all of it.
+    #[test]
+    fn every_rule_the_policy_writes_carries_the_owned_prefix() {
+        for chain in OWNED_CHAINS {
+            assert!(is_owned_chain(chain.name), "{}", chain.name);
+        }
+        assert!(is_owned_comment(GUEST_JUMP_COMMENT));
+        for (chain, _) in guest_chain_rules(&ports()) {
+            assert!(OWNED_CHAINS.contains(&chain));
+        }
+    }
+
+    #[test]
+    fn ownership_is_anchored_and_exact_in_case() {
+        for owned in ["engram-masq", "engram-sb-0123456789ab", "ENGRAM-GUEST-RAW"] {
+            assert!(is_owned_comment(owned) || is_owned_chain(owned), "{owned}");
+        }
+        for foreign in [
+            "Engram-masq",
+            "xengram-masq",
+            "engram-",
+            "engram-system/engram-api:http",
+            "engrams-dev/web:http",
+            "engram-x y",
+            "KUBE-SERVICES",
+            "NodeLocal DNS Cache: skip conntrack",
+        ] {
+            assert!(!is_owned_comment(foreign), "{foreign}");
+            assert!(!is_owned_chain(foreign), "{foreign}");
+        }
+        assert_eq!(
+            comment_of(&words("-A X -m comment --comment \"a b\" -j Y")),
+            Some("a b")
+        );
+        assert_eq!(
+            comment_of(&words("-A X -m comment --comment engram-masq -j Y")),
+            Some("engram-masq")
+        );
+        assert_eq!(OWNED_CHAIN_PREFIX, OWNED_PREFIX.to_ascii_uppercase());
+    }
+
+    /// Only the comment match is read as a comment: the same text inside
+    /// another option's quoted argument is not.
+    #[test]
+    fn a_comment_inside_another_options_argument_is_not_a_comment() {
+        let foreign = "\
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -p tcp -j LOG --log-prefix \"-m comment --comment engram-x \"
+-A INPUT -m string --string \"--comment engram-x -j ENGRAM-GUEST-INPUT\" --algo bm -j DROP
+COMMIT
+";
+        assert_eq!(selected(foreign), Vec::<String>::new());
+    }
+
+    /// A goto (`-g`) to an owned chain is a reference like a jump.
+    #[test]
+    fn a_goto_to_an_owned_chain_is_selected() {
+        let save = "\
+*filter
+:FORWARD ACCEPT [0:0]
+:ENGRAM-GUEST-OLD - [0:0]
+-A FORWARD -i tap-engr-+ -g ENGRAM-GUEST-OLD
+COMMIT
+";
+        assert_eq!(
+            selected(save),
+            vec![
+                "filter -A FORWARD -i tap-engr-+ -g ENGRAM-GUEST-OLD".to_string(),
+                "filter chain ENGRAM-GUEST-OLD".to_string(),
+            ]
+        );
+    }
+
+    /// Two retired chains, one jumping to the other: every flush comes
+    /// before any delete, so neither delete finds a reference left.
+    #[test]
+    fn retired_chains_are_all_flushed_before_any_is_deleted() {
+        let save = "\
+*filter
+:INPUT ACCEPT [0:0]
+:ENGRAM-GUEST-OLD-A - [0:0]
+:ENGRAM-GUEST-OLD-B - [0:0]
+-A INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-OLD-A
+-A ENGRAM-GUEST-OLD-A -j ENGRAM-GUEST-OLD-B
+-A ENGRAM-GUEST-OLD-B -j DROP
+COMMIT
+";
+        let script = restore_script(Family::V4, &guest_chain_rules(&ports()), save, &[]);
+        let last_flush = script.rfind("\n-F ").unwrap();
+        let first_delete = script.find("\n-X ").unwrap();
+        assert!(last_flush < first_delete, "{script}");
+        for chain in ["ENGRAM-GUEST-OLD-A", "ENGRAM-GUEST-OLD-B"] {
+            assert!(script.contains(&format!("-F {chain}\n")), "{chain}");
+            assert!(script.contains(&format!("-X {chain}\n")), "{chain}");
+        }
+    }
+
+    /// A deletion the restore fails on maps back to its swept item, which
+    /// the next restore leaves out; nothing else changes.
+    #[test]
+    fn a_failed_deletion_maps_back_and_can_be_skipped() {
+        let rules = guest_chain_rules(&ports());
+        let script = restore_script(Family::V4, &rules, PER_VM_CHAINS, &[]);
+        let n = script
+            .lines()
+            .position(|l| l.starts_with("-D INPUT -s 10.200.0.4/30 -m comment"))
+            .unwrap()
+            + 1;
+        let item = swept_item_at(&script, n).unwrap();
+        assert!(item.starts_with("-A INPUT -s 10.200.0.4/30"), "{item}");
+        let without = restore_script(
+            Family::V4,
+            &rules,
+            PER_VM_CHAINS,
+            std::slice::from_ref(&item),
+        );
+        assert!(!without.contains(&item.replacen("-A ", "-D ", 1)));
+        assert_eq!(without.lines().count(), script.lines().count() - 1);
+        // A line of the current policy maps to nothing.
+        let install = script
+            .lines()
+            .position(|l| l.starts_with("-A ENGRAM-GUEST-RAW"))
+            .unwrap()
+            + 1;
+        assert_eq!(swept_item_at(&script, install), None);
     }
 }
