@@ -975,8 +975,7 @@ pub(crate) async fn resolve_inject_entries(
     Ok(out)
 }
 
-/// The host-side entry for a static value. The proxy never refreshes it and,
-/// past `expires_at`, refuses the requests it covers.
+/// The host-side entry for a static value: a `secret_ref` or a session value.
 fn static_inject_entry(
     inj: &engram_core::types::IntegrationInject,
     secret: String,
@@ -992,8 +991,9 @@ fn static_inject_entry(
         // ADR 0059: a static-token connector can also gate GraphQL ops.
         graphql_operation: inj.graphql_operation.clone(),
         graphql_field: inj.graphql_field.clone(),
+        // WS4: a static secret is not refreshable (empty provider, no TTL).
         mint_source: None,
-        expires_at: inj.expires_at,
+        expires_at: None,
     }
 }
 
@@ -1407,7 +1407,6 @@ mod capture_egress_tests {
 #[cfg(test)]
 mod credential_tests {
     use super::*;
-    use engram_core::traits::Clock;
     use engram_core::types::integration::{IntegrationInject, IntegrationPolicy};
     use engram_core::MetadataStore;
     use std::sync::Arc;
@@ -1437,7 +1436,6 @@ mod credential_tests {
                 secret_ref: String::new(),
                 mint_source: Some(source.clone()),
                 session_value: None,
-                expires_at: None,
                 methods: vec![],
                 path_globs: vec![],
                 graphql_operation: String::new(),
@@ -1466,7 +1464,7 @@ mod credential_tests {
         assert_eq!(forge.recorded_mint_caps(), vec![vec![], vec![]]);
     }
 
-    /// A typed-egress session's values come from its sealed row, and every
+    /// A session's `session_value` entries resolve from its sealed row, and every
     /// resolve (the first boot, a resume, or a teleport, on this coordinator
     /// or another one with the same KEK) gives the same entries.
     #[tokio::test]
@@ -1477,7 +1475,6 @@ mod credential_tests {
             Arc::new(engram_sim::SimEntropy::seeded(1)),
         );
         let state = crate::test_support::sim_state(meta.clone(), clock.clone());
-        let expires_at = clock.now_utc() + chrono::Duration::hours(1);
         let policy = IntegrationPolicy {
             injects: vec![IntegrationInject {
                 hosts: vec!["git.example.test".into()],
@@ -1486,7 +1483,6 @@ mod credential_tests {
                 secret_ref: String::new(),
                 mint_source: None,
                 session_value: Some("GIT_AUTH".into()),
-                expires_at: Some(expires_at),
                 methods: Vec::new(),
                 path_globs: Vec::new(),
                 graphql_operation: String::new(),
@@ -1502,8 +1498,7 @@ mod credential_tests {
             "GIT_AUTH".to_string(),
             "Basic dXNlcjp0MQ==".to_string(),
         )]));
-        let values =
-            crate::session_credentials::take(Some(&policy), &mut secrets, clock.now_utc()).unwrap();
+        let values = crate::session_credentials::take(Some(&policy), &mut secrets).unwrap();
         let session = SessionId::from(uuid::Uuid::from_u128(11));
 
         // Before the row exists, a policy that names a value stops the boot.
@@ -1582,7 +1577,7 @@ mod credential_tests {
                 graphql_operation: String::new(),
                 graphql_field: String::new(),
                 mint_source: None,
-                expires_at: Some(expires_at),
+                expires_at: None,
             }]
         );
 
@@ -1593,18 +1588,6 @@ mod credential_tests {
             .await
             .unwrap();
         assert_eq!(persisted.as_ref(), Some(&policy));
-        assert_eq!(
-            resolve_inject_entries(&restarted, session, persisted.as_ref(), "test/image:v1")
-                .await
-                .unwrap(),
-            entries
-        );
-
-        // A resume or teleport after `expires_at` still emits the entry with
-        // its expiry, so the proxy refuses the request. Dropping the entry
-        // would send the request upstream with no header.
-        clock.advance(std::time::Duration::from_secs(2 * 3600));
-        assert!(restarted.services.clock.now_utc() > expires_at);
         assert_eq!(
             resolve_inject_entries(&restarted, session, persisted.as_ref(), "test/image:v1")
                 .await
@@ -1654,7 +1637,6 @@ mod credential_tests {
                 secret_ref: String::new(),
                 mint_source: Some(source.clone()),
                 session_value: None,
-                expires_at: None,
                 methods: vec![],
                 path_globs: vec![],
                 graphql_operation: String::new(),

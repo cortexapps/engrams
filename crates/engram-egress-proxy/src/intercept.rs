@@ -115,11 +115,6 @@ pub enum InterceptError {
         method: String,
         path: String,
     },
-    /// A static injected credential that covers the request is past its
-    /// `expires_at`. The request is refused, not sent without the header.
-    CredentialExpired {
-        header_name: String,
-    },
 }
 
 impl std::fmt::Display for InterceptError {
@@ -163,13 +158,6 @@ impl std::fmt::Display for InterceptError {
                 write!(
                     f,
                     "credential-producing Google API request rejected: {method} {path}"
-                )
-            }
-            Self::CredentialExpired { header_name } => {
-                write!(
-                    f,
-                    "the `{header_name}` credential for this host has expired; \
-                     the request was not sent"
                 )
             }
         }
@@ -964,13 +952,6 @@ async fn evaluate_stream<'a>(
             entry.refresh_if_stale(context.session_id, refresher).await;
         }
     }
-    // Forwarding without the header would send an unauthenticated request the
-    // caller did not ask for, so an expired static credential refuses it.
-    if let Some(entry) = matched.iter().find(|entry| entry.expired()) {
-        return Err(InterceptError::CredentialExpired {
-            header_name: entry.header_name.clone(),
-        });
-    }
 
     // ADR 0056 (Phase 4) / 0059: observe the response for any observe spec whose
     // request shape matches — REST by (method, path); GraphQL by a top-level
@@ -1039,8 +1020,7 @@ async fn evaluate_stream<'a>(
 fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
     match error {
         InterceptError::RequestRejected { .. }
-        | InterceptError::CredentialRequestRejected { .. }
-        | InterceptError::CredentialExpired { .. } => Some(http::StatusCode::FORBIDDEN),
+        | InterceptError::CredentialRequestRejected { .. } => Some(http::StatusCode::FORBIDDEN),
         InterceptError::GraphqlRejected { .. } => Some(http::StatusCode::BAD_REQUEST),
         _ => None,
     }
@@ -1049,9 +1029,6 @@ fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
 /// What the guest reads when the policy refuses a request. Only a request the
 /// grants do not cover can be fixed by granting a power.
 fn denial_message(error: &InterceptError) -> String {
-    if let InterceptError::CredentialExpired { .. } = error {
-        return format!("{error}. Create a new session with a current credential.");
-    }
     let grantable = match error {
         InterceptError::RequestRejected { .. } => true,
         InterceptError::GraphqlRejected { reason } => *reason == GRAPHQL_NOT_PERMITTED,
@@ -3094,15 +3071,12 @@ mod hardening_tests {
     }
 
     /// A static session credential on HTTP/2: the upstream gets the host's
-    /// value in place of the guest's header, and once `expires_at` passes, a
-    /// new stream on the same connection gets a 403 and never reaches the
-    /// upstream.
+    /// value in place of the header of the same name from the guest.
     #[tokio::test]
-    async fn h2_static_credential_is_injected_then_refused_after_expiry() {
+    async fn h2_static_credential_replaces_the_guest_header() {
         const VALUE: &str = "Basic c2Vzc2lvbi12YWx1ZQ==";
         let (guest_io, proxy_guest_io) = tokio::io::duplex(64 * 1024);
         let (proxy_upstream_io, upstream_io) = tokio::io::duplex(64 * 1024);
-        let expires_at = crate::time_source::wall_now() + chrono::Duration::milliseconds(500);
 
         let proxy = tokio::spawn(async move {
             let inject = InjectEntry {
@@ -3111,7 +3085,7 @@ mod hardening_tests {
                 allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
                 policy: RequestPolicy::default(),
                 mint_source: None,
-                cred: RefreshableCred::new(VALUE.into(), Some(expires_at)),
+                cred: RefreshableCred::new(VALUE.into(), None),
             };
             run_h2(
                 proxy_guest_io,
@@ -3167,28 +3141,6 @@ mod hardening_tests {
         assert_eq!(
             seen_rx.recv().await.unwrap(),
             ("/before".to_string(), vec![VALUE.to_string()])
-        );
-
-        let wait = (expires_at - crate::time_source::wall_now())
-            .to_std()
-            .unwrap_or_default();
-        tokio::time::sleep(wait + std::time::Duration::from_millis(50)).await;
-
-        guest = guest.ready().await.unwrap();
-        let (after, _) = guest.send_request(request("/after"), true).unwrap();
-        let after = after.await.unwrap();
-        assert_eq!(after.status(), 403);
-        let mut body = after.into_body();
-        let mut denial = Vec::new();
-        while let Some(data) = body.data().await {
-            denial.extend_from_slice(&data.unwrap());
-        }
-        let denial = String::from_utf8(denial).unwrap();
-        assert!(denial.contains("expired"), "{denial}");
-        assert!(!denial.contains(VALUE), "{denial}");
-        assert!(
-            seen_rx.try_recv().is_err(),
-            "nothing reaches the upstream after expiry"
         );
 
         drop(guest);

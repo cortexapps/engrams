@@ -1018,11 +1018,8 @@ pub(crate) async fn prepare_from_grpc(
     // The values that inject entries name leave `secrets` here, so they are
     // never set in the session env or sealed with its env overrides.
     let mut secrets = req.secrets.clone();
-    let credential_values = crate::session_credentials::take(
-        req.integration_policy.as_ref(),
-        &mut secrets,
-        state.services.clock.now_utc(),
-    )?;
+    let credential_values =
+        crate::session_credentials::take(req.integration_policy.as_ref(), &mut secrets)?;
     // Issue #535 (a): the cache always resolves the soft-delete-TOLERANT
     // (`_any`) view — this, the strict live-create path, rejects a
     // soft-deleted row itself instead of forking the cache's fill logic

@@ -1,16 +1,16 @@
 //! Per-session header credentials: an inject entry of the session policy
 //! whose `session_value` names a key of the create request's `secrets` map.
 //!
-//! [`take`] checks every inject entry of the policy at create, and moves
-//! each named value out of the request's `secrets` into a separate
-//! [`CredentialValues`] map. The create path seals that map into
-//! `session_credential_values`, so the value never joins the env overrides
-//! that are sealed in `session_secrets` and replayed into the guest.
-//! `resolve_inject_entries` opens the sealed map to fill in each value.
+//! [`take`] checks each such entry at create, and moves each named value out
+//! of the request's `secrets` into a separate [`CredentialValues`] map. The
+//! create path seals that map into `session_credential_values`, so the value
+//! never joins the env overrides that are sealed in `session_secrets` and
+//! replayed into the guest. `resolve_inject_entries` opens the sealed map to
+//! fill in each value.
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Utc};
+use engram_core::types::integration::CredentialMintSource;
 use engram_core::types::{IntegrationInject, IntegrationPolicy};
 use engram_core::SessionId;
 use engram_egress_proxy::HostSpec;
@@ -40,43 +40,27 @@ impl std::fmt::Debug for CredentialValues {
     }
 }
 
-/// Check every inject entry of the create request's policy, and take the
-/// values its `session_value` entries name out of `secrets`.
+/// Check the `session_value` entries of the create request's policy, and
+/// take the values they name out of `secrets`.
 ///
-/// Every entry: each host is a DNS host name (a leading wildcard label is
-/// allowed), and a header name that the entry sets is one the proxy can
-/// send. A `session_value` entry also: has no other source, goes only to
-/// exact host names, names a key that `secrets` holds, has a value the
-/// proxy can send, has an `expires_at` in the future if it has one, and
-/// does not set the same header for a host as an earlier such entry. Only
-/// a `session_value` entry may carry `expires_at`.
+/// A `session_value` entry has no other source, uses the `{}` template,
+/// goes only to exact DNS host names, has a header name and a value the
+/// proxy can send, names a key that `secrets` holds, and sets no header that
+/// another inject entry also sets for one of its hosts (the proxy would
+/// refuse every such request). Other entries are not checked here.
 pub(crate) fn take(
     policy: Option<&IntegrationPolicy>,
     secrets: &mut Option<HashMap<String, String>>,
-    now: DateTime<Utc>,
 ) -> Result<Option<CredentialValues>, ApiError> {
     let Some(policy) = policy else {
         return Ok(None);
     };
     let mut values = BTreeMap::new();
-    let mut session_entries: Vec<&IntegrationInject> = Vec::new();
     for (index, inject) in policy.injects.iter().enumerate() {
-        let field = format!("integration_policy.injects[{index}]");
-        for host in &inject.hosts {
-            HostSpec::parse_host_name(host).map_err(|e| bad(format!("{field}.hosts: {e}")))?;
-        }
-        // A mint source may leave the header to the integration that mints it.
-        if !(inject.mint_source.is_some() && inject.header_name.is_empty()) {
-            check_header_name(&inject.header_name, &field)?;
-        }
         let Some(key) = &inject.session_value else {
-            if inject.expires_at.is_some() {
-                return Err(bad(format!(
-                    "{field}.expires_at is only for an entry with `session_value`"
-                )));
-            }
             continue;
         };
+        let field = format!("integration_policy.injects[{index}]");
         if inject.mint_source.is_some() || !inject.secret_ref.is_empty() {
             return Err(bad(format!(
                 "{field} has `session_value` and another source; set exactly one"
@@ -89,35 +73,33 @@ pub(crate) fn take(
             )));
         }
         for host in &inject.hosts {
-            if host.contains('*') {
-                return Err(bad(format!(
-                    "{field}.hosts: `{host}` is a wildcard; a session_value goes only to \
-                     exact host names"
-                )));
+            match HostSpec::parse_host_name(host) {
+                Ok(HostSpec::Exact(_)) => {}
+                Ok(HostSpec::Wildcard { .. }) => {
+                    return Err(bad(format!(
+                        "{field}.hosts: `{host}` is a wildcard; a session_value goes only \
+                         to exact host names"
+                    )))
+                }
+                Err(e) => return Err(bad(format!("{field}.hosts: {e}"))),
             }
         }
-        if let Some(expires_at) = inject.expires_at {
-            if expires_at <= now {
-                return Err(bad(format!("{field}.expires_at is not in the future")));
-            }
-        }
-        if let Some(other) = session_entries.iter().position(|earlier| {
-            earlier
-                .header_name
-                .eq_ignore_ascii_case(&inject.header_name)
-                && earlier
-                    .hosts
-                    .iter()
-                    .any(|a| inject.hosts.iter().any(|b| a.eq_ignore_ascii_case(b)))
-        }) {
+        engram_egress_proxy::inject::check_static_header_name(&inject.header_name)
+            .map_err(|e| bad(format!("{field}: {e}")))?;
+        if let Some(other) = policy
+            .injects
+            .iter()
+            .enumerate()
+            .position(|(i, other)| i != index && sets_same_header(inject, other))
+        {
             return Err(bad(format!(
-                "{field} sets header `{}` for a host that an earlier session_value entry \
-                 ({other}) also sets it for",
+                "{field} sets header `{}` for a host that injects[{other}] also sets it \
+                 for; the proxy would refuse every such request",
                 inject.header_name
             )));
         }
-        session_entries.push(inject);
-        // Two entries may name one key, for example one value for two hosts.
+        // Two entries may name one key, for example one value for two hosts
+        // with different headers.
         if !values.contains_key(key) {
             let value = secrets
                 .as_mut()
@@ -129,49 +111,26 @@ pub(crate) fn take(
                 })?;
             values.insert(key.clone(), value);
         }
-        check_header_value(&values[key], &field)?;
+        // The message never shows the value.
+        engram_egress_proxy::inject::check_static_header_value(&values[key])
+            .map_err(|e| bad(format!("the `secrets` value for {field}: {e}")))?;
     }
     Ok((!values.is_empty()).then_some(CredentialValues(values)))
 }
 
-fn check_header_name(name: &str, field: &str) -> Result<(), ApiError> {
-    use engram_egress_proxy::inject::{
-        check_static_header_name, StaticHeaderError as E, MAX_STATIC_HEADER_NAME_BYTES,
-    };
-    check_static_header_name(name).map_err(|e| {
-        bad(match e {
-            E::RefusedName => format!(
-                "{field}.header_name `{name}` is a pseudo-header, a connection or framing \
-                 header, or a header that changes how the request is read, and cannot be set"
-            ),
-            _ => format!(
-                "{field}.header_name must be an HTTP field name of 1 to \
-                 {MAX_STATIC_HEADER_NAME_BYTES} bytes"
-            ),
-        })
-    })
-}
-
-/// The message never shows the value.
-fn check_header_value(value: &str, field: &str) -> Result<(), ApiError> {
-    use engram_egress_proxy::inject::{
-        check_static_header_value, StaticHeaderError as E, MAX_STATIC_HEADER_VALUE_BYTES,
-        MIN_STATIC_HEADER_VALUE_BYTES,
-    };
-    check_static_header_value(value).map_err(|e| {
-        bad(match e {
-            E::ValueLength => format!(
-                "the `secrets` value for {field} must have {MIN_STATIC_HEADER_VALUE_BYTES} to \
-                 {MAX_STATIC_HEADER_VALUE_BYTES} bytes"
-            ),
-            E::ValueWhitespace => {
-                format!("the `secrets` value for {field} has leading or trailing whitespace")
-            }
-            _ => format!(
-                "the `secrets` value for {field} may contain only visible ASCII characters, \
-                 space, and tab"
-            ),
-        })
+/// Would `other` set `entry`'s header on one of `entry`'s (exact) hosts? A
+/// connection mint renders its own header name when it mints, so it counts
+/// as setting every header.
+fn sets_same_header(entry: &IntegrationInject, other: &IntegrationInject) -> bool {
+    let header_known = !matches!(
+        other.mint_source,
+        Some(CredentialMintSource::Connection { .. })
+    );
+    if header_known && !other.header_name.eq_ignore_ascii_case(&entry.header_name) {
+        return false;
+    }
+    other.hosts.iter().any(|pattern| {
+        HostSpec::parse(pattern).is_ok_and(|spec| entry.hosts.iter().any(|h| spec.matches(h)))
     })
 }
 
@@ -231,12 +190,6 @@ pub(crate) async fn load(
 mod tests {
     use super::*;
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-    }
-
     fn inject(hosts: &[&str], name: &str) -> IntegrationInject {
         IntegrationInject {
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
@@ -245,11 +198,19 @@ mod tests {
             secret_ref: String::new(),
             mint_source: None,
             session_value: Some("GIT_AUTH".into()),
-            expires_at: None,
             methods: Vec::new(),
             path_globs: Vec::new(),
             graphql_operation: String::new(),
             graphql_field: String::new(),
+        }
+    }
+
+    /// An entry with a `secret_ref` source, as connector policies have.
+    fn secret_ref_entry(hosts: &[&str], name: &str) -> IntegrationInject {
+        IntegrationInject {
+            session_value: None,
+            secret_ref: "api-token".into(),
+            ..inject(hosts, name)
         }
     }
 
@@ -270,7 +231,7 @@ mod tests {
     }
 
     fn take_err(policy: &IntegrationPolicy, value: &str) -> String {
-        match take(Some(policy), &mut secrets(&[("GIT_AUTH", value)]), now()) {
+        match take(Some(policy), &mut secrets(&[("GIT_AUTH", value)])) {
             Err(ApiError::BadRequest(message)) => message,
             other => panic!("expected BadRequest, got {other:?}"),
         }
@@ -279,28 +240,32 @@ mod tests {
     #[test]
     fn moves_the_named_value_out_of_secrets() {
         let mut map = secrets(&[("GIT_AUTH", "Basic dXNlcjp0MQ=="), ("EDITOR", "vi")]);
-        let mut entry = inject(&["git.example.test"], "Authorization");
-        entry.expires_at = Some(now() + chrono::Duration::hours(1));
-        let values = take(Some(&policy(vec![entry])), &mut map, now())
-            .unwrap()
-            .unwrap();
+        let values = take(
+            Some(&policy(vec![inject(
+                &["git.example.test"],
+                "Authorization",
+            )])),
+            &mut map,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(values.get("GIT_AUTH"), Some("Basic dXNlcjp0MQ=="));
         // The value no longer reaches the env overrides; other keys stay.
         assert_eq!(map, secrets(&[("EDITOR", "vi")]));
     }
 
+    /// Entries without `session_value` are left exactly as they are: no
+    /// check runs on them, and `secrets` is untouched.
     #[test]
-    fn a_policy_with_no_session_value_takes_nothing() {
+    fn other_entries_are_not_checked_and_take_nothing() {
         let mut map = secrets(&[("EDITOR", "vi")]);
-        let mut entry = inject(&["api.example.test"], "Authorization");
-        entry.session_value = None;
-        entry.secret_ref = "api-token".into();
-        assert_eq!(
-            take(Some(&policy(vec![entry])), &mut map, now()).unwrap(),
-            None
-        );
+        let unusual = policy(vec![
+            secret_ref_entry(&["10.0.0.1"], "Authorization"),
+            secret_ref_entry(&["api.example.test:8443"], "Host"),
+        ]);
+        assert_eq!(take(Some(&unusual), &mut map).unwrap(), None);
         assert_eq!(map, secrets(&[("EDITOR", "vi")]));
-        assert_eq!(take(None, &mut map, now()).unwrap(), None);
+        assert_eq!(take(None, &mut map).unwrap(), None);
     }
 
     #[test]
@@ -308,7 +273,7 @@ mod tests {
         let policy = policy(vec![inject(&["git.example.test"], "Authorization")]);
         for mut map in [None, secrets(&[("OTHER", "Bearer t1")])] {
             assert!(matches!(
-                take(Some(&policy), &mut map, now()),
+                take(Some(&policy), &mut map),
                 Err(ApiError::BadRequest(m)) if m.contains("does not hold")
             ));
         }
@@ -333,22 +298,21 @@ mod tests {
             "Bearer t1",
         );
         assert!(message.contains("wildcard"), "{message}");
+        for host in ["git.example.test:443", "10.0.0.1", "git.example.test."] {
+            let message = take_err(&policy(vec![inject(&[host], "Authorization")]), "Bearer t1");
+            assert!(message.contains("not a DNS host name"), "{host}: {message}");
+        }
     }
 
     #[test]
-    fn expires_at_is_for_a_session_value_and_in_the_future() {
-        let mut past = inject(&["git.example.test"], "Authorization");
-        past.expires_at = Some(now());
-        assert!(take_err(&policy(vec![past]), "Bearer t1").contains("expires_at"));
-        let mut json_expiry = inject(&["api.example.test"], "Authorization");
-        json_expiry.session_value = None;
-        json_expiry.secret_ref = "api-token".into();
-        json_expiry.expires_at = Some(now() + chrono::Duration::hours(1));
-        assert!(take_err(&policy(vec![json_expiry]), "Bearer t1").contains("only for"));
-    }
-
-    #[test]
-    fn rejects_bad_values_without_echoing_them() {
+    fn rejects_bad_header_names_and_values_without_echoing_values() {
+        for name in ["Host", "Bad Name", ":authority"] {
+            let message = take_err(
+                &policy(vec![inject(&["git.example.test"], name)]),
+                "Bearer t1",
+            );
+            assert!(message.contains("header name"), "{name}: {message}");
+        }
         for value in [
             "t1-shor",
             "Bearer t1\r\nX-Injected: 1",
@@ -360,59 +324,62 @@ mod tests {
                 &policy(vec![inject(&["git.example.test"], "Authorization")]),
                 value,
             );
+            assert!(message.contains("header value"), "{message}");
             assert!(!message.contains(value), "{message}");
         }
     }
 
+    /// The proxy refuses a request that two entries give different values
+    /// for one header, so such a policy is refused at create, where the
+    /// caller sees why.
     #[test]
-    fn rejects_two_values_for_one_header_on_one_host() {
-        let mut second = inject(&["GIT.example.test"], "authorization");
-        second.session_value = Some("OTHER".into());
-        let mut map = secrets(&[("GIT_AUTH", "Bearer t1"), ("OTHER", "Bearer t2")]);
-        assert!(matches!(
-            take(
-                Some(&policy(vec![inject(&["git.example.test"], "Authorization"), second])),
-                &mut map,
-                now()
-            ),
-            Err(ApiError::BadRequest(m)) if m.contains("earlier")
-        ));
-    }
-
-    /// The host and header-name rules apply to every inject entry, so a bad
-    /// entry is refused at create where the caller sees it.
-    #[test]
-    fn every_entry_is_checked() {
-        let other = |hosts: &[&str], name: &str| {
-            let mut entry = inject(hosts, name);
-            entry.session_value = None;
-            entry.secret_ref = "api-token".into();
-            entry
-        };
-        for entry in [
-            other(&["api.example.test:443"], "Authorization"),
-            other(&["10.0.0.1"], "Authorization"),
-            other(&["api.example.test"], "Host"),
-            other(&["api.example.test"], "Bad Name"),
-        ] {
-            assert!(take(Some(&policy(vec![entry])), &mut None, now()).is_err());
-        }
-        // What connector policies use today passes: a wildcard host, an
-        // underscore in a header name, and a mint entry with no header.
-        let mut mint = other(&["api.github.com"], "");
-        mint.secret_ref = String::new();
-        mint.mint_source = Some(
-            engram_core::types::integration::CredentialMintSource::Connection {
-                connection_id: "github-default".into(),
-                provider: "github".into(),
+    fn refuses_a_header_that_another_entry_also_sets_for_the_host() {
+        let session = inject(&["git.example.test"], "Authorization");
+        let conflicts = [
+            // Another session value.
+            IntegrationInject {
+                session_value: Some("OTHER".into()),
+                ..inject(&["GIT.example.test"], "authorization")
             },
-        );
-        let ok = policy(vec![
-            other(&["*.atlassian.net"], "Authorization"),
-            other(&["api.datadoghq.com"], "DD_API_KEY"),
-            mint,
+            // A secret_ref entry, through a wildcard.
+            secret_ref_entry(&["*.example.test"], "Authorization"),
+            // A connection mint, whose header the mint renders: any header.
+            IntegrationInject {
+                secret_ref: String::new(),
+                mint_source: Some(CredentialMintSource::Connection {
+                    connection_id: "github-default".into(),
+                    provider: "github".into(),
+                }),
+                ..secret_ref_entry(&["git.example.test"], "")
+            },
+            // An OAuth entry names its header.
+            IntegrationInject {
+                secret_ref: String::new(),
+                mint_source: Some(CredentialMintSource::OauthConnector {
+                    connection_id: "gitlab-default".into(),
+                    provider: "gitlab".into(),
+                }),
+                ..secret_ref_entry(&["git.example.test"], "Authorization")
+            },
+        ];
+        for other in conflicts {
+            let mut map = secrets(&[("GIT_AUTH", "Bearer t1"), ("OTHER", "Bearer t2")]);
+            assert!(
+                matches!(
+                    take(Some(&policy(vec![session.clone(), other.clone()])), &mut map),
+                    Err(ApiError::BadRequest(m)) if m.contains("also sets it")
+                ),
+                "{other:?}"
+            );
+        }
+        // Another header, or another host, is fine.
+        let mut map = secrets(&[("GIT_AUTH", "Bearer t1")]);
+        let fine = policy(vec![
+            session,
+            secret_ref_entry(&["git.example.test"], "X-Api-Key"),
+            secret_ref_entry(&["api.example.test"], "Authorization"),
         ]);
-        assert_eq!(take(Some(&ok), &mut None, now()).unwrap(), None);
+        assert!(take(Some(&fine), &mut map).unwrap().is_some());
     }
 
     #[test]

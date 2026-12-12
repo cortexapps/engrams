@@ -508,18 +508,15 @@ async fn injects_header_on_allowed_request() {
 }
 
 /// A per-session header value the API caller gave at create: a static entry
-/// with no request policy and an optional expiry.
-fn session_value_entry(
-    value: &str,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> InjectEntry {
+/// with no request policy.
+fn session_value_entry(value: &str) -> InjectEntry {
     InjectEntry {
         header_name: "Authorization".into(),
         header_template: "{}".into(),
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy::default(),
         mint_source: None,
-        cred: RefreshableCred::new(value.into(), expires_at),
+        cred: RefreshableCred::new(value.into(), None),
     }
 }
 
@@ -578,10 +575,7 @@ async fn run_one_request(
 // its host, and replaces an Authorization header the guest sent.
 #[tokio::test]
 async fn session_value_is_injected_on_any_request_and_replaces_the_guest_header() {
-    let inj = session_value_entry(
-        "Basic dXNlcjp0MQ==",
-        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-    );
+    let inj = session_value_entry("Basic dXNlcjp0MQ==");
     let (outcome, _resp, seen) = run_one_request(
         inj,
         b"POST /o/r.git/git-upload-pack HTTP/1.1\r\nHost: fake-upstream\r\n\
@@ -607,8 +601,8 @@ async fn two_sessions_on_one_host_each_send_their_own_value() {
     const REQUEST: &[u8] = b"GET /o/r.git/info/refs HTTP/1.1\r\nHost: fake-upstream\r\n\
           Content-Length: 0\r\n\r\n";
     let ((first, _, seen_first), (second, _, seen_second)) = tokio::join!(
-        run_one_request(session_value_entry("Bearer session-one", None), REQUEST),
-        run_one_request(session_value_entry("Bearer session-two", None), REQUEST),
+        run_one_request(session_value_entry("Bearer session-one"), REQUEST),
+        run_one_request(session_value_entry("Bearer session-two"), REQUEST),
     );
     first.expect("first session's request completes");
     second.expect("second session's request completes");
@@ -616,33 +610,6 @@ async fn two_sessions_on_one_host_each_send_their_own_value() {
     assert!(!seen_first.contains("session-two"), "{seen_first}");
     assert!(seen_second.contains("Authorization: Bearer session-two\r\n"));
     assert!(!seen_second.contains("session-one"), "{seen_second}");
-}
-
-// Past its expiry a static value is never sent, and the request is refused
-// with a 403 instead of going out without the header.
-#[tokio::test]
-async fn expired_session_value_refuses_the_request() {
-    let inj = session_value_entry(
-        "Basic dXNlcjp0MQ==",
-        Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
-    );
-    let (outcome, resp, seen) = run_one_request(
-        inj,
-        b"GET /o/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
-          Host: fake-upstream\r\nContent-Length: 0\r\n\r\n",
-    )
-    .await;
-    assert!(
-        matches!(outcome, Err(InterceptError::CredentialExpired { .. })),
-        "expected CredentialExpired, got: {outcome:?}",
-    );
-    assert!(
-        resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
-        "an expired credential must answer 403; got: {resp:?}",
-    );
-    assert!(resp.contains("expired"), "{resp}");
-    assert!(!resp.contains("dXNlcjp0MQ=="), "{resp}");
-    assert!(seen.is_empty(), "upstream must see nothing; got: {seen}");
 }
 
 // 2026-07-21 regression: the gate/inject/substitute passes see only the FIRST

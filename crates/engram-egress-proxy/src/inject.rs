@@ -10,11 +10,11 @@
 use crate::registry::InjectEntry;
 
 /// The longest header name [`check_static_header_name`] accepts.
-pub const MAX_STATIC_HEADER_NAME_BYTES: usize = 128;
+const MAX_STATIC_HEADER_NAME_BYTES: usize = 128;
 /// The shortest static value. A short value would make the proxy's response
 /// redaction rewrite ordinary text.
-pub const MIN_STATIC_HEADER_VALUE_BYTES: usize = 8;
-pub const MAX_STATIC_HEADER_VALUE_BYTES: usize = 8192;
+const MIN_STATIC_HEADER_VALUE_BYTES: usize = 8;
+const MAX_STATIC_HEADER_VALUE_BYTES: usize = 8192;
 
 /// Header names an injected credential cannot set: connection-level and
 /// framing headers, `Host` (bound to the TLS server name), headers that
@@ -52,6 +52,38 @@ pub enum StaticHeaderError {
     /// Leading or trailing space or tab.
     ValueWhitespace,
 }
+
+/// The message names the rule, never the value.
+impl std::fmt::Display for StaticHeaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name => write!(
+                f,
+                "the header name must be an HTTP field name of 1 to \
+                 {MAX_STATIC_HEADER_NAME_BYTES} bytes"
+            ),
+            Self::RefusedName => write!(
+                f,
+                "the header name is a pseudo-header, a connection or framing header, or \
+                 a header that changes how the request is read, and cannot be set"
+            ),
+            Self::ValueLength => write!(
+                f,
+                "the header value must have {MIN_STATIC_HEADER_VALUE_BYTES} to \
+                 {MAX_STATIC_HEADER_VALUE_BYTES} bytes"
+            ),
+            Self::ValueBytes => write!(
+                f,
+                "the header value may contain only visible ASCII characters, space, and tab"
+            ),
+            Self::ValueWhitespace => {
+                write!(f, "the header value has leading or trailing whitespace")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StaticHeaderError {}
 
 /// The rule for the header name of an inject entry. The coordinator applies
 /// it to every entry at create; `http` parses the name the same way the

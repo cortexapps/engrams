@@ -430,16 +430,6 @@ async fn handle(
                     );
                     Ok(())
                 }
-                Err(intercept::InterceptError::CredentialExpired { header_name }) => {
-                    tracing::info!(
-                        session_id = %session.session_id,
-                        target = %sni,
-                        header_name,
-                        outcome = "denied",
-                        "egress rejected — the injected credential has expired",
-                    );
-                    Ok(())
-                }
                 Err(e) => Err(HandleError::Intercept(e)),
             }
         }

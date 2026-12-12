@@ -776,14 +776,11 @@ async fn create_session_invalid_labels_is_invalid_argument() {
 
 /// A policy whose one inject entry takes its value from the request's
 /// `secrets` key `GIT_AUTH`.
-fn git_policy_json(expires_at: Option<chrono::DateTime<Utc>>, hosts: &str) -> String {
-    let expires_at = expires_at
-        .map(|t| format!(r#","expires_at":"{}""#, t.to_rfc3339()))
-        .unwrap_or_default();
+fn git_policy_json(hosts: &str) -> String {
     format!(
         r#"{{"network":{{"allow_hosts":["git.example.test"]}},
             "injects":[{{"hosts":[{hosts}],"header_name":"Authorization",
-            "header_template":"{{}}","session_value":"GIT_AUTH"{expires_at}}}]}}"#
+            "header_template":"{{}}","session_value":"GIT_AUTH"}}]}}"#
     )
 }
 
@@ -802,25 +799,19 @@ async fn create_session_invalid_inject_is_invalid_argument() {
         bearer(TEST_TOKEN),
     );
 
-    let past = Some(Utc::now() - chrono::Duration::minutes(1));
     let cases = [
         (
-            git_policy_json(past, GIT_HOST),
-            "Bearer t1-0123",
-            "expires_at",
-        ),
-        (
-            git_policy_json(None, GIT_HOST),
+            git_policy_json(GIT_HOST),
             "Bearer t1\r\nX-Injected: 1",
             "visible ASCII",
         ),
         (
-            git_policy_json(None, r#""*.example.test""#),
+            git_policy_json(r#""*.example.test""#),
             "Bearer t1-0123",
             "wildcard",
         ),
         (
-            git_policy_json(None, r#""git.example.test:443""#),
+            git_policy_json(r#""git.example.test:443""#),
             "Bearer t1-0123",
             "not a DNS host name",
         ),
@@ -846,7 +837,7 @@ async fn create_session_invalid_inject_is_invalid_argument() {
         .create_session(app::CreateSessionRequest {
             image_uri: "localhost:5001/never-enabled:warm".into(),
             mode: "dev_vm".into(),
-            integration_policy_json: git_policy_json(None, GIT_HOST),
+            integration_policy_json: git_policy_json(GIT_HOST),
             ..Default::default()
         })
         .await
@@ -877,10 +868,7 @@ async fn create_session_seals_a_named_value_apart_from_the_env() {
         .create_session(app::CreateSessionRequest {
             image_uri: "localhost:5001/demo:warm".into(),
             mode: "dev_vm".into(),
-            integration_policy_json: git_policy_json(
-                Some(Utc::now() + chrono::Duration::hours(1)),
-                GIT_HOST,
-            ),
+            integration_policy_json: git_policy_json(GIT_HOST),
             secrets: HashMap::from([("GIT_AUTH".to_string(), VALUE.to_string())]),
             ..Default::default()
         })
@@ -904,7 +892,6 @@ async fn create_session_seals_a_named_value_apart_from_the_env() {
         .expect("policy parses")
         .expect("policy present");
     assert_eq!(policy.injects[0].session_value.as_deref(), Some("GIT_AUTH"));
-    assert!(policy.injects[0].expires_at.is_some());
 
     let sealed = meta
         .get_session_credential_values(sid)

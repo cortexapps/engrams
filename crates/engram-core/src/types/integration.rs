@@ -211,7 +211,7 @@ pub struct IntegrationInject {
     /// When present, the inject value is minted through the shared credential
     /// broker instead of read from `secret_ref`. The source always names the
     /// selected connection, including existing singleton providers.
-    /// Mutually exclusive with `secret_ref`. NEVER a value.
+    /// Mutually exclusive with `secret_ref` and `session_value`. NEVER a value.
     #[serde(default)]
     pub mint_source: Option<CredentialMintSource>,
     /// A key of the create request's `secrets` map whose value is this
@@ -221,12 +221,6 @@ pub struct IntegrationInject {
     /// `secret_ref` and `mint_source`. NEVER a value.
     #[serde(default)]
     pub session_value: Option<String>,
-    /// When a `session_value` stops being valid. After this instant the
-    /// egress proxy refuses every request this entry covers instead of
-    /// sending the value. `None` = no expiry. Only a `session_value` entry
-    /// may set it.
-    #[serde(default)]
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Request shapes this injection gates + applies to. Empty = any.
     #[serde(default)]
     pub methods: Vec<String>,
@@ -370,8 +364,8 @@ mod tests {
     use super::*;
 
     /// The previous build reads a policy that this build writes: its
-    /// `IntegrationInject` had no `session_value` or `expires_at`, and serde
-    /// ignores the unknown fields. `PreviousInject` copies the previous
+    /// `IntegrationInject` had no `session_value`, and serde ignores the
+    /// unknown field. `PreviousInject` copies the previous
     /// fields and serde attributes one for one.
     #[test]
     fn the_previous_inject_shape_reads_a_new_policy() {
@@ -408,7 +402,6 @@ mod tests {
                 secret_ref: String::new(),
                 mint_source: None,
                 session_value: Some("0".into()),
-                expires_at: Some(chrono::DateTime::UNIX_EPOCH),
                 methods: Vec::new(),
                 path_globs: Vec::new(),
                 graphql_operation: String::new(),
@@ -449,7 +442,6 @@ mod tests {
                 secret_ref: "datadog-api-key".into(),
                 mint_source: None,
                 session_value: None,
-                expires_at: None,
                 methods: vec!["GET".into()],
                 path_globs: vec!["/api/v2/logs*".into()],
                 graphql_operation: String::new(),
@@ -476,7 +468,6 @@ mod tests {
                     provider: "github".into(),
                 }),
                 session_value: None,
-                expires_at: None,
                 methods: vec!["POST".into()],
                 path_globs: vec!["/graphql".into()],
                 graphql_operation: "mutation".into(),
