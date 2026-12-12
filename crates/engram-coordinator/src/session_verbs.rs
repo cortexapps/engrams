@@ -430,7 +430,7 @@ async fn resume_inner(ctx: &OpCtx<'_>) -> OpOutcome {
     // At the `dispatch` step, before any side effect, so a refusal leaves
     // the session where it is and does not count toward the resume
     // failure streak.
-    if let Err(e) = crate::feature::check_stored(state, id).await {
+    if let Err(e) = crate::feature::check_stored(state, &session).await {
         return outcome_from_api_error(e);
     }
 
@@ -1414,7 +1414,7 @@ async fn create_boot(ctx: &OpCtx<'_>) -> OpOutcome {
     };
     // A refusal fails this op only: the session stays `pending` on its
     // host, and the pending-orphan sweep offers it to the next build.
-    if let Err(e) = crate::feature::check_stored(state, id).await {
+    if let Err(e) = crate::feature::check_stored(state, &session).await {
         return outcome_from_api_error(e);
     }
 
@@ -2206,6 +2206,10 @@ mod tests {
     /// resume reaches terminal (`op_wake_queued_kind`), so the same
     /// drive_claimed pass re-drives the deliver to completion against the
     /// settled state — one pass, zero sleeps, no manual backoff clear.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn deliver_on_idle_enqueues_resume_and_completes_after_it() {
         let id = SessionId::new();
@@ -2286,6 +2290,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn tool_result_delivery_on_idle_enqueues_resume_before_completion() {
         let id = SessionId::new();
@@ -2378,6 +2386,10 @@ mod tests {
     /// (nomination window — the resume op holds the running slot, so no
     /// evict pipeline is mid-capture) ASCENDS to Active instead of
     /// Retry-forever behind a nonexistent evict.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn resume_verb_ascends_evicting_instead_of_retrying() {
         let id = SessionId::new();
@@ -2435,6 +2447,10 @@ mod tests {
     /// over a dead VM) it falls through to full dispatch (`resume_from_idle`),
     /// which with no snapshot lands the session terminal instead of
     /// re-entering the finish-only shortcut forever.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn resume_shortcut_falls_through_after_budget_on_stale_binding() {
         let id = SessionId::new();
@@ -2479,6 +2495,10 @@ mod tests {
     /// hold: the op retries with the teardown-unconfirmed note and the
     /// binding stays untouched (never strand a possibly-running VM's
     /// plane behind a cleared row; its tombstone owns eventual cleanup).
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn rebuild_gate_holds_when_teardown_is_unconfirmable() {
         let id = SessionId::new();
@@ -2538,6 +2558,10 @@ mod tests {
     /// the plan CHANGE the old fork never made from Created — its
     /// "falling through to full dispatch (re-restore)" re-ran the
     /// identical finish (the incident's 60-retries-over-50-minutes).
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn rebuild_replans_created_row_after_confirmed_teardown() {
         use engram_core::traits::HostClient;

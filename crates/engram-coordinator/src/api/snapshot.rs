@@ -2801,6 +2801,10 @@ mod evicting_gate_tests {
     /// concurrent task and re-drive the queue; the observe must relay
     /// the RESUME's own outcome (with no snapshot seeded, an honest
     /// `Gone` + the session marked Dead), never the Evicting 409.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn resume_queued_behind_evict_runs_after_it_settles() {
         let id = SessionId::new();
@@ -2857,6 +2861,10 @@ mod evicting_gate_tests {
     /// `Evicting → Completed` via a concurrent DELETE), the queued
     /// resume op surfaces that state's honest typed error — the terminal
     /// `gone:` 410 — rather than a misleading retryable 409.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn resume_observe_surfaces_terminal_state_on_race() {
         let id = SessionId::new();
@@ -2914,6 +2922,10 @@ mod evicting_gate_tests {
     /// retryable 409 the wire caller polls on. (The nomination-window
     /// ascent lives in `ensure_active_cancels_a_nominated_eviction_inline`
     /// and `session_verbs::resume_verb_ascends_evicting_instead_of_retrying`.)
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn resume_during_settle_window_is_retryable_never_a_bogus_ascent() {
         let id = SessionId::new();

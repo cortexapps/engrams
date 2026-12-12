@@ -11,7 +11,7 @@
 //! feature can still serve it.
 
 use engram_core::types::integration::{CredentialMintSource, IntegrationPolicy};
-use engram_core::SessionId;
+use engram_core::types::session::Session;
 
 use crate::api::sessions::CreateSessionRequest;
 use crate::error::ApiError;
@@ -20,15 +20,17 @@ use crate::state::SharedState;
 /// One optional Cargo feature. Each variant has the name of its feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
+    Harness,
     Integrations,
     OAuth,
 }
 
 impl Feature {
-    const ALL: [Feature; 2] = [Feature::Integrations, Feature::OAuth];
+    const ALL: [Feature; 3] = [Feature::Harness, Feature::Integrations, Feature::OAuth];
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Harness => "harness",
             Self::Integrations => "integrations",
             Self::OAuth => "oauth",
         }
@@ -37,6 +39,7 @@ impl Feature {
     /// Whether this build includes the feature.
     pub const fn enabled(self) -> bool {
         match self {
+            Self::Harness => cfg!(feature = "harness"),
             Self::Integrations => cfg!(feature = "integrations"),
             Self::OAuth => cfg!(feature = "oauth"),
         }
@@ -85,6 +88,8 @@ pub fn check_env(var: impl Fn(&str) -> Option<String>) -> Result<(), String> {
 
 /// What a session needs, read from its create request or its stored state.
 struct Needs<'a> {
+    /// What asks for an agent harness, if anything does.
+    harness: Option<&'static str>,
     capabilities: bool,
     oauth_binding: bool,
     policy: Option<&'a IntegrationPolicy>,
@@ -93,14 +98,16 @@ struct Needs<'a> {
 impl Needs<'_> {
     /// Each part of the session that needs a feature, with the feature.
     fn features(&self) -> impl Iterator<Item = (Feature, &'static str)> + '_ {
+        let harness = self.harness.map(|what| (Feature::Harness, what));
         let capabilities = self
             .capabilities
             .then_some((Feature::Integrations, "a session capability"));
         let oauth_binding = self
             .oauth_binding
             .then_some((Feature::OAuth, "an OAuth credential binding"));
-        capabilities
+        harness
             .into_iter()
+            .chain(capabilities)
             .chain(oauth_binding)
             .chain(self.policy.into_iter().flat_map(policy_needs))
     }
@@ -161,17 +168,27 @@ fn create_needs(req: &CreateSessionRequest) -> Needs<'_> {
         capabilities,
         oauth_credential,
         integration_policy,
+        mode,
+        selected_harness,
+        prompt,
+        selected_skills,
+        // Applies only to `prompt`.
+        harness_mode: _,
         requested_session_id: _,
         image: _,
-        mode: _,
-        prompt: _,
-        harness_mode: _,
         secrets: _,
-        selected_skills: _,
         apps: _,
-        selected_harness: _,
     } = req;
+    let harness = [
+        (!mode.is_dev_vm(), "an agent-mode session"),
+        (selected_harness.is_some(), "a harness selection"),
+        (prompt.is_some(), "an initial prompt"),
+        (!selected_skills.is_empty(), "a selected skill"),
+    ]
+    .into_iter()
+    .find_map(|(asked, what)| asked.then_some(what));
     Needs {
+        harness,
         capabilities: !capabilities.is_empty(),
         oauth_binding: oauth_credential.is_some(),
         policy: integration_policy.as_ref(),
@@ -180,18 +197,17 @@ fn create_needs(req: &CreateSessionRequest) -> Needs<'_> {
 
 /// Refuse to boot, restore, or move a stored session that needs a feature
 /// this build does not include. A build with every feature reads nothing.
-pub(crate) async fn check_stored(
-    state: &SharedState,
-    session_id: SessionId,
-) -> Result<(), ApiError> {
+pub(crate) async fn check_stored(state: &SharedState, session: &Session) -> Result<(), ApiError> {
     if Feature::ALL.iter().all(|feature| feature.enabled()) {
         return Ok(());
     }
+    let session_id = session.id;
     let meta = state.services.meta.as_ref();
     let capabilities = !meta.get_session_capabilities(session_id).await?.is_empty();
     let oauth_binding = meta.get_session_oauth_binding(session_id).await?.is_some();
     let policy = crate::api::sessions::load_session_policy(state, session_id).await?;
     Needs {
+        harness: (!session.mode.is_dev_vm()).then_some("an agent-mode session"),
         capabilities,
         oauth_binding,
         policy: policy.as_ref(),
@@ -206,7 +222,7 @@ mod tests {
     use super::*;
 
     fn request() -> CreateSessionRequest {
-        serde_json::from_value(serde_json::json!({ "image": "test/image:v1" }))
+        serde_json::from_value(serde_json::json!({ "image": "test/image:v1", "mode": "dev_vm" }))
             .expect("minimal create request")
     }
 
@@ -361,6 +377,7 @@ mod tests {
     fn a_stored_session_is_refused_exactly_without_its_features() {
         let stored = |capabilities, oauth_binding| {
             Needs {
+                harness: None,
                 capabilities,
                 oauth_binding,
                 policy: None,
@@ -370,5 +387,41 @@ mod tests {
         stored(false, false).expect("a session without credentials needs no feature");
         assert_refused_without(Feature::Integrations, stored(true, false));
         assert_refused_without(Feature::OAuth, stored(false, true));
+    }
+
+    #[test]
+    fn an_agent_harness_or_a_prompt_needs_the_harness_feature() {
+        let mut agent = request();
+        agent.mode = engram_core::types::session::SessionMode::Agent;
+        let mut harness = request();
+        harness.selected_harness = Some("claude".into());
+        let mut prompt = request();
+        prompt.prompt = Some("hello".into());
+        let mut skill = request();
+        skill.selected_skills = vec!["skills".into()];
+        for (case, req) in [
+            ("agent mode", agent),
+            ("harness selection", harness),
+            ("initial prompt", prompt),
+            ("selected skill", skill),
+        ] {
+            assert_eq!(needs(&req), vec![Feature::Harness], "{case}");
+            assert_refused_without(Feature::Harness, check_create(&req));
+        }
+        let stored_agent = Needs {
+            harness: Some("an agent-mode session"),
+            capabilities: false,
+            oauth_binding: false,
+            policy: None,
+        };
+        assert_refused_without(Feature::Harness, stored_agent.check());
+    }
+
+    #[test]
+    fn harness_refusals_are_unimplemented_over_grpc() {
+        let err = Feature::Harness.disabled_message("a prompt");
+        let status = crate::grpc_app::into_status(ApiError::FeatureDisabled(err));
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert!(status.message().contains("`harness`"));
     }
 }

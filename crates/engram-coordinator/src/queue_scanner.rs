@@ -426,7 +426,7 @@ enum PlaceOutcome {
 /// Re-attempt placement for a create-origin queued session: rank
 /// candidates, then atomically flip `queued → pending` on a fitting host.
 async fn place_create(state: &SharedState, q: &QueuedSession) -> PlaceOutcome {
-    match crate::feature::check_stored(state, q.session.id).await {
+    match crate::feature::check_stored(state, &q.session).await {
         Ok(()) => {}
         Err(ApiError::FeatureDisabled(reason)) => {
             tracing::warn!(session_id = %q.session.id, %reason,

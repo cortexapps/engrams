@@ -17,12 +17,20 @@ name = "engram-coordinator"
 path = "src/main.rs"
 
 [features]
-default = ["catalog", "integrations", "oauth"]
+default = ["catalog", "harness", "integrations", "oauth"]
+# Agent sessions: create in agent mode, a harness selection, an initial prompt,
+# selected skills, and the prompt-delivery RPCs. Without it, the coordinator
+# refuses each of these, and a stored agent-mode session, with
+# `FeatureDisabled`; dev-VM sessions work. The feature only refuses: the agent
+# code paths stay compiled.
+harness = []
 # Registration of custom harnesses and uploaded skills: the harness-catalog and
 # mount-catalog app services, the skill-archive unpacker, and the squashfs
 # packer. Without it, sessions still boot the built-in harnesses and the
-# catalog rows that exist.
+# catalog rows that exist. Registered harnesses serve only agent sessions, so
+# it needs `harness`.
 catalog = [
+    "harness",
     "dep:engram-mount-manifest",
     "dep:tar",
     "dep:flate2",

@@ -4295,6 +4295,10 @@ mod tests {
     /// cancelled and the op REQUEUES with backoff. This drives the
     /// parked-paused (rung-2) ascent, whose only host call is `resume`,
     /// and hangs it.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn resume_op_whose_host_call_wedges_is_requeued_by_the_op_deadline() {
         // Process-local (nextest = process-per-test): a tiny global op

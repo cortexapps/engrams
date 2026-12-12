@@ -752,7 +752,7 @@ mod steps {
             return Ok(TeleportAdmitOutcome::SessionNotActive(session.status));
         }
         // Refused before a row exists: the session stays on its source.
-        crate::feature::check_stored(state, session.id).await?;
+        crate::feature::check_stored(state, &session).await?;
         let (mem, cpu) =
             crate::boot_materializer::resolve_resume_budget(&state.services.meta, &session)
                 .await
