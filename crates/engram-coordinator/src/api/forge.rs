@@ -16,9 +16,10 @@
 //! input: the coordinator resolves the durable session binding.
 //!
 //! ADR 0056 P3 folded PR-open onto the egress inject+observe plane, so this
-//! seam now carries ONLY the git credential — the one delivery the egress
-//! interceptor can't header-inject (git speaks a credential-helper protocol,
-//! not a header-authed HTTP API).
+//! seam carries ONLY the git credential, for the askpass helper. git
+//! smart-HTTP is header-authenticated, and a session with a git-forge
+//! capability gets the credential from the egress proxy instead: git sees no
+//! 401 and never calls the helper.
 
 use std::sync::Arc;
 
