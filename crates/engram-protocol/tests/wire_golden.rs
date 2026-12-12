@@ -273,7 +273,6 @@ fn session_egress_policy_minted() -> SessionEgressPolicy {
             mint_source: Some(CredentialMintSource::Connection {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
-                owner: None,
             }),
             expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
             purpose: CredentialPurpose::api(),
@@ -328,7 +327,6 @@ fn session_egress_policy_google() -> SessionEgressPolicy {
             mint_source: Some(CredentialMintSource::Connection {
                 connection_id: "gcp-prod".into(),
                 provider: "gcp".into(),
-                owner: None,
             }),
             expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
             purpose: CredentialPurpose::api(),
@@ -343,7 +341,6 @@ fn session_egress_policy_google() -> SessionEgressPolicy {
             mint_source: Some(CredentialMintSource::Connection {
                 connection_id: "gcp-prod".into(),
                 provider: "gcp".into(),
-                owner: None,
             }),
         }],
         ..session_egress_policy()
@@ -435,46 +432,27 @@ fn session_egress_policy_federated() -> SessionEgressPolicy {
     }
 }
 
-/// Wire v40: a git host entry. The mint source fixes the installation owner,
-/// the purpose asks the coordinator for the raw token on a refresh, and the
-/// template renders git's Basic form. A second entry with no header permits
-/// its requests without a credential.
+/// Wire v40: a git host entry. The purpose asks the coordinator for the raw
+/// token on a refresh, and the template renders git's Basic form.
 fn session_egress_policy_git() -> SessionEgressPolicy {
     SessionEgressPolicy {
-        injects: vec![
-            EgressInjectEntry {
-                secret: "ghs_minted".into(),
-                header_name: "Authorization".into(),
-                header_template: "Basic {basic:x-access-token}".into(),
-                allow_hosts: vec!["github.com".into()],
-                allow_host_patterns: vec![],
-                methods: vec!["POST".into()],
-                path_globs: vec!["segment:/octo/*/git-upload-pack".into()],
-                graphql_operation: String::new(),
-                graphql_field: String::new(),
-                mint_source: Some(CredentialMintSource::Connection {
-                    connection_id: String::new(),
-                    provider: "github".into(),
-                    owner: Some("octo".into()),
-                }),
-                expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
-                purpose: CredentialPurpose::git(),
-            },
-            EgressInjectEntry {
-                secret: String::new(),
-                header_name: String::new(),
-                header_template: String::new(),
-                allow_hosts: vec!["github.com".into()],
-                allow_host_patterns: vec![],
-                methods: vec!["GET".into(), "HEAD".into()],
-                path_globs: vec!["/*/*/archive/*".into()],
-                graphql_operation: String::new(),
-                graphql_field: String::new(),
-                mint_source: None,
-                expires_at: None,
-                purpose: CredentialPurpose::git(),
-            },
-        ],
+        injects: vec![EgressInjectEntry {
+            secret: "ghs_minted".into(),
+            header_name: "Authorization".into(),
+            header_template: "Basic {basic:x-access-token}".into(),
+            allow_hosts: vec!["github.com".into()],
+            allow_host_patterns: vec![],
+            methods: vec![],
+            path_globs: vec![],
+            graphql_operation: String::new(),
+            graphql_field: String::new(),
+            mint_source: Some(CredentialMintSource::Connection {
+                connection_id: "github-default".into(),
+                provider: "github".into(),
+            }),
+            expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
+            purpose: CredentialPurpose::git(),
+        }],
         ..session_egress_policy()
     }
 }
@@ -626,7 +604,6 @@ fn nested_enum_variant_indices() {
         &CredentialMintSource::Connection {
             connection_id: "github-default".into(),
             provider: "github".into(),
-            owner: None,
         },
         0,
         "CredentialMintSource::Connection",
@@ -797,9 +774,9 @@ fn wire_version_pinned() {
     // 38 -> 39: ADR 0127 — `CredentialMintSource` gains the TRAILING
     // `Federated` variant. Existing goldens keep their bytes; the
     // federated-policy golden is ADDED and the variant index is pinned at 3.
-    // 39 -> 40: `Connection` gains `owner` and `EgressInjectEntry` gains the
-    // trailing `purpose`. Every golden with a minted or Connection entry
-    // changes bytes (lockstep roll); the git-policy golden is ADDED.
+    // 39 -> 40: `EgressInjectEntry` gains the trailing `purpose`. Every golden
+    // with an inject entry changes bytes (lockstep roll); the git-policy
+    // golden is ADDED.
     assert_eq!(
         WIRE_VERSION, 40,
         "WIRE_VERSION changed — confirm payload goldens were regenerated too"

@@ -1675,6 +1675,17 @@ pub async fn refresh_inject(
             session.status.as_str()
         )));
     }
+    let policy = crate::api::sessions::load_session_policy(&state, session_id).await?;
+    if !crate::session_boot::policy_holds_source(
+        &state.integrations,
+        policy.as_ref(),
+        &req.mint_source,
+        &req.purpose,
+    ) {
+        return Err(ApiError::Forbidden(format!(
+            "session {session_id} holds no such credential source"
+        )));
+    }
     // A host-only purpose exists only for a source the orchestrator mints.
     let remote_connection = {
         use engram_core::types::integration::CredentialMintSource as Source;
@@ -1683,7 +1694,6 @@ pub async fn refresh_inject(
             Source::Connection {
                 connection_id,
                 provider,
-                ..
             } if !state.integrations.has_local_provider(provider) => Some(connection_id),
             Source::Connection { .. }
             | Source::OauthConnector { .. }
@@ -1907,6 +1917,35 @@ mod tests {
 
     use crate::test_support::sim_state;
 
+    /// Store a session policy that holds `sources`: the refresh route mints
+    /// only a source the session's policy holds.
+    async fn hold_sources(
+        meta: &engram_sim::SimMetadataStore,
+        session: SessionId,
+        sources: &[engram_core::types::integration::CredentialMintSource],
+    ) {
+        let policy = engram_core::types::IntegrationPolicy {
+            injects: sources
+                .iter()
+                .map(|source| engram_core::types::IntegrationInject {
+                    hosts: vec!["api.example.com".into()],
+                    header_name: "Authorization".into(),
+                    header_template: "Bearer {}".into(),
+                    secret_ref: String::new(),
+                    mint_source: Some(source.clone()),
+                    session_value: None,
+                    methods: vec![],
+                    path_globs: vec![],
+                    graphql_operation: String::new(),
+                    graphql_field: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&policy).unwrap();
+        meta.with_db_mut(|db| db.session_integration_policy.insert(session, json));
+    }
+
     #[tokio::test]
     async fn refresh_requires_a_bound_nonterminal_session() {
         use engram_core::traits::MetadataStore;
@@ -1929,6 +1968,21 @@ mod tests {
             })
             .await
             .unwrap();
+        hold_sources(
+            &meta,
+            session,
+            &[
+                CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "github".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "gcp".into(),
+                },
+            ],
+        )
+        .await;
         let host = HostId::from(uuid::Uuid::from_u128(1));
         let other = HostId::from(uuid::Uuid::from_u128(2));
         let missing = SessionId::from(uuid::Uuid::from_u128(3));
@@ -1937,7 +1991,6 @@ mod tests {
                 mint_source: CredentialMintSource::Connection {
                     connection_id: "test-connection".into(),
                     provider: "github".into(),
-                    owner: None,
                 },
                 purpose: CredentialPurpose::default(),
             })
@@ -1977,7 +2030,6 @@ mod tests {
                 mint_source: CredentialMintSource::Connection {
                     connection_id: "test-connection".into(),
                     provider: "gcp".into(),
-                    owner: None,
                 },
                 purpose: CredentialPurpose::new("tunnel"),
             })
@@ -2049,6 +2101,29 @@ mod tests {
             .unwrap();
         let host = HostId::from(uuid::Uuid::from_u128(1));
         meta.assign_session_host(session, Some(host)).await.unwrap();
+        hold_sources(
+            &meta,
+            session,
+            &[
+                CredentialMintSource::Federated {
+                    connection_id: "conn-new".into(),
+                    provider: "gcp".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "conn-old".into(),
+                    provider: "gcp".into(),
+                },
+                CredentialMintSource::OauthConnector {
+                    connection_id: "conn-linear".into(),
+                    provider: "linear".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "conn-github".into(),
+                    provider: "github".into(),
+                },
+            ],
+        )
+        .await;
         let call = |mint_source| {
             refresh_inject(
                 State(state.clone()),
@@ -2068,7 +2143,6 @@ mod tests {
             CredentialMintSource::Connection {
                 connection_id: "conn-old".into(),
                 provider: "gcp".into(),
-                owner: None,
             },
         ]
         .into_iter()
@@ -2105,11 +2179,19 @@ mod tests {
             CredentialMintSource::Connection {
                 connection_id: "conn-github".into(),
                 provider: "github".into(),
-                owner: None,
             },
         ] {
             assert!(matches!(call(local).await, Err(ApiError::BadRequest(_))));
         }
+        // A source the session's policy does not hold is refused outright.
+        assert!(matches!(
+            call(CredentialMintSource::Federated {
+                connection_id: "conn-elsewhere".into(),
+                provider: "gcp".into(),
+            })
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
         assert_eq!(broker.requests().len(), 2);
     }
 

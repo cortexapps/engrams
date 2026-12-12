@@ -58,10 +58,13 @@ pub struct SessionCreateWriteSet {
     /// KEK-sealed BEFORE this call — async crypto has no place inside a DB
     /// transaction. `None` when there are no per-request secret overrides.
     pub sealed_secrets: Option<SessionSecrets>,
+    /// The values named by the policy's `session_value` entries, KEK-sealed before this
+    /// call like `sealed_secrets`. `None` when the request gave none.
+    pub sealed_credential_values: Option<SessionSecrets>,
     /// ADR 0056: profile-granted capabilities, already parsed + validated.
     pub capabilities: Vec<Capability>,
     /// ADR 0056 (B′): the compiled integration policy, pre-serialized to
-    /// JSON (mirrors `bind_session_integration_policy`'s wire shape).
+    /// JSON, stored verbatim in `session_integration_policy`.
     pub integration_policy_json: Option<String>,
     /// ADR 0077 phase 3: the session's boot inputs as ONE persisted
     /// document — `selected_skills` (the TODO(P1-D) fix), `selected_harness`
@@ -3252,16 +3255,25 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Option<SessionSecrets>, MetaError>;
     async fn delete_session_secrets(&self, session_id: SessionId) -> Result<(), MetaError>;
 
+    /// The sealed values named by the session policy's `session_value` entries
+    /// (`session_credential_values`), or `None` when the create gave none or
+    /// the session is terminal. The row is written inside
+    /// `reserve_and_persist_create`'s transaction and deleted by the store
+    /// in the same transaction as the session's terminal transition.
+    async fn get_session_credential_values(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError>;
+
     // ---- session capabilities (ADR 0056) ----
     //
     // The `(provider, action, resource)` grants a profile declared, bound
     // to the session at create (`session_capabilities`). The broker reads
-    // them to clamp every guest credential/action request. Default impls so
-    // stores that don't model capabilities (test doubles) compile unchanged;
-    // `PostgresStore` is the authority. `bind` is idempotent and a no-op on
-    // an empty set — both create paths (boot + enqueue) call it, and the
-    // queued-then-booted re-prepare carries an empty set (the rows were
-    // bound at enqueue), so the no-op preserves them.
+    // them to clamp every guest credential/action request. `PostgresStore`
+    // is the authority, and every store states what `get` returns. `bind`
+    // is idempotent and a no-op on an empty set: both create paths (boot +
+    // enqueue) call it, and the queued-then-booted re-prepare carries an
+    // empty set (the rows were bound at enqueue), so the no-op keeps them.
     async fn bind_session_capabilities(
         &self,
         session_id: SessionId,
@@ -3273,33 +3285,18 @@ pub trait MetadataStore: Send + Sync {
     async fn get_session_capabilities(
         &self,
         session_id: SessionId,
-    ) -> Result<Vec<Capability>, MetaError> {
-        let _ = session_id;
-        Ok(Vec::new())
-    }
+    ) -> Result<Vec<Capability>, MetaError>;
 
     // ---- session integration policy (ADR 0056 B′) ----
     //
     // The orchestrator-compiled per-session policy, persisted verbatim as its
     // JSON string so the queued re-prepare + resume can rebuild the egress
-    // injects without the orchestrator. One blob per session (upsert). Default
-    // impls (no-op / None) so test doubles compile; `PostgresStore` is the
-    // authority.
-    async fn bind_session_integration_policy(
-        &self,
-        session_id: SessionId,
-        policy_json: &str,
-    ) -> Result<(), MetaError> {
-        let _ = (session_id, policy_json);
-        Ok(())
-    }
+    // injects without the orchestrator. One blob per session, written by
+    // `reserve_and_persist_create`'s transaction.
     async fn get_session_integration_policy(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<String>, MetaError> {
-        let _ = session_id;
-        Ok(None)
-    }
+    ) -> Result<Option<String>, MetaError>;
 
     /// ADR 0062: the session's persisted harness selection, or `None`. The
     /// write happens inside `reserve_and_persist_create`'s transaction

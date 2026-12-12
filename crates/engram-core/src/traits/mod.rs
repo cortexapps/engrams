@@ -27,7 +27,7 @@ pub use clock::{Clock, Entropy, OsEntropy, SystemClock};
 pub use cloud::CloudBackend;
 pub use host_client::{HostClient, SessionFence};
 pub use integration::{
-    default_inject_header, CredentialHint, InjectHeader, Integration, MintFieldKind,
+    default_inject_header, CredentialHint, GitHost, InjectHeader, Integration, MintFieldKind,
     MintFieldSchema, MintKindDescriptor, ResolvedFields, ScopedCredential,
 };
 pub use metadata::{

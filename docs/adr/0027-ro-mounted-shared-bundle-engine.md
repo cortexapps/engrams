@@ -72,7 +72,8 @@ read-only virtio-blk drives. Two bundles, two consumers:
 - **`skills.squashfs` — always attached.** The relocated `engram-share` /
   `engram-pr` / `git-askpass` wrappers + the `share-file` / `create-pull-request`
   `SKILL.md` dirs. Tiny; the value is fleet-wide skill updates with **no
-  per-image re-bake**.
+  per-image re-bake**. (Amended: `git-askpass` is removed; the egress proxy
+  injects git credentials, ADR 0056.)
 - **`playwright.squashfs` — opt-in (`[browser] enabled`).** `chromium-headless-shell`
   + a pinned Node runtime + Microsoft's **`@playwright/cli`** + all `.so` deps +
   a `playwright-cli` wrapper + the `show-your-work` skill. The wrapper bakes in

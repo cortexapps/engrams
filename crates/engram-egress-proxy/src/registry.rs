@@ -74,7 +74,7 @@ pub struct SessionState {
     pub apps: Vec<AppEndpoint>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SecretEntry {
     /// `engram_ph_<sess>_<hash>`. Embedded by `apply_secrets_to_env`
     /// in the guest's environment; substituted on outbound traffic
@@ -87,12 +87,22 @@ pub struct SecretEntry {
     pub allow: HostList,
 }
 
+/// `Debug` never shows `real_value`.
+impl std::fmt::Debug for SecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretEntry")
+            .field("placeholder", &self.placeholder)
+            .field("real_value", &"<redacted>")
+            .field("allow", &self.allow)
+            .finish()
+    }
+}
+
 /// ADR 0056 (Plane B): a credential the proxy injects host-side. The
 /// guest holds no placeholder; on an outbound request matching `allow`
 /// (SNI) AND `policy` (method + path), the proxy adds
 /// `header_name: <header_template rendered around secret>`. The secret lives
-/// only in this struct, on the host. An entry with an empty `header_name`
-/// permits its requests and adds nothing.
+/// only in this struct, on the host.
 ///
 /// The credential is refreshable. A minted entry (`mint_source` present)
 /// carries a short-lived credential (a GitHub App installation
@@ -126,16 +136,11 @@ impl InjectEntry {
         self.cred.secret()
     }
 
-    /// Whether a matched request carries a header from this entry.
-    pub fn injects_header(&self) -> bool {
-        !self.header_name.is_empty()
-    }
-
-    /// A minted entry whose credential could not be minted. Its requests are
-    /// refused: sending them without the header would reach the upstream
-    /// unauthenticated.
+    /// A minted entry with no credential, or one past its expiry. Its
+    /// requests are refused: sending them without the header would reach the
+    /// upstream unauthenticated, and an expired token authenticates nothing.
     pub fn credential_unavailable(&self) -> bool {
-        self.mint_source.is_some() && self.cred.secret().is_empty()
+        self.mint_source.is_some() && !self.cred.usable()
     }
 
     /// Every form of the current secret the rendered header carries.
@@ -145,9 +150,9 @@ impl InjectEntry {
 
     /// WS4: if this is a refreshable (minted) entry within 5 min of expiry,
     /// re-mint it via `refresher`, single-flighted so concurrent connections
-    /// re-mint at most once. On refresh failure the STALE secret is kept — a
-    /// request under a stale token 401s (recoverable), whereas dropping the
-    /// request is not — and further attempts back off briefly so a dead
+    /// re-mint at most once. On refresh failure the stale secret is kept while
+    /// it has not expired (it still authenticates); past its expiry the entry
+    /// is unavailable. Further attempts back off briefly so a dead
     /// credential (e.g. a revoked connector OAuth grant) doesn't turn every
     /// guest request into a coordinator round-trip. A no-op for a static
     /// entry (no `mint_source`) or one still inside its validity window.
@@ -222,11 +227,22 @@ pub struct RefreshableCred {
     failure_backoff_until: RwLock<Option<DateTime<Utc>>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CredState {
     secret: String,
     /// `None` for a static secret (never refreshed).
     expires_at: Option<DateTime<Utc>>,
+}
+
+/// `Debug` never shows `secret`, so every type that holds a credential
+/// (`RefreshableCred`, `InjectEntry`, `Decision`) prints without it.
+impl std::fmt::Debug for CredState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredState")
+            .field("secret", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl RefreshableCred {
@@ -254,6 +270,15 @@ impl RefreshableCred {
     /// the same window the coordinator's own token cache re-mints on
     /// (`GitHubApp::mint_basic`), so the proxy asks for a re-mint exactly when a
     /// fresh token is actually available.
+    /// Is there a secret that has not expired?
+    fn usable(&self) -> bool {
+        let state = self.current.read();
+        !state.secret.is_empty()
+            && state
+                .expires_at
+                .is_none_or(|exp| exp > crate::time_source::wall_now())
+    }
+
     fn fresh_enough(&self) -> bool {
         match self.current.read().expires_at {
             None => true,
@@ -283,10 +308,20 @@ pub trait InjectRefresher: Send + Sync {
 /// entry's template renders (a pre-rendered header value for an API-purpose
 /// `Connection` mint, else the raw token) and its new expiry. `header_name` is
 /// unchanged across a refresh, so it isn't carried here.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RefreshedInject {
     pub secret: String,
     pub expires_at: DateTime<Utc>,
+}
+
+/// `Debug` never shows `secret`.
+impl std::fmt::Debug for RefreshedInject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshedInject")
+            .field("secret", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// ADR 0059: a GraphQL operation type. The body-parsed operation must equal this
@@ -987,6 +1022,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn debug_output_never_shows_a_secret() {
+        let s = state();
+        let entry = mint_entry("minted-secret", Some(Utc::now()));
+        let refreshed = RefreshedInject {
+            secret: "refreshed-secret".into(),
+            expires_at: Utc::now(),
+        };
+        let decision = s.decide("api.datadoghq.com");
+        assert!(matches!(decision, Decision::Intercept { .. }));
+        let shown = format!(
+            "{s:?} {entry:?} {:?} {refreshed:?} {decision:?} {:?}",
+            entry.cred, s.secrets[0]
+        );
+        for secret in ["sk-real", "dd-secret", "minted-secret", "refreshed-secret"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("<redacted>"));
+    }
+
     fn mint_entry(secret: &str, expires_at: Option<DateTime<Utc>>) -> InjectEntry {
         InjectEntry {
             header_name: "Authorization".into(),
@@ -996,7 +1051,6 @@ mod tests {
             mint_source: Some(CredentialMintSource::Connection {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
-                owner: None,
             }),
             purpose: Default::default(),
             cred: RefreshableCred::new(secret.into(), expires_at),
@@ -1021,6 +1075,47 @@ mod tests {
         e.refresh_if_stale(SessionId::new(), &r).await;
         assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(e.secret(), "static");
+    }
+
+    /// Two sessions inject different values for the same host name. Each
+    /// guest IP resolves to its own session, so each gets its own value.
+    #[test]
+    fn two_sessions_get_their_own_value_for_the_same_host() {
+        let session = |ip: &str, value: &str| SessionState {
+            session_id: SessionId::new(),
+            guest_ip: Ipv4Addr::from_str(ip).unwrap(),
+            network_allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+            secrets: Vec::new(),
+            injects: vec![InjectEntry {
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+                policy: RequestPolicy::default(),
+                mint_source: None,
+                cred: RefreshableCred::new(value.into(), None),
+                purpose: Default::default(),
+            }],
+            observes: Vec::new(),
+            ..state()
+        };
+        let registry = Registry::new();
+        registry.register(session("10.200.0.2", "Bearer t1"));
+        registry.register(session("10.200.0.6", "Bearer t2"));
+        let value_for = |ip: &str| {
+            let state = registry.lookup(Ipv4Addr::from_str(ip).unwrap()).unwrap();
+            let Decision::Intercept { injects, .. } = state.decide("git.example.test") else {
+                panic!("an inject host is intercepted");
+            };
+            crate::inject::rendered_headers(&injects).unwrap()
+        };
+        assert_eq!(
+            value_for("10.200.0.2"),
+            vec![("Authorization".to_string(), "Bearer t1".to_string())]
+        );
+        assert_eq!(
+            value_for("10.200.0.6"),
+            vec![("Authorization".to_string(), "Bearer t2".to_string())]
+        );
     }
 
     #[tokio::test]
@@ -1147,6 +1242,25 @@ mod tests {
         assert_eq!(*r.purposes.lock(), vec![CredentialPurpose::api()]);
     }
 
+    /// A failed refresh keeps a token that has not expired; past its expiry
+    /// the entry is unavailable and the proxy refuses its requests.
+    #[tokio::test]
+    async fn an_expired_token_is_unavailable_after_a_failed_refresh() {
+        let failing = StubRefresher {
+            calls: Default::default(),
+            purposes: Default::default(),
+            result: None,
+        };
+        let near = mint_entry("still-valid", Some(Utc::now() + Duration::minutes(1)));
+        near.refresh_if_stale(SessionId::new(), &failing).await;
+        assert!(!near.credential_unavailable());
+        let expired = mint_entry("expired", Some(Utc::now() - Duration::seconds(1)));
+        expired.refresh_if_stale(SessionId::new(), &failing).await;
+        assert!(expired.credential_unavailable());
+        assert_eq!(failing.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!format!("{:?}", expired.cred).contains("expired\""));
+    }
+
     /// A git host entry holds the raw token and asks for the raw token again,
     /// so the Basic form survives a refresh.
     #[tokio::test]
@@ -1183,7 +1297,6 @@ mod tests {
             mint_source: Some(CredentialMintSource::Connection {
                 connection_id: "connection-1".into(),
                 provider: "gcp".into(),
-                owner: None,
             }),
             ..mint_entry("current", Some(Utc::now() + Duration::hours(1)))
         };
@@ -1206,7 +1319,6 @@ mod tests {
             mint_source: Some(CredentialMintSource::Connection {
                 connection_id: "connection-1".into(),
                 provider: "gcp".into(),
-                owner: None,
             }),
             ..mint_entry(
                 "still-valid-but-disabled",

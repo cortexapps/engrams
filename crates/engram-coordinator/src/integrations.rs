@@ -132,19 +132,14 @@ impl IntegrationBroker {
         self.eager.contains_key(provider) || self.by_provider.contains_key(provider)
     }
 
-    /// The git host inject entries `caps` give, from each git forge's mint
-    /// kind. Never stored: every egress policy build derives them again.
-    pub fn git_injects(
-        &self,
-        caps: &[engram_core::types::Capability],
-    ) -> Vec<engram_core::types::IntegrationInject> {
-        let mut descriptors: Vec<&MintKindDescriptor> = self.by_provider.values().collect();
-        descriptors.sort_by_key(|d| d.provider);
-        descriptors
-            .into_iter()
-            .filter_map(|d| d.git_injects)
-            .flat_map(|derive| derive(caps))
-            .collect()
+    /// The git host a forge serves beside `api_host`, from the forge's mint
+    /// kind, whether or not its engine is configured.
+    pub fn git_host(&self, api_host: &str) -> Option<engram_core::traits::GitHost> {
+        self.by_provider
+            .values()
+            .flat_map(|d| d.git_hosts)
+            .find(|g| g.api_host.eq_ignore_ascii_case(api_host))
+            .copied()
     }
 
     /// Build a broker holding a single eager integration (no mint-kind registry).
@@ -288,7 +283,7 @@ mod tests {
                     token: token.clone(),
                 }) as Arc<dyn Integration>)
             },
-            git_injects: None,
+            git_hosts: &[],
         }
     }
 

@@ -224,8 +224,12 @@ export type CreateSessionRequest = Message<"engram.app.v1.CreateSessionRequest">
   promptId?: string;
 
   /**
-   * Per-request secret values keyed by env-var name. Only honored under
-   * SecretMode::Literal; broker-mode images reject overrides.
+   * Per-request secret values. A key that an inject entry of
+   * `integration_policy_json` names in `session_value` is the full value of
+   * that entry's header: it is stored encrypted for this session only, never
+   * set in the session's environment, and never returned. So naming a key in
+   * `session_value` takes it out of the session's environment. Every other
+   * key is an environment variable set in the session.
    *
    * @generated from field: map<string, string> secrets = 5;
    */

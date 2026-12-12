@@ -508,6 +508,112 @@ async fn injects_header_on_allowed_request() {
     );
 }
 
+/// A per-session header value the API caller gave at create: a static entry
+/// with no request policy.
+fn session_value_entry(value: &str) -> InjectEntry {
+    InjectEntry {
+        header_name: "Authorization".into(),
+        header_template: "{}".into(),
+        allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
+        policy: RequestPolicy::default(),
+        mint_source: None,
+        cred: RefreshableCred::new(value.into(), None),
+        purpose: engram_core::types::integration::CredentialPurpose::api(),
+    }
+}
+
+/// Send one HTTP/1.1 request through `intercept::run` with `inj` and return
+/// the proxy outcome, what the guest read, and what the upstream saw.
+async fn run_one_request(
+    inj: InjectEntry,
+    request: &'static [u8],
+) -> (Result<(), InterceptError>, String, String) {
+    let ca = ca();
+    let mint = Arc::new(CertMint::new(ca.clone()));
+    let server_cfg = build_server_config(mint);
+    let client_cfg = build_client_config();
+    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_addr = fake_upstream(captured.clone()).await;
+    let (client_to_proxy, proxy_from_client) = tokio::io::duplex(64 * 1024);
+    let resolver = Arc::new(StaticResolver::new().with("fake-upstream", upstream_addr));
+    let proxy_task = tokio::spawn(async move {
+        let injects: Vec<&InjectEntry> = vec![&inj];
+        intercept::run(
+            proxy_from_client,
+            Vec::new(),
+            resolver,
+            intercept::StreamContext {
+                sni: "fake-upstream",
+                port: upstream_addr.port(),
+                secrets: &[],
+                injects: &injects,
+                observes: &[],
+                foreign_placeholders: &[],
+                session_id: SessionId::new(),
+                sink: None,
+                refresher: None,
+            },
+            server_cfg,
+            client_cfg,
+        )
+        .await
+    });
+    let mut tls_client = tls_client_to(&ca, client_to_proxy).await;
+    tls_client.write_all(request).await.unwrap();
+    tls_client.flush().await.unwrap();
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tls_client.read_to_end(&mut resp),
+    )
+    .await;
+    drop(tls_client);
+    let outcome = proxy_task.await.unwrap();
+    let seen = String::from_utf8(captured.lock().clone()).unwrap();
+    (outcome, String::from_utf8_lossy(&resp).into_owned(), seen)
+}
+
+// A per-session value with no request policy covers every method and path on
+// its host, and replaces an Authorization header the guest sent.
+#[tokio::test]
+async fn session_value_is_injected_on_any_request_and_replaces_the_guest_header() {
+    let inj = session_value_entry("Basic dXNlcjp0MQ==");
+    let (outcome, _resp, seen) = run_one_request(
+        inj,
+        b"POST /o/r.git/git-upload-pack HTTP/1.1\r\nHost: fake-upstream\r\n\
+          Authorization: Basic Z3Vlc3Q=\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    outcome.expect("the proxy must complete a permitted request");
+    assert!(
+        seen.contains("Authorization: Basic dXNlcjp0MQ==\r\n"),
+        "upstream must see the session value; got: {seen}",
+    );
+    assert!(
+        !seen.contains("Z3Vlc3Q="),
+        "the guest's own Authorization must be replaced; got: {seen}",
+    );
+}
+
+// Two sessions intercepted at the same time, for the same host name, each
+// send only their own value: the value comes from the connection's own
+// entries, and nothing is shared between connections.
+#[tokio::test]
+async fn two_sessions_on_one_host_each_send_their_own_value() {
+    const REQUEST: &[u8] = b"GET /o/r.git/info/refs HTTP/1.1\r\nHost: fake-upstream\r\n\
+          Content-Length: 0\r\n\r\n";
+    let ((first, _, seen_first), (second, _, seen_second)) = tokio::join!(
+        run_one_request(session_value_entry("Bearer session-one"), REQUEST),
+        run_one_request(session_value_entry("Bearer session-two"), REQUEST),
+    );
+    first.expect("first session's request completes");
+    second.expect("second session's request completes");
+    assert!(seen_first.contains("Authorization: Bearer session-one\r\n"));
+    assert!(!seen_first.contains("session-two"), "{seen_first}");
+    assert!(seen_second.contains("Authorization: Bearer session-two\r\n"));
+    assert!(!seen_second.contains("session-one"), "{seen_second}");
+}
+
 // 2026-07-21 regression: the gate/inject/substitute passes see only the FIRST
 // request on an intercepted connection — everything after the buffered prefix
 // streams verbatim. A keep-alive client's second request therefore reached the
@@ -936,7 +1042,6 @@ async fn near_expiry_inject_is_reminted_before_forwarding() {
             engram_core::types::integration::CredentialMintSource::Connection {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
-                owner: None,
             },
         ),
         purpose: Default::default(),
@@ -2022,7 +2127,7 @@ async fn h2_intercept_denies_a_grpc_credential_method() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
 }
 
-// ---- git host credentials: the Basic form, fail closed, credential-free entries ----
+// ---- git host credentials: the Basic form, fail closed ----
 
 const GIT_TOKEN: &str = "ghs_example";
 /// `base64("x-access-token:ghs_example")`.
@@ -2032,44 +2137,22 @@ fn github_connection() -> engram_core::types::integration::CredentialMintSource 
     engram_core::types::integration::CredentialMintSource::Connection {
         connection_id: "github-default".into(),
         provider: "github".into(),
-        owner: None,
     }
 }
 
-/// A git host entry for the ref advertisement of `octo`'s repositories.
+/// A git host entry: every request to the host carries the credential.
 fn git_entry(secret: &str) -> InjectEntry {
     InjectEntry {
         header_name: "Authorization".into(),
         header_template: "Basic {basic:x-access-token}".into(),
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
-        policy: RequestPolicy {
-            methods: vec!["GET".into()],
-            path_globs: vec!["segment:/octo/*/info/refs?service=git-upload-pack".into()],
-            graphql: None,
-        },
+        policy: RequestPolicy::default(),
         mint_source: Some(github_connection()),
         purpose: engram_core::types::integration::CredentialPurpose::git(),
         cred: RefreshableCred::new(
             secret.into(),
             Some(chrono::Utc::now() + chrono::Duration::hours(1)),
         ),
-    }
-}
-
-/// Permits archive downloads and adds no header.
-fn credential_free_entry() -> InjectEntry {
-    InjectEntry {
-        header_name: String::new(),
-        header_template: String::new(),
-        allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
-        policy: RequestPolicy {
-            methods: vec!["GET".into()],
-            path_globs: vec!["/*/*/archive/*".into()],
-            graphql: None,
-        },
-        mint_source: None,
-        purpose: Default::default(),
-        cred: RefreshableCred::new(String::new(), None),
     }
 }
 
@@ -2181,43 +2264,6 @@ async fn h1_unavailable_minted_credential_answers_503_and_sends_nothing() {
     );
     assert!(received.contains("\"error\":\"egress_policy_denied\""));
     assert!(captured.lock().is_empty(), "upstream must see nothing");
-}
-
-#[tokio::test]
-async fn h1_credential_free_entry_forwards_the_request_unchanged() {
-    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let upstream_addr = fake_upstream(captured.clone()).await;
-    let (outcome, received) = run_h1(
-        vec![git_entry(GIT_TOKEN), credential_free_entry()],
-        upstream_addr,
-        b"GET /cli/cli/archive/v1.tar.gz HTTP/1.1\r\nHost: fake-upstream\r\n\
-          Accept-Encoding: gzip\r\n\r\n",
-    )
-    .await;
-    outcome.unwrap();
-    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 200 OK\r\n"));
-    let captured = String::from_utf8_lossy(&captured.lock()).to_string();
-    assert!(authorization_lines(captured.as_bytes()).is_empty());
-    // Nothing to redact, so the response may stay compressed.
-    assert!(captured.contains("Accept-Encoding: gzip\r\n"), "{captured}");
-}
-
-#[tokio::test]
-async fn h1_credential_free_entry_does_not_widen_the_gate() {
-    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let upstream_addr = fake_upstream(captured.clone()).await;
-    let (outcome, received) = run_h1(
-        vec![git_entry(GIT_TOKEN), credential_free_entry()],
-        upstream_addr,
-        b"GET /other/repo/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: fake-upstream\r\n\r\n",
-    )
-    .await;
-    assert!(
-        matches!(outcome, Err(InterceptError::RequestRejected { .. })),
-        "{outcome:?}"
-    );
-    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 403 Forbidden\r\n"));
-    assert!(captured.lock().is_empty());
 }
 
 /// Open an h2 guest connection through `intercept::run` and send one GET.
@@ -2344,5 +2390,356 @@ async fn h2_unavailable_minted_credential_answers_503_and_sends_nothing() {
     assert!(
         seen_authorization.lock().is_none(),
         "upstream must see nothing"
+    );
+}
+
+// ---- stock git through the proxy ----
+
+/// A TLS git server for `fake-upstream` that serves `git http-backend` over
+/// `root` and answers 401 to any request without `authorization`. Every
+/// `Authorization` value it receives is recorded.
+async fn auth_git_server(
+    root: std::path::PathBuf,
+    authorization: &'static str,
+    seen: Arc<Mutex<Vec<String>>>,
+) -> SocketAddr {
+    let mut params = CertificateParams::new(vec!["fake-upstream".to_string()]).unwrap();
+    params.subject_alt_names = vec![SanType::DnsName("fake-upstream".try_into().unwrap())];
+    let kp = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&kp).unwrap();
+    let cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der())),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            let root = root.clone();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let (head, body) = read_http1_message(&mut tls).await;
+                let mut lines = head.split("\r\n");
+                let mut request_line = lines.next().unwrap_or_default().split(' ');
+                let method = request_line.next().unwrap_or_default().to_string();
+                let target = request_line.next().unwrap_or_default().to_string();
+                let header = |name: &str| {
+                    head.split("\r\n").skip(1).find_map(|line| {
+                        let (n, v) = line.split_once(':')?;
+                        n.trim()
+                            .eq_ignore_ascii_case(name)
+                            .then(|| v.trim().to_string())
+                    })
+                };
+                let got = header("authorization");
+                if let Some(value) = &got {
+                    seen.lock().push(value.clone());
+                }
+                if got.as_deref() != Some(authorization) {
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\n\
+                              Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
+                let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                let mut cgi = tokio::process::Command::new("git");
+                cgi.arg("http-backend")
+                    .env("GIT_PROJECT_ROOT", &root)
+                    .env("GIT_HTTP_EXPORT_ALL", "1")
+                    .env("REQUEST_METHOD", &method)
+                    .env("PATH_INFO", path)
+                    .env("QUERY_STRING", query)
+                    .env("CONTENT_TYPE", header("content-type").unwrap_or_default())
+                    .env("CONTENT_LENGTH", body.len().to_string())
+                    .env("REMOTE_USER", "x-access-token")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped());
+                if let Some(encoding) = header("content-encoding") {
+                    cgi.env("HTTP_CONTENT_ENCODING", encoding);
+                }
+                if let Some(protocol) = header("git-protocol") {
+                    cgi.env("GIT_PROTOCOL", protocol);
+                }
+                let mut child = cgi.spawn().unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(&body).await.unwrap();
+                drop(stdin);
+                let out = child.wait_with_output().await.unwrap().stdout;
+                let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let cgi_head = String::from_utf8_lossy(&out[..split]).to_string();
+                let cgi_body = &out[split + 4..];
+                let mut status = "200 OK".to_string();
+                let mut response = String::new();
+                for line in cgi_head.split("\r\n") {
+                    match line.split_once(':') {
+                        Some((n, v)) if n.eq_ignore_ascii_case("status") => {
+                            status = v.trim().to_string();
+                        }
+                        _ => {
+                            response.push_str(line);
+                            response.push_str("\r\n");
+                        }
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\n{response}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    cgi_body.len()
+                );
+                let _ = tls.write_all(reply.as_bytes()).await;
+                let _ = tls.write_all(cgi_body).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// Read one HTTP/1.1 request: the head and a `Content-Length` or chunked body.
+async fn read_http1_message<S>(tls: &mut S) -> (String, Vec<u8>)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 16 * 1024];
+    let head_end = loop {
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        match tls.read(&mut tmp).await {
+            Ok(0) | Err(_) => return (String::from_utf8_lossy(&buf).to_string(), Vec::new()),
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let lower = head.to_ascii_lowercase();
+    let mut rest = buf[head_end..].to_vec();
+    if lower.contains("transfer-encoding: chunked") {
+        let mut body = Vec::new();
+        loop {
+            while !rest.windows(2).any(|w| w == b"\r\n") {
+                let n = tls.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return (head, body);
+                }
+                rest.extend_from_slice(&tmp[..n]);
+            }
+            let line_end = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+            let size_hex = String::from_utf8_lossy(&rest[..line_end]).to_string();
+            let size =
+                usize::from_str_radix(size_hex.split(';').next().unwrap().trim(), 16).unwrap();
+            while rest.len() < line_end + 2 + size + 2 {
+                let n = tls.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return (head, body);
+                }
+                rest.extend_from_slice(&tmp[..n]);
+            }
+            body.extend_from_slice(&rest[line_end + 2..line_end + 2 + size]);
+            rest.drain(..line_end + 2 + size + 2);
+            if size == 0 {
+                return (head, body);
+            }
+        }
+    }
+    let length = lower
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while rest.len() < length {
+        let n = tls.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        rest.extend_from_slice(&tmp[..n]);
+    }
+    (head, rest)
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/false")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .output()
+        .unwrap()
+}
+
+/// Stock git clones from and pushes to an authenticating server through the
+/// proxy with no credential of its own: the proxy injects the Basic form on
+/// every request, so git never sees a 401 and never asks for a credential.
+#[tokio::test]
+async fn stock_git_clones_and_pushes_through_the_proxy() {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("SKIP: git not found");
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let ok = |out: std::process::Output| {
+        assert!(
+            out.status.success(),
+            "git failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    ok(run_git(
+        w,
+        &["init", "-q", "--bare", "--initial-branch=main", "repo.git"],
+    ));
+    ok(run_git(
+        &w.join("repo.git"),
+        &["config", "http.receivepack", "true"],
+    ));
+    ok(run_git(w, &["init", "-q", "seed"]));
+    let seed = w.join("seed");
+    std::fs::write(seed.join("README"), "hello\n").unwrap();
+    for args in [
+        &["add", "README"][..],
+        &[
+            "-c",
+            "user.email=e@x",
+            "-c",
+            "user.name=n",
+            "commit",
+            "-qm",
+            "init",
+        ],
+        &["push", "-q", "../repo.git", "HEAD:refs/heads/main"],
+    ] {
+        ok(run_git(&seed, args));
+    }
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let authorization = "Basic eC1hY2Nlc3MtdG9rZW46Z2hzX2V4YW1wbGU=";
+    let upstream = auth_git_server(w.to_path_buf(), authorization, seen.clone()).await;
+
+    // The proxy: one `intercept::run` per guest connection, as the host runs it.
+    let ca = ca();
+    let ca_file = w.join("ca.pem");
+    std::fs::write(&ca_file, &ca.cert_pem).unwrap();
+    let server_cfg = build_server_config(Arc::new(CertMint::new(ca.clone())));
+    let client_cfg = build_client_config();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let entry = Arc::new(git_entry(GIT_TOKEN));
+    tokio::spawn(async move {
+        loop {
+            let Ok((guest, _)) = proxy.accept().await else {
+                return;
+            };
+            let (server_cfg, client_cfg, entry) =
+                (server_cfg.clone(), client_cfg.clone(), entry.clone());
+            tokio::spawn(async move {
+                let resolver = Arc::new(StaticResolver::new().with("fake-upstream", upstream));
+                let injects: Vec<&InjectEntry> = vec![&entry];
+                let _ = intercept::run(
+                    guest,
+                    Vec::new(),
+                    resolver,
+                    intercept::StreamContext {
+                        sni: "fake-upstream",
+                        port: upstream.port(),
+                        secrets: &[],
+                        injects: &injects,
+                        observes: &[],
+                        foreign_placeholders: &[],
+                        session_id: SessionId::new(),
+                        sink: None,
+                        refresher: None,
+                    },
+                    server_cfg,
+                    client_cfg,
+                )
+                .await;
+            });
+        }
+    });
+
+    let url = format!("https://fake-upstream:{proxy_port}/repo.git");
+    let resolve = format!("http.curloptResolve=fake-upstream:{proxy_port}:127.0.0.1");
+    let cainfo = format!("http.sslCAInfo={}", ca_file.display());
+    // git blocks; the proxy and the server run on this runtime.
+    let git = |dir: std::path::PathBuf, args: Vec<String>| async move {
+        tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_git(&dir, &refs)
+        })
+        .await
+        .unwrap()
+    };
+    let with_config = |rest: &[&str]| -> Vec<String> {
+        let mut args = vec![
+            "-c".to_string(),
+            resolve.clone(),
+            "-c".to_string(),
+            cainfo.clone(),
+            "-c".to_string(),
+            "credential.helper=".to_string(),
+        ];
+        args.extend(rest.iter().map(|s| s.to_string()));
+        args
+    };
+
+    ok(git(
+        w.to_path_buf(),
+        with_config(&["clone", "-q", &url, "clone"]),
+    )
+    .await);
+    let clone = w.join("clone");
+    assert_eq!(
+        std::fs::read_to_string(clone.join("README")).unwrap(),
+        "hello\n"
+    );
+    std::fs::write(clone.join("CHANGE"), "pushed\n").unwrap();
+    ok(run_git(&clone, &["add", "CHANGE"]));
+    ok(run_git(
+        &clone,
+        &[
+            "-c",
+            "user.email=e@x",
+            "-c",
+            "user.name=n",
+            "commit",
+            "-qm",
+            "change",
+        ],
+    ));
+    ok(git(
+        clone.clone(),
+        with_config(&["push", "-q", "origin", "HEAD:main"]),
+    )
+    .await);
+    ok(git(clone.clone(), with_config(&["fetch", "-q", "origin"])).await);
+
+    let pushed = run_git(&w.join("repo.git"), &["log", "--format=%s", "-1", "main"]);
+    assert_eq!(String::from_utf8_lossy(&pushed.stdout).trim(), "change");
+    let seen = seen.lock();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|value| value == authorization),
+        "every request carried the brokered Basic credential: {seen:?}"
     );
 }

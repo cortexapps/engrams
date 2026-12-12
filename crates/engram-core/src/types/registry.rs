@@ -192,6 +192,11 @@ impl From<RegistryCredential> for RegistryCredentialSummary {
 /// supplied, read once per resume, deleted via the table's
 /// `ON DELETE CASCADE` on `sessions(id)`. The coordinator never
 /// echoes the row in any list endpoint.
+///
+/// A row in `session_credential_values` has the same envelope, and its
+/// AEAD associated data binds it to its session id. The plaintext is the
+/// JSON map of the values that the session policy's `session_value` entries
+/// name, taken out of the create request's `secrets`.
 #[derive(Clone, Debug)]
 pub struct SessionSecrets {
     pub session_id: crate::SessionId,

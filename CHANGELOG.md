@@ -12,6 +12,30 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Upgrade notes
 
+- **This upgrade checkpoints every running session first.** The release raises the host
+  agent's reattach generation, so the pre-upgrade hook cordons every host and evicts each
+  running session to a checkpoint before Helm changes anything. Sessions resume on the new
+  build when they are next used. A command that runs in a session during the drain stops
+  when its session is evicted.
+  - The drain must finish inside its budget, `upgradeDrain.timeoutSeconds` (default 3600),
+    and the Helm timeout (`helm upgrade --timeout`) must be longer than that budget, or Helm
+    stops the hook first.
+  - If the hook fails or times out, Helm changes nothing and the hosts stay cordoned: no new
+    session is placed. Find why the drain stopped (the hook job's log names the sessions it
+    could not evict), then either run the upgrade again or, to stay on the current release,
+    lift the drain's cordon from each host with `engrams host uncordon <host>`.
+  - Rolling back to the previous release after the upgrade is not supported: a session
+    checkpointed or created by the new build has no git credential configuration in its
+    guest, so git to GitHub in it fails on the previous build, and the previous build's
+    hosts drain again to adopt nothing.
+- **git in a session authenticates through the host proxy.** For a session with GitHub
+  access, the host's egress proxy adds the session's GitHub credential to its git requests
+  to `github.com`; the guest holds no git credential and no credential helper. A profile's
+  network allow-list must include `github.com` for git to work, as before.
+- **Sessions from before the upgrade keep their earlier guest programs.** git works in
+  them. File sharing (`engram-share`) from `engrams exec` or a new shell, and the codex
+  harness's OpenAI sign-in after its process restarts, do not work in such a session.
+  Create a new session to get them back.
 - **Sessions cannot reach private addresses through the egress proxy.** The proxy now
   refuses to connect to an allow-listed host whose name resolves to a loopback, private
   (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package

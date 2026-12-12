@@ -68,7 +68,7 @@ sessions start with caches filled and daemons running. See
 workspace or a Google Cloud service account, that profiles can grant to sessions.
 
 **Skill.** A read-only bundle of tools mounted into the VM alongside the harness: shared
-browser, IDE, git credentials, and admin-uploaded packs.
+browser, IDE, file sharing, and admin-uploaded packs.
 
 **API key.** A credential for the API and CLI. Personal keys come from `engrams auth login`;
 admin service keys are minted in Settings for scripts and CI.

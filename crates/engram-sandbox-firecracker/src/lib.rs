@@ -181,9 +181,10 @@ pub fn harness_uds_for(base_vsock_uds: &Path) -> PathBuf {
     per_port_uds(base_vsock_uds, engram_harness_proto::HARNESS_VSOCK_PORT)
 }
 
-/// ADR 0023: host-side UDS Firecracker proxies the in-guest forge
-/// helper's `FORGE_VSOCK_PORT` dials through.
-fn forge_uds_for(base_vsock_uds: &Path) -> PathBuf {
+/// ADR 0023: host-side UDS Firecracker proxies the in-guest credential
+/// client's `FORGE_VSOCK_PORT` dials through. `pub` so the loopback
+/// integration test can dial it the way Firecracker does.
+pub fn forge_uds_for(base_vsock_uds: &Path) -> PathBuf {
     per_port_uds(base_vsock_uds, engram_harness_proto::FORGE_VSOCK_PORT)
 }
 
