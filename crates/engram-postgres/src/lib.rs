@@ -35,7 +35,7 @@ use uuid::Uuid;
 mod migrate;
 mod row;
 
-pub use migrate::migrator;
+pub use migrate::{apply_migrations, migrator};
 
 #[derive(Clone)]
 pub struct PostgresStore {
@@ -124,12 +124,13 @@ impl PostgresStore {
         &self.pool
     }
 
-    /// Apply the [`migrator`] to this database.
+    /// Apply the schema migrations; see [`apply_migrations`].
     pub async fn migrate(&self) -> Result<(), MetaError> {
-        migrator()
-            .run(&self.pool)
-            .await
-            .map_err(|e| MetaError::Migration(e.to_string()))
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        // A cancelled migrate can leave the session advisory lock held on
+        // this connection, so it never returns to the pool.
+        conn.close_on_drop();
+        apply_migrations(&mut conn).await
     }
 
     /// Issue #211: disambiguate a 0-row guarded UPDATE. If the row exists

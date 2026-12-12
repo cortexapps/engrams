@@ -1,7 +1,8 @@
 //! Live-Postgres tests for the boot-time migrator (`PostgresStore::migrate`):
-//! an older build boots on a schema that a newer build has migrated, a
-//! checksum mismatch on an embedded version still stops the boot, and an
-//! empty database gets every migration.
+//! an older build boots on a schema that a newer build has migrated, a build
+//! that is not an ancestor of the schema is refused, a checksum mismatch on an
+//! embedded version still stops the boot, and an empty database gets every
+//! migration.
 //!
 //! Each test runs the migrator through a second store, as a coordinator does
 //! at boot, and uses the store that `fresh_db` returns only to read and to
@@ -27,6 +28,18 @@ async fn applied(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
         .expect("read _sqlx_migrations")
 }
 
+async fn insert_unknown_version(pool: &PgPool, version: i64) {
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations \
+             (version, description, success, checksum, execution_time) \
+         VALUES ($1, 'from a build this one does not know', true, '\\x00'::bytea, 0)",
+    )
+    .bind(version)
+    .execute(pool)
+    .await
+    .expect("insert an applied version this build does not embed");
+}
+
 fn newest_embedded() -> i64 {
     migrator()
         .iter()
@@ -41,16 +54,7 @@ async fn boots_on_a_schema_with_a_newer_applied_version() {
     let Some(db) = engram_testkit::pg::fresh_db().await else {
         return;
     };
-    let future = newest_embedded() + 1;
-    sqlx::query(
-        "INSERT INTO _sqlx_migrations \
-             (version, description, success, checksum, execution_time) \
-         VALUES ($1, 'from a newer build', true, '\\x00'::bytea, 0)",
-    )
-    .bind(future)
-    .execute(db.store.pool())
-    .await
-    .expect("insert a newer applied version");
+    insert_unknown_version(db.store.pool(), newest_embedded() + 1).await;
     let before = applied(db.store.pool()).await;
 
     let booting = PostgresStore::connect(&db.url).await.expect("connect");
@@ -60,6 +64,39 @@ async fn boots_on_a_schema_with_a_newer_applied_version() {
         .expect("an applied version that the build does not embed must not stop the boot");
 
     assert_eq!(applied(db.store.pool()).await, before);
+}
+
+#[tokio::test]
+#[ignore]
+async fn refuses_a_build_that_is_not_an_ancestor_of_the_schema() {
+    let Some(db) = engram_testkit::pg::fresh_db().await else {
+        return;
+    };
+    // The newest embedded version is unapplied, and a version above it that
+    // this build does not embed is applied: the build diverged from the
+    // schema.
+    let own = newest_embedded();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+        .bind(own)
+        .execute(db.store.pool())
+        .await
+        .expect("unapply the newest embedded version");
+    insert_unknown_version(db.store.pool(), own + 1).await;
+    let before = applied(db.store.pool()).await;
+
+    let booting = PostgresStore::connect(&db.url).await.expect("connect");
+    match booting.migrate().await {
+        Err(MetaError::Migration(msg)) => assert!(
+            msg.starts_with("this build is not an ancestor of the schema"),
+            "unexpected migration error: {msg}"
+        ),
+        other => panic!("expected a migration error, got {other:?}"),
+    }
+    assert_eq!(
+        applied(db.store.pool()).await,
+        before,
+        "nothing was applied"
+    );
 }
 
 #[tokio::test]
@@ -77,9 +114,9 @@ async fn checksum_mismatch_on_an_embedded_version_still_fails() {
 
     let booting = PostgresStore::connect(&db.url).await.expect("connect");
     match booting.migrate().await {
-        Err(MetaError::Migration(msg)) => assert!(
-            msg.contains(&edited.to_string()),
-            "error names the edited version: {msg}"
+        Err(MetaError::Migration(msg)) => assert_eq!(
+            msg,
+            format!("migration {edited} was previously applied but has been modified")
         ),
         other => panic!("expected a migration error, got {other:?}"),
     }
@@ -98,7 +135,7 @@ async fn an_empty_database_gets_every_migration() {
         .execute(db.store.pool())
         .await
         .expect("create an empty database");
-    let empty_url = db.url.replacen(&db.db_name, &empty_name, 1);
+    let empty_url = engram_testkit::pg::with_db(&db.url, &empty_name);
 
     let booting = PostgresStore::connect(&empty_url).await.expect("connect");
     booting.migrate().await.expect("migrate an empty database");

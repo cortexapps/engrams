@@ -141,10 +141,9 @@ async fn bootstrap_template(admin: &mut PgConnection, admin_url: &str, tmpl: &st
     let mut conn = PgConnection::connect(&with_db(admin_url, &wip))
         .await
         .expect("testkit: connect wip template");
-    // The migrator `PostgresStore::migrate` runs, so a template is what a
+    // The path `PostgresStore::migrate` runs, so a template is what a
     // freshly-migrated database would be.
-    engram_postgres::migrator()
-        .run(&mut conn)
+    engram_postgres::apply_migrations(&mut conn)
         .await
         .expect("testkit: migrate template");
     // `RENAME`/`TEMPLATE` require zero connections to the source, so close
@@ -226,7 +225,7 @@ fn now_secs() -> u64 {
 }
 
 /// Swap the database path of a Postgres URL, preserving any query string.
-fn with_db(url: &str, db: &str) -> String {
+pub fn with_db(url: &str, db: &str) -> String {
     let (rest, query) = match url.split_once('?') {
         Some((r, q)) => (r, Some(q)),
         None => (url, None),

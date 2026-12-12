@@ -256,7 +256,8 @@ and the site's CLI reference describe the user side.
     steps. First add and backfill, so the old build still runs on the new schema during the
     roll and after a rollback. Drop the old shape in a later change, after no deployed build
     reads it. An older coordinator boots on a newer schema: its migrator accepts applied
-    versions that it does not embed.
+    versions that it does not embed, and refuses only a build that is not an ancestor of
+    the schema.
   - **Formats stay readable across one release.** A new build reads what the previous build
     wrote: durable records on a node, chunk-store manifests, and the coordinator↔host wire.
     Both builds run at once during a roll.
