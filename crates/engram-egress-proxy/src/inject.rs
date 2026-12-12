@@ -8,6 +8,7 @@
 //! shape matches no entry is rejected by the caller.)
 
 use crate::registry::InjectEntry;
+use engram_core::types::integration::CredentialPurpose;
 
 /// The longest header name [`check_static_header_name`] accepts.
 const MAX_STATIC_HEADER_NAME_BYTES: usize = 128;
@@ -198,6 +199,28 @@ pub fn inject_headers(
     Ok(out)
 }
 
+/// The entries that apply to one request: a git host entry (the git purpose,
+/// derived from the session's API credential) yields to another matched entry
+/// that sets the same header. The other entry is the session's own, more
+/// specific choice, and two values would refuse the request.
+pub fn without_yielding_git_entries(matched: Vec<&InjectEntry>) -> Vec<&InjectEntry> {
+    let git = CredentialPurpose::git();
+    let own_headers: Vec<&str> = matched
+        .iter()
+        .filter(|entry| entry.purpose != git)
+        .map(|entry| entry.header_name.as_str())
+        .collect();
+    matched
+        .into_iter()
+        .filter(|entry| {
+            entry.purpose != git
+                || !own_headers
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&entry.header_name))
+        })
+        .collect()
+}
+
 /// Render and coalesce the host-side headers for one authorized request. Both
 /// HTTP adapters use this function so conflict handling cannot drift by
 /// protocol.
@@ -332,6 +355,33 @@ mod tests {
             purpose: Default::default(),
             cred: crate::registry::RefreshableCred::new(secret.into(), None),
         }
+    }
+
+    /// A git host entry yields to the session's own entry for the same
+    /// header on a request both match, so the request carries one value.
+    #[test]
+    fn a_git_entry_yields_to_an_own_entry_for_the_same_header() {
+        let git = InjectEntry {
+            purpose: CredentialPurpose::git(),
+            ..entry("Authorization", "Basic {basic:x-access-token}", "ghs_t")
+        };
+        let own = entry("authorization", "{}", "Bearer own");
+        let other = entry("X-Trace", "{}", "t");
+        let names = |kept: Vec<&InjectEntry>| -> Vec<String> {
+            kept.iter().map(|e| e.header_template.clone()).collect()
+        };
+        assert_eq!(
+            names(without_yielding_git_entries(vec![&git, &own])),
+            ["{}"]
+        );
+        assert_eq!(
+            names(without_yielding_git_entries(vec![&git, &other])),
+            ["Basic {basic:x-access-token}", "{}"]
+        );
+        assert_eq!(
+            rendered_headers(&without_yielding_git_entries(vec![&git, &own])).unwrap(),
+            [("authorization".to_string(), "Bearer own".to_string())]
+        );
     }
 
     #[test]
