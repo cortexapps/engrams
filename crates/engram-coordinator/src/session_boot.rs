@@ -1017,7 +1017,8 @@ pub(crate) async fn resolve_inject_entries(
 /// forge's git host, with the same source rendered as git's Basic form. It
 /// matches every request to the git host; the forge decides what the
 /// credential may do. A twin is derived only when the stored network policy
-/// already reaches the git host, because the entry makes its host reachable.
+/// already reaches the git host, because the entry makes its host reachable,
+/// and only when no other entry sets `Authorization` there.
 fn git_twins(
     integrations: &crate::integrations::IntegrationBroker,
     policy: Option<&engram_core::types::IntegrationPolicy>,
@@ -1056,10 +1057,14 @@ fn git_twins(
             graphql_operation: String::new(),
             graphql_field: String::new(),
         };
-        let same_credential = |t: &engram_core::types::IntegrationInject| {
-            t.mint_source == twin.mint_source && t.secret_ref == twin.secret_ref
-        };
-        if reaches(git.host) && !twins.iter().any(same_credential) {
+        // An entry that already sets the header on the git host (a stored
+        // one, or an earlier twin) wins: two would refuse every request.
+        let taken = policy
+            .injects
+            .iter()
+            .chain(&twins)
+            .any(|other| crate::session_credentials::sets_same_header(&twin, other));
+        if reaches(git.host) && !taken {
             twins.push(twin);
         }
     }
@@ -2030,6 +2035,43 @@ mod credential_tests {
         assert!(git_twins(&broker(), Some(&no_reach)).is_empty());
         no_reach.network.default = engram_core::types::image::NetworkDefault::Allow;
         assert_eq!(git_twins(&broker(), Some(&no_reach)).len(), 1);
+    }
+
+    /// Only one entry may set `Authorization` on the git host, or the proxy
+    /// refuses every request there. A stored entry for the git host wins
+    /// over the twin, and the first of two API credentials gets the twin. A
+    /// session value on the API host is a whole header value, so it gets no
+    /// twin.
+    #[test]
+    fn the_twin_is_the_only_authorization_on_the_git_host() {
+        let session_value = |hosts: &[&str]| IntegrationInject {
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            header_template: "{}".into(),
+            session_value: Some("GIT_AUTH".into()),
+            methods: vec![],
+            path_globs: vec![],
+            ..api_entry(None, "")
+        };
+        let api = api_entry(Some(github_connection()), "");
+
+        let own_git_value = reaching_github(vec![api.clone(), session_value(&["github.com"])]);
+        assert!(git_twins(&broker(), Some(&own_git_value)).is_empty());
+        let other_header = reaching_github(vec![
+            api.clone(),
+            IntegrationInject {
+                header_name: "X-Trace".into(),
+                ..session_value(&["github.com"])
+            },
+        ]);
+        assert_eq!(git_twins(&broker(), Some(&other_header)).len(), 1);
+
+        let api_value = reaching_github(vec![session_value(&["api.github.com"])]);
+        assert!(git_twins(&broker(), Some(&api_value)).is_empty());
+
+        let two = reaching_github(vec![api, api_entry(None, "github-pat")]);
+        let twins = git_twins(&broker(), Some(&two));
+        assert_eq!(twins.len(), 1);
+        assert_eq!(twins[0].mint_source, Some(github_connection()));
     }
 
     /// The twin starts with no credential and already stale, so boot and
