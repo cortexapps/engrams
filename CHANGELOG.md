@@ -34,6 +34,12 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   to the git host, `github.com`. The guest holds no git credential and no credential
   helper. A profile's network allow-list must include `github.com` for git to work, as
   before. What changes for such a session:
+  - git on the git host uses the session's GitHub credential, whatever its kind: a GitHub
+    App installation token, a user's OAuth or personal token, a connector OAuth token, a
+    federated token or a static secret. Before this release git always used the App
+    installation token. With a user-scoped credential, git acts as that user and can do
+    what that user's token allows, also when the profile grants less (for example, a
+    grant of read on issues with a personal token that can push still lets git push).
   - The proxy intercepts requests to the git host, as it already does for the API host.
     A client in the session that does not use the system trust store (for example a JVM
     with its own certificate store) must trust the session's certificate authority to
