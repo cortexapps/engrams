@@ -1464,10 +1464,17 @@ where
 ///   body ends.
 fn validate_header_block(head: &[u8]) -> Result<(), InterceptError> {
     let mut previous = 0_u8;
-    for byte in head {
+    for (index, byte) in head.iter().enumerate() {
         if *byte == b'\n' && previous != b'\r' {
             return Err(InterceptError::MalformedHeaderBlock {
                 reason: "bare line feed",
+            });
+        }
+        // RFC 9112 section 2.2: a CR not followed by LF is not a line end,
+        // and an upstream may still read it as one.
+        if *byte == b'\r' && head.get(index + 1) != Some(&b'\n') {
+            return Err(InterceptError::MalformedHeaderBlock {
+                reason: "bare carriage return",
             });
         }
         previous = *byte;
@@ -2598,6 +2605,10 @@ mod hardening_tests {
             (
                 &b"GET /v1 HTTP/1.1\r\nHost: api.example\nHost: attacker.example\r\n\r\n"[..],
                 "bare line feed",
+            ),
+            (
+                &b"GET /v1 HTTP/1.1\r\nHost: api.example\rHost: attacker.example\r\n\r\n"[..],
+                "bare carriage return",
             ),
             (
                 &b"GET /v1 HTTP/1.1\r\nHost: api.example\r\n Host: attacker.example\r\n\r\n"[..],
