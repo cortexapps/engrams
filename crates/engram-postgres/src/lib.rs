@@ -7499,15 +7499,6 @@ impl MetadataStore for PostgresStore {
         row.map(|r| row::session_secrets_from_row(&r)).transpose()
     }
 
-    async fn delete_session_egress_values(&self, session_id: SessionId) -> Result<(), MetaError> {
-        sqlx::query("DELETE FROM session_egress_values WHERE session_id = $1")
-            .bind(session_id.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(())
-    }
-
     // ---- session capabilities (ADR 0056) ----
 
     async fn bind_session_capabilities(

@@ -1592,7 +1592,13 @@ mod credential_tests {
         );
 
         // Once the session ends, its values are gone.
-        meta.delete_session_egress_values(session).await.unwrap();
+        meta.transition_session(
+            session,
+            engram_core::types::session::SessionState::Failed,
+            engram_core::types::session::BindingDisposition::Detach,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             resolve_inject_entries(&state, session, Some(&policy), "test/image:v1").await,
             Err(ApiError::Internal(_))

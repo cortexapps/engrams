@@ -933,6 +933,20 @@ async fn create_session_with_egress_seals_the_value() {
         assert!(!shown.contains(VALUE), "{shown}");
     }
 
+    // Deleting the session ends it, and the terminal session holds no value.
+    client
+        .delete_session(app::DeleteSessionRequest {
+            session_id: sid.to_string(),
+        })
+        .await
+        .expect("DeleteSession");
+    assert!(meta.get_session(sid).await.unwrap().status.is_terminal());
+    assert!(meta
+        .get_session_egress_values(sid)
+        .await
+        .expect("sealed read")
+        .is_none());
+
     server.abort();
 }
 

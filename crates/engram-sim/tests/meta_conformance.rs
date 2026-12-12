@@ -917,10 +917,13 @@ async fn session_labels(ctx: &Ctx) {
 }
 
 /// The sealed egress header values ride the create transaction, read back
-/// byte for byte, are absent for a create that gave none, and go away on an
-/// explicit delete (idempotent) and with the session row (PG: ON DELETE
-/// CASCADE).
+/// byte for byte, are absent for a create that gave none, and survive
+/// non-terminal transitions. Every write of a terminal status deletes them
+/// in the same transaction, whichever store method makes it (PG: the
+/// `sessions_terminal_drops_egress_values` trigger), and a deleted session
+/// row takes them along (PG: ON DELETE CASCADE).
 async fn session_egress_values(ctx: &Ctx) {
+    use engram_core::types::teleport::*;
     let meta = &ctx.meta;
     let host = HostId::new();
     meta.upsert_host(host_record(host, "conf-egress-values", ctx.clock.now_utc()))
@@ -928,7 +931,7 @@ async fn session_egress_values(ctx: &Ctx) {
         .unwrap();
     let mut hb = heartbeat_fixture();
     hb.utilization =
-        serde_json::from_value(serde_json::json!({"allocatable_mib": 8192})).expect("utilization");
+        serde_json::from_value(serde_json::json!({"allocatable_mib": 65536})).expect("utilization");
     meta.touch_host_heartbeat(host, hb).await.unwrap();
 
     let sealed = |sid: SessionId, byte: u8| engram_core::types::SessionSecrets {
@@ -939,43 +942,40 @@ async fn session_egress_values(ctx: &Ctx) {
         key_id: format!("kek-{byte}"),
         created_at: ctx.clock.now_utc(),
     };
-    let ws = |sid: SessionId, values: Option<engram_core::types::SessionSecrets>| {
-        engram_core::traits::metadata::SessionCreateWriteSet {
-            session_id: sid,
-            spec: spec("conf:egress-values"),
-            mem_budget_mib: 1024,
-            cpu_budget_vcpus: 1,
-            sealed_secrets: None,
-            sealed_egress_values: values,
-            capabilities: Vec::new(),
-            integration_policy_json: None,
-            runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
-                Vec::new(),
-                None,
-                None,
-                Vec::new(),
-            ),
-            oauth_binding: None,
-            labels: Default::default(),
-        }
+    let held = |sid: SessionId| async move {
+        meta.get_session_egress_values(sid).await.unwrap().is_some()
     };
-
-    let (with, without, cascaded) = (SessionId::new(), SessionId::new(), SessionId::new());
-    for (sid, values) in [
-        (with, Some(sealed(with, 1))),
-        (without, None),
-        (cascaded, Some(sealed(cascaded, 2))),
-    ] {
+    // A placed create with values, optionally driven to Active.
+    let create = |byte: u8, active: bool| async move {
+        let sid = SessionId::new();
         let d = meta
-            .reserve_and_persist_create(ws(sid, values), &[host], 0)
+            .reserve_and_persist_create(
+                egress_values_write_set(sid, Some(sealed(sid, byte))),
+                &[host],
+                0,
+            )
             .await
             .unwrap();
         assert!(matches!(
             d,
             engram_core::traits::metadata::CreateDisposition::Placed(_)
         ));
-    }
+        if active {
+            meta.transition_session_created(sid, engram_core::SandboxId::new())
+                .await
+                .unwrap();
+            meta.transition_session(sid, SessionState::Active, BindingDisposition::Retain)
+                .await
+                .unwrap();
+            assert!(
+                held(sid).await,
+                "a non-terminal transition keeps the values"
+            );
+        }
+        sid
+    };
 
+    let with = create(1, false).await;
     let got = meta
         .get_session_egress_values(with)
         .await
@@ -987,26 +987,90 @@ async fn session_egress_values(ctx: &Ctx) {
     assert_eq!(got.nonce, want.nonce);
     assert_eq!(got.ciphertext, want.ciphertext);
     assert_eq!(got.key_id, want.key_id);
-    assert!(meta
-        .get_session_egress_values(without)
+
+    let without = SessionId::new();
+    meta.reserve_and_persist_create(egress_values_write_set(without, None), &[host], 0)
+        .await
+        .unwrap();
+    assert!(!held(without).await);
+
+    // `transition_session`: a boot that fails before the session runs.
+    meta.transition_session(with, SessionState::Failed, BindingDisposition::Detach)
+        .await
+        .unwrap();
+    assert!(!held(with).await, "failed");
+
+    // `fenced_transition_session`: host loss ends in dead.
+    let dead = create(2, true).await;
+    meta.fenced_transition_session(dead, 0, SessionState::Dead, BindingDisposition::Detach)
         .await
         .unwrap()
-        .is_none());
+        .expect("fence holds");
+    assert!(!held(dead).await, "dead");
 
-    meta.delete_session_egress_values(with).await.unwrap();
+    // `fenced_transition_session_with_events`: the destroy op's completed.
+    let completed = create(3, true).await;
+    meta.fenced_transition_session_with_events(
+        completed,
+        0,
+        SessionState::Completed,
+        BindingDisposition::Detach,
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    assert!(!held(completed).await, "completed");
+
+    // `teleport_settle`: a failed teleport that leaves the session dead.
+    let req = teleport_admission_fixture_with(ctx, |sid| Some(sealed(sid, 4))).await;
+    let row = admit_teleport(ctx, req).await;
+    assert!(held(row.session_id).await);
     assert!(meta
-        .get_session_egress_values(with)
+        .teleport_settle(
+            row.id,
+            0,
+            TeleportSettle {
+                error: "lost".into(),
+                session: Some(SessionState::Dead),
+                entomb_source: false,
+            },
+        )
         .await
-        .unwrap()
-        .is_none());
-    meta.delete_session_egress_values(with).await.unwrap();
+        .unwrap());
+    assert_eq!(
+        meta.get_session(row.session_id).await.unwrap().status,
+        SessionState::Dead
+    );
+    assert!(!held(row.session_id).await, "teleport settled dead");
 
+    let cascaded = create(5, false).await;
     meta.delete_pending_session(cascaded).await.unwrap();
-    assert!(meta
-        .get_session_egress_values(cascaded)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(!held(cascaded).await, "deleted row");
+}
+
+fn egress_values_write_set(
+    sid: SessionId,
+    values: Option<engram_core::types::SessionSecrets>,
+) -> engram_core::traits::metadata::SessionCreateWriteSet {
+    engram_core::traits::metadata::SessionCreateWriteSet {
+        session_id: sid,
+        spec: spec("conf:egress-values"),
+        mem_budget_mib: 1024,
+        cpu_budget_vcpus: 1,
+        sealed_secrets: None,
+        sealed_egress_values: values,
+        capabilities: Vec::new(),
+        integration_policy_json: None,
+        runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+        oauth_binding: None,
+        labels: Default::default(),
+    }
 }
 
 /// Transition legality: illegal edges are Conflict, transitions return
@@ -6833,6 +6897,12 @@ conformance!(
 async fn teleport_admission_fixture(
     ctx: &Ctx,
 ) -> engram_core::types::teleport::TeleportAdmitRequest {
+    teleport_admission_fixture_with(ctx, |_| None).await
+}
+async fn teleport_admission_fixture_with(
+    ctx: &Ctx,
+    egress_values: impl FnOnce(SessionId) -> Option<engram_core::types::SessionSecrets>,
+) -> engram_core::types::teleport::TeleportAdmitRequest {
     use engram_core::types::teleport::*;
     let source = HostId::new();
     let dest = HostId::new();
@@ -6851,7 +6921,7 @@ async fn teleport_admission_fixture(
         mem_budget_mib: 4096,
         cpu_budget_vcpus: 2,
         sealed_secrets: None,
-        sealed_egress_values: None,
+        sealed_egress_values: egress_values(sid),
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(

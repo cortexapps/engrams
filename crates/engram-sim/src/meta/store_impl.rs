@@ -394,7 +394,7 @@ impl MetadataStore for SimMetadataStore {
         s.next_event_idx += 1;
         let recovery_epoch = s.recovery_epoch;
         db.session_events.entry(req.session_id).or_default().push(PersistedEvent {idx, kind:"status_changed".into(),payload:serde_json::json!({"type":"status_changed","from":"active","to":"evacuating","at":now,"idempotency_key":format!("teleport:{}:admitted",req.id)}),created_at:now,recovery_epoch,rewound_at:None});
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: req.session_id,
             from: SessionState::Active,
             to: SessionState::Evacuating,
@@ -564,6 +564,7 @@ impl MetadataStore for SimMetadataStore {
             s.session.status = target;
             s.session.sandbox_id = None;
             s.updated_at = now;
+            db.status_written(r.session_id, target);
             if let Some(idx) = append_event_idempotent_locked(
                 &mut db,
                 r.session_id,
@@ -711,7 +712,7 @@ impl MetadataStore for SimMetadataStore {
         row.session.last_active_at = now;
         row.binding_epoch += 1;
         let epoch = row.binding_epoch as u64;
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: id,
             from: SessionState::Pending,
             to: SessionState::Created,
@@ -910,7 +911,7 @@ impl MetadataStore for SimMetadataStore {
             row.queued_at = Some(now);
             row.queue_origin = Some(row.queue_origin.unwrap_or(QueueOrigin::Create));
         }
-        db.transition_log.push(log_entry);
+        db.log_transition(log_entry);
         drop(db);
         if reserves(current) && !reserves(target) {
             self.notify("placement_changed", "session_freed");
@@ -973,7 +974,7 @@ impl MetadataStore for SimMetadataStore {
         row.queue_origin = Some(QueueOrigin::Resume);
         row.queued_at = Some(now);
         row.session.last_active_at = now;
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: id,
             from: SessionState::Idle,
             to: SessionState::Queued,
@@ -1040,7 +1041,7 @@ impl MetadataStore for SimMetadataStore {
         row.session.status = SessionState::Pending;
         row.session.host_id = Some(host);
         row.session.last_active_at = now;
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: id,
             from: SessionState::Queued,
             to: SessionState::Pending,
@@ -2305,13 +2306,6 @@ impl MetadataStore for SimMetadataStore {
             .cloned())
     }
 
-    /// Deliberately idempotent — a missing row is fine.
-    async fn delete_session_egress_values(&self, session_id: SessionId) -> Result<(), MetaError> {
-        self.gate()?;
-        self.db.lock().session_egress_values.remove(&session_id);
-        Ok(())
-    }
-
     // ================= sessions: guarded / fenced / scan extras =========
 
     /// Reset strikes on `present`; +1 each `missing`; rows crossing
@@ -2479,7 +2473,7 @@ impl MetadataStore for SimMetadataStore {
             row.queued_at = Some(now);
             row.queue_origin = Some(row.queue_origin.unwrap_or(QueueOrigin::Create));
         }
-        db.transition_log.push(log_entry);
+        db.log_transition(log_entry);
         drop(db);
         if reserves(current) && !reserves(to) {
             self.notify("placement_changed", "session_freed");
@@ -2562,7 +2556,7 @@ impl MetadataStore for SimMetadataStore {
                     rewound_at: None,
                 });
         }
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: session_id,
             from: current,
             to,

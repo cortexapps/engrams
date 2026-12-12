@@ -1585,12 +1585,6 @@ async fn destroy(ctx: &OpCtx<'_>) -> OpOutcome {
                     tracing::warn!(session_id = %id, error = %e,
                         "delete_broker_token failed; ON DELETE CASCADE is the backstop");
                 }
-                // The caller's header values are not needed once the
-                // session can no longer run.
-                if let Err(e) = state.services.meta.delete_session_egress_values(id).await {
-                    tracing::warn!(session_id = %id, error = %e,
-                        "delete_session_egress_values failed; ON DELETE CASCADE is the backstop");
-                }
             }
             Err(engram_core::MetaError::Conflict(msg)) if msg.starts_with("fenced:") => {
                 return OpOutcome::Failed("fenced at the terminal transition".into());

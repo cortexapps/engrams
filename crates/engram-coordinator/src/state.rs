@@ -3260,9 +3260,6 @@ pub(crate) mod tests {
         async fn delete_session_secrets(&self, _: SessionId) -> Result<(), MetaError> {
             Ok(())
         }
-        async fn delete_session_egress_values(&self, _: SessionId) -> Result<(), MetaError> {
-            Ok(())
-        }
 
         // ADR 0079: the op log — delegate to the reference in-memory
         // implementation so claim exclusion, epoch bumps, and fenced

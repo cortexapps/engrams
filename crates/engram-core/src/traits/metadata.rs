@@ -3281,18 +3281,15 @@ pub trait MetadataStore: Send + Sync {
     async fn delete_session_secrets(&self, session_id: SessionId) -> Result<(), MetaError>;
 
     /// The sealed header values of the session's typed egress field
-    /// (`session_egress_values`), or `None` when the create gave none.
-    /// The write happens inside `reserve_and_persist_create`'s transaction.
+    /// (`session_egress_values`), or `None` when the create gave none or
+    /// the session is terminal. The row is written inside
+    /// `reserve_and_persist_create`'s transaction and deleted by the store
+    /// in the same transaction as the session's terminal transition.
     async fn get_session_egress_values(
         &self,
         _session_id: SessionId,
     ) -> Result<Option<SessionSecrets>, MetaError> {
         unimplemented!("get_session_egress_values")
-    }
-    /// Delete the sealed header values when the session ends. Idempotent.
-    /// The table's `ON DELETE CASCADE` is the backstop.
-    async fn delete_session_egress_values(&self, _session_id: SessionId) -> Result<(), MetaError> {
-        unimplemented!("delete_session_egress_values")
     }
 
     // ---- session capabilities (ADR 0056) ----
