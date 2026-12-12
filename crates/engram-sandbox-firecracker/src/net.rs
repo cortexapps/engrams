@@ -282,9 +282,10 @@ mod guest_policy;
 
 use guest_policy::REDIRECTED;
 pub use guest_policy::{
-    guest_chain_rules, is_jump_to, parse_save, restore_script, Family, GuestPorts, OwnedChain,
-    GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN,
-    GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
+    guest_chain_rules, is_jump_to, parse_save, policy_drift, restore_script, Drift, Family,
+    GuestPorts, InstalledPolicy, OwnedChain, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN,
+    GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN, GUEST_RAW_CHAIN, GUEST_TRANSIT6_CHAIN,
+    GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 
 /// Name prefix of a guest TAP: a cold-path TAP in the host root netns,
@@ -501,14 +502,44 @@ fn disable_ipv6(iface: &str) -> Result<(), NetError> {
     std::fs::write(&path, b"1").map_err(|e| NetError::Io(format!("write {path}"), e))
 }
 
+/// The installed guest network policy: the ports it was built from and
+/// the chains as installed. [`reassert_guest_policy`] keeps it in place.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct GuestPolicy {
+    ports: GuestPorts,
+    installed: InstalledPolicy,
+}
+
+/// FC networking is Linux-only; no policy is ever installed elsewhere.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub struct GuestPolicy(());
+
+#[cfg(target_os = "linux")]
+fn has_ipv6() -> bool {
+    std::path::Path::new("/proc/sys/net/ipv6").exists()
+}
+
+/// The live IPv4 ruleset and, on a kernel with IPv6, the IPv6 one.
+#[cfg(target_os = "linux")]
+async fn save_both() -> Result<(String, Option<String>), NetError> {
+    let save4 = iptables_save(Family::V4).await?;
+    let save6 = match has_ipv6() {
+        true => Some(iptables_save(Family::V6).await?),
+        false => None,
+    };
+    Ok((save4, save6))
+}
+
 /// Install the guest policy (see [`guest_chain_rules`]) over the live
 /// ruleset: one `iptables-restore`, then one `ip6tables-restore` when
-/// the kernel has IPv6.
+/// the kernel has IPv6. Returns the chains as installed.
 #[cfg(target_os = "linux")]
-async fn install_guest_policy(ports: &GuestPorts) -> Result<(), NetError> {
+async fn install_guest_policy(ports: &GuestPorts) -> Result<InstalledPolicy, NetError> {
     let rules = guest_chain_rules(ports);
     for family in [Family::V4, Family::V6] {
-        if family == Family::V6 && !std::path::Path::new("/proc/sys/net/ipv6").exists() {
+        if family == Family::V6 && !has_ipv6() {
             continue;
         }
         let mut attempt = 1;
@@ -536,7 +567,8 @@ async fn install_guest_policy(ports: &GuestPorts) -> Result<(), NetError> {
             }
         }
     }
-    Ok(())
+    let (save4, save6) = save_both().await?;
+    Ok(InstalledPolicy::from_saves(&save4, save6.as_deref()))
 }
 
 /// The restore input line `iptables-restore` names in its error: "Error
@@ -616,7 +648,7 @@ pub async fn host_startup(
     dns_port: Option<u16>,
     guest_gateway_port: Option<u16>,
     guest_otel_port: Option<u16>,
-) -> Result<(), NetError> {
+) -> Result<GuestPolicy, NetError> {
     // The warm path's per-VM netns forwards guest packets to its veth,
     // and a new netns copies `ip_forward` from the root netns. The root
     // FORWARD chains still drop every guest packet. REDIRECT delivers to
@@ -630,6 +662,20 @@ pub async fn host_startup(
     }
     // Guests that outlive a host-agent restart keep the interfaces an
     // earlier build made; new ones get IPv6 disabled at provision.
+    disable_guest_ipv6().await?;
+    let ports = GuestPorts::new(proxy_port, dns_port, guest_gateway_port, guest_otel_port);
+    let installed = install_guest_policy(&ports).await?;
+    Ok(GuestPolicy { ports, installed })
+}
+
+/// Disable IPv6 on every guest interface of the root netns that has it
+/// enabled. Returns those interfaces.
+#[cfg(target_os = "linux")]
+async fn disable_guest_ipv6() -> Result<Vec<String>, NetError> {
+    if !has_ipv6() {
+        return Ok(Vec::new());
+    }
+    let mut enabled = Vec::new();
     let mut entries = tokio::fs::read_dir("/sys/class/net")
         .await
         .map_err(|e| NetError::Io("read /sys/class/net".into(), e))?;
@@ -639,22 +685,46 @@ pub async fn host_startup(
         .map_err(|e| NetError::Io("read /sys/class/net".into(), e))?
     {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_guest_iface(&name) {
-            match disable_ipv6(&name) {
-                // The interface went away after the listing.
-                Err(NetError::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                other => other?,
-            }
+        if !is_guest_iface(&name) {
+            continue;
+        }
+        let path = format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6");
+        let result = match tokio::fs::read_to_string(&path).await {
+            Ok(v) if v.trim() == "1" => continue,
+            Ok(_) => disable_ipv6(&name),
+            Err(e) => Err(NetError::Io(format!("read {path}"), e)),
+        };
+        match result {
+            Ok(()) => enabled.push(name),
+            // The interface went away after the listing.
+            Err(NetError::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
+    Ok(enabled)
+}
 
-    install_guest_policy(&GuestPorts::new(
-        proxy_port,
-        dns_port,
-        guest_gateway_port,
-        guest_otel_port,
-    ))
-    .await
+/// Check the installed guest policy against the live rulesets and the
+/// guest interfaces, and repair what changed: IPv6 is disabled again on
+/// each guest interface that has it, and the whole policy is installed
+/// again when a jump is no longer first in its hook or an owned chain
+/// changed. Other components (a DNS cache, kube-proxy, a container
+/// runtime) insert rules at the top of the hooks at any time. Returns
+/// what was repaired. Costs two `*-save` spawns when nothing changed.
+#[cfg(target_os = "linux")]
+pub async fn reassert_guest_policy(policy: &mut GuestPolicy) -> Result<Vec<Drift>, NetError> {
+    let (save4, save6) = save_both().await?;
+    let mut drift = policy_drift(&policy.installed, &save4, save6.as_deref());
+    if !drift.is_empty() {
+        policy.installed = install_guest_policy(&policy.ports).await?;
+    }
+    drift.extend(
+        disable_guest_ipv6()
+            .await?
+            .into_iter()
+            .map(Drift::Ipv6Enabled),
+    );
+    Ok(drift)
 }
 
 /// Extract the TCP port a guest must be let through to for the
@@ -1466,9 +1536,20 @@ pub async fn host_startup(
     _dns_port: Option<u16>,
     _guest_gateway_port: Option<u16>,
     _guest_otel_port: Option<u16>,
-) -> Result<(), NetError> {
+) -> Result<GuestPolicy, NetError> {
     Err(NetError::Spawn(
         "host_startup".into(),
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "FC networking is Linux-only",
+        ),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn reassert_guest_policy(_policy: &mut GuestPolicy) -> Result<Vec<Drift>, NetError> {
+    Err(NetError::Spawn(
+        "reassert_guest_policy".into(),
         std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "FC networking is Linux-only",

@@ -15,9 +15,10 @@
 use engram_core::SandboxId;
 use engram_sandbox_firecracker::net::{
     harden_reattached_netns, host_startup, is_jump_to, netns_filter_script, netns_name_for,
-    parse_save, provision_netns, tap_name_for, teardown_netns, veth_names_for, Family,
-    NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN,
-    GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN, GUEST_TRANSIT6_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
+    parse_save, provision_netns, reassert_guest_policy, tap_name_for, teardown_netns,
+    veth_names_for, Drift, Family, NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN,
+    GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN, GUEST_TRANSIT6_CHAIN,
+    GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 use parking_lot::Mutex;
 
@@ -235,6 +236,81 @@ async fn guest_chains_jump_from_the_top_of_each_hook_and_reapply_cleanly() {
         );
     }
 
+    cleanup();
+}
+
+/// A guest-named interface the re-assert test creates.
+const TEST_IFACE: &str = "tap-engr-gnitst";
+
+/// After startup, another component puts an ACCEPT above the owned jump
+/// in filter INPUT and FORWARD, flushes the IPv6 chain, and a guest
+/// interface gets IPv6 back. One re-assert repairs all of it; the next
+/// finds nothing.
+#[tokio::test]
+#[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
+async fn reassert_repairs_what_other_components_change() {
+    if !require_root() {
+        return;
+    }
+    cleanup();
+    let _ = std::process::Command::new("ip")
+        .args(["link", "del", TEST_IFACE])
+        .output();
+
+    let mut policy = host_startup(Some(9443), Some(5353), None, None)
+        .await
+        .expect("host_startup");
+    assert_eq!(
+        reassert_guest_policy(&mut policy).await.expect("reassert"),
+        vec![]
+    );
+
+    for hook in ["INPUT", "FORWARD"] {
+        must_iptables(&format!(
+            "-I {hook} 1 -i tap-engr-+ -j ACCEPT -m comment --comment engram-test-other-agent"
+        ));
+    }
+    let flushed = xtables(Family::V6, &["-t", "raw", "-F", GUEST_RAW6_CHAIN.name]);
+    assert!(flushed.status.success());
+    let added = std::process::Command::new("ip")
+        .args(["link", "add", TEST_IFACE, "type", "dummy"])
+        .output()
+        .expect("ip link add");
+    assert!(added.status.success(), "{added:?}");
+    std::fs::write(
+        format!("/proc/sys/net/ipv6/conf/{TEST_IFACE}/disable_ipv6"),
+        b"0",
+    )
+    .expect("enable IPv6");
+
+    let drift = reassert_guest_policy(&mut policy).await.expect("reassert");
+    for want in [
+        Drift::JumpNotFirst(&GUEST_INPUT_CHAIN),
+        Drift::JumpNotFirst(&GUEST_FORWARD_CHAIN),
+        Drift::ChainChanged(&GUEST_RAW6_CHAIN),
+        Drift::Ipv6Enabled(TEST_IFACE.to_string()),
+    ] {
+        assert!(drift.contains(&want), "{want} not in {drift:?}");
+    }
+    assert_jump_on_top();
+    assert_eq!(
+        family_rules(Family::V6, "raw", GUEST_RAW6_CHAIN.name).len(),
+        2
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{TEST_IFACE}/disable_ipv6"))
+            .expect("read disable_ipv6")
+            .trim(),
+        "1"
+    );
+    assert_eq!(
+        reassert_guest_policy(&mut policy).await.expect("reassert"),
+        vec![]
+    );
+
+    let _ = std::process::Command::new("ip")
+        .args(["link", "del", TEST_IFACE])
+        .output();
     cleanup();
 }
 

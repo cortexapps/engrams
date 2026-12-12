@@ -994,13 +994,13 @@ impl FirecrackerBackend {
             .join(AuxRoDrive::staged_file_name(sha)))
     }
 
-    /// Apply once-per-host networking setup: enable IP forwarding,
-    /// install the inter-VM block rule. Idempotent — safe to call
-    /// from a coordinator restart. No-op when `config.net_pool` is
-    /// None (tests / disabled-networking deployments).
-    pub async fn host_startup(&self) -> Result<(), SandboxError> {
+    /// Install the host-wide guest network policy (see
+    /// [`net::host_startup`]). Idempotent. Returns the installed policy
+    /// for [`net::reassert_guest_policy`], or `None` when
+    /// `config.net_pool` is `None` (guests have no network).
+    pub async fn host_startup(&self) -> Result<Option<net::GuestPolicy>, SandboxError> {
         if self.config.net_pool.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         // ADR 0019 / #526 phase 2: when in-guest OTLP export is
         // configured, pinhole the collector port so the guest's dial
@@ -1027,6 +1027,7 @@ impl FirecrackerBackend {
             guest_otel_port,
         )
         .await
+        .map(Some)
         .map_err(SandboxError::from)
     }
 

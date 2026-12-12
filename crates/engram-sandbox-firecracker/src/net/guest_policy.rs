@@ -113,7 +113,7 @@ impl GuestPorts {
 }
 
 /// The address family of a ruleset: `iptables` or `ip6tables`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Family {
     V4,
     V6,
@@ -442,6 +442,114 @@ pub fn restore_script(
     script
 }
 
+/// The owned chain bodies as `iptables-save` printed them right after
+/// an install. A re-assert compares the live bodies with these, so the
+/// comparison does not depend on how iptables normalises a rule.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstalledPolicy {
+    bodies: BTreeMap<(Family, &'static str, &'static str), Vec<String>>,
+}
+
+impl InstalledPolicy {
+    /// Snapshot the owned chains of `save4` and, when the kernel has IPv6,
+    /// `save6`.
+    pub fn from_saves(save4: &str, save6: Option<&str>) -> Self {
+        let mut bodies = BTreeMap::new();
+        for chain in OWNED_CHAINS {
+            if let Some(save) = save_of(chain.family, save4, save6) {
+                bodies.insert(
+                    (chain.family, chain.table, chain.name),
+                    chain_body(&parse_save(save), chain),
+                );
+            }
+        }
+        Self { bodies }
+    }
+}
+
+/// A change to the installed guest policy that a re-assert repairs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Drift {
+    /// The first rule of the hook is not the jump to the chain: another
+    /// component inserted a rule above it, or removed the jump.
+    JumpNotFirst(&'static OwnedChain),
+    /// The chain holds other rules than the install put in it.
+    ChainChanged(&'static OwnedChain),
+    /// A guest interface has IPv6 enabled.
+    Ipv6Enabled(String),
+}
+
+impl std::fmt::Display for Drift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Drift::JumpNotFirst(c) => write!(
+                f,
+                "{:?} {} {}: the first rule is not the jump to {}",
+                c.family, c.table, c.hook, c.name
+            ),
+            Drift::ChainChanged(c) => {
+                write!(
+                    f,
+                    "{:?} {} {}: the rules changed",
+                    c.family, c.table, c.name
+                )
+            }
+            Drift::Ipv6Enabled(iface) => write!(f, "{iface}: IPv6 is enabled"),
+        }
+    }
+}
+
+fn save_of<'a>(family: Family, save4: &'a str, save6: Option<&'a str>) -> Option<&'a str> {
+    match family {
+        Family::V4 => Some(save4),
+        Family::V6 => save6,
+    }
+}
+
+fn chain_body(saved: &BTreeMap<String, Vec<String>>, chain: &OwnedChain) -> Vec<String> {
+    saved
+        .get(chain.table)
+        .into_iter()
+        .flatten()
+        .filter(|l| chain_of(l) == Some(chain.name))
+        .cloned()
+        .collect()
+}
+
+/// How the live rulesets differ from `installed`: for each owned chain,
+/// whether the jump is still the first rule of its hook, and whether the
+/// chain still holds exactly the installed rules. `save6` is `None` on a
+/// kernel without IPv6.
+pub fn policy_drift(installed: &InstalledPolicy, save4: &str, save6: Option<&str>) -> Vec<Drift> {
+    let saved4 = parse_save(save4);
+    let saved6 = save6.map(parse_save);
+    let mut drift = Vec::new();
+    for chain in OWNED_CHAINS {
+        let saved = match chain.family {
+            Family::V4 => &saved4,
+            Family::V6 => match &saved6 {
+                Some(s) => s,
+                None => continue,
+            },
+        };
+        let first = saved
+            .get(chain.table)
+            .into_iter()
+            .flatten()
+            .find(|l| chain_of(l) == Some(chain.hook));
+        if !first.is_some_and(|l| is_jump_to(l, chain)) {
+            drift.push(Drift::JumpNotFirst(chain));
+        }
+        let want = installed
+            .bodies
+            .get(&(chain.family, chain.table, chain.name));
+        if want != Some(&chain_body(saved, chain)) {
+            drift.push(Drift::ChainChanged(chain));
+        }
+    }
+    drift
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +814,75 @@ COMMIT
         assert!(
             !v4.contains("-A ENGRAM-GUEST-RAW -i tap-engr-+ -j DROP\n"),
             "{v4}"
+        );
+    }
+
+    /// The live ruleset after an install: the result of the restore.
+    fn installed_save() -> (String, String) {
+        let mut save4 = String::new();
+        let mut save6 = String::new();
+        for (family, out) in [(Family::V4, &mut save4), (Family::V6, &mut save6)] {
+            let script = restore_script(family, &guest_chain_rules(&ports()), "");
+            for line in script.lines() {
+                // The restore inserts each jump at 1, which `-A` here
+                // stands for: nothing else is in the hooks.
+                let line =
+                    line.replacen("-I ", "-A ", 1)
+                        .replacen(" 1 -m comment", " -m comment", 1);
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        (save4, save6)
+    }
+
+    #[test]
+    fn an_unchanged_ruleset_has_no_drift() {
+        let (save4, save6) = installed_save();
+        let installed = InstalledPolicy::from_saves(&save4, Some(&save6));
+        assert_eq!(policy_drift(&installed, &save4, Some(&save6)), vec![]);
+        // Without IPv6, the IPv6 chains are not checked.
+        let v4_only = InstalledPolicy::from_saves(&save4, None);
+        assert_eq!(policy_drift(&v4_only, &save4, None), vec![]);
+    }
+
+    /// Another component inserts an ACCEPT at the top of filter INPUT and
+    /// FORWARD after the install, and one more rule lands in an owned
+    /// chain.
+    #[test]
+    fn a_rule_above_the_jump_or_in_a_chain_is_drift() {
+        let (save4, save6) = installed_save();
+        let installed = InstalledPolicy::from_saves(&save4, Some(&save6));
+        let moved = save4
+            .replacen(
+                "*filter\n",
+                "*filter\n-A INPUT -p udp --dport 53 -j ACCEPT\n",
+                1,
+            )
+            .replacen("*filter\n", "*filter\n-A FORWARD -j KUBE-FORWARD\n", 1)
+            .replacen(
+                "*mangle\n",
+                "*mangle\n-A ENGRAM-GUEST-LOCAL -i tap-engr-+ -j ACCEPT\n",
+                1,
+            );
+        assert_eq!(
+            policy_drift(&installed, &moved, Some(&save6)),
+            vec![
+                Drift::ChainChanged(&GUEST_LOCAL_CHAIN),
+                Drift::JumpNotFirst(&GUEST_INPUT_CHAIN),
+                Drift::JumpNotFirst(&GUEST_FORWARD_CHAIN),
+            ]
+        );
+        // A flushed IPv6 ruleset loses both jumps and both chains.
+        let flushed6 = "*raw\nCOMMIT\n*mangle\nCOMMIT\n";
+        assert_eq!(
+            policy_drift(&installed, &save4, Some(flushed6)),
+            vec![
+                Drift::JumpNotFirst(&GUEST_RAW6_CHAIN),
+                Drift::ChainChanged(&GUEST_RAW6_CHAIN),
+                Drift::JumpNotFirst(&GUEST_TRANSIT6_CHAIN),
+                Drift::ChainChanged(&GUEST_TRANSIT6_CHAIN),
+            ]
         );
     }
 

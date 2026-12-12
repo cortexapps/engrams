@@ -484,12 +484,15 @@ async fn main() -> Result<(), HostAgentError> {
             ));
             // The guest network policy: without it a guest boots with no
             // isolation, so a host that cannot apply it must not serve.
-            fc.host_startup().await.map_err(|e| {
+            let guest_policy = fc.host_startup().await.map_err(|e| {
                 HostAgentError::Config(format!(
                     "FC host_startup (guest network policy): {e}. The host-agent needs \
                      root or CAP_NET_ADMIN, and iptables, iptables-restore and ip on PATH."
                 ))
             })?;
+            if let Some(policy) = guest_policy {
+                engram_host_agent::guest_net_policy::spawn(policy);
+            }
             fc_for_reattach = Some(fc.clone());
             fc
         }
