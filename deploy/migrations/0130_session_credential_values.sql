@@ -12,7 +12,7 @@
 -- that is rolled back).
 --
 -- Expand only: the previous build does not read or write this table.
-CREATE TABLE IF NOT EXISTS session_egress_values (
+CREATE TABLE IF NOT EXISTS session_credential_values (
     session_id   UUID        PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     wrapped_dek  BYTEA       NOT NULL,
     nonce        BYTEA       NOT NULL,
@@ -21,16 +21,16 @@ CREATE TABLE IF NOT EXISTS session_egress_values (
     created_at   TIMESTAMPTZ NOT NULL
 );
 
-CREATE OR REPLACE FUNCTION delete_terminal_session_egress_values() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION delete_terminal_session_credential_values() RETURNS trigger AS $$
 BEGIN
-    DELETE FROM session_egress_values WHERE session_id = NEW.id;
+    DELETE FROM session_credential_values WHERE session_id = NEW.id;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS sessions_terminal_drops_egress_values ON sessions;
-CREATE TRIGGER sessions_terminal_drops_egress_values
+DROP TRIGGER IF EXISTS sessions_terminal_drops_credential_values ON sessions;
+CREATE TRIGGER sessions_terminal_drops_credential_values
     AFTER UPDATE OF status ON sessions
     FOR EACH ROW
     WHEN (NEW.status IN ('completed', 'failed', 'dead'))
-    EXECUTE FUNCTION delete_terminal_session_egress_values();
+    EXECUTE FUNCTION delete_terminal_session_credential_values();

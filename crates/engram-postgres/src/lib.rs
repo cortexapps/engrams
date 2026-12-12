@@ -1615,10 +1615,10 @@ impl MetadataStore for PostgresStore {
             .await
             .map_err(db_err)?;
         }
-        if let Some(values) = ws.sealed_egress_values {
+        if let Some(values) = ws.sealed_credential_values {
             sqlx::query(
                 r#"
-                INSERT INTO session_egress_values
+                INSERT INTO session_credential_values
                     (session_id, wrapped_dek, nonce, ciphertext, key_id, created_at)
                 VALUES ($1, $2, $3, $4, $5, $6)
                 ON CONFLICT (session_id) DO UPDATE SET
@@ -7481,14 +7481,14 @@ impl MetadataStore for PostgresStore {
         Ok(())
     }
 
-    async fn get_session_egress_values(
+    async fn get_session_credential_values(
         &self,
         session_id: SessionId,
     ) -> Result<Option<SessionSecrets>, MetaError> {
         let row = sqlx::query(
             r#"
             SELECT session_id, wrapped_dek, nonce, ciphertext, key_id, created_at
-            FROM session_egress_values
+            FROM session_credential_values
             WHERE session_id = $1
             "#,
         )

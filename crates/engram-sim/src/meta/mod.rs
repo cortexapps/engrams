@@ -217,9 +217,9 @@ pub struct SimDb {
     pub enable_jobs: std::collections::BTreeMap<uuid::Uuid, EnableJobRow>,
     pub capture_jobs: std::collections::BTreeMap<engram_core::CaptureJobId, CaptureJobRow>,
     pub session_secrets: std::collections::BTreeMap<SessionId, SessionSecrets>,
-    /// PG: `session_egress_values`, PK `session_id`, ON DELETE CASCADE. No
+    /// PG: `session_credential_values`, PK `session_id`, ON DELETE CASCADE. No
     /// entry for a terminal session (see [`SimDb::log_transition`]).
-    pub session_egress_values: std::collections::BTreeMap<SessionId, SessionSecrets>,
+    pub session_credential_values: std::collections::BTreeMap<SessionId, SessionSecrets>,
     /// ADR 0023 in-guest forge broker tokens, keyed by session (PG:
     /// `session_broker_tokens`, PK `session_id`).
     pub broker_tokens:
@@ -291,8 +291,8 @@ impl SimDb {
     }
 
     /// Record a session status write. A terminal status drops the session's
-    /// sealed egress values under the same lock, as PG's
-    /// `sessions_terminal_drops_egress_values` trigger does in the same
+    /// sealed credential values under the same lock, as PG's
+    /// `sessions_terminal_drops_credential_values` trigger does in the same
     /// transaction.
     pub(crate) fn log_transition(&mut self, entry: TransitionLogEntry) {
         self.status_written(entry.session, entry.to);
@@ -306,7 +306,7 @@ impl SimDb {
         to: engram_core::types::session::SessionState,
     ) {
         if to.is_terminal() {
-            self.session_egress_values.remove(&session);
+            self.session_credential_values.remove(&session);
         }
     }
 }

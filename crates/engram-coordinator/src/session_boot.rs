@@ -128,7 +128,7 @@ pub(crate) struct BootInputs {
     /// The typed egress field's PLAINTEXT header values, carried like
     /// `deferred_session_secrets`: `boot_prepared` takes and seals them into
     /// the write set. The boot reads the sealed row, never this field.
-    pub egress_values: Option<crate::session_egress::HeaderValues>,
+    pub credential_values: Option<crate::session_egress::HeaderValues>,
     /// The create-time initial prompt. Read ONCE by `create_session_core`
     /// (right after the session row commits) to enqueue it onto the durable
     /// outbox via `send_prompt_core` — the same path every follow-up uses
@@ -220,7 +220,7 @@ pub(crate) async fn boot_on_reserved_host(
         integration_policy,
         selected_harness: _,
         deferred_session_secrets: _,
-        egress_values: _,
+        credential_values: _,
         // The create-time prompt was enqueued to the outbox by
         // `create_session_core`; the boot pipeline no longer delivers it.
         prompt: _,
@@ -1527,7 +1527,7 @@ mod credential_tests {
                 mem_budget_mib: 1024,
                 cpu_budget_vcpus: 1,
                 sealed_secrets: None,
-                sealed_egress_values: Some(sealed),
+                sealed_credential_values: Some(sealed),
                 capabilities: Vec::new(),
                 integration_policy_json: Some(serde_json::to_string(&policy).unwrap()),
                 runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(

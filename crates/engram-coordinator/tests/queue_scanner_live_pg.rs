@@ -74,7 +74,7 @@ async fn enqueue(
         mem_budget_mib,
         cpu_budget_vcpus,
         sealed_secrets: None,
-        sealed_egress_values: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -117,7 +117,7 @@ async fn reserve(
         mem_budget_mib,
         cpu_budget_vcpus,
         sealed_secrets: None,
-        sealed_egress_values: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(

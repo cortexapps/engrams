@@ -60,7 +60,7 @@ pub struct SessionCreateWriteSet {
     pub sealed_secrets: Option<SessionSecrets>,
     /// The header values of the typed egress field, KEK-sealed before this
     /// call like `sealed_secrets`. `None` when the request gave none.
-    pub sealed_egress_values: Option<SessionSecrets>,
+    pub sealed_credential_values: Option<SessionSecrets>,
     /// ADR 0056: profile-granted capabilities, already parsed + validated.
     pub capabilities: Vec<Capability>,
     /// ADR 0056 (B′): the compiled integration policy, pre-serialized to
@@ -3281,15 +3281,15 @@ pub trait MetadataStore: Send + Sync {
     async fn delete_session_secrets(&self, session_id: SessionId) -> Result<(), MetaError>;
 
     /// The sealed header values of the session's typed egress field
-    /// (`session_egress_values`), or `None` when the create gave none or
+    /// (`session_credential_values`), or `None` when the create gave none or
     /// the session is terminal. The row is written inside
     /// `reserve_and_persist_create`'s transaction and deleted by the store
     /// in the same transaction as the session's terminal transition.
-    async fn get_session_egress_values(
+    async fn get_session_credential_values(
         &self,
         _session_id: SessionId,
     ) -> Result<Option<SessionSecrets>, MetaError> {
-        unimplemented!("get_session_egress_values")
+        unimplemented!("get_session_credential_values")
     }
 
     // ---- session capabilities (ADR 0056) ----

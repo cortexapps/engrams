@@ -5,7 +5,7 @@
 //! [`compose`] turns the field into the session's [`IntegrationPolicy`],
 //! which holds the hosts, header names, expiries, and value keys, and a
 //! separate [`HeaderValues`] map that the create path seals into
-//! `session_egress_values`. The policy then takes the same persist, boot,
+//! `session_credential_values`. The policy then takes the same persist, boot,
 //! and resume path as any other session policy; `resolve_inject_entries`
 //! opens the sealed map to fill in each value.
 
@@ -55,7 +55,7 @@ impl std::fmt::Debug for HeaderCredential {
 
 /// The header values of one session, keyed by
 /// [`IntegrationInject::session_value`]. The plaintext of a
-/// `session_egress_values` row.
+/// `session_credential_values` row.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HeaderValues(BTreeMap<String, String>);
@@ -271,13 +271,13 @@ fn bad(message: String) -> ApiError {
     ApiError::BadRequest(message)
 }
 
-/// Seal the session's header values for `session_egress_values`.
+/// Seal the session's header values for `session_credential_values`.
 pub(crate) async fn seal(
     state: &SharedState,
     session_id: SessionId,
     values: &HeaderValues,
 ) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
-    crate::api::sessions::seal_session_json(state, session_id, values, "session egress values")
+    crate::api::sessions::seal_session_json(state, session_id, values, "session credential values")
         .await
 }
 
@@ -289,11 +289,12 @@ pub(crate) async fn load(
     match state
         .services
         .meta
-        .get_session_egress_values(session_id)
+        .get_session_credential_values(session_id)
         .await?
     {
         Some(row) => Ok(Some(
-            crate::api::sessions::open_session_json(state, row, "session egress values").await?,
+            crate::api::sessions::open_session_json(state, row, "session credential values")
+                .await?,
         )),
         None => Ok(None),
     }

@@ -826,8 +826,8 @@ impl MetadataStore for SimMetadataStore {
         if let Some(secrets) = ws.sealed_secrets {
             db.session_secrets.insert(ws.session_id, secrets);
         }
-        if let Some(values) = ws.sealed_egress_values {
-            db.session_egress_values.insert(ws.session_id, values);
+        if let Some(values) = ws.sealed_credential_values {
+            db.session_credential_values.insert(ws.session_id, values);
         }
         if !ws.capabilities.is_empty() {
             db.session_capabilities
@@ -861,7 +861,7 @@ impl MetadataStore for SimMetadataStore {
         if remove {
             db.sessions.remove(&session_id);
             // PG: the table's ON DELETE CASCADE.
-            db.session_egress_values.remove(&session_id);
+            db.session_credential_values.remove(&session_id);
         }
         Ok(())
     }
@@ -2293,7 +2293,7 @@ impl MetadataStore for SimMetadataStore {
         Ok(())
     }
 
-    async fn get_session_egress_values(
+    async fn get_session_credential_values(
         &self,
         session_id: SessionId,
     ) -> Result<Option<SessionSecrets>, MetaError> {
@@ -2301,7 +2301,7 @@ impl MetadataStore for SimMetadataStore {
         Ok(self
             .db
             .lock()
-            .session_egress_values
+            .session_credential_values
             .get(&session_id)
             .cloned())
     }

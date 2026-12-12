@@ -781,7 +781,7 @@ async fn session_labels(ctx: &Ctx) {
             mem_budget_mib: 1024,
             cpu_budget_vcpus: 1,
             sealed_secrets: None,
-            sealed_egress_values: None,
+            sealed_credential_values: None,
             capabilities: Vec::new(),
             integration_policy_json: None,
             runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -916,13 +916,13 @@ async fn session_labels(ctx: &Ctx) {
     );
 }
 
-/// The sealed egress header values ride the create transaction, read back
+/// The sealed credential values ride the create transaction, read back
 /// byte for byte, are absent for a create that gave none, and survive
 /// non-terminal transitions. Every write of a terminal status deletes them
 /// in the same transaction, whichever store method makes it (PG: the
-/// `sessions_terminal_drops_egress_values` trigger), and a deleted session
+/// `sessions_terminal_drops_credential_values` trigger), and a deleted session
 /// row takes them along (PG: ON DELETE CASCADE).
-async fn session_egress_values(ctx: &Ctx) {
+async fn session_credential_values(ctx: &Ctx) {
     use engram_core::types::teleport::*;
     let meta = &ctx.meta;
     let host = HostId::new();
@@ -943,14 +943,17 @@ async fn session_egress_values(ctx: &Ctx) {
         created_at: ctx.clock.now_utc(),
     };
     let held = |sid: SessionId| async move {
-        meta.get_session_egress_values(sid).await.unwrap().is_some()
+        meta.get_session_credential_values(sid)
+            .await
+            .unwrap()
+            .is_some()
     };
     // A placed create with values, optionally driven to Active.
     let create = |byte: u8, active: bool| async move {
         let sid = SessionId::new();
         let d = meta
             .reserve_and_persist_create(
-                egress_values_write_set(sid, Some(sealed(sid, byte))),
+                credential_values_write_set(sid, Some(sealed(sid, byte))),
                 &[host],
                 0,
             )
@@ -977,7 +980,7 @@ async fn session_egress_values(ctx: &Ctx) {
 
     let with = create(1, false).await;
     let got = meta
-        .get_session_egress_values(with)
+        .get_session_credential_values(with)
         .await
         .unwrap()
         .expect("sealed values persisted");
@@ -989,7 +992,7 @@ async fn session_egress_values(ctx: &Ctx) {
     assert_eq!(got.key_id, want.key_id);
 
     let without = SessionId::new();
-    meta.reserve_and_persist_create(egress_values_write_set(without, None), &[host], 0)
+    meta.reserve_and_persist_create(credential_values_write_set(without, None), &[host], 0)
         .await
         .unwrap();
     assert!(!held(without).await);
@@ -1049,7 +1052,7 @@ async fn session_egress_values(ctx: &Ctx) {
     assert!(!held(cascaded).await, "deleted row");
 }
 
-fn egress_values_write_set(
+fn credential_values_write_set(
     sid: SessionId,
     values: Option<engram_core::types::SessionSecrets>,
 ) -> engram_core::traits::metadata::SessionCreateWriteSet {
@@ -1059,7 +1062,7 @@ fn egress_values_write_set(
         mem_budget_mib: 1024,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
-        sealed_egress_values: values,
+        sealed_credential_values: values,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -1358,7 +1361,7 @@ async fn queue_fifo(ctx: &Ctx) {
         mem_budget_mib: 1024,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
-        sealed_egress_values: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -3393,7 +3396,7 @@ async fn a_host_without_reported_cores_has_no_cpu_gate(ctx: &Ctx) {
                 mem_budget_mib: 4096,
                 cpu_budget_vcpus: 2,
                 sealed_secrets: None,
-                sealed_egress_values: None,
+                sealed_credential_values: None,
                 capabilities: Vec::new(),
                 integration_policy_json: None,
                 runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -3434,7 +3437,7 @@ async fn session_budget_is_the_create_time_reservation(ctx: &Ctx) {
                 mem_budget_mib: 4096,
                 cpu_budget_vcpus: 2,
                 sealed_secrets: None,
-                sealed_egress_values: None,
+                sealed_credential_values: None,
                 capabilities: Vec::new(),
                 integration_policy_json: None,
                 runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -4581,7 +4584,10 @@ conformance!(
     super::resident_sandbox_assignments_state_matrix
 );
 conformance!(t_session_labels, super::session_labels);
-conformance!(t_session_egress_values, super::session_egress_values);
+conformance!(
+    t_session_credential_values,
+    super::session_credential_values
+);
 conformance!(t_session_lifecycle, super::session_lifecycle);
 conformance!(
     t_binding_disposition_contract,
@@ -4685,7 +4691,7 @@ async fn stale_pending_reservation(ctx: &Ctx) {
         mem_budget_mib: 2048,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
-        sealed_egress_values: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -6435,7 +6441,7 @@ async fn teleport_reservation_arm_counts_open_rows(ctx: &Ctx) {
         mem_budget_mib: 1,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
-        sealed_egress_values: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -6901,7 +6907,7 @@ async fn teleport_admission_fixture(
 }
 async fn teleport_admission_fixture_with(
     ctx: &Ctx,
-    egress_values: impl FnOnce(SessionId) -> Option<engram_core::types::SessionSecrets>,
+    credential_values: impl FnOnce(SessionId) -> Option<engram_core::types::SessionSecrets>,
 ) -> engram_core::types::teleport::TeleportAdmitRequest {
     use engram_core::types::teleport::*;
     let source = HostId::new();
@@ -6921,7 +6927,7 @@ async fn teleport_admission_fixture_with(
         mem_budget_mib: 4096,
         cpu_budget_vcpus: 2,
         sealed_secrets: None,
-        sealed_egress_values: egress_values(sid),
+        sealed_credential_values: credential_values(sid),
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(

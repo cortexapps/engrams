@@ -781,7 +781,7 @@ async fn boot_prepared(
         Some(overrides) => Some(seal_session_secrets(state, session_id, overrides).await?),
         None => None,
     };
-    let sealed_egress_values = match inputs.egress_values.take() {
+    let sealed_credential_values = match inputs.credential_values.take() {
         Some(values) => Some(crate::session_egress::seal(state, session_id, &values).await?),
         None => None,
     };
@@ -799,7 +799,7 @@ async fn boot_prepared(
         mem_budget_mib: memory_mib as i64,
         cpu_budget_vcpus: cpu_budget_vcpus as i32,
         sealed_secrets,
-        sealed_egress_values,
+        sealed_credential_values,
         capabilities: inputs.capabilities.clone(),
         integration_policy_json,
         // ADR 0077 phase 3: the session's boot inputs as ONE persisted
@@ -1018,7 +1018,7 @@ pub(crate) async fn prepare_from_grpc(
     identity_env: HashMap<String, String>,
     req: &CreateSessionRequest,
 ) -> Result<crate::session_boot::PreparedBoot, ApiError> {
-    let (integration_policy, egress_values) = crate::session_egress::compose(
+    let (integration_policy, credential_values) = crate::session_egress::compose(
         req.integration_policy.clone(),
         req.egress.as_ref(),
         state.services.clock.now_utc(),
@@ -1056,7 +1056,7 @@ pub(crate) async fn prepare_from_grpc(
         req.apps.clone(),
         req.capabilities.clone(),
         integration_policy,
-        egress_values,
+        credential_values,
         req.selected_harness.clone(),
     )
     .await
@@ -1381,7 +1381,7 @@ async fn prepare_inner(
     // ADR 0056 (B′): the orchestrator-compiled integration policy, if any.
     integration_policy: Option<engram_core::types::IntegrationPolicy>,
     // The typed egress field's header values, still to be sealed (create only).
-    egress_values: Option<crate::session_egress::HeaderValues>,
+    credential_values: Option<crate::session_egress::HeaderValues>,
     // ADR 0062: the selected harness name (catalog key) — resolved to the dyn_0
     // catalog mount + argv, and persisted so queue/resume can reconstruct it.
     selected_harness: Option<String>,
@@ -1578,7 +1578,7 @@ async fn prepare_inner(
             integration_policy,
             selected_harness,
             deferred_session_secrets,
-            egress_values,
+            credential_values,
             prompt: prompt.filter(|s| !s.is_empty()),
             harness_mode,
         },

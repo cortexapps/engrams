@@ -922,7 +922,7 @@ async fn create_session_with_egress_seals_the_value() {
     assert!(policy.injects[0].expires_at.is_some());
 
     let sealed = meta
-        .get_session_egress_values(sid)
+        .get_session_credential_values(sid)
         .await
         .expect("sealed read")
         .expect("sealed row persisted");
@@ -955,7 +955,7 @@ async fn create_session_with_egress_seals_the_value() {
         .expect("DeleteSession");
     assert!(meta.get_session(sid).await.unwrap().status.is_terminal());
     assert!(meta
-        .get_session_egress_values(sid)
+        .get_session_credential_values(sid)
         .await
         .expect("sealed read")
         .is_none());
@@ -990,7 +990,7 @@ async fn list_sessions_filters_by_label_selector() {
                     mem_budget_mib: 1024,
                     cpu_budget_vcpus: 1,
                     sealed_secrets: None,
-                    sealed_egress_values: None,
+                    sealed_credential_values: None,
                     capabilities: Vec::new(),
                     integration_policy_json: None,
                     runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
