@@ -25,7 +25,7 @@ use engram_core::types::host::{
     HostCapacity, HostHeartbeat, HostLeaseState, HostRecord, HostStatus,
 };
 use engram_core::types::image::ImageConfig;
-use engram_core::types::session::{SessionMode, SessionSpec, SessionState};
+use engram_core::types::session::{SessionDurability, SessionMode, SessionSpec, SessionState};
 use engram_core::types::session_op::{EnqueueOutcome, OpKind, OpState};
 use engram_core::types::snapshot::SnapshotRecord;
 use engram_core::{HostId, MetaError, SessionId, SnapshotId};
@@ -791,6 +791,9 @@ async fn session_labels(ctx: &Ctx) {
             ),
             oauth_binding: None,
             labels,
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
         }
     };
 
@@ -912,6 +915,394 @@ async fn session_labels(ctx: &Ctx) {
     assert_eq!(
         labels_of(meta.list_parked_sessions().await.unwrap(), parked),
         j3
+    );
+}
+
+/// A fresh host with room for a few creates.
+async fn durability_host(ctx: &Ctx, name: &str) -> HostId {
+    let host = HostId::new();
+    ctx.meta
+        .upsert_host(host_record(host, name, ctx.clock.now_utc()))
+        .await
+        .unwrap();
+    let mut hb = heartbeat_fixture();
+    hb.utilization =
+        serde_json::from_value(serde_json::json!({"allocatable_mib": 8192})).expect("utilization");
+    ctx.meta.touch_host_heartbeat(host, hb).await.unwrap();
+    host
+}
+
+fn durability_ws(
+    sid: SessionId,
+    durability: SessionDurability,
+    max_lifetime_secs: Option<i64>,
+    idle_ttl_secs: Option<i64>,
+) -> engram_core::traits::metadata::SessionCreateWriteSet {
+    engram_core::traits::metadata::SessionCreateWriteSet {
+        session_id: sid,
+        spec: spec("conf:durability"),
+        mem_budget_mib: 1024,
+        cpu_budget_vcpus: 1,
+        sealed_secrets: None,
+        capabilities: Vec::new(),
+        integration_policy_json: None,
+        runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+        oauth_binding: None,
+        labels: Default::default(),
+        durability,
+        max_lifetime_secs,
+        idle_ttl_secs,
+    }
+}
+
+/// The durability mode and limits written through the create write set come
+/// back on every session read, for a placed and a queued create; the
+/// defaults read back as durable with no limits and no lifecycle clocks.
+async fn session_durability_round_trip(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let host = durability_host(ctx, "conf-durability").await;
+    let (plain, ephemeral, queued) = (SessionId::new(), SessionId::new(), SessionId::new());
+    meta.reserve_and_persist_create(
+        durability_ws(plain, SessionDurability::Durable, None, None),
+        &[host],
+        0,
+    )
+    .await
+    .unwrap();
+    meta.reserve_and_persist_create(
+        durability_ws(
+            ephemeral,
+            SessionDurability::Ephemeral,
+            Some(3600),
+            Some(600),
+        ),
+        &[host],
+        0,
+    )
+    .await
+    .unwrap();
+    let d = meta
+        .reserve_and_persist_create(
+            durability_ws(queued, SessionDurability::Ephemeral, None, Some(60)),
+            &[],
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        d,
+        engram_core::traits::metadata::CreateDisposition::Queued
+    ));
+
+    let fields = |s: &engram_core::types::Session| {
+        (
+            s.durability,
+            s.max_lifetime_secs,
+            s.idle_ttl_secs,
+            s.first_active_at,
+            s.ended_at,
+        )
+    };
+    assert_eq!(
+        fields(&meta.get_session(plain).await.unwrap()),
+        (SessionDurability::Durable, None, None, None, None)
+    );
+    let want = (
+        SessionDurability::Ephemeral,
+        Some(3600),
+        Some(600),
+        None,
+        None,
+    );
+    assert_eq!(fields(&meta.get_session(ephemeral).await.unwrap()), want);
+    let listed = meta
+        .list_active_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == ephemeral)
+        .expect("ephemeral is active");
+    assert_eq!(fields(&listed), want);
+    let queued_row = meta
+        .list_queued_sessions_fifo()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.session.id == queued)
+        .expect("queued listed");
+    assert_eq!(
+        fields(&queued_row.session),
+        (SessionDurability::Ephemeral, None, Some(60), None, None)
+    );
+
+    // `create_session` has no write set: the row takes the defaults.
+    let legacy = meta.create_session(spec("conf:durability")).await.unwrap();
+    assert_eq!(
+        fields(&meta.get_session(legacy).await.unwrap()),
+        (SessionDurability::Durable, None, None, None, None)
+    );
+}
+
+/// `first_active_at` is set by the first transition into `Active`, through
+/// the plain and the fenced transition paths, and a later activation
+/// (resume through `Created`) does not move it.
+async fn session_first_active_at_set_once(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let id = meta
+        .create_session(spec("conf:first-active"))
+        .await
+        .unwrap();
+    meta.transition_session_created(id, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    ctx.clock.advance(Duration::from_secs(5));
+    assert_eq!(meta.get_session(id).await.unwrap().first_active_at, None);
+
+    let first = ctx.clock.now_utc();
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert_eq!(
+        meta.get_session(id).await.unwrap().first_active_at,
+        Some(first)
+    );
+
+    // Evict and resume through `Created` → `Active` on the plain path.
+    for target in [
+        SessionState::Idle,
+        SessionState::Created,
+        SessionState::Active,
+    ] {
+        ctx.clock.advance(Duration::from_secs(5));
+        meta.transition_session(id, target, BindingDisposition::Detach)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        meta.get_session(id).await.unwrap().first_active_at,
+        Some(first),
+        "a second activation must not move first_active_at"
+    );
+
+    // And again on both fenced paths.
+    let epoch = match meta
+        .op_enqueue_and_claim(id, OpKind::Resume, serde_json::json!({}), None, "conf-pod")
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Claimed(op) => op.epoch.unwrap(),
+        other => panic!("expected a claim, got {other:?}"),
+    };
+    for target in [SessionState::Idle, SessionState::Created] {
+        ctx.clock.advance(Duration::from_secs(5));
+        meta.fenced_transition_session(id, epoch, target, BindingDisposition::Detach)
+            .await
+            .unwrap()
+            .expect("fence holds");
+    }
+    ctx.clock.advance(Duration::from_secs(5));
+    meta.fenced_transition_session_with_events(
+        id,
+        epoch,
+        SessionState::Active,
+        BindingDisposition::Retain,
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    let s = meta.get_session(id).await.unwrap();
+    assert_eq!(s.status, SessionState::Active);
+    assert_eq!(s.first_active_at, Some(first));
+    assert_eq!(s.ended_at, None, "no terminal state was entered");
+
+    // A session that never runs keeps no first_active_at.
+    let never = meta
+        .create_session(spec("conf:never-active"))
+        .await
+        .unwrap();
+    meta.transition_session(never, SessionState::Failed, BindingDisposition::Detach)
+        .await
+        .unwrap();
+    assert_eq!(meta.get_session(never).await.unwrap().first_active_at, None);
+}
+
+/// `ended_at` is set by each edge into a terminal state: `Failed` from
+/// `Pending`, `Completed` on the fenced path, and `Dead` from the
+/// `HostLost` the dead-host bulk update leaves. Later writes to the row do
+/// not move it, and the bulk update itself (into a non-terminal state)
+/// does not set it.
+async fn session_ended_at_set_once(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let ended = |id: SessionId| async move {
+        let s = meta.get_session(id).await.unwrap();
+        (s.status, s.ended_at)
+    };
+
+    // Pending → Failed.
+    let failed = meta
+        .create_session(spec("conf:ended-failed"))
+        .await
+        .unwrap();
+    ctx.clock.advance(Duration::from_secs(5));
+    let t_failed = ctx.clock.now_utc();
+    meta.transition_session(failed, SessionState::Failed, BindingDisposition::Detach)
+        .await
+        .unwrap();
+    assert_eq!(ended(failed).await, (SessionState::Failed, Some(t_failed)));
+
+    // Active → Completed, fenced.
+    let completed = meta
+        .create_session(spec("conf:ended-completed"))
+        .await
+        .unwrap();
+    meta.transition_session_created(completed, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    meta.transition_session(completed, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    let epoch = match meta
+        .op_enqueue_and_claim(
+            completed,
+            OpKind::Resume,
+            serde_json::json!({}),
+            None,
+            "conf-pod",
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Claimed(op) => op.epoch.unwrap(),
+        other => panic!("expected a claim, got {other:?}"),
+    };
+    ctx.clock.advance(Duration::from_secs(5));
+    let t_completed = ctx.clock.now_utc();
+    meta.fenced_transition_session(
+        completed,
+        epoch,
+        SessionState::Completed,
+        BindingDisposition::Detach,
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    assert_eq!(
+        ended(completed).await,
+        (SessionState::Completed, Some(t_completed))
+    );
+
+    // Created → Active on a host, the host dies (bulk → HostLost), then
+    // the dead-host settle routes it to Dead.
+    let host = HostId::new();
+    meta.upsert_host(host_record(host, "conf-ended-host", ctx.clock.now_utc()))
+        .await
+        .unwrap();
+    let lost = meta.create_session(spec("conf:ended-dead")).await.unwrap();
+    meta.assign_session_host(lost, Some(host)).await.unwrap();
+    meta.transition_session_created(lost, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    meta.transition_session(lost, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    let first_active = meta.get_session(lost).await.unwrap().first_active_at;
+    assert!(first_active.is_some());
+    ctx.clock.advance(Duration::from_secs(5));
+    let affected = meta.mark_host_dead_if_lease_expired(host).await.unwrap();
+    assert_eq!(affected, vec![(lost, SessionState::Active)]);
+    assert_eq!(ended(lost).await, (SessionState::HostLost, None));
+    ctx.clock.advance(Duration::from_secs(5));
+    let t_dead = ctx.clock.now_utc();
+    meta.transition_session(lost, SessionState::Dead, BindingDisposition::Detach)
+        .await
+        .unwrap();
+    assert_eq!(ended(lost).await, (SessionState::Dead, Some(t_dead)));
+    assert_eq!(
+        meta.get_session(lost).await.unwrap().first_active_at,
+        first_active,
+        "the terminal edge leaves first_active_at"
+    );
+
+    // Later writes to a terminal row leave ended_at: a rejected
+    // transition and an event append.
+    ctx.clock.advance(Duration::from_secs(5));
+    for id in [failed, completed, lost] {
+        let err = meta
+            .transition_session(id, SessionState::Dead, BindingDisposition::Detach)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MetaError::Conflict(_)), "got {err:?}");
+        meta.append_session_event(id, "note", serde_json::json!({"type": "note"}))
+            .await
+            .unwrap();
+    }
+    assert_eq!(ended(failed).await, (SessionState::Failed, Some(t_failed)));
+    assert_eq!(
+        ended(completed).await,
+        (SessionState::Completed, Some(t_completed))
+    );
+    assert_eq!(ended(lost).await, (SessionState::Dead, Some(t_dead)));
+}
+
+/// The 0131 CHECKs: a non-positive limit fails the create with a `Db`
+/// error in both stores and writes nothing. An unknown durability string
+/// cannot be stored: Postgres rejects it with the CHECK, and the sim store
+/// holds only the typed value, whose parser rejects it.
+async fn session_durability_checks(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let host = durability_host(ctx, "conf-durability-checks").await;
+    for (max, idle) in [(Some(0), None), (Some(-1), None), (None, Some(0))] {
+        let sid = SessionId::new();
+        let err = meta
+            .reserve_and_persist_create(
+                durability_ws(sid, SessionDurability::Ephemeral, max, idle),
+                &[host],
+                0,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MetaError::Db(_)),
+            "({max:?}, {idle:?}): {err:?}"
+        );
+        assert!(matches!(
+            meta.get_session(sid).await,
+            Err(MetaError::NotFound)
+        ));
+    }
+
+    let sid = SessionId::new();
+    meta.reserve_and_persist_create(
+        durability_ws(sid, SessionDurability::Durable, None, None),
+        &[host],
+        0,
+    )
+    .await
+    .unwrap();
+    match &ctx._pg {
+        Some(pg) => {
+            let err = sqlx::query("UPDATE sessions SET durability = 'bogus' WHERE id = $1")
+                .bind(sid.as_uuid())
+                .execute(pg.store.pool())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("23514"),
+                "check_violation"
+            );
+        }
+        None => assert_eq!(SessionDurability::parse("bogus"), None),
+    }
+    assert_eq!(
+        meta.get_session(sid).await.unwrap().durability,
+        SessionDurability::Durable
     );
 }
 
@@ -1210,6 +1601,9 @@ async fn queue_fifo(ctx: &Ctx) {
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     // No candidate hosts: both dispositions are Queued.
     let a = SessionId::new();
@@ -3244,6 +3638,9 @@ async fn a_host_without_reported_cores_has_no_cpu_gate(ctx: &Ctx) {
                 ),
                 oauth_binding: None,
                 labels: Default::default(),
+                durability: Default::default(),
+                max_lifetime_secs: None,
+                idle_ttl_secs: None,
             },
             &[host],
             0,
@@ -3284,6 +3681,9 @@ async fn session_budget_is_the_create_time_reservation(ctx: &Ctx) {
                 ),
                 oauth_binding: None,
                 labels: Default::default(),
+                durability: Default::default(),
+                max_lifetime_secs: None,
+                idle_ttl_secs: None,
             },
             &[host],
             0,
@@ -4420,6 +4820,22 @@ conformance!(
     super::resident_sandbox_assignments_state_matrix
 );
 conformance!(t_session_labels, super::session_labels);
+conformance!(
+    t_session_durability_round_trip,
+    super::session_durability_round_trip
+);
+conformance!(
+    t_session_first_active_at_set_once,
+    super::session_first_active_at_set_once
+);
+conformance!(
+    t_session_ended_at_set_once,
+    super::session_ended_at_set_once
+);
+conformance!(
+    t_session_durability_checks,
+    super::session_durability_checks
+);
 conformance!(t_session_lifecycle, super::session_lifecycle);
 conformance!(
     t_binding_disposition_contract,
@@ -4533,6 +4949,9 @@ async fn stale_pending_reservation(ctx: &Ctx) {
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     let d = meta
         .reserve_and_persist_create(ws(with_op), &[host], 0)
@@ -6282,6 +6701,9 @@ async fn teleport_reservation_arm_counts_open_rows(ctx: &Ctx) {
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     m.reserve_and_persist_create(ws, &[], 0).await.unwrap();
     for phase in [
@@ -6761,6 +7183,9 @@ async fn teleport_admission_fixture(
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     assert!(matches!(
         ctx.meta
@@ -7227,6 +7652,27 @@ async fn teleport_fail_and_abort_are_fenced(ctx: &Ctx) {
         .unwrap());
     assert!(ctx.meta.list_open_teleports().await.unwrap().is_empty());
 }
+/// A settle that routes the session to a terminal state sets `ended_at`.
+async fn teleport_settle_to_dead_sets_ended_at(ctx: &Ctx) {
+    let row = restored_teleport(ctx).await;
+    let before = ctx.meta.get_session(row.session_id).await.unwrap();
+    assert_eq!(before.ended_at, None);
+    ctx.clock.advance(Duration::from_secs(5));
+    let at = ctx.clock.now_utc();
+    let settle = engram_core::types::teleport::TeleportSettle {
+        session: Some(SessionState::Dead),
+        ..lost("lost")
+    };
+    assert!(ctx.meta.teleport_settle(row.id, 0, settle).await.unwrap());
+    let after = ctx.meta.get_session(row.session_id).await.unwrap();
+    assert_eq!(after.status, SessionState::Dead);
+    assert_eq!(after.ended_at, Some(at));
+    assert_eq!(after.first_active_at, before.first_active_at);
+}
+conformance!(
+    teleport_settle_to_dead_sets_ended_at_test,
+    teleport_settle_to_dead_sets_ended_at
+);
 conformance!(
     teleport_admit_reserves_dest_under_lock_test,
     teleport_admit_reserves_dest_under_lock

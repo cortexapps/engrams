@@ -62,6 +62,9 @@ async fn reserve_session(sim: &mut Sim) -> (engram_coordinator::state::SharedSta
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     let disp = state
         .services

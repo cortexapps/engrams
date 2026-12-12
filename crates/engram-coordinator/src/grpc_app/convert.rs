@@ -43,6 +43,12 @@ pub(crate) fn session_to_proto(s: &engram_core::types::Session) -> app::Session 
         parked_at: _, // Internal parking-ladder state (ADR 0074); not on the wire shape.
         suggested_title,
         labels,
+        // Not on the wire shape.
+        durability: _,
+        max_lifetime_secs: _,
+        idle_ttl_secs: _,
+        first_active_at: _,
+        ended_at: _,
     } = s;
     app::Session {
         id: id.to_string(),
@@ -966,6 +972,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         }
     }
 

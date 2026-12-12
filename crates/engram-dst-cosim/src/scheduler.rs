@@ -138,6 +138,9 @@ impl Cosim {
             ),
             oauth_binding: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
         };
         let candidates = vec![self.world.host_id];
         let disp = self

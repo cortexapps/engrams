@@ -791,6 +791,9 @@ async fn boot_prepared(
         oauth_binding: oauth_credential
             .map(|key| engram_core::types::oauth::SessionOAuthBinding { session_id, key }),
         labels,
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
 
     let disposition = state

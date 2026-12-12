@@ -643,6 +643,9 @@ impl Sim {
                     ),
                     oauth_binding: None,
                     labels: Default::default(),
+                    durability: Default::default(),
+                    max_lifetime_secs: None,
+                    idle_ttl_secs: None,
                 };
                 let candidates = self.world.host_ids.clone();
                 let disp = state

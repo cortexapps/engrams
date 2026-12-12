@@ -2605,6 +2605,11 @@ mod evicting_gate_tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         }
     }
 
@@ -3047,6 +3052,11 @@ mod evicting_gate_tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let (state, mini, _local) = crate::state::tests::build_state_for_session(session);
         // The retry must bind a reachable host before it can become Active.
@@ -3143,6 +3153,11 @@ mod resume_queue_fence_tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         }
     }
 

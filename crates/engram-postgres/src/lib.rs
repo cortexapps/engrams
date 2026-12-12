@@ -324,6 +324,46 @@ fn db_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> MetaError {
     MetaError::Db(Box::new(e))
 }
 
+/// The `SET` items for a session status write whose target is not a
+/// constant: `status` is its SQL expression, `now` the bind placeholder of
+/// the injected clock. `first_active_at` is set by the first entry into
+/// `active` and `ended_at` by the first entry into a terminal state; neither
+/// changes after. A write whose constant target is neither may set `status`
+/// alone.
+fn session_status_set(status: &str, now: &str) -> String {
+    format!(
+        "status = {status}, \
+         first_active_at = CASE WHEN {status} = 'active' \
+                           THEN COALESCE(first_active_at, {now}) ELSE first_active_at END, \
+         ended_at = CASE WHEN {status} IN ({terminal}) \
+                    THEN COALESCE(ended_at, {now}) ELSE ended_at END",
+        terminal = terminal_states_sql(),
+    )
+}
+
+/// The `UPDATE` that `transition_session` and its fenced twins commit after
+/// their legality checks: `$1` id, `$2` target status, `$3` now, `$4`
+/// detach the binding; `fence` extends the `WHERE`. Entering `evicting`
+/// resets its retry count. Entering `queued` sets `queued_at` and keeps an
+/// existing `queue_origin` (default `create`), so the queue scan can decode
+/// the row.
+fn session_transition_update(fence: &str) -> String {
+    format!(
+        "UPDATE sessions
+            SET {status},
+                last_active_at = $3,
+                updated_at = $3,
+                sandbox_id = CASE WHEN $4 THEN NULL ELSE sandbox_id END,
+                evict_attempts = CASE WHEN $2 = 'evicting' THEN 0 ELSE evict_attempts END,
+                queued_at = CASE WHEN $2 = 'queued' THEN $3 ELSE queued_at END,
+                queue_origin = CASE WHEN $2 = 'queued'
+                               THEN COALESCE(queue_origin, 'create')
+                               ELSE queue_origin END
+          WHERE id = $1 {fence}",
+        status = session_status_set("$2", "$3"),
+    )
+}
+
 fn live_materialize_predicate(now: &str, lease: &str) -> String {
     format!("state = 'materializing' AND claimed_at IS NOT NULL AND claimed_at > {now} - make_interval(secs => {lease})")
 }
@@ -412,6 +452,16 @@ async fn retirement_status(
 /// set and hand-written copies missed it.
 fn reserving_states_sql() -> String {
     engram_core::types::session::SessionState::host_memory_reserving_states()
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The `status IN (…)` body for the terminal states, built from
+/// [`SessionState::terminal_states`].
+fn terminal_states_sql() -> String {
+    SessionState::terminal_states()
         .iter()
         .map(|s| format!("'{s}'"))
         .collect::<Vec<_>>()
@@ -1340,9 +1390,10 @@ impl MetadataStore for PostgresStore {
             current
                 .try_transition_to(target)
                 .map_err(|e| MetaError::Conflict(e.to_string()))?;
-            sqlx::query(
-                "UPDATE sessions SET status=$2, sandbox_id=NULL, updated_at=$3 WHERE id=$1",
-            )
+            sqlx::query(&format!(
+                "UPDATE sessions SET {status}, sandbox_id=NULL, updated_at=$3 WHERE id=$1",
+                status = session_status_set("$2", "$3"),
+            ))
             .bind(session_id.as_uuid())
             .bind(target.as_str())
             .bind(now)
@@ -1510,8 +1561,10 @@ impl MetadataStore for PostgresStore {
                         (id, status, host_id, sandbox_id,
                          image_uri, mode, mem_budget_mib, cpu_budget_vcpus,
                          harness,
-                         created_at, last_active_at, labels)
-                    VALUES ($1, 'pending', $2, NULL, $3, $4, $5, $6, $7, $8, $8, $9)
+                         created_at, last_active_at, labels,
+                         durability, max_lifetime_secs, idle_ttl_secs)
+                    VALUES ($1, 'pending', $2, NULL, $3, $4, $5, $6, $7, $8, $8, $9,
+                            $10, $11, $12)
                     "#,
                 )
                 .bind(ws.session_id.as_uuid())
@@ -1527,6 +1580,9 @@ impl MetadataStore for PostgresStore {
                 .bind(ws.runtime_spec.selected_harness.as_deref())
                 .bind(now)
                 .bind(sqlx::types::Json(ws.labels.as_map()))
+                .bind(ws.durability.as_str())
+                .bind(ws.max_lifetime_secs)
+                .bind(ws.idle_ttl_secs)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -1543,8 +1599,10 @@ impl MetadataStore for PostgresStore {
                          mem_budget_mib, cpu_budget_vcpus,
                          harness,
                          queued_at, queue_origin,
-                         created_at, last_active_at, labels)
-                    VALUES ($1, 'queued', NULL, NULL, $2, $3, $4, $5, $6, $7, 'create', $7, $7, $8)
+                         created_at, last_active_at, labels,
+                         durability, max_lifetime_secs, idle_ttl_secs)
+                    VALUES ($1, 'queued', NULL, NULL, $2, $3, $4, $5, $6, $7, 'create', $7, $7, $8,
+                            $9, $10, $11)
                     "#,
                 )
                 .bind(ws.session_id.as_uuid())
@@ -1557,6 +1615,9 @@ impl MetadataStore for PostgresStore {
                 .bind(ws.runtime_spec.selected_harness.as_deref())
                 .bind(now)
                 .bind(sqlx::types::Json(ws.labels.as_map()))
+                .bind(ws.durability.as_str())
+                .bind(ws.max_lifetime_secs)
+                .bind(ws.idle_ttl_secs)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -2894,37 +2955,14 @@ impl MetadataStore for PostgresStore {
                 target.as_str()
             )));
         }
-        // Entering Evicting resets its retry count in the same update.
-        // Entering Queued stamps the queue columns (ADR 0098 D4
-        // conformance finding): a bare `transition_session(_, Queued)`
-        // is FSM-legal but used to leave `queued_at`/`queue_origin`
-        // NULL, and `list_queued_sessions_fifo` then failed to DECODE
-        // the row — a scanner-breaking landmine for any future caller.
-        // `queued_at` re-stamps (a fresh enqueue moment is what FIFO
-        // wants); `queue_origin` keeps an existing origin and defaults
-        // to 'create' otherwise.
-        sqlx::query(
-            r#"
-            UPDATE sessions
-               SET status = $2,
-                   last_active_at = $3,
-                   updated_at = $3,
-                   sandbox_id = CASE WHEN $4 THEN NULL ELSE sandbox_id END,
-                   evict_attempts = CASE WHEN $2 = 'evicting' THEN 0 ELSE evict_attempts END,
-                   queued_at = CASE WHEN $2 = 'queued' THEN $3 ELSE queued_at END,
-                   queue_origin = CASE WHEN $2 = 'queued'
-                                  THEN COALESCE(queue_origin, 'create')
-                                  ELSE queue_origin END
-             WHERE id = $1
-            "#,
-        )
-        .bind(id.as_uuid())
-        .bind(target.as_str())
-        .bind(self.clock.now_utc())
-        .bind(matches!(disposition, BindingDisposition::Detach))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        sqlx::query(&session_transition_update(""))
+            .bind(id.as_uuid())
+            .bind(target.as_str())
+            .bind(self.clock.now_utc())
+            .bind(matches!(disposition, BindingDisposition::Detach))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         // ADR 0048 (queue fairness): a session leaving a memory-reserving
         // state (e.g. Active → Idle) frees its budget — wake the queue
@@ -8216,32 +8254,16 @@ impl MetadataStore for PostgresStore {
                 to.as_str()
             )));
         }
-        // The same UPDATE `transition_session` commits (counter resets
-        // included), fenced by the epoch predicate.
-        let n = sqlx::query(
-            r#"
-            UPDATE sessions
-               SET status = $2,
-                   last_active_at = $4,
-                   updated_at = $4,
-                   sandbox_id = CASE WHEN $5 THEN NULL ELSE sandbox_id END,
-                   evict_attempts = CASE WHEN $2 = 'evicting' THEN 0 ELSE evict_attempts END,
-                   queued_at = CASE WHEN $2 = 'queued' THEN $4 ELSE queued_at END,
-                   queue_origin = CASE WHEN $2 = 'queued'
-                                  THEN COALESCE(queue_origin, 'create')
-                                  ELSE queue_origin END
-             WHERE id = $1 AND current_epoch = $3
-            "#,
-        )
-        .bind(session_id.as_uuid())
-        .bind(to.as_str())
-        .bind(epoch)
-        .bind(self.clock.now_utc())
-        .bind(matches!(disposition, BindingDisposition::Detach))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .rows_affected();
+        let n = sqlx::query(&session_transition_update("AND current_epoch = $5"))
+            .bind(session_id.as_uuid())
+            .bind(to.as_str())
+            .bind(self.clock.now_utc())
+            .bind(matches!(disposition, BindingDisposition::Detach))
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
         tx.commit().await.map_err(db_err)?;
         if n == 0 {
             return Ok(None);
@@ -8317,30 +8339,16 @@ impl MetadataStore for PostgresStore {
             )));
         }
         let now = self.clock.now_utc();
-        let n = sqlx::query(
-            r#"
-            UPDATE sessions
-               SET status = $2,
-                   last_active_at = $4,
-                   updated_at = $4,
-                   sandbox_id = CASE WHEN $5 THEN NULL ELSE sandbox_id END,
-                   evict_attempts = CASE WHEN $2 = 'evicting' THEN 0 ELSE evict_attempts END,
-                   queued_at = CASE WHEN $2 = 'queued' THEN $4 ELSE queued_at END,
-                   queue_origin = CASE WHEN $2 = 'queued'
-                                  THEN COALESCE(queue_origin, 'create')
-                                  ELSE queue_origin END
-             WHERE id = $1 AND current_epoch = $3
-            "#,
-        )
-        .bind(session_id.as_uuid())
-        .bind(to.as_str())
-        .bind(epoch)
-        .bind(now)
-        .bind(matches!(disposition, BindingDisposition::Detach))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .rows_affected();
+        let n = sqlx::query(&session_transition_update("AND current_epoch = $5"))
+            .bind(session_id.as_uuid())
+            .bind(to.as_str())
+            .bind(now)
+            .bind(matches!(disposition, BindingDisposition::Detach))
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
         if n == 0 {
             return Ok(None);
         }

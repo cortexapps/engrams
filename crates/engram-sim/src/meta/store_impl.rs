@@ -386,7 +386,7 @@ impl MetadataStore for SimMetadataStore {
             .sessions
             .get_mut(&req.session_id)
             .expect("locked session");
-        s.session.status = SessionState::Evacuating;
+        set_session_status(&mut s.session, SessionState::Evacuating, now);
         s.session.last_active_at = now;
         s.session.last_event_at = Some(now);
         s.updated_at = now;
@@ -561,7 +561,7 @@ impl MetadataStore for SimMetadataStore {
             current
                 .try_transition_to(target)
                 .map_err(|e| MetaError::Conflict(e.to_string()))?;
-            s.session.status = target;
+            set_session_status(&mut s.session, target, now);
             s.session.sandbox_id = None;
             s.updated_at = now;
             if let Some(idx) = append_event_idempotent_locked(
@@ -672,6 +672,11 @@ impl MetadataStore for SimMetadataStore {
                     parked_at: None,
                     suggested_title: None,
                     labels: Default::default(),
+                    durability: Default::default(),
+                    max_lifetime_secs: None,
+                    idle_ttl_secs: None,
+                    first_active_at: None,
+                    ended_at: None,
                 },
                 mem_budget_mib: 0,
                 cpu_budget_vcpus: 0,
@@ -706,7 +711,7 @@ impl MetadataStore for SimMetadataStore {
         if row.session.status != SessionState::Pending {
             return Err(MetaError::NotFound);
         }
-        row.session.status = SessionState::Created;
+        set_session_status(&mut row.session, SessionState::Created, now);
         row.session.sandbox_id = Some(sandbox_id);
         row.session.last_active_at = now;
         row.binding_epoch += 1;
@@ -760,6 +765,7 @@ impl MetadataStore for SimMetadataStore {
         affinity_len: usize,
     ) -> Result<CreateDisposition, MetaError> {
         self.gate()?;
+        check_session_limits(&ws)?;
         let now = self.now();
         let mut db = self.db.lock();
         if ws.oauth_binding.as_ref().is_some_and(|binding| {
@@ -804,6 +810,11 @@ impl MetadataStore for SimMetadataStore {
                     parked_at: None,
                     suggested_title: None,
                     labels: ws.labels.into(),
+                    durability: ws.durability,
+                    max_lifetime_secs: ws.max_lifetime_secs,
+                    idle_ttl_secs: ws.idle_ttl_secs,
+                    first_active_at: None,
+                    ended_at: None,
                 },
                 mem_budget_mib: ws.mem_budget_mib,
                 cpu_budget_vcpus: ws.cpu_budget_vcpus,
@@ -884,7 +895,7 @@ impl MetadataStore for SimMetadataStore {
                 target.as_str()
             )));
         }
-        row.session.status = target;
+        set_session_status(&mut row.session, target, now);
         if matches!(disposition, BindingDisposition::Detach) {
             row.session.sandbox_id = None;
         }
@@ -964,7 +975,7 @@ impl MetadataStore for SimMetadataStore {
         if row.session.status != SessionState::Idle || row.current_epoch != epoch {
             return Ok(false);
         }
-        row.session.status = SessionState::Queued;
+        set_session_status(&mut row.session, SessionState::Queued, now);
         row.queue_origin = Some(QueueOrigin::Resume);
         row.queued_at = Some(now);
         row.session.last_active_at = now;
@@ -1032,7 +1043,7 @@ impl MetadataStore for SimMetadataStore {
         if row.session.status != SessionState::Queued {
             return Ok(None);
         }
-        row.session.status = SessionState::Pending;
+        set_session_status(&mut row.session, SessionState::Pending, now);
         row.session.host_id = Some(host);
         row.session.last_active_at = now;
         db.transition_log.push(super::TransitionLogEntry {
@@ -1451,7 +1462,7 @@ impl MetadataStore for SimMetadataStore {
                 }
                 row.session.host_id = None;
                 row.session.sandbox_id = None;
-                row.session.status = SessionState::HostLost;
+                set_session_status(&mut row.session, SessionState::HostLost, now);
                 row.session.last_active_at = now;
                 log.push(super::TransitionLogEntry {
                     session: row.session.id,
@@ -2435,7 +2446,7 @@ impl MetadataStore for SimMetadataStore {
                 to.as_str()
             )));
         }
-        row.session.status = to;
+        set_session_status(&mut row.session, to, now);
         if matches!(disposition, BindingDisposition::Detach) {
             row.session.sandbox_id = None;
         }
@@ -2498,7 +2509,7 @@ impl MetadataStore for SimMetadataStore {
                 to.as_str()
             )));
         }
-        row.session.status = to;
+        set_session_status(&mut row.session, to, now);
         row.session.last_active_at = now;
         row.updated_at = now;
         if matches!(disposition, BindingDisposition::Detach) {
@@ -3842,7 +3853,7 @@ impl MetadataStore for SimMetadataStore {
         // ADR 0116 A6: same-tx tombstone for the released binding —
         // exactly the PG CTE'''s entombed leg.
         let tombstone_key = r.session.host_id.map(|h| (h, sandbox_id));
-        r.session.status = SessionState::Idle;
+        set_session_status(&mut r.session, SessionState::Idle, now);
         r.session.sandbox_id = None;
         // The settle's lifecycle facts land under the same db lock (the
         // sim's transaction) — the settle is CAS-once, so a caller-side
@@ -5773,6 +5784,34 @@ fn append_event_idempotent_locked(
         rewound_at: None,
     });
     Ok(Some(idx))
+}
+
+/// Writes `to` as the session status and sets the lifecycle clocks it
+/// starts: the twin of PG's `session_status_set`, used by every status
+/// write. Each clock is set once and never changed.
+fn set_session_status(session: &mut Session, to: SessionState, now: DateTime<Utc>) {
+    session.status = to;
+    if to == SessionState::Active {
+        session.first_active_at.get_or_insert(now);
+    }
+    if to.is_terminal() {
+        session.ended_at.get_or_insert(now);
+    }
+}
+
+/// The 0131 CHECKs on `sessions.max_lifetime_secs` and `idle_ttl_secs`.
+fn check_session_limits(ws: &SessionCreateWriteSet) -> Result<(), MetaError> {
+    for (column, value) in [
+        ("max_lifetime_secs", ws.max_lifetime_secs),
+        ("idle_ttl_secs", ws.idle_ttl_secs),
+    ] {
+        if let Some(v) = value.filter(|v| *v <= 0) {
+            return Err(MetaError::Db(
+                format!("sim: sessions {column} {v} violates its check").into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The 0119 CHECK on `chunk_gc_sweep_state.next_shard`. Postgres checks

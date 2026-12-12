@@ -78,6 +78,11 @@ pub struct SessionCreateWriteSet {
     pub oauth_binding: Option<crate::types::oauth::SessionOAuthBinding>,
     /// Operator labels, stored on the session row.
     pub labels: crate::types::labels::SessionLabels,
+    pub durability: crate::types::session::SessionDurability,
+    /// Seconds; must be positive. `None` is no limit.
+    pub max_lifetime_secs: Option<i64>,
+    /// Seconds; must be positive. `None` is no limit.
+    pub idle_ttl_secs: Option<i64>,
 }
 
 /// One candidate host's fit verdict from

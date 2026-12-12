@@ -84,6 +84,9 @@ async fn enqueue(
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     let disposition = meta
         .reserve_and_persist_create(ws, &[], 0)
@@ -126,6 +129,9 @@ async fn reserve(
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     match meta
         .reserve_and_persist_create(ws, candidates, affinity_len)

@@ -138,6 +138,9 @@ fn bare_write_set(
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     }
 }
 
@@ -289,6 +292,9 @@ async fn reserve_and_persist_create_commits_the_full_write_set_together() {
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     let disposition = meta
         .reserve_and_persist_create(ws, &[host], 0)

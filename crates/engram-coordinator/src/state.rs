@@ -3640,6 +3640,11 @@ pub(crate) mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3694,6 +3699,11 @@ pub(crate) mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3816,6 +3826,11 @@ pub(crate) mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3876,6 +3891,11 @@ pub(crate) mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let sid = session.id;
         let mini = Arc::new(MiniMeta::new(session));

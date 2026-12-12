@@ -178,6 +178,12 @@ impl SessionState {
         matches!(self, Self::Failed | Self::Completed | Self::Dead)
     }
 
+    /// SQL-literal twin of [`Self::is_terminal`]. Kept in lockstep with the
+    /// matcher by `terminal_states_match` (test).
+    pub const fn terminal_states() -> &'static [&'static str] {
+        &["failed", "completed", "dead"]
+    }
+
     /// Single source of truth for legal transitions. Per ADR 0015 M2
     /// + ADR 0018 commit 12 (Evacuating) + ADR 0034 (Evicting):
     ///
@@ -569,6 +575,40 @@ impl SessionMode {
     }
 }
 
+/// Whether a session's memory and disk may be captured to object storage.
+/// Set at create and never changed. Independent of [`SessionState`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionDurability {
+    /// Snapshots and evictions capture the session to object storage.
+    #[default]
+    Durable,
+    /// Nothing of the session is captured to object storage. Stored as
+    /// `none`.
+    #[serde(rename = "none")]
+    Ephemeral,
+}
+
+impl SessionDurability {
+    /// The stored form: `sessions.durability`, CHECK-constrained to this set.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Durable => "durable",
+            Self::Ephemeral => "none",
+        }
+    }
+
+    /// The inverse of [`Self::as_str`]. An unknown string is `None`; a
+    /// reader must treat it as an error, never as a default.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "durable" => Some(Self::Durable),
+            "none" => Some(Self::Ephemeral),
+            _ => None,
+        }
+    }
+}
+
 /// User-facing request to create a session. Two axes:
 /// image (immutable rootfs that supplies the workspace + the optional
 /// baked harness) + mode (drive the harness or treat the VM as a dev
@@ -641,6 +681,22 @@ pub struct Session {
     /// map and does not validate it again.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Set at create; immutable.
+    #[serde(default)]
+    pub durability: SessionDurability,
+    /// Lifetime limit in seconds, set at create; `None` is no limit.
+    #[serde(default)]
+    pub max_lifetime_secs: Option<i64>,
+    /// Idle limit in seconds, set at create; `None` is no limit.
+    #[serde(default)]
+    pub idle_ttl_secs: Option<i64>,
+    /// Set by the first transition into `Active`; never changed after.
+    #[serde(default)]
+    pub first_active_at: Option<DateTime<Utc>>,
+    /// Set by the first transition into a terminal state; never changed
+    /// after.
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(test)]
@@ -813,6 +869,32 @@ mod tests {
                 .count(),
             "the const holds exactly the reserving variants, nothing stale"
         );
+    }
+
+    #[test]
+    fn terminal_states_match() {
+        let terminal: Vec<&str> = all_states()
+            .iter()
+            .filter(|s| s.is_terminal())
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(SessionState::terminal_states(), terminal.as_slice());
+    }
+
+    #[test]
+    fn session_durability_stored_form_is_strict() {
+        for d in [SessionDurability::Durable, SessionDurability::Ephemeral] {
+            assert_eq!(SessionDurability::parse(d.as_str()), Some(d));
+            assert_eq!(
+                serde_json::to_value(d).unwrap(),
+                serde_json::Value::String(d.as_str().into())
+            );
+        }
+        assert_eq!(SessionDurability::default(), SessionDurability::Durable);
+        for unknown in ["", "Durable", "ephemeral", "none "] {
+            assert_eq!(SessionDurability::parse(unknown), None, "{unknown:?}");
+        }
+        assert!(serde_json::from_str::<SessionDurability>(r#""ephemeral""#).is_err());
     }
 
     #[test]
@@ -1090,6 +1172,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let blob = serde_json::to_string(&original).unwrap();
         let back: Session = serde_json::from_str(&blob).unwrap();

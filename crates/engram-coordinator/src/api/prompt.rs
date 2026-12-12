@@ -485,6 +485,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         }
     }
 

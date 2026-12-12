@@ -1718,6 +1718,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let sandbox_root = TempDir::new().unwrap();
         let (state, _meta) = build_state_and_meta(session, sandbox_root.path());
@@ -1774,6 +1779,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let sandbox_root = TempDir::new().unwrap();
         let (state, _meta) = build_state_and_meta(session, sandbox_root.path());
@@ -1939,6 +1949,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let sandbox_root = TempDir::new().unwrap();
         let (state, meta, _stashed) = d5_state(session, sandbox_root.path());
@@ -2068,6 +2083,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
 
         let sandbox_root = TempDir::new().unwrap();
@@ -2272,6 +2292,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
 
         let sandbox_root = TempDir::new().unwrap();
@@ -2498,6 +2523,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
 
         let sandbox_root = TempDir::new().unwrap();
@@ -2717,6 +2747,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
 
         let sandbox_root = TempDir::new().unwrap();
@@ -2836,6 +2871,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let sandbox_root = TempDir::new().unwrap();
         let (state, meta) = build_state_and_meta(session, sandbox_root.path());
@@ -3043,6 +3083,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
 
         let sandbox_root = TempDir::new().unwrap();
@@ -3163,6 +3208,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         };
         let sandbox_root = TempDir::new().unwrap();
         let state = build_state_with_session(session, sandbox_root.path());
@@ -3192,6 +3242,11 @@ mod tests {
             parked_at: None,
             suggested_title: None,
             labels: Default::default(),
+            durability: Default::default(),
+            max_lifetime_secs: None,
+            idle_ttl_secs: None,
+            first_active_at: None,
+            ended_at: None,
         }
     }
 

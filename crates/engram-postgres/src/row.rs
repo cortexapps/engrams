@@ -2,7 +2,7 @@
 //! `lib.rs` stay readable.
 
 use chrono::{DateTime, Utc};
-use engram_core::types::session::SessionMode;
+use engram_core::types::session::{SessionDurability, SessionMode};
 use engram_core::types::session_op::{OpKind, OpState, SessionOp};
 use engram_core::types::{
     CaptureJobProgress, CaptureJobRow, CaptureJobStage, ColdBaseRow, EnableJob, EnableJobState,
@@ -22,7 +22,8 @@ pub(crate) fn col_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> Met
 /// Every column [`session_from_row`] decodes. Each SELECT that returns a
 /// `Session` projects this list, so all reads of one row agree.
 pub(crate) const SESSION_COLUMNS: &str = "id, status, host_id, sandbox_id, image_uri, mode, \
-     created_at, last_active_at, last_event_at, park_rung, parked_at, suggested_title, labels";
+     created_at, last_active_at, last_event_at, park_rung, parked_at, suggested_title, labels, \
+     durability, max_lifetime_secs, idle_ttl_secs, first_active_at, ended_at";
 
 pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
     let id: Uuid = row.try_get("id").map_err(col_err)?;
@@ -51,6 +52,12 @@ pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
     let last_event_at: Option<DateTime<Utc>> = row.try_get("last_event_at").map_err(col_err)?;
     let labels: sqlx::types::Json<BTreeMap<String, String>> =
         row.try_get("labels").map_err(col_err)?;
+    let durability_text: String = row.try_get("durability").map_err(col_err)?;
+    let durability = SessionDurability::parse(&durability_text).ok_or_else(|| {
+        MetaError::Serialization(format!(
+            "sessions.durability: unknown value {durability_text:?}"
+        ))
+    })?;
     Ok(Session {
         id: SessionId(id),
         status: parse_session_state(&status)?,
@@ -65,6 +72,11 @@ pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
         parked_at,
         suggested_title,
         labels: labels.0,
+        durability,
+        max_lifetime_secs: row.try_get("max_lifetime_secs").map_err(col_err)?,
+        idle_ttl_secs: row.try_get("idle_ttl_secs").map_err(col_err)?,
+        first_active_at: row.try_get("first_active_at").map_err(col_err)?,
+        ended_at: row.try_get("ended_at").map_err(col_err)?,
     })
 }
 

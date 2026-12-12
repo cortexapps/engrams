@@ -78,6 +78,9 @@ async fn boot_session(
         ),
         oauth_binding: None,
         labels: Default::default(),
+        durability: Default::default(),
+        max_lifetime_secs: None,
+        idle_ttl_secs: None,
     };
     let disp = state
         .services
