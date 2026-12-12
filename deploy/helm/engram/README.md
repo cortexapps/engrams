@@ -71,8 +71,9 @@ coord `ingress` without an auth proxy in front.
    - GKE 1.28+ with Workload Identity, **or**
    - EKS 1.28+ with IRSA, **or**
    - any conformant cluster + a Secret-based KEK (dev).
-3. A Postgres instance reachable from the pods. Schema migrations
-   from `deploy/migrations/` applied.
+3. A Postgres instance reachable from the pods. The coordinator
+   applies the schema migrations from `deploy/migrations/` when it
+   starts.
 4. A Secret named per `database.existingSecret` (default
    `engram-coordinator-secrets`) carrying:
    - `DATABASE_URL` — the Postgres connection string.

@@ -174,7 +174,7 @@ Git is **not** in this table. Agents that want their work to land in a remote do
 
 **Tech:**
 - Rust 2021, axum, tokio multi-thread
-- sqlx for Postgres (compile-checked queries)
+- sqlx for Postgres (runtime-checked queries)
 - bincode-over-WebSocket `Frame` protocol (`engram-protocol`) for coordinator ↔ host-agent
 - tracing + tracing-subscriber with W3C trace-context per RPC
 
@@ -769,7 +769,7 @@ engram/
 - async runtime: `tokio` 1.x with `rt-multi-thread`
 - HTTP server: `axum` 0.7
 - coordinator ↔ host RPC: bincode + tokio-tungstenite (no tonic/gRPC — internal protocol)
-- Postgres: `sqlx` with compile-checked queries
+- Postgres: `sqlx` with runtime-checked queries
 - HTTP client: `reqwest` 0.12 with rustls-tls
 - macOS VZ bindings: `objc2-virtualization` v0.3 (pure-Rust ObjC bindings)
 - Observability: `tracing` + `tracing-subscriber`

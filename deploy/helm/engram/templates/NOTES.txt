@@ -9,7 +9,7 @@ Components:
 Pre-flight checks the chart did not perform:
 
 1. The DATABASE_URL Secret named {{ printf "%q" .Values.database.existingSecret }} exists and contains key {{ printf "%q" .Values.database.secretKey }}.
-2. Postgres is reachable + the schema migrations from `deploy/migrations/` have been applied.
+2. Postgres is reachable from the coordinator pods. The coordinator applies its schema migrations when it starts.
 3. {{- if eq .Values.blob.backend "gcs" }} The GCS bucket {{ printf "%q" .Values.blob.gcs.bucket }} exists and the Service Account bound to {{ include "engram.coordinator.serviceAccountName" . }} can read+write objects on it.
 {{- else }} The local blob path on each replica's PVC is writable (note: `emptyDir` is the chart default — fine for testing, NOT for production).
 {{- end }}
