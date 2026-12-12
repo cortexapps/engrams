@@ -722,7 +722,6 @@ async fn create_session_unknown_image_is_invalid_argument() {
             harness: None,
             harness_mode: None,
             labels: Default::default(),
-            policy: None,
         })
         .await
         .expect_err("non-enabled image must error");
@@ -775,36 +774,26 @@ async fn create_session_invalid_labels_is_invalid_argument() {
     server.abort();
 }
 
-fn timestamp(at: chrono::DateTime<Utc>) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: at.timestamp(),
-        nanos: at.timestamp_subsec_nanos() as i32,
-    }
+/// A policy whose one inject entry takes its value from the request's
+/// `secrets` key `GIT_AUTH`.
+fn git_policy_json(expires_at: Option<chrono::DateTime<Utc>>, hosts: &str) -> String {
+    let expires_at = expires_at
+        .map(|t| format!(r#","expires_at":"{}""#, t.to_rfc3339()))
+        .unwrap_or_default();
+    format!(
+        r#"{{"network":{{"allow_hosts":["git.example.test"]}},
+            "injects":[{{"hosts":[{hosts}],"header_name":"Authorization",
+            "header_template":"{{}}","session_value":"GIT_AUTH"{expires_at}}}]}}"#
+    )
 }
 
-fn git_policy(value: &str, expires_at: Option<prost_types::Timestamp>) -> app::SessionPolicy {
-    app::SessionPolicy {
-        network: Some(app::NetworkPolicy {
-            default: app::NetworkDefault::Deny as i32,
-            allow_hosts: vec!["git.example.test".into()],
-        }),
-        credentials: vec![app::Credential {
-            hosts: vec!["git.example.test".into()],
-            header_name: "Authorization".into(),
-            r#match: None,
-            source: Some(app::credential::Source::StaticHeader(app::StaticHeader {
-                value: value.into(),
-                expires_at,
-            })),
-        }],
-    }
-}
+const GIT_HOST: &str = r#""git.example.test""#;
 
-/// The typed policy is a create-time contract: each violation is
-/// InvalidArgument, checked before the image lookup, and no message echoes
-/// the credential value.
+/// The policy's inject entries are a create-time contract: each violation
+/// is InvalidArgument, checked before the image lookup, and no message
+/// echoes the credential value.
 #[tokio::test]
-async fn create_session_invalid_policy_is_invalid_argument() {
+async fn create_session_invalid_inject_is_invalid_argument() {
     let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
     let (addr, server) = serve(state).await;
     let channel = dial(addr).await;
@@ -813,90 +802,67 @@ async fn create_session_invalid_policy_is_invalid_argument() {
         bearer(TEST_TOKEN),
     );
 
-    let past = timestamp(Utc::now() - chrono::Duration::minutes(1));
-    let mut uncovered = git_policy("Bearer t1", None);
-    uncovered.network.as_mut().unwrap().allow_hosts = vec!["pkg.example.test".into()];
-    let mut wildcard = git_policy("Bearer t1", None);
-    wildcard.network.as_mut().unwrap().allow_hosts = vec!["*.example.test".into()];
-    wildcard.credentials[0].hosts = vec!["*.example.test".into()];
-    let mut no_source = git_policy("Bearer t1", None);
-    no_source.credentials[0].source = None;
-    let mut allow_all = git_policy("Bearer t1", None);
-    allow_all.network.as_mut().unwrap().default = app::NetworkDefault::Allow as i32;
-    let mut bad_match = git_policy("Bearer t1", None);
-    bad_match.credentials[0].r#match = Some(app::RequestMatch {
-        methods: vec![],
-        path_globs: vec!["no-slash".into()],
-    });
+    let past = Some(Utc::now() - chrono::Duration::minutes(1));
     let cases = [
-        // One request may not carry two policy sources.
         (
-            git_policy("Bearer t1", None),
-            r#"{"network":{"allow_hosts":["git.example.test"]}}"#,
-            "not both",
+            git_policy_json(past, GIT_HOST),
+            "Bearer t1-0123",
+            "expires_at",
         ),
         (
-            git_policy(
-                "Bearer t1",
-                Some(prost_types::Timestamp {
-                    seconds: 0,
-                    nanos: -1,
-                }),
-            ),
-            "",
-            "not a valid time",
-        ),
-        (git_policy("Bearer t1", Some(past)), "", "expires_at"),
-        (uncovered, "", "not covered"),
-        (
-            git_policy("Bearer t1\r\nX-Injected: 1", None),
-            "",
+            git_policy_json(None, GIT_HOST),
+            "Bearer t1\r\nX-Injected: 1",
             "visible ASCII",
         ),
-        (wildcard, "", "wildcard"),
-        (no_source, "", "no source"),
-        (allow_all, "", "ALLOW"),
-        (bad_match, "", "path_globs"),
+        (
+            git_policy_json(None, r#""*.example.test""#),
+            "Bearer t1-0123",
+            "wildcard",
+        ),
+        (
+            git_policy_json(None, r#""git.example.test:443""#),
+            "Bearer t1-0123",
+            "not a DNS host name",
+        ),
     ];
-    for (policy, policy_json, expected) in cases {
+    for (policy_json, value, expected) in cases {
         let err = client
             .create_session(app::CreateSessionRequest {
                 image_uri: "localhost:5001/never-enabled:warm".into(),
                 mode: "dev_vm".into(),
-                integration_policy_json: policy_json.into(),
-                policy: Some(policy),
+                integration_policy_json: policy_json,
+                secrets: HashMap::from([("GIT_AUTH".to_string(), value.to_string())]),
                 ..Default::default()
             })
             .await
-            .expect_err("an invalid policy must error");
+            .expect_err("an invalid inject must error");
         assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
         assert!(err.message().contains(expected), "{expected}: {err:?}");
-        assert!(!err.message().contains("Bearer t1"), "{err:?}");
+        assert!(!err.message().contains(value), "{err:?}");
     }
 
-    // A JSON policy may not name a per-session value either.
+    // The named key must be in `secrets`.
     let err = client
         .create_session(app::CreateSessionRequest {
             image_uri: "localhost:5001/never-enabled:warm".into(),
             mode: "dev_vm".into(),
-            integration_policy_json: r#"{"injects":[{"hosts":["git.example.test"],
-                "header_name":"Authorization","header_template":"{}",
-                "session_value":"0"}]}"#
-                .into(),
+            integration_policy_json: git_policy_json(None, GIT_HOST),
             ..Default::default()
         })
         .await
-        .expect_err("a JSON session_value must error");
+        .expect_err("a missing value must error");
     assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("does not hold"), "{err:?}");
 
     server.abort();
 }
 
-/// A create with a typed policy persists a policy that names the value by
-/// key and a sealed row that holds it. Neither the persisted policy, the sealed
-/// row, GetSession, nor the event log shows the value.
+/// A create whose policy names a `secrets` key persists the policy with the
+/// key, seals the value apart, and does not seal it with the env overrides.
+/// Neither the persisted policy, the sealed row, GetSession, nor the event
+/// log shows the value, and deleting the session removes it.
 #[tokio::test]
-async fn create_session_with_a_typed_policy_seals_the_value() {
+async fn create_session_seals_a_named_value_apart_from_the_env() {
     const VALUE: &str = "Basic dXNlcjpzZWNyZXQtdDE=";
     let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
     stage_enabled_image(meta.as_ref(), "localhost:5001/demo:warm").await;
@@ -907,16 +873,19 @@ async fn create_session_with_a_typed_policy_seals_the_value() {
         bearer(TEST_TOKEN),
     );
 
-    let expires_at = timestamp(Utc::now() + chrono::Duration::hours(1));
     let created = client
         .create_session(app::CreateSessionRequest {
             image_uri: "localhost:5001/demo:warm".into(),
             mode: "dev_vm".into(),
-            policy: Some(git_policy(VALUE, Some(expires_at))),
+            integration_policy_json: git_policy_json(
+                Some(Utc::now() + chrono::Duration::hours(1)),
+                GIT_HOST,
+            ),
+            secrets: HashMap::from([("GIT_AUTH".to_string(), VALUE.to_string())]),
             ..Default::default()
         })
         .await
-        .expect("create with a typed policy")
+        .expect("create with a session value")
         .into_inner();
     // No host is registered, so the session queues with its write set
     // committed.
@@ -934,9 +903,7 @@ async fn create_session_with_a_typed_policy_seals_the_value() {
     let policy = engram_core::types::IntegrationPolicy::parse(&policy_json)
         .expect("policy parses")
         .expect("policy present");
-    assert_eq!(policy.network.allow_hosts, vec!["git.example.test"]);
-    assert_eq!(policy.injects.len(), 1);
-    assert_eq!(policy.injects[0].session_value.as_deref(), Some("0"));
+    assert_eq!(policy.injects[0].session_value.as_deref(), Some("GIT_AUTH"));
     assert!(policy.injects[0].expires_at.is_some());
 
     let sealed = meta
@@ -946,6 +913,13 @@ async fn create_session_with_a_typed_policy_seals_the_value() {
         .expect("sealed row persisted");
     let needle = VALUE.as_bytes();
     assert!(!sealed.ciphertext.windows(needle.len()).any(|w| w == needle));
+    // The request's only `secrets` key was the named value, so there are
+    // no env overrides to seal: the value is not replayed into the guest.
+    assert!(meta
+        .get_session_secrets(sid)
+        .await
+        .expect("secrets read")
+        .is_none());
 
     let got = client
         .get_session(app::GetSessionRequest {

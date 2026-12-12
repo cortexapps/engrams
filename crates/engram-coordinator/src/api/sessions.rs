@@ -504,9 +504,10 @@ pub struct CreateSessionRequest {
     /// selected harness's descriptor modes.
     #[serde(default)]
     pub harness_mode: Option<String>,
-    /// Per-request secret values keyed by env-var name. Only
-    /// honored under `SecretMode::Literal`; broker-mode images
-    /// reject overrides.
+    /// Per-request secret values keyed by name. A key that an inject entry
+    /// of `integration_policy` names in `session_value` is that header's
+    /// value: it is sealed apart and never set in the session env (see
+    /// `session_credentials::take`). Every other key is an env var.
     #[serde(default)]
     pub secrets: Option<HashMap<String, String>>,
     /// ADR 0055: profile-selected skill bundle names; resolved to reserved-slot
@@ -545,11 +546,6 @@ pub struct CreateSessionRequest {
     /// them.
     #[serde(skip)]
     pub labels: engram_core::types::labels::SessionLabels,
-    /// The typed session policy: network access and per-session
-    /// credentials. Only the app-gRPC adapter sets it. Mutually exclusive
-    /// with `integration_policy` (see `session_policy::compose`).
-    #[serde(skip)]
-    pub typed_policy: Option<crate::session_policy::SessionPolicy>,
 }
 
 #[derive(Serialize)]
@@ -785,7 +781,7 @@ async fn boot_prepared(
         None => None,
     };
     let sealed_credential_values = match inputs.credential_values.take() {
-        Some(values) => Some(crate::session_policy::seal(state, session_id, &values).await?),
+        Some(values) => Some(crate::session_credentials::seal(state, session_id, &values).await?),
         None => None,
     };
     let integration_policy_json = match inputs.integration_policy.as_ref() {
@@ -1021,9 +1017,12 @@ pub(crate) async fn prepare_from_grpc(
     identity_env: HashMap<String, String>,
     req: &CreateSessionRequest,
 ) -> Result<crate::session_boot::PreparedBoot, ApiError> {
-    let (integration_policy, credential_values) = crate::session_policy::compose(
-        req.integration_policy.clone(),
-        req.typed_policy.as_ref(),
+    // The values that inject entries name leave `secrets` here, so they are
+    // never set in the session env or sealed with its env overrides.
+    let mut secrets = req.secrets.clone();
+    let credential_values = crate::session_credentials::take(
+        req.integration_policy.as_ref(),
+        &mut secrets,
         state.services.clock.now_utc(),
     )?;
     // Issue #535 (a): the cache always resolves the soft-delete-TOLERANT
@@ -1048,7 +1047,7 @@ pub(crate) async fn prepare_from_grpc(
         req.mode,
         req.prompt.clone(),
         req.harness_mode.clone(),
-        req.secrets.clone(),
+        secrets,
         // ADR 0109: the trusted orchestrator reserves the ID before boot so it
         // can persist the immutable authorization snapshot first. Other create
         // paths keep using injected entropy for deterministic replay.
@@ -1058,7 +1057,7 @@ pub(crate) async fn prepare_from_grpc(
         req.selected_skills.clone(),
         req.apps.clone(),
         req.capabilities.clone(),
-        integration_policy,
+        req.integration_policy.clone(),
         credential_values,
         req.selected_harness.clone(),
     )
@@ -1384,7 +1383,7 @@ async fn prepare_inner(
     // ADR 0056 (B′): the orchestrator-compiled integration policy, if any.
     integration_policy: Option<engram_core::types::IntegrationPolicy>,
     // The typed session policy's credential values, still to be sealed (create only).
-    credential_values: Option<crate::session_policy::CredentialValues>,
+    credential_values: Option<crate::session_credentials::CredentialValues>,
     // ADR 0062: the selected harness name (catalog key) — resolved to the dyn_0
     // catalog mount + argv, and persisted so queue/resume can reconstruct it.
     selected_harness: Option<String>,

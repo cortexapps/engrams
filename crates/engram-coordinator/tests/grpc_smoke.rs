@@ -147,7 +147,6 @@ async fn stream_events_smoke() {
         harness: None,
         harness_mode: None,
         labels: Default::default(),
-        policy: None,
     });
     create_req.set_timeout(rpc_timeout);
     let create_resp = client
@@ -301,7 +300,6 @@ async fn session_crud_smoke() {
         harness: None,
         harness_mode: None,
         labels: Default::default(),
-        policy: None,
     });
     create_req.set_timeout(rpc_timeout);
     let create_resp = client
@@ -431,7 +429,6 @@ async fn exec_streaming_smoke() {
         harness: None,
         harness_mode: None,
         labels: Default::default(),
-        policy: None,
     });
     create_req.set_timeout(rpc_timeout);
     let create_resp = client
@@ -564,7 +561,6 @@ async fn write_file_smoke() {
         harness: None,
         harness_mode: None,
         labels: Default::default(),
-        policy: None,
     });
     create_req.set_timeout(rpc_timeout);
     let session_id = client
@@ -666,7 +662,6 @@ async fn snapshot_evict_resume_smoke() {
         harness: None,
         harness_mode: None,
         labels: Default::default(),
-        policy: None,
     });
     create_req.set_timeout(rpc_timeout);
     let session_id = client
@@ -796,7 +791,6 @@ async fn get_artifact_not_found_smoke() {
         harness: None,
         harness_mode: None,
         labels: Default::default(),
-        policy: None,
     });
     create_req.set_timeout(rpc_timeout);
     let session_id = client
@@ -880,7 +874,6 @@ async fn shell_relay_smoke() {
         harness: None,
         harness_mode: None,
         labels: Default::default(),
-        policy: None,
     });
     create_req.set_timeout(rpc_timeout);
     let session_id = session_client

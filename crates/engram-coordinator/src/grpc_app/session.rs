@@ -884,7 +884,6 @@ mod tests {
             harness: None,
             harness_mode: None,
             labels: Default::default(),
-            policy: None,
         };
         let api =
             super::super::convert::create_request_from_proto(r).expect("converter must succeed");
@@ -917,7 +916,6 @@ mod tests {
             harness: Some("claude".into()),
             harness_mode: None,
             labels: Default::default(),
-            policy: None,
         };
         let api =
             super::super::convert::create_request_from_proto(r).expect("converter must succeed");
@@ -950,7 +948,6 @@ mod tests {
             harness: None,
             harness_mode: None,
             labels: Default::default(),
-            policy: None,
         };
         // Same expression the RPC handler uses.
         let identity_env: std::collections::HashMap<String, String> =

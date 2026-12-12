@@ -9,7 +9,7 @@
 
 use crate::registry::InjectEntry;
 
-/// The longest header name [`check_static_header`] accepts.
+/// The longest header name [`check_static_header_name`] accepts.
 pub const MAX_STATIC_HEADER_NAME_BYTES: usize = 128;
 /// The shortest static value. A short value would make the proxy's response
 /// redaction rewrite ordinary text.
@@ -53,10 +53,10 @@ pub enum StaticHeaderError {
     ValueWhitespace,
 }
 
-/// The one rule for a static header an API caller gives. The coordinator
-/// applies it at create; `http` parses the name and value the same way the
+/// The rule for the header name of an inject entry. The coordinator applies
+/// it to every entry at create; `http` parses the name the same way the
 /// proxy's HTTP/2 path does.
-pub fn check_static_header(name: &str, value: &str) -> Result<(), StaticHeaderError> {
+pub fn check_static_header_name(name: &str) -> Result<(), StaticHeaderError> {
     if name.starts_with(':')
         || REFUSED_HEADER_NAMES
             .iter()
@@ -70,6 +70,11 @@ pub fn check_static_header(name: &str, value: &str) -> Result<(), StaticHeaderEr
     {
         return Err(StaticHeaderError::Name);
     }
+    Ok(())
+}
+
+/// The rule for a header value an API caller gives with a create request.
+pub fn check_static_header_value(value: &str) -> Result<(), StaticHeaderError> {
     if !(MIN_STATIC_HEADER_VALUE_BYTES..=MAX_STATIC_HEADER_VALUE_BYTES).contains(&value.len()) {
         return Err(StaticHeaderError::ValueLength);
     }
@@ -78,52 +83,6 @@ pub fn check_static_header(name: &str, value: &str) -> Result<(), StaticHeaderEr
     }
     if value != value.trim_matches([' ', '\t']) {
         return Err(StaticHeaderError::ValueWhitespace);
-    }
-    Ok(())
-}
-
-pub const MAX_MATCH_METHODS: usize = 16;
-pub const MAX_MATCH_PATH_GLOBS: usize = 32;
-pub const MAX_MATCH_PATH_GLOB_BYTES: usize = 512;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestMatchError {
-    /// More methods or patterns than the limits.
-    Count,
-    /// A method that is not an HTTP method token.
-    Method,
-    /// A path pattern that is empty, too long, does not start with `/` after
-    /// its prefix, or has a byte other than visible ASCII.
-    PathGlob,
-}
-
-/// The rule for a request match an API caller gives, in the shape
-/// [`crate::registry::RequestPolicy`] gates: methods compared without case,
-/// and path patterns with an optional `segment:` or `segment-path:` prefix.
-pub fn check_request_match(
-    methods: &[String],
-    path_globs: &[String],
-) -> Result<(), RequestMatchError> {
-    if methods.len() > MAX_MATCH_METHODS || path_globs.len() > MAX_MATCH_PATH_GLOBS {
-        return Err(RequestMatchError::Count);
-    }
-    if methods
-        .iter()
-        .any(|m| m.is_empty() || m.len() > 32 || http::Method::from_bytes(m.as_bytes()).is_err())
-    {
-        return Err(RequestMatchError::Method);
-    }
-    for glob in path_globs {
-        let pattern = glob
-            .strip_prefix("segment-path:")
-            .or_else(|| glob.strip_prefix("segment:"))
-            .unwrap_or(glob);
-        if glob.len() > MAX_MATCH_PATH_GLOB_BYTES
-            || !pattern.starts_with('/')
-            || !glob.bytes().all(|b| b.is_ascii_graphic())
-        {
-            return Err(RequestMatchError::PathGlob);
-        }
     }
     Ok(())
 }
@@ -281,39 +240,15 @@ fn strip_named_headers(prefix: &[u8], insert_at: usize, entries: &[&InjectEntry]
 #[cfg(test)]
 mod tests {
     #[test]
-    fn request_match_rule() {
-        use super::{check_request_match as check, RequestMatchError as E};
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            check(
-                &s(&["GET", "post"]),
-                &s(&["/repos/*", "segment:/a/*", "segment-path:/b"])
-            ),
-            Ok(())
-        );
-        assert_eq!(check(&[], &[]), Ok(()));
-        for methods in [&["GET POST"][..], &[""], &["G\u{e9}T"]] {
-            assert_eq!(check(&s(methods), &[]), Err(E::Method), "{methods:?}");
-        }
-        for glob in [
-            "",
-            "repos/*",
-            "segment:repos",
-            "/a b",
-            "/\u{e9}",
-            &format!("/{}", "a".repeat(512)),
-        ] {
-            assert_eq!(check(&[], &s(&[glob])), Err(E::PathGlob), "{glob}");
-        }
-        assert_eq!(check(&s(&["GET"; 17]), &[]), Err(E::Count));
-        assert_eq!(check(&[], &s(&["/a"; 33])), Err(E::Count));
-    }
-
-    #[test]
     fn static_header_rule() {
-        use super::{check_static_header as check, StaticHeaderError as E};
+        use super::{
+            check_static_header_name as name_rule, check_static_header_value as value_rule,
+            StaticHeaderError as E,
+        };
+        let check = |name: &str, value: &str| name_rule(name).and_then(|()| value_rule(value));
         assert_eq!(check("Authorization", "Bearer t1-long"), Ok(()));
         assert_eq!(check("X-Api-Key", "k1\tk2-long"), Ok(()));
+        assert_eq!(name_rule("DD_API_KEY"), Ok(()));
         for (name, want) in [
             ("", E::Name),
             ("Bad Name", E::Name),

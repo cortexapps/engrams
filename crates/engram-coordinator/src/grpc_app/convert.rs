@@ -151,12 +151,8 @@ pub(crate) fn create_request_from_proto(
         // orchestrator reserves them before this call).
         apps,
         labels,
-        // The typed session policy; validated and compiled at prepare, where
-        // the injected clock checks expiry.
-        policy,
     } = r;
     let labels = labels_from_proto(labels)?;
-    let typed_policy = policy.map(session_policy_from_proto).transpose()?;
     let mode = match mode.as_str() {
         "" | "agent" => SessionMode::Agent,
         "dev_vm" => SessionMode::DevVm,
@@ -257,95 +253,7 @@ pub(crate) fn create_request_from_proto(
         selected_harness: harness,
         oauth_credential,
         labels,
-        typed_policy,
     })
-}
-
-/// proto `SessionPolicy` → [`crate::session_policy::SessionPolicy`]. Only
-/// checks the shape the proto cannot (an unknown enum value, a missing or
-/// invalid source); `session_policy::compose` validates the rest.
-fn session_policy_from_proto(
-    policy: app::SessionPolicy,
-) -> Result<crate::session_policy::SessionPolicy, ApiError> {
-    use crate::session_policy as typed;
-    let app::SessionPolicy {
-        network,
-        credentials,
-    } = policy;
-    let app::NetworkPolicy {
-        default,
-        allow_hosts,
-    } = network.unwrap_or_default();
-    let default = match app::NetworkDefault::try_from(default) {
-        Ok(app::NetworkDefault::Unspecified | app::NetworkDefault::Deny) => {
-            engram_core::types::image::NetworkDefault::Deny
-        }
-        Ok(app::NetworkDefault::Allow) => engram_core::types::image::NetworkDefault::Allow,
-        Err(_) => {
-            return Err(ApiError::BadRequest(format!(
-                "policy.network.default {default} is not a known value"
-            )))
-        }
-    };
-    let credentials = credentials
-        .into_iter()
-        .enumerate()
-        .map(|(index, credential)| {
-            let app::Credential {
-                hosts,
-                header_name,
-                r#match,
-                source,
-            } = credential;
-            let source = match source {
-                Some(app::credential::Source::StaticHeader(app::StaticHeader {
-                    value,
-                    expires_at,
-                })) => typed::CredentialSource::StaticHeader {
-                    value,
-                    expires_at: expires_at
-                        .map(|t| timestamp_from_proto(t, index))
-                        .transpose()?,
-                },
-                None => {
-                    return Err(ApiError::BadRequest(format!(
-                        "policy.credentials[{index}] has no source; set static_header"
-                    )))
-                }
-            };
-            Ok(typed::Credential {
-                hosts,
-                header_name,
-                request_match: r#match.map(|m| typed::RequestMatch {
-                    methods: m.methods,
-                    path_globs: m.path_globs,
-                }),
-                source,
-            })
-        })
-        .collect::<Result<Vec<_>, ApiError>>()?;
-    Ok(typed::SessionPolicy {
-        network: typed::TypedNetwork {
-            default,
-            allow_hosts,
-        },
-        credentials,
-    })
-}
-
-fn timestamp_from_proto(
-    t: prost_types::Timestamp,
-    index: usize,
-) -> Result<chrono::DateTime<chrono::Utc>, ApiError> {
-    u32::try_from(t.nanos)
-        .ok()
-        .and_then(|nanos| chrono::DateTime::from_timestamp(t.seconds, nanos))
-        .filter(|_| (0..1_000_000_000).contains(&t.nanos))
-        .ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "policy.credentials[{index}].static_header.expires_at is not a valid time"
-            ))
-        })
 }
 
 /// proto label map (a create request's `labels` or a list request's

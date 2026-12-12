@@ -220,7 +220,6 @@ impl Driver {
             harness: None,
             harness_mode: None,
             labels: Default::default(),
-            policy: None,
         };
         self.create_session_retrying(req, "dev_vm").await
     }
@@ -246,7 +245,6 @@ impl Driver {
             harness: None,
             harness_mode: None,
             labels: Default::default(),
-            policy: None,
         };
         self.create_session_retrying(req, "dev_vm + skills").await
     }
@@ -291,7 +289,6 @@ impl Driver {
             harness: Some("claude".to_string()),
             harness_mode: None,
             labels: Default::default(),
-            policy: None,
         };
         self.create_session_retrying(req, "claude").await
     }
@@ -318,7 +315,6 @@ impl Driver {
             harness: Some("codex".to_string()),
             harness_mode: None,
             labels: Default::default(),
-            policy: None,
         };
         self.create_session_retrying(req, "codex").await
     }
