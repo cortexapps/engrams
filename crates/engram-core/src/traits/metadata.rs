@@ -76,6 +76,8 @@ pub struct SessionCreateWriteSet {
     /// ADR 0106: human OAuth authorization, containing only the provider and
     /// opaque subject. Written atomically before a harness can attach.
     pub oauth_binding: Option<crate::types::oauth::SessionOAuthBinding>,
+    /// Operator labels, stored on the session row.
+    pub labels: crate::types::labels::SessionLabels,
 }
 
 /// One candidate host's fit verdict from
@@ -389,7 +391,18 @@ pub trait MetadataStore: Send + Sync {
     /// included: the sandbox stays bound while the eviction pipeline
     /// runs) MUST be listed here, or a coord restart strands the
     /// session with an unroutable sandbox.
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError>;
+    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+        self.list_active_sessions_with_labels(&crate::types::labels::SessionLabels::default())
+            .await
+    }
+
+    /// The [`Self::list_active_sessions`] set, narrowed to sessions whose
+    /// labels hold every key=value pair of `selector`. An empty selector
+    /// returns the whole set.
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &crate::types::labels::SessionLabels,
+    ) -> Result<Vec<Session>, MetaError>;
 
     /// Diagnostic twin of the `reserve_and_persist_create` /
     /// `place_queued_session` 2D pick: for each candidate host, why the

@@ -9,6 +9,7 @@ use engram_core::types::host::{
     RetirementStatus, ENABLE_MATERIALIZE_LEASE_SECS,
 };
 use engram_core::types::ids::TeleportId;
+use engram_core::types::labels::SessionLabels;
 use engram_core::types::teleport::*;
 use std::time::Duration;
 
@@ -670,6 +671,7 @@ impl MetadataStore for SimMetadataStore {
                     park_rung: 0,
                     parked_at: None,
                     suggested_title: None,
+                    labels: Default::default(),
                 },
                 mem_budget_mib: 0,
                 cpu_budget_vcpus: 0,
@@ -729,18 +731,22 @@ impl MetadataStore for SimMetadataStore {
 
     /// `WHERE status IN (pending,created,active,unreachable,idle,
     /// evacuating,evicting)` — queued and host_lost excluded.
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &SessionLabels,
+    ) -> Result<Vec<Session>, MetaError> {
         self.gate()?;
         let db = self.db.lock();
         // PG twin: every non-terminal state except `host_lost` — the
         // reserving set (so a new resident state like ADR 0101 C's
-        // `parked` can't drift out) plus `idle`.
+        // `parked` can't drift out) plus `idle` — narrowed by `labels @>`.
         Ok(db
             .sessions
             .values()
             .filter(|r| {
                 r.session.status.reserves_host_memory() || r.session.status == SessionState::Idle
             })
+            .filter(|r| selector.matches(&r.session.labels))
             .map(|r| r.session.clone())
             .collect())
     }
@@ -797,6 +803,7 @@ impl MetadataStore for SimMetadataStore {
                     park_rung: 0,
                     parked_at: None,
                     suggested_title: None,
+                    labels: ws.labels.into(),
                 },
                 mem_budget_mib: ws.mem_budget_mib,
                 cpu_budget_vcpus: ws.cpu_budget_vcpus,

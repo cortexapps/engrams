@@ -77,6 +77,7 @@ async fn boot_session(
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     let disp = state
         .services

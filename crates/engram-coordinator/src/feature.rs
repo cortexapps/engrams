@@ -192,6 +192,8 @@ fn create_needs(req: &CreateSessionRequest) -> Needs<'_> {
         secrets: _,
         // Host-proxy routing between the session's own ports.
         apps: _,
+        // Caller metadata stored on the session.
+        labels: _,
     } = req;
     let harness = [
         (!mode.is_dev_vm(), "an agent-mode session"),

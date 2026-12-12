@@ -642,6 +642,7 @@ impl Sim {
                         Vec::new(),
                     ),
                     oauth_binding: None,
+                    labels: Default::default(),
                 };
                 let candidates = self.world.host_ids.clone();
                 let disp = state

@@ -747,6 +747,174 @@ async fn capture_job_scan_boundary(ctx: &Ctx) {
     );
 }
 
+/// Labels written at create come back on `get_session` and the active
+/// list, and the label selector keeps only sessions that hold every given
+/// pair. The selector narrows the active set; it does not widen it (a
+/// queued session stays out). The queued, host-lost, evicting and parked
+/// lists return the same labels.
+async fn session_labels(ctx: &Ctx) {
+    use engram_core::types::labels::SessionLabels;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let meta = &ctx.meta;
+    let host = HostId::new();
+    meta.upsert_host(host_record(host, "conf-labels", ctx.clock.now_utc()))
+        .await
+        .unwrap();
+    let mut hb = heartbeat_fixture();
+    hb.utilization =
+        serde_json::from_value(serde_json::json!({"allocatable_mib": 8192})).expect("utilization");
+    meta.touch_host_heartbeat(host, hb).await.unwrap();
+
+    let labels = |pairs: &[(&str, &str)]| -> SessionLabels {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<BTreeMap<_, _>>()
+            .try_into()
+            .unwrap()
+    };
+    let ws = |sid: SessionId, labels: SessionLabels| {
+        engram_core::traits::metadata::SessionCreateWriteSet {
+            session_id: sid,
+            spec: spec("conf:labels"),
+            mem_budget_mib: 1024,
+            cpu_budget_vcpus: 1,
+            sealed_secrets: None,
+            capabilities: Vec::new(),
+            integration_policy_json: None,
+            runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            ),
+            oauth_binding: None,
+            labels,
+        }
+    };
+
+    let (a, b, c, queued) = (
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+    );
+    for (sid, l) in [
+        (a, labels(&[("team", "a"), ("job", "j1")])),
+        (b, labels(&[("team", "a"), ("job", "j2")])),
+        (c, SessionLabels::default()),
+    ] {
+        let d = meta
+            .reserve_and_persist_create(ws(sid, l), &[host], 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            d,
+            engram_core::traits::metadata::CreateDisposition::Placed(_)
+        ));
+    }
+    let d = meta
+        .reserve_and_persist_create(ws(queued, labels(&[("team", "a")])), &[], 0)
+        .await
+        .unwrap();
+    assert!(matches!(
+        d,
+        engram_core::traits::metadata::CreateDisposition::Queued
+    ));
+
+    assert_eq!(
+        meta.get_session(a).await.unwrap().labels,
+        labels(&[("team", "a"), ("job", "j1")]).as_map().clone()
+    );
+    assert!(meta.get_session(c).await.unwrap().labels.is_empty());
+
+    let ids = |selector: SessionLabels| async move {
+        meta.list_active_sessions_with_labels(&selector)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        ids(SessionLabels::default()).await,
+        BTreeSet::from([a, b, c])
+    );
+    assert_eq!(ids(labels(&[("team", "a")])).await, BTreeSet::from([a, b]));
+    assert_eq!(
+        ids(labels(&[("team", "a"), ("job", "j1")])).await,
+        BTreeSet::from([a])
+    );
+    assert!(ids(labels(&[("team", "b")])).await.is_empty());
+    assert!(ids(labels(&[("team", "a"), ("pr", "1")])).await.is_empty());
+
+    let listed_a = meta
+        .list_active_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == a)
+        .expect("a is active");
+    assert_eq!(listed_a.labels.get("job").map(String::as_str), Some("j1"));
+
+    // Every other read that returns a `Session` carries the same labels.
+    let labels_of = |sessions: Vec<engram_core::types::Session>, sid: SessionId| {
+        sessions
+            .into_iter()
+            .find(|s| s.id == sid)
+            .unwrap_or_else(|| panic!("{sid} listed"))
+            .labels
+    };
+    let queued_row = meta
+        .list_queued_sessions_fifo()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.session.id == queued)
+        .expect("queued listed");
+    assert_eq!(
+        queued_row.session.labels,
+        labels(&[("team", "a")]).as_map().clone()
+    );
+
+    let (host_lost, evicting, parked) = (SessionId::new(), SessionId::new(), SessionId::new());
+    for (sid, path) in [
+        (host_lost, &[SessionState::HostLost][..]),
+        (evicting, &[SessionState::Evicting][..]),
+        (parked, &[SessionState::Evicting, SessionState::Parked][..]),
+    ] {
+        meta.reserve_and_persist_create(ws(sid, labels(&[("job", "j3")])), &[host], 0)
+            .await
+            .unwrap();
+        for target in [SessionState::Created, SessionState::Active]
+            .iter()
+            .chain(path)
+        {
+            meta.transition_session(sid, *target, BindingDisposition::Retain)
+                .await
+                .unwrap();
+        }
+    }
+    let j3 = labels(&[("job", "j3")]).as_map().clone();
+    assert_eq!(
+        labels_of(meta.list_host_lost_sessions().await.unwrap(), host_lost),
+        j3
+    );
+    let evicting_sessions = meta
+        .list_evicting_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(labels_of(evicting_sessions, evicting), j3);
+    assert_eq!(
+        labels_of(meta.list_parked_sessions().await.unwrap(), parked),
+        j3
+    );
+}
+
 /// Transition legality: illegal edges are Conflict, transitions return
 /// the PREVIOUS state, terminal states have no exits, missing rows are
 /// NotFound.
@@ -1041,6 +1209,7 @@ async fn queue_fifo(ctx: &Ctx) {
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     // No candidate hosts: both dispositions are Queued.
     let a = SessionId::new();
@@ -3074,6 +3243,7 @@ async fn a_host_without_reported_cores_has_no_cpu_gate(ctx: &Ctx) {
                     Vec::new(),
                 ),
                 oauth_binding: None,
+                labels: Default::default(),
             },
             &[host],
             0,
@@ -3113,6 +3283,7 @@ async fn session_budget_is_the_create_time_reservation(ctx: &Ctx) {
                     Vec::new(),
                 ),
                 oauth_binding: None,
+                labels: Default::default(),
             },
             &[host],
             0,
@@ -4248,6 +4419,7 @@ conformance!(
     t_resident_sandbox_assignments_state_matrix,
     super::resident_sandbox_assignments_state_matrix
 );
+conformance!(t_session_labels, super::session_labels);
 conformance!(t_session_lifecycle, super::session_lifecycle);
 conformance!(
     t_binding_disposition_contract,
@@ -4360,6 +4532,7 @@ async fn stale_pending_reservation(ctx: &Ctx) {
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     let d = meta
         .reserve_and_persist_create(ws(with_op), &[host], 0)
@@ -6108,6 +6281,7 @@ async fn teleport_reservation_arm_counts_open_rows(ctx: &Ctx) {
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     m.reserve_and_persist_create(ws, &[], 0).await.unwrap();
     for phase in [
@@ -6586,6 +6760,7 @@ async fn teleport_admission_fixture(
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     assert!(matches!(
         ctx.meta

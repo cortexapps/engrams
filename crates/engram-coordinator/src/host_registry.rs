@@ -969,8 +969,9 @@ mod tests {
         ) -> Result<engram_core::types::Session, engram_core::MetaError> {
             Err(engram_core::MetaError::NotFound)
         }
-        async fn list_active_sessions(
+        async fn list_active_sessions_with_labels(
             &self,
+            _: &engram_core::types::SessionLabels,
         ) -> Result<Vec<engram_core::types::Session>, engram_core::MetaError> {
             Ok(Vec::new())
         }

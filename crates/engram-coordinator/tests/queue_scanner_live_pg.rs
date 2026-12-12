@@ -83,6 +83,7 @@ async fn enqueue(
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     let disposition = meta
         .reserve_and_persist_create(ws, &[], 0)
@@ -124,6 +125,7 @@ async fn reserve(
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     match meta
         .reserve_and_persist_create(ws, candidates, affinity_len)

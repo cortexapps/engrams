@@ -2601,8 +2601,16 @@ pub(crate) mod tests {
                 Err(MetaError::NotFound)
             }
         }
-        async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
-            Ok(vec![self.session.lock().clone()])
+        async fn list_active_sessions_with_labels(
+            &self,
+            selector: &engram_core::types::SessionLabels,
+        ) -> Result<Vec<Session>, MetaError> {
+            let session = self.session.lock().clone();
+            Ok(selector
+                .matches(&session.labels)
+                .then_some(session)
+                .into_iter()
+                .collect())
         }
         async fn transition_session(
             &self,
@@ -3632,6 +3640,7 @@ pub(crate) mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3685,6 +3694,7 @@ pub(crate) mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3806,6 +3816,7 @@ pub(crate) mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3865,6 +3876,7 @@ pub(crate) mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let sid = session.id;
         let mini = Arc::new(MiniMeta::new(session));

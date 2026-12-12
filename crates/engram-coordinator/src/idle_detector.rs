@@ -353,6 +353,7 @@ mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let (state, mini, _local) = build_state_for_session(session);
         // No events at all → quiet_since falls back to created_at
@@ -394,6 +395,7 @@ mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let (state, mini, _local) = build_state_for_session(session);
         let event = |idx: i64, kind: &str, age_secs: i64| PersistedEvent {

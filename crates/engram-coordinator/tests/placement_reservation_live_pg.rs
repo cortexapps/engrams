@@ -137,6 +137,7 @@ fn bare_write_set(
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     }
 }
 
@@ -287,6 +288,7 @@ async fn reserve_and_persist_create_commits_the_full_write_set_together() {
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     let disposition = meta
         .reserve_and_persist_create(ws, &[host], 0)

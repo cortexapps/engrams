@@ -2607,6 +2607,7 @@ mod evicting_gate_tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         }
     }
 
@@ -3060,6 +3061,7 @@ mod evicting_gate_tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let (state, mini, _local) = crate::state::tests::build_state_for_session(session);
         // The retry must bind a reachable host before it can become Active.
@@ -3155,6 +3157,7 @@ mod resume_queue_fence_tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         }
     }
 

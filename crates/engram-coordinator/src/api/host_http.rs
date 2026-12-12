@@ -1904,6 +1904,7 @@ mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         }
     }
 

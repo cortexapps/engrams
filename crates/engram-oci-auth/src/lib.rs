@@ -246,7 +246,10 @@ mod tests {
         async fn get_session(&self, _: SessionId) -> Result<Session, MetaError> {
             unreachable!()
         }
-        async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+        async fn list_active_sessions_with_labels(
+            &self,
+            _: &engram_core::types::SessionLabels,
+        ) -> Result<Vec<Session>, MetaError> {
             Ok(vec![])
         }
         async fn transition_session(
