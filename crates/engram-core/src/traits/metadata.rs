@@ -3287,10 +3287,8 @@ pub trait MetadataStore: Send + Sync {
     /// in the same transaction as the session's terminal transition.
     async fn get_session_credential_values(
         &self,
-        _session_id: SessionId,
-    ) -> Result<Option<SessionSecrets>, MetaError> {
-        unimplemented!("get_session_credential_values")
-    }
+        session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError>;
 
     // ---- session capabilities (ADR 0056) ----
     //

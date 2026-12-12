@@ -718,6 +718,12 @@ mod tests {
         {
             Ok(Vec::new())
         }
+        async fn get_session_credential_values(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<engram_core::types::SessionSecrets>, engram_core::MetaError> {
+            unreachable!("chunk GC never resolves inject entries")
+        }
         async fn get_session_integration_policy(
             &self,
             _: engram_core::SessionId,
