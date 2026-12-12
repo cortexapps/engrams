@@ -34,8 +34,8 @@
 # (Historical note: before the split-host layout this overlay carved
 # a dozen per-path no-IAP exceptions out of the app host's URL map —
 # one per webhook, CLI, and streaming route. That pattern broke every
-# time a new streaming route shipped and is retired; only the two
-# OIDC discovery paths below remain on the app host, because the
+# time a new streaming route shipped and is retired; only the OIDC
+# discovery paths below remain on the app host, because the
 # OIDC issuer URI derives from `orchestrator.publicUrl`.)
 #
 # The coord itself stays unreachable from the internet — that
@@ -139,13 +139,22 @@ web:
     hosts:
       - host: engram.REPLACE_DOMAIN
         paths:
-          # The ONLY carve-outs left on the app host: Google WIF
-          # fetches these two public, read-only OIDC documents, and
-          # the issuer URI inside them derives from
-          # `orchestrator.publicUrl` — i.e. THIS host — so they
-          # cannot move to the api host. No token or credential
-          # endpoint is exposed here, and the orchestrator's IAP
-          # bridge exempts exactly these paths.
+          # The ONLY carve-outs left on the app host: an identity
+          # provider that trusts this deployment fetches these public,
+          # read-only OIDC documents, and the issuer URI inside them
+          # derives from `orchestrator.publicUrl` — i.e. THIS host —
+          # so they cannot move to the api host. No token or
+          # credential endpoint is exposed here, and the
+          # orchestrator's IAP bridge exempts exactly these paths.
+          - path: /api/v1/oidc/.well-known/openid-configuration
+            pathType: Exact
+            service: '{{ include "engram.orchestrator.fullname" . }}-webhooks'
+          - path: /api/v1/oidc/jwks
+            pathType: Exact
+            service: '{{ include "engram.orchestrator.fullname" . }}-webhooks'
+          # The issuer of Google Cloud connections created before the
+          # /api/v1/oidc issuer existed. Keep both paths while such a
+          # connection exists.
           - path: /api/v1/integrations/google-cloud/oidc/.well-known/openid-configuration
             pathType: Exact
             service: '{{ include "engram.orchestrator.fullname" . }}-webhooks'
@@ -186,7 +195,7 @@ orchestrator:
   # YOUR deployment's subdomain (the leading dot matters), never to
   # a public suffix.
   sessionCookieDomain: .engram.REPLACE_DOMAIN
-  # A dedicated Service for the api host + the two OIDC paths,
+  # A dedicated Service for the api host + the OIDC paths,
   # fronting the SAME orchestrator pods. The no-IAP BackendConfig
   # binds HERE — NOT on the primary orchestrator Service — so IAP
   # stays available on the primary Service for any other Ingress.

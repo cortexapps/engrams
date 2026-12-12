@@ -55,6 +55,13 @@ const RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 pub(crate) const PEER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the first dial waits for `HelloAck`. The handler dials before
+/// the source pauses the guest, and the source holds the `Hello` until the
+/// capture registers the export. The source answers with an `Error` when
+/// its own budget ends, so this wait is longer than that budget.
+const CAPTURE_WAIT: Duration =
+    engram_migrate_proto::EXPORT_PARK_BUDGET.saturating_add(PEER_READ_TIMEOUT);
+
 /// First response from a new worker: each attempt can connect, send Hello,
 /// read HelloAck and Seal, send NeedWindow, then read the first page.
 /// Include the initial attempt and every redial, plus reconnect backoff.
@@ -172,6 +179,70 @@ pub struct DrainStats {
     pub zero_chunks: u64,
 }
 
+/// The bytes the peer supplied for each sealed chunk, written at the
+/// chunk's session offset before the chunk is installed. After the
+/// drain, the file holds the guest's memory at load for every sealed
+/// chunk; the host-agent publishes those ranges over the source's chain
+/// manifest, and the destination's first checkpoint diffs against the
+/// result. Writes go to `<path>.partial`; only [`SealedOutput::finish`]
+/// gives the file its final name, so a reader never sees a partial set.
+#[derive(Debug)]
+pub struct SealedOutput {
+    file: std::fs::File,
+    partial: PathBuf,
+    path: PathBuf,
+    /// Latched by the first failed write. A failed set is never
+    /// finished, so the host-agent takes a Full checkpoint instead.
+    failed: AtomicBool,
+}
+
+impl SealedOutput {
+    pub fn create(path: PathBuf) -> std::io::Result<Self> {
+        let mut partial = path.clone().into_os_string();
+        partial.push(".partial");
+        let partial = PathBuf::from(partial);
+        let _ = std::fs::remove_file(&path);
+        let file = std::fs::File::create(&partial)?;
+        Ok(Self {
+            file,
+            partial,
+            path,
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    /// Record one chunk: `bytes`, or `len` zero bytes for a zero chunk.
+    pub fn record(&self, offset: u64, bytes: Option<&[u8]>, len: u64) {
+        use std::os::unix::fs::FileExt as _;
+        if self.failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let zeros;
+        let data = match bytes {
+            Some(bytes) => bytes,
+            None => {
+                zeros = vec![0u8; len as usize];
+                &zeros
+            }
+        };
+        if let Err(error) = self.file.write_all_at(data, offset) {
+            tracing::warn!(%error, offset, "sealed output write failed; the first checkpoint is Full");
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Give a complete set its final name. Call only after every sealed
+    /// chunk is installed.
+    pub fn finish(&self) {
+        if self.failed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(error) = std::fs::rename(&self.partial, &self.path) {
+            tracing::warn!(%error, "sealed output rename failed; the first checkpoint is Full");
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PeerSession {
     addr: String,
@@ -180,10 +251,16 @@ pub struct PeerSession {
     seal: SealBitmap,
     chunk_size: u64,
     expected_total: u64,
-    /// The fault-path connection. Single in-flight by construction
-    /// (the fault loop is single-threaded); the mutex also covers the
-    /// reconnect-swap.
+    /// The fault-path connection: one window at a time, held for the
+    /// whole round trip (the mutex also covers the reconnect-swap). A
+    /// fault thread that finds it busy uses a spare Fault connection
+    /// instead (see [`Self::need_window`]).
     fault_conn: Mutex<TcpStream>,
+    /// Idle fault-window connections. A window takes one instead of
+    /// dialing (Hello, HelloAck, Seal) and gives it back when it ends
+    /// cleanly.
+    #[cfg(target_os = "linux")]
+    window_conns: Mutex<Vec<TcpStream>>,
     next_req: AtomicU64,
     lost: AtomicBool,
     /// Fault-path accounting (restore-tail attribution): how many
@@ -193,10 +270,9 @@ pub struct PeerSession {
     fault_us: AtomicU64,
     fault_max_us: AtomicU64,
     /// Fault-priority gate for the drain: guest faults in flight +
-    /// the µs-since-`epoch` stamp of the last fault completion. The
-    /// drain parks while a fault is active-or-recent so the fault
-    /// never queues behind the drain's bulk bytes on the wire (the
-    /// measured ~7 ms/fault was exactly that queueing).
+    /// the µs-since-`epoch` stamp of the last fault completion. While a
+    /// fault is active or recent, each drain connection keeps fewer
+    /// requests on the wire, so a fault queues behind little bulk data.
     faults_inflight: AtomicU64,
     last_fault_us: AtomicU64,
     epoch: std::time::Instant,
@@ -219,6 +295,19 @@ fn apply_peer_sockopts(stream: &TcpStream) -> std::io::Result<()> {
     // stays the owner.
     socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)?;
     Ok(())
+}
+
+/// True when an idle connection has neither unread bytes nor an EOF:
+/// the source answers only requests, so anything readable on an idle
+/// connection means it is closed or out of step.
+#[cfg(target_os = "linux")]
+fn conn_is_open(conn: &TcpStream) -> bool {
+    if conn.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let idle = matches!(conn.peek(&mut byte), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+    conn.set_nonblocking(false).is_ok() && idle
 }
 
 /// Dial + `Hello` + `HelloAck` + `Seal` on a fresh connection,
@@ -276,6 +365,17 @@ fn connect_with_socket(
     Err(last_error.into())
 }
 
+/// A connected socket with the page-channel options set.
+fn connect_with_sockopts(
+    addr: &str,
+    connected: &impl Fn(Option<&TcpStream>) -> Result<bool, PeerError>,
+) -> Result<TcpStream, PeerError> {
+    let stream = connect_with_socket(addr, connected)?;
+    stream.set_nodelay(true)?;
+    apply_peer_sockopts(&stream)?;
+    Ok(stream)
+}
+
 fn dial_with_socket(
     addr: &str,
     export_id: &str,
@@ -285,15 +385,36 @@ fn dial_with_socket(
     purpose: engram_migrate_proto::ConnPurpose,
     connected: impl Fn(Option<&TcpStream>) -> Result<bool, PeerError>,
 ) -> Result<(TcpStream, SealBitmap), PeerError> {
-    let mut stream = connect_with_socket(addr, &connected)?;
-    stream.set_nodelay(true)?;
-    apply_peer_sockopts(&stream)?;
+    let mut stream = connect_with_sockopts(addr, &connected)?;
     // Register worker sockets before any blocking handshake read or write.
     if !connected(Some(&stream))? {
         return Err(PeerError::Lost("connection canceled".into()));
     }
-    write_frame(
+    let seal = handshake(
         &mut stream,
+        export_id,
+        token,
+        expect_chunk_size,
+        expect_total_bytes,
+        purpose,
+        PEER_READ_TIMEOUT,
+    )?;
+    Ok((stream, seal))
+}
+
+/// `Hello`, `HelloAck`, `Seal`. `ack_wait` bounds the read of `HelloAck`
+/// only; the source sends `Seal` directly after it.
+fn handshake(
+    stream: &mut TcpStream,
+    export_id: &str,
+    token: &str,
+    expect_chunk_size: u64,
+    expect_total_bytes: u64,
+    purpose: engram_migrate_proto::ConnPurpose,
+    ack_wait: Duration,
+) -> Result<SealBitmap, PeerError> {
+    write_frame(
+        stream,
         &ToSource::Hello {
             version: PROTO_VERSION,
             export_id: export_id.to_string(),
@@ -301,7 +422,10 @@ fn dial_with_socket(
             purpose,
         },
     )?;
-    match read_frame::<_, FromSource>(&mut stream)? {
+    stream.set_read_timeout(Some(ack_wait))?;
+    let ack = read_frame::<_, FromSource>(stream);
+    stream.set_read_timeout(Some(PEER_READ_TIMEOUT))?;
+    match ack? {
         FromSource::HelloAck {
             version,
             chunk_size,
@@ -326,7 +450,7 @@ fn dial_with_socket(
             )));
         }
     }
-    let seal = match read_frame::<_, FromSource>(&mut stream)? {
+    let seal = match read_frame::<_, FromSource>(stream)? {
         FromSource::Seal { bitmap } => bitmap,
         FromSource::Error { message, .. } => return Err(PeerError::Server(message)),
         other => return Err(PeerError::Server(format!("expected Seal, got {other:?}"))),
@@ -339,13 +463,14 @@ fn dial_with_socket(
             "seal bitmap geometry != manifest geometry".into(),
         ));
     }
-    Ok((stream, seal))
+    Ok(seal)
 }
 
 impl PeerSession {
-    /// Connect, authenticate, and BLOCK until the source's `Seal`
-    /// arrives. Geometry is validated against the manifest's view
-    /// before any fault can be served.
+    /// Connect, authenticate, and block until the source's `Seal`
+    /// arrives, which is after its capture ([`CAPTURE_WAIT`]). Geometry
+    /// is validated against the manifest's view before any fault can be
+    /// served.
     pub fn connect(
         addr: String,
         export_id: String,
@@ -353,13 +478,15 @@ impl PeerSession {
         expect_chunk_size: u64,
         expect_total_bytes: u64,
     ) -> Result<Self, PeerError> {
-        let (stream, seal) = dial(
-            &addr,
+        let mut stream = connect_with_sockopts(&addr, &|_| Ok(true))?;
+        let seal = handshake(
+            &mut stream,
             &export_id,
             &token,
             expect_chunk_size,
             expect_total_bytes,
             engram_migrate_proto::ConnPurpose::Fault,
+            CAPTURE_WAIT,
         )?;
         tracing::info!(
             addr,
@@ -376,6 +503,8 @@ impl PeerSession {
             chunk_size: expect_chunk_size,
             expected_total: expect_total_bytes,
             fault_conn: Mutex::new(stream),
+            #[cfg(target_os = "linux")]
+            window_conns: Mutex::new(Vec::new()),
             next_req: AtomicU64::new(1),
             lost: AtomicBool::new(false),
             fault_count: AtomicU64::new(0),
@@ -397,7 +526,7 @@ impl PeerSession {
     }
 
     /// True while a guest fault is in flight or one completed within
-    /// `window` — the drain's park condition.
+    /// `window` — the drain then keeps fewer requests out.
     pub fn fault_active_within(&self, window: std::time::Duration) -> bool {
         if self.faults_inflight.load(Ordering::Relaxed) > 0 {
             return true;
@@ -450,12 +579,31 @@ impl PeerSession {
     }
 
     /// Fault windows use their own connection; the source permits multiple
-    /// Fault connections per export. This does not hold the drain priority gate.
+    /// Fault connections per export. An idle pooled connection is used
+    /// first; a closed one is dropped. This does not hold the drain
+    /// priority gate.
     #[cfg(target_os = "linux")]
     pub(crate) fn open_prefetch_conn(
         &self,
         connected: impl Fn(Option<&TcpStream>) -> Result<bool, PeerError>,
     ) -> Result<TcpStream, PeerError> {
+        loop {
+            let Some(conn) = self
+                .window_conns
+                .lock()
+                .expect("window conns poisoned")
+                .pop()
+            else {
+                break;
+            };
+            if !conn_is_open(&conn) {
+                continue;
+            }
+            if !connected(None)? || !connected(Some(&conn))? {
+                return Err(PeerError::Lost("connection canceled".into()));
+            }
+            return Ok(conn);
+        }
         dial_with_socket(
             &self.addr,
             &self.export_id,
@@ -466,6 +614,17 @@ impl PeerSession {
             connected,
         )
         .map(|(stream, _)| stream)
+    }
+
+    /// Give a fault-window connection back after a window that read
+    /// every response it asked for.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn return_prefetch_conn(&self, conn: TcpStream) {
+        const MAX_IDLE_WINDOW_CONNS: usize = 4;
+        let mut idle = self.window_conns.lock().expect("window conns poisoned");
+        if idle.len() < MAX_IDLE_WINDOW_CONNS {
+            idle.push(conn);
+        }
     }
 
     /// Run a one-chunk demand window on the fault connection.
@@ -482,6 +641,8 @@ impl PeerSession {
     /// Stream a window; retry only the suffix not yet installed.
     /// The outer error is a peer failure. The inner error is from the
     /// installer; it stops the stream and the caller must exit the handler.
+    /// It runs on the fault connection or, while another fault thread
+    /// holds that, on a spare one, so two faults do not wait on each other.
     pub fn need_window<E>(
         &self,
         offsets: &[u64],
@@ -491,12 +652,43 @@ impl PeerSession {
             return Err(PeerError::Lost("peer already marked lost".into()));
         }
         let _fault = self.begin_fault();
-        let mut conn = self.fault_conn.lock().expect("fault conn poisoned");
-        let result = self.stream_window(&mut conn, offsets, install, || false, |_| Ok(true));
+        let result = match self.fault_conn.try_lock() {
+            Ok(mut conn) => self.stream_window(&mut conn, offsets, install, || false, |_| Ok(true)),
+            Err(std::sync::TryLockError::WouldBlock) => self.need_window_on_spare(offsets, install),
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("fault conn poisoned"),
+        };
         if result.is_err() {
             self.mark_lost();
         }
         result
+    }
+
+    /// [`Self::need_window`] while the fault connection is busy: on an idle
+    /// or new Fault connection, given back to the pool when the window ends
+    /// cleanly. When none opens, it waits for the fault connection.
+    fn need_window_on_spare<E>(
+        &self,
+        offsets: &[u64],
+        install: impl FnMut(u64, PeerPage) -> Result<(), E>,
+    ) -> Result<Result<(), E>, PeerError> {
+        #[cfg(target_os = "linux")]
+        {
+            match self.open_prefetch_conn(|_| Ok(true)) {
+                Ok(mut conn) => {
+                    let result =
+                        self.stream_window(&mut conn, offsets, install, || false, |_| Ok(true));
+                    if matches!(result, Ok(Ok(()))) {
+                        self.return_prefetch_conn(conn);
+                    }
+                    return result;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "no spare fault connection; waiting for the fault connection");
+                }
+            }
+        }
+        let mut conn = self.fault_conn.lock().expect("fault conn poisoned");
+        self.stream_window(&mut conn, offsets, install, || false, |_| Ok(true))
     }
 
     /// Shared streaming and suffix-only retry logic. The prefetch caller owns
@@ -604,7 +796,7 @@ impl PeerSession {
 
 impl PeerSession {
     /// Fault-scope guard: counts the fault, marks it in-flight (the
-    /// drain's park condition), and on drop — every return path —
+    /// drain's share gate), and on drop — every return path —
     /// accumulates the elapsed wall, tracks the max, and stamps the
     /// completion time for the drain's recent-fault window.
     pub(crate) fn begin_fault(&self) -> impl Drop + '_ {
@@ -1279,6 +1471,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// A source that sends `HelloAck` and `Seal` `delay` after `Hello`.
+    fn slow_ack_source(delay: Duration) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = read_frame::<_, ToSource>(&mut s);
+                    std::thread::sleep(delay);
+                    let _ = write_frame(
+                        &mut s,
+                        &FromSource::HelloAck {
+                            version: PROTO_VERSION,
+                            chunk_size: CHUNK,
+                            total_bytes: TOTAL,
+                        },
+                    );
+                    let bitmap = SealBitmap::new(CHUNK, TOTAL / CHUNK);
+                    let _ = write_frame(&mut s, &FromSource::Seal { bitmap });
+                    // Hold the connection open for the client's checks.
+                    let _ = read_frame::<_, ToSource>(&mut s);
+                });
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn the_ack_wait_bounds_only_the_wait_for_hello_ack() {
+        let addr = slow_ack_source(Duration::from_millis(300)).to_string();
+        let shake = |ack_wait| {
+            let mut stream = TcpStream::connect(&addr).unwrap();
+            let purpose = engram_migrate_proto::ConnPurpose::Fault;
+            handshake(&mut stream, "e", "tok", CHUNK, TOTAL, purpose, ack_wait).map(|_| stream)
+        };
+        let err = shake(Duration::from_millis(50)).expect_err("the ack is later than the wait");
+        assert!(matches!(err, PeerError::Io(_)), "{err}");
+        let stream = shake(Duration::from_secs(10)).expect("the ack is inside the wait");
+        assert_eq!(stream.read_timeout().unwrap(), Some(PEER_READ_TIMEOUT));
+    }
+
+    /// The source answers a `Hello` whose export never registers when its
+    /// budget ends; the first dial must still be reading then.
+    #[test]
+    fn the_first_dial_outlasts_the_source_park_budget() {
+        assert!(CAPTURE_WAIT > engram_migrate_proto::EXPORT_PARK_BUDGET);
+    }
+
     #[test]
     fn connect_validates_geometry_and_holds_seal() {
         let addr = fake_source(vec![0, 2], page_resp);
@@ -1668,6 +1908,8 @@ pub(crate) mod tests {
                         fault_us: 0,
                         fault_max_us: 0,
                         fault_around_chunks_installed: 0,
+                        hot_leading: 0,
+                        hot_hint_received: false,
                     });
                 });
                 std::thread::sleep(Duration::from_millis(200));
@@ -1726,6 +1968,8 @@ pub(crate) mod tests {
                     fault_us: 0,
                     fault_max_us: 0,
                     fault_around_chunks_installed: 0,
+                    hot_leading: 0,
+                    hot_hint_received: false,
                 });
             })
         };

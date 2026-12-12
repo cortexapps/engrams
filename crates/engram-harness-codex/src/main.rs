@@ -13,6 +13,9 @@ use engram_harness_sdk::browser_view;
 use engram_harness_sdk::parked::{ParkedCall, ParkedCallKind, ParkedCallStore};
 use engram_harness_sdk::questions::{Answers, Question, QuestionOption};
 use engram_harness_sdk::state::StateDir;
+use engram_harness_sdk::tool_manifest::{manifest_from_env, ToolExecution, ToolManifest};
+#[cfg(test)]
+use engram_harness_sdk::tool_manifest::{parse_tool_manifest, with_browser_view};
 use engram_harness_sdk::{emit, Channels, ConnectionConfig, QueuedPrompt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -23,107 +26,11 @@ const MAX_SUMMARY: usize = 4096;
 const MAX_OAUTH_BUNDLE_BYTES: usize = 256 * 1024;
 const OPENAI_CODEX_PROVIDER: &str = "openai-codex";
 
-type ToolManifest = Vec<ManifestTool>;
-
-#[derive(Clone, Debug)]
-struct ManifestTool {
-    name: String,
-    description: String,
-    input_schema: Value,
-    execution: ToolExecution,
-    codex_native_binding: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolExecution {
-    Sync,
-    Deferred,
-}
-
-fn parse_tool_manifest(raw: &str) -> Result<ToolManifest, String> {
-    let value: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    let entries = value
-        .as_array()
-        .ok_or("ENGRAM_TOOLS must be a JSON array")?;
-    entries
-        .iter()
-        .map(|entry| {
-            let object = entry
-                .as_object()
-                .ok_or("ENGRAM_TOOLS entries must be objects")?;
-            let required_string = |field: &str| {
-                object
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("ENGRAM_TOOLS entry missing string {field}"))
-            };
-            let execution = match required_string("execution")?.as_str() {
-                "sync" => ToolExecution::Sync,
-                "deferred" => ToolExecution::Deferred,
-                other => return Err(format!("invalid ENGRAM_TOOLS execution {other}")),
-            };
-            let codex_native_binding = match object.get("nativeBindings") {
-                None => None,
-                Some(Value::Object(bindings)) => match bindings.get("codex") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(binding)) => Some(binding.clone()),
-                    Some(_) => {
-                        return Err("ENGRAM_TOOLS nativeBindings.codex must be a string".to_string())
-                    }
-                },
-                Some(_) => return Err("ENGRAM_TOOLS nativeBindings must be an object".to_string()),
-            };
-            Ok(ManifestTool {
-                name: required_string("name")?,
-                description: required_string("description")?,
-                input_schema: object
-                    .get("inputSchema")
-                    .cloned()
-                    .ok_or("ENGRAM_TOOLS entry missing inputSchema")?,
-                execution,
-                codex_native_binding,
-            })
-        })
-        .collect()
-}
-
-fn manifest_from_env() -> ToolManifest {
-    let manifest = match std::env::var("ENGRAM_TOOLS") {
-        Ok(raw) if !raw.trim().is_empty() => match parse_tool_manifest(&raw) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                tracing::error!(%error, "invalid ENGRAM_TOOLS manifest; exposing no dynamic tools");
-                Vec::new()
-            }
-        },
-        _ => Vec::new(),
-    };
-    with_browser_view(manifest, browser_view::enabled())
-}
-
-fn with_browser_view(mut manifest: ToolManifest, enabled: bool) -> ToolManifest {
-    if enabled
-        && !manifest
-            .iter()
-            .any(|tool| tool.name == browser_view::TOOL_NAME)
-    {
-        manifest.push(ManifestTool {
-            name: browser_view::TOOL_NAME.into(),
-            description: browser_view::TOOL_DESCRIPTION.into(),
-            input_schema: browser_view::input_schema(),
-            execution: ToolExecution::Sync,
-            codex_native_binding: None,
-        });
-    }
-    manifest
-}
-
 fn dynamic_tools(manifest: &ToolManifest) -> Value {
     Value::Array(
         manifest
             .iter()
-            .filter(|tool| tool.codex_native_binding.is_none())
+            .filter(|tool| tool.native_bindings.codex.is_none())
             .map(|tool| {
                 json!({
                     "name": tool.name,
@@ -1248,8 +1155,8 @@ const PLAN_APPROVED_MESSAGE: &str =
 /// ADR 0107: a rejection is delivered the same way an approval is — as a
 /// fresh user turn, not as a tool result. Answering the parked call is not
 /// sufficient: codex reads a failed dynamic-tool result as "the tool did not
-/// work", narrates a summary, and ends the turn (session 98111e00 did exactly
-/// that with `success: false` plus the reviewer's words in `contentItems`).
+/// work", narrates a summary, and ends the turn, even with `success: false`
+/// plus the reviewer's words in `contentItems`.
 /// The stamp stays `plan`, so the revision turn is still read-only. The text
 /// itself is shared with the claude adapter's deny + fallback paths.
 use engram_harness_sdk::plan::changes_requested_message as plan_changes_requested_message;
@@ -1329,7 +1236,7 @@ async fn handle_dynamic_tool_call(
     };
     let Some(tool) = manifest
         .iter()
-        .find(|tool| tool.name == tool_name && tool.codex_native_binding.is_none())
+        .find(|tool| tool.name == tool_name && tool.native_bindings.codex.is_none())
     else {
         tracing::error!(%call_id, %tool_name, "Codex requested an undeclared dynamic tool");
         let _ = server
@@ -1536,10 +1443,10 @@ async fn route_tool_result(
         .then(|| engram_harness_sdk::plan::parse_plan_decision(&result_json))
         .flatten();
     // ADR 0107: a REJECT ends the plan turn and starts a new one carrying the
-    // reviewer's words — the only channel codex reliably acts on. Two earlier
-    // shapes both failed: `success: true` with the raw decision JSON (session
-    // fe3cd981) and `success: false` with the feedback in `contentItems`
-    // (session 98111e00) each made the model narrate "plan submitted" and stop.
+    // reviewer's words — the only channel codex reliably acts on. A tool
+    // result alone, `success: true` with the raw decision JSON or
+    // `success: false` with the feedback in `contentItems`, makes the model
+    // narrate "plan submitted" and stop.
     if let Some(decision) = plan_decision.as_ref().filter(|d| !d.approved()) {
         let text = plan_changes_requested_message(decision);
         if call.request_generation == server.generation && !call.request_id.is_null() {
@@ -1870,7 +1777,7 @@ async fn handle_message(
         let native_tool = tools
             .manifest
             .iter()
-            .find(|tool| tool.codex_native_binding.as_deref() == Some("requestUserInput"))
+            .find(|tool| tool.native_bindings.codex.as_deref() == Some("requestUserInput"))
             .map(|tool| tool.name.clone());
         let tool_name = native_tool.unwrap_or_else(|| {
             tracing::warn!(
@@ -3281,7 +3188,7 @@ done
         engine.abort();
     }
 
-    /// ADR 0107 (session fe3cd981 regression): a REJECT decision must land
+    /// ADR 0107: a REJECT decision must land
     /// as a FAILED call carrying the reviewer's feedback — a success-shaped
     /// response made the model narrate "plan submitted" and end the turn.
     /// PR #927 review: three interrupt sites recorded the pending request but
@@ -3395,7 +3302,7 @@ done
 
         // ...and the feedback must come back as a fresh read-only turn. The
         // tool result alone is not a steer: codex reads a failed dynamic call
-        // as "the tool did not work" and ends the turn (session 98111e00).
+        // as "the tool did not work" and ends the turn.
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 let requests = recorded_requests(&record).await;

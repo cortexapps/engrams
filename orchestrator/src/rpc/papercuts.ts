@@ -1,5 +1,6 @@
 /** Orchestrator-native PapercutService. */
 
+import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
 import { timestampFromDate } from "@bufbuild/protobuf/wkt";
@@ -17,11 +18,7 @@ import {
 } from "../db/papercuts.ts";
 import { makeProfileStore, type ProfileStore } from "../db/profiles.ts";
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{
-  user: { id: string };
-} | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export interface PapercutDeps {
   getSession?: GetSession;

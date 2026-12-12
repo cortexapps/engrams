@@ -43,7 +43,7 @@ impl AwsSecretsManagerCaSource {
             ));
         }
         Ok(Self {
-            client: aws_sdk_secretsmanager::Client::new(&cfg),
+            client: crate::retrying_client(&cfg),
             cert_ref: parse_ref(cert_secret.as_ref()),
             key_ref: parse_ref(key_secret.as_ref()),
         })
@@ -61,7 +61,7 @@ impl AwsSecretsManagerCaSource {
         })
         .await;
         Self {
-            client: aws_sdk_secretsmanager::Client::new(&cfg),
+            client: crate::retrying_client(&cfg),
             cert_ref: parse_ref(cert_secret.as_ref()),
             key_ref: parse_ref(key_secret.as_ref()),
         }

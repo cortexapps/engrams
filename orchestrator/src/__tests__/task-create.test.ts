@@ -39,6 +39,7 @@ import { SPEC_MODE_SYSTEM_PROMPT, type SpecPromptContext } from "../prompts/spec
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
+import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
 import { invalidateRegistry } from "../connectors/registry.ts";
 import type { ModelRouterStore, RouterModelRow } from "../db/model-routers.ts";
 
@@ -162,6 +163,7 @@ const fakeConnections = (): IntegrationConnectionStore => {
         provider,
         displayName: provider,
         isDefault: id.startsWith("default-"),
+        genericOidcIssuer: true,
         config: {},
         enabled: true,
         testedAt: new Date(0),
@@ -427,6 +429,75 @@ const inp = await compileSessionCreateInput(
   });
 });
 
+describe("compileSessionCreateInput: federated connectors", () => {
+  beforeEach(() => invalidateRegistry());
+  afterAll(() => invalidateRegistry());
+
+  const TENANT = "11111111-1111-4111-8111-111111111111";
+  const CLIENT = "22222222-2222-4222-8222-222222222222";
+  const federatedProfile = () =>
+    profile({
+      integrationGrants: [
+        { connectionId: "default-entra_graph", operation: "users:read", resourceConstraints: [] },
+      ],
+    });
+  const federatedDeps = (settings: Record<string, string>): SessionCompileDeps => {
+    const connections = fakeConnections();
+    const get = connections.get;
+    connections.get = async (id) => ({ ...(await get(id))!, config: { settings } });
+    return {
+      ...deps(),
+      connectors: { list: async () => [{ provider: "entra_graph", config: entraGraph }] },
+      connections,
+    };
+  };
+
+  test("the session snapshot holds the resolved exchange and the policy names the connection", async () => {
+    const inp = await compileSessionCreateInput(
+      federatedProfile(),
+      federatedDeps({ tenant_id: TENANT, client_id: CLIENT }),
+    );
+    expect(inp.integrationConnections).toEqual([
+      {
+        id: "default-entra_graph",
+        alias: "default-entra_graph",
+        provider: "entra_graph",
+        displayName: "entra_graph",
+        config: { settings: { tenant_id: TENANT, client_id: CLIENT } },
+        genericOidcIssuer: true,
+        federated: {
+          exchange: "client_assertion",
+          tokenUrl: `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/token`,
+          audience: "api://AzureADTokenExchange",
+          clientId: CLIENT,
+          scopes: ["https://graph.microsoft.com/.default"],
+          subjectScope: "connection",
+        },
+      },
+    ]);
+    const policy = JSON.parse(inp.integrationPolicyJson ?? "{}") as {
+      injects?: Array<Record<string, unknown>>;
+    };
+    expect(policy.injects).toHaveLength(1);
+    expect(policy.injects?.[0]).toMatchObject({
+      hosts: ["graph.microsoft.com"],
+      methods: ["GET"],
+      path_globs: ["/v1.0/users*"],
+      header_name: "Authorization",
+      header_template: "Bearer {}",
+      secret_ref: "",
+      mint_source: { federated: { connection_id: "default-entra_graph", provider: "entra_graph" } },
+    });
+  });
+
+  test("a connection with no settings gets no exchange and no credential", async () => {
+    const inp = await compileSessionCreateInput(federatedProfile(), federatedDeps({}));
+    expect(inp.integrationConnections?.[0]).not.toHaveProperty("federated");
+    const policy = JSON.parse(inp.integrationPolicyJson ?? "{}") as { injects?: unknown[] };
+    expect(policy.injects ?? []).toEqual([]);
+  });
+});
+
 describe("compileSessionCreateInput", () => {
   test("resolves the profile image → imageUri, mode agent", async () => {
     const inp = await compileSessionCreateInput(profile(), deps());
@@ -535,8 +606,8 @@ describe("compileSessionCreateInput", () => {
   test("a human-owned task injects user_env and no org_env secret", async () => {
     // The PRINCIPAL decides the credential, never the task type/surface: a
     // Slack mention email-matched to a real engrams user rides that user's
-    // token exactly like the chat UI. (Under the old `type === "chat"` gate,
-    // Slack session e721311e booted credential-less — "Not logged in".)
+    // token exactly like the chat UI. (A `type === "chat"` gate would boot Slack
+    // sessions credential-less — "Not logged in".)
     const inp = await compileSessionCreateInput(
       profile({ includeUserTokens: true }),
       deps("tok"),
@@ -697,6 +768,33 @@ describe("compileSessionCreateInput", () => {
       { model: "sonnet" },
     );
     expect(inp.harnessEnv?.ANTHROPIC_MODEL).toBe("claude-sonnet-4-6");
+  });
+
+  test("a routed launch passes the model's catalog prices to the harness", async () => {
+    const pricing = { prompt: "0.00000024", completion: "0.0000084", input_cache_read: "0.0000002" };
+    const priced: SessionCompileDeps = {
+      ...deps(),
+      harnessCatalog: providerHarnessCatalog(),
+      orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+      modelRouters: fakeModelRouters(routedModel({ upstream: { pricing } })),
+    };
+    const inp = await compileSessionCreateInput(
+      profile({ modelRouter: "openrouter", model: "z-ai/glm-5.2" }),
+      priced,
+      { programmatic: true },
+    );
+    expect(JSON.parse(inp.harnessEnv!.ENGRAM_MODEL_ROUTER_PRICING!)).toEqual(pricing);
+
+    const unpriced = await compileSessionCreateInput(
+      profile({
+        modelRouter: "openrouter",
+        model: "z-ai/glm-5.2",
+        envVars: { ENGRAM_MODEL_ROUTER_PRICING: '{"prompt":"0","completion":"0"}' },
+      }),
+      { ...priced, modelRouters: fakeModelRouters() },
+      { programmatic: true },
+    );
+    expect(unpriced.harnessEnv?.ENGRAM_MODEL_ROUTER_PRICING).toBeUndefined();
   });
 
   test("routed models replace native auth and native egress for human and programmatic principals", async () => {
@@ -1064,6 +1162,7 @@ describe("compileSessionCreateInput", () => {
       provider: "gcp",
       displayName: "Dev VM",
       isDefault: false,
+      genericOidcIssuer: true,
       config: {
         workloadIdentityProvider:
           "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/engrams-dev",
@@ -1103,9 +1202,34 @@ describe("compileSessionCreateInput", () => {
         alias: "dev-vm",
         provider: "gcp",
         displayName: "Dev VM",
-        config: expect.any(Object),
+        config: {
+          workloadIdentityProvider:
+            "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/engrams-dev",
+          serviceAccountEmail: "dev-vm@example-project.iam.gserviceaccount.com",
+          endpoints: ["compute.googleapis.com", "tunnel.cloudproxy.app"],
+        },
+        // The session keeps the issuer its connection had at launch. It holds
+        // no exchange: the broker resolves that from this config.
+        genericOidcIssuer: true,
       },
     ]);
+    const policy = JSON.parse(input.integrationPolicyJson ?? "{}") as {
+      injects?: Array<Record<string, unknown>>;
+      guest_services?: string[];
+      network?: { allow_hosts?: string[] };
+    };
+    expect(policy.injects).toEqual([
+      expect.objectContaining({
+        hosts: ["compute.googleapis.com"],
+        header_name: "Authorization",
+        header_template: "Bearer {}",
+        mint_source: { federated: { connection_id: "connection-gcp", provider: "gcp" } },
+        methods: ["GET"],
+      }),
+    ]);
+    expect(policy.guest_services).toEqual(["gcp.gce_metadata"]);
+    // The host is reachable through the inject entry only.
+    expect(policy.network?.allow_hosts ?? []).not.toContain("compute.googleapis.com");
   });
 
   test("a disabled connection cannot be stamped into a new session", async () => {
@@ -1934,6 +2058,7 @@ describe("createSessionForExistingTask", () => {
             alias: "default-github",
             provider: "github",
             displayName: "github",
+            genericOidcIssuer: true,
             config: {},
           },
         ],

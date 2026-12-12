@@ -811,15 +811,18 @@ async fn session_capabilities_bind_get_round_trip() {
     );
 }
 
-/// ADR 0056 Phase 3b-2: the compiled integration policy round-trips through
-/// `session_integration_policy` (upsert + JSON verbatim), so a queued
-/// re-prepare / resume can re-resolve its inject refs without the orchestrator.
+/// The compiled integration policy reads back from
+/// `session_integration_policy` verbatim, so a queued re-prepare / resume can
+/// re-resolve its inject refs without the orchestrator. The create write set
+/// is the only writer; the test writes the row the same way.
 #[tokio::test]
 #[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
 async fn session_integration_policy_round_trip() {
-    let Some(meta) = pg().await else {
+    let Some(db) = engram_testkit::pg::fresh_db().await else {
         return;
     };
+    let pool = db.store.pool().clone();
+    let meta: Arc<dyn MetadataStore> = Arc::new(db.store);
     let (session_id, _sandbox) = seed_active(&meta).await;
 
     // Absent → None.
@@ -830,13 +833,12 @@ async fn session_integration_policy_round_trip() {
         .is_none());
 
     let json = r#"{"injects":[{"hosts":["api.datadoghq.com"],"header_name":"DD-API-KEY","header_template":"{}","secret_ref":"datadog-api-key","methods":["GET"],"path_globs":["/api/v2/logs*"]}]}"#;
-    meta.bind_session_integration_policy(session_id, json)
+    sqlx::query("INSERT INTO session_integration_policy (session_id, policy_json) VALUES ($1, $2)")
+        .bind(session_id.as_uuid())
+        .bind(json)
+        .execute(&pool)
         .await
-        .expect("bind");
-    // Upsert: a re-bind replaces, no error.
-    meta.bind_session_integration_policy(session_id, json)
-        .await
-        .expect("re-bind");
+        .expect("write policy row");
 
     let got = meta
         .get_session_integration_policy(session_id)
@@ -953,4 +955,70 @@ async fn runtime_spec_round_trips_and_absent_reads_none() {
         meta.get_session_runtime_spec(session_id).await.unwrap(),
         Some(spec2),
     );
+}
+
+/// The heartbeat reconcile records a snapshot unfenced while the Snapshot
+/// RPC promotes the same row fenced. Both write the session row (the
+/// fence read, the durable-head advance), so both must lock it before the
+/// snapshot row; otherwise each holds the lock the other waits for.
+/// Here an outside transaction holds the session row: the blocked
+/// unfenced write must not hold the snapshot row while it waits.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn an_unfenced_record_locks_the_session_row_before_the_snapshot_row() {
+    use sqlx::Connection as _;
+    let Some(db) = engram_testkit::pg::fresh_db().await else {
+        return;
+    };
+    let url = db.url.clone();
+    let meta: Arc<dyn MetadataStore> = Arc::new(db.store);
+    let (session_id, _sandbox) = seed_active(&meta).await;
+    let mut row = checkpoint_row(session_id, Utc::now(), None);
+    row.recoverable = false;
+    let snapshot_id = row.id;
+    meta.record_snapshot(row.clone())
+        .await
+        .expect("first record");
+
+    let mut holder = sqlx::PgConnection::connect(&url).await.expect("connect");
+    sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(session_id.as_uuid())
+        .execute(&mut holder)
+        .await
+        .unwrap();
+
+    row.recoverable = true;
+    let writer = {
+        let meta = meta.clone();
+        tokio::spawn(async move { meta.record_snapshot(row).await })
+    };
+    let mut observer = sqlx::PgConnection::connect(&url).await.expect("connect");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the writer never blocked on the held session row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    sqlx::query("SELECT 1 FROM snapshots WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(snapshot_id.as_uuid())
+        .execute(&mut holder)
+        .await
+        .expect("the waiting writer must not hold the snapshot row");
+    sqlx::query("COMMIT").execute(&mut holder).await.unwrap();
+    let inserted = writer.await.unwrap().expect("the writer completes");
+    assert!(!inserted, "a re-record updates the existing row");
 }

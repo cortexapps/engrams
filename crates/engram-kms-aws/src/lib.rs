@@ -22,10 +22,8 @@
 //! dependency of musl guest binaries and every sealing consumer, and
 //! must not pull an AWS SDK.
 //!
-//! Auth: the SDK default chain via `engram-aws` — IRSA on EKS. No
-//! SDK-internal retries (engram-aws posture); a failed wrap/unwrap
-//! surfaces to the caller, whose operation (registry-cred seal, cred
-//! open) is the right retry unit.
+//! Auth uses the SDK default chain. Transient failures receive at most two
+//! retries with exponential backoff, within the operation's 10 s deadline.
 
 use async_trait::async_trait;
 use aws_sdk_kms::primitives::Blob;
@@ -33,12 +31,7 @@ use aws_sdk_kms::Client;
 
 use engram_crypto::{CryptoError, MasterKeyProvider};
 
-/// Per-call deadline. The shared `engram-aws` transport bounds only
-/// the CONNECT (5 s) and disables SDK retries; a KMS response that
-/// stalls after the handshake would otherwise hang the caller —
-/// wrap/unwrap sit on the registry-cred seal/open and session-secret
-/// paths, which must fail fast, not wedge. Mirrors the 10 s bound
-/// engram-secrets-aws applies to GetSecretValue.
+/// Total deadline for the operation, including SDK retries and backoff.
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Bound one KMS call with [`OPERATION_TIMEOUT`], mapping a stall to
@@ -99,7 +92,15 @@ impl AwsKmsProvider {
     fn from_config(cfg: &engram_aws::SdkConfig, key: String) -> Self {
         let key_id = format!("aws-kms:{key}");
         Self {
-            client: Client::new(cfg),
+            client: Client::from_conf(
+                aws_sdk_kms::config::Builder::from(cfg)
+                    .retry_config(
+                        aws_sdk_kms::config::retry::RetryConfig::standard()
+                            .with_max_attempts(3)
+                            .with_initial_backoff(std::time::Duration::from_millis(100)),
+                    )
+                    .build(),
+            ),
             key,
             key_id,
         }
@@ -156,6 +157,44 @@ mod tests {
     use base64::Engine as _;
     use wiremock::matchers::{body_string_contains, header};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn transient_kms_errors_exhaust_three_attempts() {
+        for (code, kind) in [(500, "KMSInternalException"), (429, "ThrottlingException")] {
+            let server = MockServer::start().await;
+            Mock::given(header("x-amz-target", "TrentService.Encrypt"))
+                .respond_with(
+                    ResponseTemplate::new(code).set_body_json(serde_json::json!({"__type": kind})),
+                )
+                .expect(3)
+                .mount(&server)
+                .await;
+            assert!(provider(&server).await.wrap(&[7; 32]).await.is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decrypt_recovers_after_transient_failure() {
+        let server = MockServer::start().await;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(header("x-amz-target", "TrentService.Decrypt"))
+            .respond_with(move |_: &wiremock::Request| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"Plaintext": BASE64_STANDARD.encode([7; 32])}),
+                    )
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            provider(&server).await.unwrap(b"wrapped").await.unwrap(),
+            [7; 32]
+        );
+    }
 
     const KEY_ARN: &str =
         "arn:aws:kms:us-east-1:123456789012:key/00000000-0000-0000-0000-000000000000";

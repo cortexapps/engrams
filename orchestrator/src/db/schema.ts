@@ -16,6 +16,7 @@
  */
 
 import { relations, sql } from "drizzle-orm";
+import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import type {
   GapFindingKind,
   GapFindingSeverity,
@@ -1180,6 +1181,11 @@ export interface IntegrationConnectionSnapshot {
   provider: string;
   displayName: string;
   config: Record<string, unknown>;
+  /** Absent on a snapshot an earlier build wrote. See `connectionIssuer`. */
+  genericOidcIssuer?: boolean;
+  /** A federated connector's exchange, with the settings of launch time
+   * applied. The broker mints from this and never reads the connector again. */
+  federated?: FederatedSpec;
 }
 
 export const DEFAULT_PROFILE_NETWORK: ProfileNetwork = {
@@ -1548,6 +1554,9 @@ export const automationSession = pgTable(
       .notNull()
       .references(() => automationRun.id, { onDelete: "cascade" }),
     blockId: text("block_id").notNull(),
+    /** "primary" = a session the run's own blocks started; "child" = a
+     * session an automation's agent spawned. Only a primary is the
+     * workstream's kept session. */
     role: text("role").notNull().default("primary"),
     /** ADR 0119 D8: finalize ends only keep=false sessions. */
     keep: boolean("keep").notNull().default(true),
@@ -1747,6 +1756,9 @@ export const integrationConnection = pgTable(
     displayName: text("display_name").notNull(),
     isDefault: boolean("is_default").notNull().default(false),
     config: jsonb("config").$type<Record<string, unknown>>().notNull().default({}),
+    /** ADR 0127: false only on a row an earlier build created. See
+     * `connectionIssuer`. */
+    genericOidcIssuer: boolean("generic_oidc_issuer").notNull().default(false),
     enabled: boolean("enabled").notNull().default(false),
     testedAt: timestamp("tested_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

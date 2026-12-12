@@ -8,18 +8,14 @@
  * their service module.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { Code, ConnectError } from "@connectrpc/connect";
 import type { HandlerContext } from "@connectrpc/connect";
 
 import { getSessionFromHeaders } from "../auth/session.ts";
 import { isServiceAccountEmail } from "./api-key.ts";
 
-/** Injected getSession implementation (same shape as passthrough.ts). */
-export type GetSession = (
-  headers: Headers,
-) => Promise<{
-  user: { id: string; role?: string | null; email?: string | null };
-} | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export interface RpcUser {
   id: string;

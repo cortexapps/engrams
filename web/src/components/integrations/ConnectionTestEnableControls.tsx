@@ -1,8 +1,7 @@
 /**
- * ConnectionTestEnableControls — the one test/enable control pair for a named
- * integration connection (ADR 0109). The connections list and the setup page
- * previously duplicated these buttons with divergent gating; this component
- * owns the mutations and the gate, and reports outcomes to the caller for
+ * ConnectionTestEnableControls — the test/enable control pair for a named
+ * integration connection, used by the connections list and the setup page.
+ * It owns the mutations and the gate, and reports outcomes to the caller for
  * presentation (row text, banner, toast).
  *
  * Gate: Disable is always available; Enable requires a passed test — the
@@ -26,6 +25,7 @@ export function ConnectionTestEnableControls({
   connection,
   compact = false,
   testDisabled = false,
+  profileId = "",
   onResult,
 }: {
   connection: IntegrationConnection;
@@ -33,6 +33,8 @@ export function ConnectionTestEnableControls({
   compact?: boolean;
   /** Extra gate for Test (the setup page waits for the generated setup). */
   testDisabled?: boolean;
+  /** The profile the test mints as. Needed for the "profile" subject scope. */
+  profileId?: string;
   onResult: (result: ConnectionControlResult) => void;
 }) {
   const test = useTestConnection();
@@ -43,7 +45,7 @@ export function ConnectionTestEnableControls({
 
   const runTest = async () => {
     try {
-      const response = await test.mutateAsync({ id: connection.id });
+      const response = await test.mutateAsync({ id: connection.id, profileId });
       if (response.ok) setTestPassed(true);
       onResult({ kind: "test", ok: response.ok, message: response.message });
     } catch (error) {

@@ -12,6 +12,7 @@
  * Injectable deps (getSession, mountCatalog) for tests.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import type { ConnectRouter } from "@connectrpc/connect";
 
 import { MountCatalogService } from "../gen/engram/app/v1/mount_catalog_pb.ts";
@@ -20,9 +21,7 @@ import { requireAdmin, requireUser } from "./require.ts";
 import { mountCatalog as defaultMountCatalog } from "../control-plane/client.ts";
 import type { MountCatalogClient } from "../skills/catalog.ts";
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string; role?: string | null } } | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export interface MountCatalogDeps {
   getSession?: GetSession;
@@ -35,7 +34,7 @@ export function registerMountCatalog(router: ConnectRouter, deps?: MountCatalogD
     deps?.getSession ??
     getSessionFromHeaders;
   const catalog: MountCatalogClient =
-    deps?.mountCatalog ?? (defaultMountCatalog as unknown as MountCatalogClient);
+    deps?.mountCatalog ?? defaultMountCatalog;
 
   router.service(MountCatalogService, {
     // Org-shared catalog: any authenticated user may list/get the uploaded skills

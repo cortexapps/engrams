@@ -181,17 +181,6 @@ impl From<RegistryCredential> for RegistryCredentialSummary {
 // the baker from the catalog, custom by the author's Dockerfile), so
 // there's no deployment-wide harness registry to model.
 
-/// One row in `session_secrets`: the per-request `secrets` map a
-/// dashboard / CLI client supplied at session-create time, sealed
-/// under the deployment KEK so resume can put the same env back on
-/// the post-resume harness child. The plaintext is a JSON-encoded
-/// `HashMap<String, String>`; the ciphertext is AES-GCM, with the
-/// DEK wrapped via the KEK (same shape as `registry_credentials`).
-///
-/// Lifetime: written once at session-create when overrides are
-/// supplied, read once per resume, deleted via the table's
-/// `ON DELETE CASCADE` on `sessions(id)`. The coordinator never
-/// echoes the row in any list endpoint.
 /// ADR 0047: the per-session credential-broker token, KEK-sealed (same
 /// envelope shape as [`SessionSecrets`]). Minted exactly once per
 /// session; any coordinator replica unseals it to authorize a guest
@@ -206,6 +195,22 @@ pub struct SessionBrokerToken {
     pub key_id: String,
 }
 
+/// One row in `session_secrets`: the per-request `secrets` map a
+/// dashboard / CLI client supplied at session-create time, sealed
+/// under the deployment KEK so resume can put the same env back on
+/// the post-resume harness child. The plaintext is a JSON-encoded
+/// `HashMap<String, String>`; the ciphertext is AES-GCM, with the
+/// DEK wrapped via the KEK (same shape as `registry_credentials`).
+///
+/// Lifetime: written once at session-create when overrides are
+/// supplied, read once per resume, deleted via the table's
+/// `ON DELETE CASCADE` on `sessions(id)`. The coordinator never
+/// echoes the row in any list endpoint.
+///
+/// A row in `session_credential_values` has the same envelope, and its
+/// AEAD associated data binds it to its session id. The plaintext is the
+/// JSON map of the values that the session policy's `session_value` entries
+/// name, taken out of the create request's `secrets`.
 #[derive(Clone, Debug)]
 pub struct SessionSecrets {
     pub session_id: crate::SessionId,

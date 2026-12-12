@@ -17,10 +17,8 @@ use std::path::{Path, PathBuf};
 /// and the shim is the only engrams file in the rootfs.
 #[derive(Clone, Debug)]
 pub struct InitInjection {
-    /// Vsock port the agent should listen on inside the guest. Pair
-    /// this with the host-side `ENGRAM_AGENTD_PORT` constant
-    /// (`engram_sandbox_firecracker::ENGRAM_AGENTD_PORT`, currently
-    /// 1024).
+    /// Vsock port the agent listens on inside the guest. Hosts pass
+    /// `engram_host_core::ENGRAM_AGENTD_PORT`.
     pub vsock_port: u32,
     /// Which host↔guest transport the in-VM binaries (agentd,
     /// bootstrap, harness) should use. The default init shim sets
@@ -98,8 +96,7 @@ mount -t proc  proc /proc 2>/dev/null || true
 # follow-up can have host-agent forward `engram-init: mark` lines into
 # Cloud Logging. Until then they're a dev-vm spike aid (read over SSH).
 mark() { echo "engram-init: mark $1 uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo '?')" >&2; }
-# ~kernel boot + rootfs ext4 mount (the chunked-NBD page-in window) up to
-# the first userspace instruction.
+# ~kernel boot + rootfs ext4 mount up to the first userspace instruction.
 mark kernel_to_init
 mount -t sysfs sys  /sys  2>/dev/null || true
 mount -t devtmpfs dev /dev 2>/dev/null || true
@@ -430,11 +427,21 @@ pub async fn inject_init(
     // that used to normalize this write is retired — the shim (and the
     // dirs its creation touched) must land at the deterministic epoch
     // itself, or the packed ext4 bytes vary run to run.
-    let epoch = filetime::FileTime::from_unix_time(crate::ext4::DETERMINISTIC_EPOCH_SECS as i64, 0);
+    let epoch = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_secs(crate::ext4::DETERMINISTIC_EPOCH_SECS);
     let stamp = |p: std::path::PathBuf| async move {
-        tokio::task::spawn_blocking(move || filetime::set_symlink_file_times(&p, epoch, epoch))
-            .await
-            .map_err(std::io::Error::other)?
+        tokio::task::spawn_blocking(move || {
+            // `set_times_nofollow` so the walk also stamps any symlink
+            // it meets without following through to its target.
+            std::fs::set_times_nofollow(
+                &p,
+                std::fs::FileTimes::new()
+                    .set_accessed(epoch)
+                    .set_modified(epoch),
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)?
     };
     stamp(init_dst.clone()).await?;
     let mut dir = init_dst.parent();

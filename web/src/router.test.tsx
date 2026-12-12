@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 // Router guard regression tests.
 //
 // Uses the actual routeTree from router.tsx so that removing or changing
@@ -5,8 +6,8 @@
 // shell components (RootLayout, SessionsLayout) are stubbed with Outlet
 // passthroughs to avoid pulling in AuthProvider / Connect RPC hooks.
 
-import { expect, test, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { afterEach, expect, test, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { createMemoryHistory, createRouter, RouterProvider } from "@tanstack/react-router";
 import { abilityFor } from "./lib/ability";
 import type { AuthState } from "./auth/AuthProvider";
@@ -42,14 +43,22 @@ vi.mock("./pages/specs/SpecsList", () => ({
 vi.mock("./pages/specs/SpecTemplates", () => ({
   SpecTemplates: () => <div data-testid="spec-templates" />,
 }));
+const pageState = vi.hoisted(() => ({ broken: false }));
+afterEach(() => {
+  pageState.broken = false;
+  vi.restoreAllMocks();
+});
 vi.mock("./pages/specmode/SpecShellPage", () => ({
-  SpecShellPage: () => <div data-testid="spec-shell" />,
+  SpecShellPage: () => {
+    if (pageState.broken) throw new Error("Page failed");
+    return <div data-testid="spec-shell" />;
+  },
 }));
 vi.mock("./pages/specmode/NewSpecPage", () => ({
   NewSpecPage: () => <div data-testid="new-spec" />,
 }));
 
-import { routeTree } from "./router";
+import { routeTree, router } from "./router";
 
 const AUTH: AuthState = {
   principal: {
@@ -78,6 +87,8 @@ const ADMIN_AUTH: AuthState = {
 function makeTestRouter(auth: AuthState | null, path = "/login") {
   return createRouter({
     routeTree,
+    defaultErrorComponent: router.options.defaultErrorComponent,
+    defaultNotFoundComponent: router.options.defaultNotFoundComponent,
     history: createMemoryHistory({ initialEntries: [path] }),
     context: { auth },
   });
@@ -94,7 +105,11 @@ test("renders sign-in form for unauthenticated visitor at /login", async () => {
     ),
   );
   try {
-    render(<RouterProvider router={makeTestRouter(null)} />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RouterProvider router={makeTestRouter(null)} />
+      </QueryClientProvider>,
+    );
     await screen.findByLabelText(/email/i);
   } finally {
     vi.unstubAllGlobals();
@@ -228,4 +243,24 @@ test("a member can still open Papercuts", async () => {
   const router = makeTestRouter(AUTH, "/settings/papercuts");
   await router.load();
   expect(router.state.location.pathname).toBe("/settings/papercuts");
+});
+
+test("shows a useful fallback for an unknown route", async () => {
+  render(<RouterProvider router={makeTestRouter(AUTH, "/missing-page")} />);
+  expect(await screen.findByText("Page not found")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Go to sessions" }).getAttribute("href")).toBe(
+    "/sessions",
+  );
+});
+
+test("keeps the shell available when a route fails and retries the route", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  pageState.broken = true;
+  render(<RouterProvider router={makeTestRouter(AUTH, "/specs/spec-1")} />);
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.getByTestId("app-sidebar")).toBeTruthy();
+  pageState.broken = false;
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByTestId("spec-shell")).toBeTruthy();
 });

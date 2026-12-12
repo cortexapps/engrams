@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.99-slim AS builder
+FROM rust:1.100-slim AS builder
 WORKDIR /src
 # protobuf-compiler: ADR 0013 added a build.rs in engram-protocol that
 # invokes `protoc` to compile `proto/host_service.proto`. The Debian
@@ -10,8 +10,8 @@ WORKDIR /src
 # userfaultfd-sys's build.rs runs bindgen against <linux/userfaultfd.h>,
 # and bindgen needs libclang. Same pair host-agent.Dockerfile installs
 # for the same crate (ADR 0044 K2).
-# make: #1003 — tikv-jemalloc-sys (inherited through engram-host-agent's
-# Linux target deps) builds the vendored jemalloc with configure + make;
+# make: tikv-jemalloc-sys (the coordinator's allocator, through
+# engram-heap-profile) builds the vendored jemalloc with configure + make;
 # rust:slim ships a C compiler but no make.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libssl-dev ca-certificates curl protobuf-compiler clang libclang-dev make \

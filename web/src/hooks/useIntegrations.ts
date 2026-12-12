@@ -9,6 +9,7 @@
 
 import { useMutation, useQuery, createConnectQueryKey } from "@connectrpc/connect-query";
 import { useMutation as useReactMutation, useQueryClient } from "@tanstack/react-query";
+import { apiFetch } from "../lib/api-fetch";
 import { API_BASE } from "../lib/base";
 import {
   listConnectors,
@@ -25,7 +26,7 @@ import {
   deleteConnection,
   testConnection,
   setConnectionEnabled,
-  getGoogleCloudSetup,
+  getConnectionSetup,
 } from "../gen/engram/app/v1/integration-IntegrationService_connectquery";
 import { listMintKinds } from "../gen/engram/app/v1/mint-MintService_connectquery";
 import { fallbackIdentity, type ProviderIdentity } from "../lib/connectorModel";
@@ -101,25 +102,28 @@ export function useUploadConnectorLogo() {
 /** Store a connector's non-secret settings (e.g. its API host). Admin-only.
  * Refreshes the connector rows AND the catalog: the effective hosts move with it. */
 export function useSetConnectorSettings() {
+  const qc = useQueryClient();
   const invalidate = useInvalidateConnectors();
   const invalidateCatalog = useInvalidateCatalog();
   return useMutation(setConnectorSettings, {
     onSuccess: () => {
       invalidate();
       invalidateCatalog();
+      // A federated connector's audience can name a setting.
+      void qc.invalidateQueries({
+        queryKey: createConnectQueryKey({ schema: getConnectionSetup, cardinality: "finite" }),
+      });
     },
   });
 }
 
 /** Test a connector's credential (admin). Draft values test an about-to-be-saved
- * credential before sealing; empty tests the stored one. Returns {ok, message}. */
+ * credential before sealing; empty tests the stored one. A federated connector
+ * with the "profile" subject scope also needs `profileId`. Returns {ok, message}. */
 export function useTestConnector() {
   return useMutation(testConnector);
 }
 
-/** The client-credentials grant (Vanta): the server posts the sealed client
- * id and secret to the provider and seals the token. No redirect, so the
- * connector lists refresh here. Repeating it is the reconnect. */
 /** Run a connector's server-side grant (client credentials, or a service
  * account acting as `subject`; omitted on a re-grant, the server keeps the
  * sealed principal). */
@@ -128,11 +132,10 @@ export function useGrantClientCredentials() {
   const invalidateCatalog = useInvalidateCatalog();
   return useReactMutation({
     mutationFn: async ({ provider, subject }: { provider: string; subject?: string }) => {
-      const res = await fetch(
+      const res = await apiFetch(
         `${API_BASE}/integrations/${encodeURIComponent(provider)}/oauth/grant`,
         {
           method: "POST",
-          credentials: "include",
           ...(subject !== undefined
             ? {
                 headers: { "content-type": "application/json" },
@@ -174,9 +177,19 @@ export function useCreateConnection() {
   return useMutation(createConnection, { onSuccess: invalidate });
 }
 
+/** Update a named connection. The setup values follow its settings and its
+ * issuer, so they are read again. */
 export function useUpdateConnection() {
+  const qc = useQueryClient();
   const invalidate = useInvalidateConnections();
-  return useMutation(updateConnection, { onSuccess: invalidate });
+  return useMutation(updateConnection, {
+    onSuccess: () => {
+      void invalidate();
+      void qc.invalidateQueries({
+        queryKey: createConnectQueryKey({ schema: getConnectionSetup, cardinality: "finite" }),
+      });
+    },
+  });
 }
 
 export function useDeleteConnection() {
@@ -194,12 +207,10 @@ export function useSetConnectionEnabled() {
   return useMutation(setConnectionEnabled, { onSuccess: invalidate });
 }
 
-export function useGoogleCloudSetup(id: string) {
-  return useQuery(
-    getGoogleCloudSetup,
-    { id },
-    { enabled: id.length > 0, staleTime: Number.POSITIVE_INFINITY },
-  );
+/** The values an identity provider needs to trust a federated connection's
+ * signed token. `profileId` matters only for the "profile" subject scope. */
+export function useConnectionSetup(id: string, profileId = "") {
+  return useQuery(getConnectionSetup, { id, profileId }, { enabled: id.length > 0 });
 }
 
 /**

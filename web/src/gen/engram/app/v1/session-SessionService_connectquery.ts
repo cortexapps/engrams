@@ -115,6 +115,20 @@ export const ensureIde = SessionService.method.ensureIde;
 export const resume = SessionService.method.resume;
 
 /**
+ * Admin-only: freeze the guest in place without changing session state.
+ *
+ * @generated from rpc engram.app.v1.SessionService.PauseSession
+ */
+export const pauseSession = SessionService.method.pauseSession;
+
+/**
+ * Admin-only: unfreeze in place. Use Resume to rehydrate an idle session.
+ *
+ * @generated from rpc engram.app.v1.SessionService.ResumeSession
+ */
+export const resumeSession = SessionService.method.resumeSession;
+
+/**
  * @generated from rpc engram.app.v1.SessionService.EvictLocal
  */
 export const evictLocal = SessionService.method.evictLocal;
@@ -130,11 +144,6 @@ export const evictLocal = SessionService.method.evictLocal;
  * @generated from rpc engram.app.v1.SessionService.EvictIdle
  */
 export const evictIdle = SessionService.method.evictIdle;
-
-/**
- * @generated from rpc engram.app.v1.SessionService.GetCowState
- */
-export const getCowState = SessionService.method.getCowState;
 
 /**
  * @generated from rpc engram.app.v1.SessionService.ListCheckpoints

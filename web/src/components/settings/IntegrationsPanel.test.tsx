@@ -14,12 +14,18 @@ import userEvent from "@testing-library/user-event";
 import { createRouterTransport } from "@connectrpc/connect";
 import { renderWithProviders } from "../../test-utils";
 import { IntegrationsPanel } from "./IntegrationsPanel";
-import { GoogleCloudSetupWorkspace } from "../integrations/GoogleCloudSetupPage";
 import {
   IntegrationService,
   type Connector,
   type IntegrationConnection,
 } from "../../gen/engram/app/v1/integration_pb";
+import {
+  NAMED_CATALOG_ENTRY,
+  NAMED_CONNECTOR_ROW,
+  SERVICE_ACCOUNT,
+  WIF_PROVIDER,
+  namedConnection,
+} from "../integrations/named-connector.fixture";
 import { MintService } from "../../gen/engram/app/v1/mint_pb";
 import { OrgSecretService } from "../../gen/engram/app/v1/org_secret_pb";
 import { ProfileService } from "../../gen/engram/app/v1/profile_pb";
@@ -34,17 +40,10 @@ interface Caps {
   settingsWrites: Array<{ provider: string; settings: Record<string, string> }>;
   mints: Array<{ provider: string; kind: string; values: Record<string, string> }>;
   connectionCreates: Array<{
+    provider: string;
     alias: string;
-    workloadIdentityProvider: string;
-    serviceAccountEmail: string;
-    endpoints: string[];
-  }>;
-  connectionUpdates: Array<{
-    id: string;
-    alias: string;
-    workloadIdentityProvider: string;
-    serviceAccountEmail: string;
-    endpoints: string[];
+    displayName: string;
+    configJson: string;
   }>;
 }
 
@@ -91,29 +90,8 @@ const CATALOG = [
     },
     capabilities: [{ action: "logs:read", access: "read", asset: "query_result" }],
   },
-  // ADR 0109 seam: a named-connection provider comes from the catalog like any
-  // other. The web used to push a hand-written Google entry in after the fact.
-  {
-    provider: "gcp",
-    credentialSource: "mint",
-    connectionModel: "named",
-    hosts: ["compute.googleapis.com"],
-    display: {
-      name: "Google Cloud",
-      category: "cloud",
-      blurb: "Call Google Cloud APIs with a short-lived, policy-bound credential.",
-      icon: { mono: "GC", color: "#4285f4", logo: "" },
-    },
-    capabilities: [
-      {
-        action: "compute.instances.get",
-        access: "read",
-        asset: "",
-        label: "Describe Compute Engine instances",
-        host: "compute.googleapis.com",
-      },
-    ],
-  },
+  // A named connector comes from the catalog like any other.
+  NAMED_CATALOG_ENTRY,
 ];
 
 // github + cortex available (need connecting), datadog connected.
@@ -166,6 +144,8 @@ const CONNECTORS: Connector[] = [
     updatedAt: "",
     status: "connected",
   },
+  // A named connector is also a ListConnectors row; it must not show twice.
+  NAMED_CONNECTOR_ROW,
 ] as Connector[];
 
 function installTransport(options: { connections?: IntegrationConnection[] } = {}): Caps {
@@ -175,7 +155,6 @@ function installTransport(options: { connections?: IntegrationConnection[] } = {
   const settingsWrites: Caps["settingsWrites"] = [];
   const mints: Caps["mints"] = [];
   const connectionCreates: Caps["connectionCreates"] = [];
-  const connectionUpdates: Caps["connectionUpdates"] = [];
   const transport = createRouterTransport((router) => {
     router.service(IntegrationService, {
       listConnectors: () => ({ connectors: CONNECTORS }),
@@ -223,59 +202,22 @@ function installTransport(options: { connections?: IntegrationConnection[] } = {
       listConnections: () => ({ connections: options.connections ?? [] }),
       createConnection: (req) => {
         connectionCreates.push({
+          provider: req.provider,
           alias: req.alias,
-          workloadIdentityProvider: req.googleCloud?.workloadIdentityProvider ?? "",
-          serviceAccountEmail: req.googleCloud?.serviceAccountEmail ?? "",
-          endpoints: [...(req.googleCloud?.endpoints ?? [])],
+          displayName: req.displayName,
+          configJson: req.configJson,
         });
         return {
-          connection: {
-            id: "connection-1",
+          connection: namedConnection({
             alias: req.alias,
-            provider: "gcp",
             displayName: req.displayName,
-            enabled: false,
-            testedAt: "",
-            createdAt: "",
-            updatedAt: "",
-            googleCloud: req.googleCloud,
-          },
-        };
-      },
-      updateConnection: (req) => {
-        connectionUpdates.push({
-          id: req.id,
-          alias: req.alias,
-          workloadIdentityProvider: req.googleCloud?.workloadIdentityProvider ?? "",
-          serviceAccountEmail: req.googleCloud?.serviceAccountEmail ?? "",
-          endpoints: [...(req.googleCloud?.endpoints ?? [])],
-        });
-        return {
-          connection: {
-            id: req.id,
-            alias: req.alias,
-            provider: "gcp",
-            displayName: req.displayName,
-            enabled: false,
-            testedAt: "",
-            createdAt: "",
-            updatedAt: "",
-            googleCloud: req.googleCloud,
-          },
+            configJson: req.configJson,
+          }),
         };
       },
       deleteConnection: () => ({ deleted: true }),
-      testConnection: () => ({ ok: true, message: "STS and impersonation passed" }),
+      testConnection: () => ({ ok: true, message: "the identity provider issued a credential" }),
       setConnectionEnabled: () => ({ connection: undefined }),
-      getGoogleCloudSetup: () => ({
-        issuer: "https://engrams.example/oidc",
-        audience:
-          "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/oidc",
-        subjectAttribute: "google.subject=assertion.sub",
-        connectionAttribute: "attribute.engrams_connection=assertion.engrams_connection",
-        gcloudScript: "gcloud iam workload-identity-pools create engrams",
-        terraform: 'resource "google_iam_workload_identity_pool" "engrams" {}',
-      }),
     });
     router.service(MintService, {
       listMintKinds: () => ({
@@ -316,7 +258,6 @@ function installTransport(options: { connections?: IntegrationConnection[] } = {
     settingsWrites,
     mints,
     connectionCreates,
-    connectionUpdates,
   };
 }
 
@@ -340,6 +281,8 @@ describe("IntegrationsPanel (marketplace)", () => {
     expect(within(github).getByRole("button", { name: /^connect$/i })).toBeTruthy();
     expect(within(datadog).getByRole("link", { name: /manage/i })).toBeTruthy();
     expect(within(googleCloud).getByRole("button", { name: /^connect$/i })).toBeTruthy();
+    // The catalog entry and the ListConnectors row are one connector.
+    expect(screen.getAllByRole("group", { name: "Google Cloud integration" })).toHaveLength(1);
   });
 
   test("a featured provider heads its section and carries the badge", async () => {
@@ -457,7 +400,7 @@ describe("IntegrationsPanel (marketplace)", () => {
     expect(puts).toContainEqual({ name: "sentry-token", value: "sk-live-abc" });
   });
 
-  test("creates a keyless Google Cloud connection from familiar project inputs", async () => {
+  test("creates a named connection from the connector's settings", async () => {
     const { transport, connectionCreates } = installTransport();
     renderWithProviders(<IntegrationsPanel />, { transport });
     const user = userEvent.setup();
@@ -465,148 +408,67 @@ describe("IntegrationsPanel (marketplace)", () => {
     const googleCloud = await screen.findByRole("group", { name: "Google Cloud integration" });
     await user.click(within(googleCloud).getByRole("button", { name: /^connect$/i }));
     expect(screen.getByRole("heading", { name: "Connect Google Cloud" })).toBeTruthy();
-    await user.type(screen.getByLabelText(/connection name/i), "Production read only");
-    await user.type(screen.getByLabelText(/google cloud project number/i), "123");
-    await user.type(
-      screen.getByLabelText(/service account email/i),
-      "reader@customer.iam.gserviceaccount.com",
+    await user.type(screen.getByLabelText("Connection name"), "Production read only");
+    // The alias follows the name.
+    expect((screen.getByLabelText("Connection alias") as HTMLInputElement).value).toBe(
+      "production-read-only",
     );
-    await user.click(screen.getByRole("checkbox", { name: /cloud logging/i }));
-    await user.click(screen.getByRole("checkbox", { name: /cloud trace/i }));
-    await user.click(screen.getByRole("button", { name: /create and continue/i }));
+    const create = screen.getByRole("button", { name: /create and continue/i });
+    await user.type(screen.getByLabelText("Workload identity provider"), WIF_PROVIDER);
+    await user.type(screen.getByLabelText("Service account email"), SERVICE_ACCOUNT);
+    expect((create as HTMLButtonElement).disabled).toBe(true);
+    // A `hosts` setting takes hostnames separated by commas or spaces.
+    await user.type(
+      screen.getByLabelText("Endpoints"),
+      "Logging.googleapis.com cloudtrace.googleapis.com",
+    );
+    await user.click(create);
 
     await waitFor(() => expect(connectionCreates).toHaveLength(1));
-    expect(connectionCreates[0]).toEqual({
+    const request = connectionCreates[0]!;
+    expect(request).toMatchObject({
+      provider: "gcp",
       alias: "production-read-only",
-      workloadIdentityProvider:
-        "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/engrams-production-read-only",
-      serviceAccountEmail: "reader@customer.iam.gserviceaccount.com",
-      endpoints: ["logging.googleapis.com", "cloudtrace.googleapis.com"],
+      displayName: "Production read only",
     });
-    expect(screen.queryByRole("heading", { name: "Connect Google Cloud" })).toBeNull();
+    // The optional setting the administrator left empty is not sent.
+    expect(JSON.parse(request.configJson)).toEqual({
+      settings: {
+        workload_identity_provider: WIF_PROVIDER,
+        service_account_email: SERVICE_ACCOUNT,
+        endpoints: "logging.googleapis.com,cloudtrace.googleapis.com",
+      },
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "Connect Google Cloud" })).toBeNull(),
+    );
   });
 
-  test("shows generated Google Cloud setup in a tabbed workspace", async () => {
-    const connection = {
-      id: "connection-1",
-      alias: "prod-readonly",
-      provider: "gcp",
-      displayName: "Production read only",
-      enabled: false,
-      testedAt: "",
-      createdAt: "",
-      updatedAt: "",
-      googleCloud: {
-        workloadIdentityProvider:
-          "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/oidc",
-        serviceAccountEmail: "reader@customer.iam.gserviceaccount.com",
-        endpoints: ["logging.googleapis.com"],
-      },
-    } as IntegrationConnection;
-    const { transport } = installTransport({ connections: [connection] });
-    const { container } = renderWithProviders(
-      <GoogleCloudSetupWorkspace connectionId="connection-1" />,
-      { transport },
-    );
+  test("a hosts setting with a value that is not a hostname blocks the create", async () => {
+    const { transport } = installTransport();
+    renderWithProviders(<IntegrationsPanel />, { transport });
     const user = userEvent.setup();
 
+    const googleCloud = await screen.findByRole("group", { name: "Google Cloud integration" });
+    await user.click(within(googleCloud).getByRole("button", { name: /^connect$/i }));
+    await user.type(screen.getByLabelText("Connection name"), "Production");
+    await user.type(screen.getByLabelText("Workload identity provider"), WIF_PROVIDER);
+    await user.type(screen.getByLabelText("Service account email"), SERVICE_ACCOUNT);
+    await user.type(screen.getByLabelText("Endpoints"), "https://logging.googleapis.com/v2");
+    expect(screen.getByRole("alert").textContent).toMatch(/not an exact hostname/);
     expect(
-      await screen.findByRole("heading", { name: "Set up Production read only" }),
-    ).toBeTruthy();
-    expect(screen.queryByText(/gcloud iam workload-identity-pools create/)).toBeNull();
-    // The FIRST highlight in the worker is expensive: shiki's JS regex engine
-    // compiles the terraform grammar and tokenizes the generated config. Measured
-    // ~190ms in isolation, against ~2ms for the shellscript wait below once the
-    // engine is warm. `waitFor`'s 1s default leaves only ~5x headroom, and a
-    // contended full-suite run eats it (this timed out on 2026-08-04, then passed
-    // alone and on rerun). Pre-resolving the React.lazy chunk does NOT help —
-    // measured 193ms without the warm import vs 201ms with it — so the budget,
-    // not the import, is what needs fixing.
-    await waitFor(
-      () => {
-        const terraformCode = container.querySelector(
-          'code[data-language="terraform"][data-highlighted="true"]',
-        );
-        expect(terraformCode?.textContent).toContain("google_iam_workload_identity_pool");
-      },
-      { timeout: 5000 },
-    );
-
-    await user.click(screen.getByRole("tab", { name: /gcloud/i }));
-    await waitFor(() => {
-      const shellCode = container.querySelector(
-        'code[data-language="shellscript"][data-highlighted="true"]',
-      );
-      expect(shellCode?.textContent).toContain("gcloud iam workload-identity-pools create");
-    });
-  });
-
-  test("updates a Google Cloud connection's allowed APIs and preserves its WIF target", async () => {
-    const connection = {
-      id: "connection-1",
-      alias: "prod-readonly",
-      provider: "gcp",
-      displayName: "Production read only",
-      enabled: true,
-      testedAt: "2026-08-02T15:01:18Z",
-      createdAt: "",
-      updatedAt: "",
-      googleCloud: {
-        workloadIdentityProvider:
-          "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/oidc",
-        serviceAccountEmail: "reader@customer.iam.gserviceaccount.com",
-        endpoints: ["logging.googleapis.com", "private-gke.example.com"],
-      },
-    } as IntegrationConnection;
-    const { transport, connectionUpdates } = installTransport({ connections: [connection] });
-    renderWithProviders(<GoogleCloudSetupWorkspace connectionId="connection-1" />, { transport });
-    const user = userEvent.setup();
-
-    await user.click(await screen.findByRole("button", { name: /edit apis/i }));
-    expect(screen.getByRole("heading", { name: /edit google cloud boundary/i })).toBeTruthy();
-    expect(
-      (screen.getByLabelText(/other allowed api hostnames/i) as HTMLTextAreaElement).value,
-    ).toBe("private-gke.example.com");
-    await user.click(screen.getByRole("checkbox", { name: /cloud monitoring/i }));
-    await user.click(screen.getByRole("button", { name: /save boundary/i }));
-
-    await waitFor(() => expect(connectionUpdates).toHaveLength(1));
-    expect(connectionUpdates[0]).toEqual({
-      id: "connection-1",
-      alias: "prod-readonly",
-      workloadIdentityProvider:
-        "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/oidc",
-      serviceAccountEmail: "reader@customer.iam.gserviceaccount.com",
-      endpoints: ["logging.googleapis.com", "monitoring.googleapis.com", "private-gke.example.com"],
-    });
+      (screen.getByRole("button", { name: /create and continue/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 
   test("shows configured Google Cloud as a connected provider card", async () => {
-    const { transport } = installTransport({
-      connections: [
-        {
-          id: "connection-1",
-          alias: "prod-readonly",
-          provider: "gcp",
-          displayName: "Production read only",
-          enabled: false,
-          testedAt: "",
-          createdAt: "",
-          updatedAt: "",
-          googleCloud: {
-            workloadIdentityProvider:
-              "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/oidc",
-            serviceAccountEmail: "reader@customer.iam.gserviceaccount.com",
-            endpoints: ["logging.googleapis.com"],
-          },
-        } as IntegrationConnection,
-      ],
-    });
+    const { transport } = installTransport({ connections: [namedConnection()] });
     renderWithProviders(<IntegrationsPanel />, { transport });
 
     const googleCloud = await screen.findByRole("group", { name: "Google Cloud integration" });
     expect(within(googleCloud).getByText("connected", { exact: false })).toBeTruthy();
     expect(within(googleCloud).getByText("1 connection")).toBeTruthy();
+    expect(screen.getAllByRole("group", { name: "Google Cloud integration" })).toHaveLength(1);
     expect(
       within(googleCloud)
         .getByRole("link", { name: /manage/i })

@@ -10,6 +10,7 @@ use engram_core::types::sandbox::SessionFileSpec;
 use engram_protocol::app;
 use futures::StreamExt as _;
 use tonic::{Request, Response, Status};
+use tracing::Instrument as _;
 
 use super::{auth, into_status, parse_session_id, BoxStream};
 use crate::state::SharedState;
@@ -32,9 +33,12 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::ListSessionsRequest>,
     ) -> Result<Response<app::ListSessionsResponse>, Status> {
         self.auth.check(&req)?;
-        // Trusted caller: return ALL sessions, owner-annotated. The
-        // orchestrator scopes by task ownership (ADR §6).
-        let resp = crate::api::sessions::list_sessions_core(&self.state)
+        // Trusted caller: return ALL active sessions that match the label
+        // selector, with no owner annotation. The orchestrator scopes by task
+        // ownership (ADR §6).
+        let app::ListSessionsRequest { label_selector } = req.into_inner();
+        let selector = super::convert::labels_from_proto(label_selector).map_err(into_status)?;
+        let resp = crate::api::sessions::list_sessions_core(&self.state, &selector)
             .await
             .map_err(into_status)?;
         Ok(Response::new(super::convert::list_sessions_to_proto(resp)))
@@ -103,22 +107,32 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::SendPromptRequest>,
     ) -> Result<Response<app::SendPromptResponse>, Status> {
         self.auth.check(&req)?;
-        let r = req.into_inner();
-        let id = parse_session_id(&r.session_id)?;
-        let note = crate::api::prompt::send_prompt_core(
-            &self.state,
-            id,
-            r.prompt_id,
-            r.text,
-            r.harness_mode,
-            crate::api::prompt::PromptDelivery::Enqueue,
-        )
+        let span = tracing::info_span!(
+            "coord.send_prompt",
+            session_id = %req.get_ref().session_id,
+            prompt_id = %req.get_ref().prompt_id,
+        );
+        engram_protocol::grpc_client::link_remote_parent(&span, &req);
+        async move {
+            let r = req.into_inner();
+            let id = parse_session_id(&r.session_id)?;
+            let note = crate::api::prompt::send_prompt_core(
+                &self.state,
+                id,
+                r.prompt_id,
+                r.text,
+                r.harness_mode,
+                crate::api::prompt::PromptDelivery::Enqueue,
+            )
+            .await
+            .map_err(into_status)?;
+            Ok(Response::new(app::SendPromptResponse {
+                session_id: id.to_string(),
+                note: note.to_string(),
+            }))
+        }
+        .instrument(span)
         .await
-        .map_err(into_status)?;
-        Ok(Response::new(app::SendPromptResponse {
-            session_id: id.to_string(),
-            note: note.to_string(),
-        }))
     }
 
     async fn edit_queued_prompt(
@@ -669,6 +683,36 @@ impl app::session_service_server::SessionService for AppSessionService {
         }))
     }
 
+    async fn pause_session(
+        &self,
+        req: Request<app::PauseSessionRequest>,
+    ) -> Result<Response<app::PauseSessionResponse>, Status> {
+        self.auth.check(&req)?;
+        let id = parse_session_id(&req.get_ref().session_id)?;
+        let result = crate::api::admin::pause_session_core(&self.state, id)
+            .await
+            .map_err(into_status)?;
+        Ok(Response::new(app::PauseSessionResponse {
+            session_id: result.session_id.to_string(),
+            note: result.note.to_string(),
+        }))
+    }
+
+    async fn resume_session(
+        &self,
+        req: Request<app::ResumeSessionRequest>,
+    ) -> Result<Response<app::ResumeSessionResponse>, Status> {
+        self.auth.check(&req)?;
+        let id = parse_session_id(&req.get_ref().session_id)?;
+        let result = crate::api::admin::resume_session_core(&self.state, id)
+            .await
+            .map_err(into_status)?;
+        Ok(Response::new(app::ResumeSessionResponse {
+            session_id: result.session_id.to_string(),
+            note: result.note.to_string(),
+        }))
+    }
+
     async fn evict_local(
         &self,
         req: Request<app::EvictLocalRequest>,
@@ -693,22 +737,6 @@ impl app::session_service_server::SessionService for AppSessionService {
         Ok(Response::new(app::EvictIdleResponse {
             session_id: result.session_id.to_string(),
             status: result.status.to_string(),
-        }))
-    }
-
-    async fn get_cow_state(
-        &self,
-        req: Request<app::GetCowStateRequest>,
-    ) -> Result<Response<app::GetCowStateResponse>, Status> {
-        self.auth.check(&req)?;
-        let id = parse_session_id(&req.get_ref().session_id)?;
-        let maybe_view = crate::api::sessions_inspect::cow_state_core(&self.state, id)
-            .await
-            .map_err(into_status)?;
-        let proto_state = maybe_view.map(|v| super::convert::cow_state_to_proto(&v));
-        Ok(Response::new(app::GetCowStateResponse {
-            session_id: id.to_string(),
-            state: proto_state,
         }))
     }
 
@@ -855,6 +883,7 @@ mod tests {
             prompt_id: None,
             harness: None,
             harness_mode: None,
+            labels: Default::default(),
         };
         let api =
             super::super::convert::create_request_from_proto(r).expect("converter must succeed");
@@ -886,6 +915,7 @@ mod tests {
             prompt_id: None,
             harness: Some("claude".into()),
             harness_mode: None,
+            labels: Default::default(),
         };
         let api =
             super::super::convert::create_request_from_proto(r).expect("converter must succeed");
@@ -917,6 +947,7 @@ mod tests {
             prompt_id: None,
             harness: None,
             harness_mode: None,
+            labels: Default::default(),
         };
         // Same expression the RPC handler uses.
         let identity_env: std::collections::HashMap<String, String> =

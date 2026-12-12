@@ -1,22 +1,21 @@
 //! ADR 0073 phase 4: THE idle detector — the coordinator's PG-derived
 //! scanner, promoted from "L3 backstop" to the only detection plane.
 //!
-//! History: idle detection used to run twice — the host hub's
-//! in-memory TTL scan (soft `Idle` announcements + hard any-event
-//! silence, POSTed up as candidates) and this module's slow hard-TTL
-//! backstop, which existed precisely because the hub copy is lossy
-//! (detach/restart amnesia — prod 0782bea5 sat Active 8+ hours). The
-//! durable event log answers the same question without the amnesia
-//! class, and at the host tick's own cadence it matches the host
-//! detector's latency. So the hub scan, the candidates POST, and the
-//! backstop-vs-primary split are all deleted; what remains is this
-//! one scanner with the host detector's EXACT semantics:
+//! Detection reads the durable event log, not an in-memory hub scan:
+//! a hub copy forgets on detach or restart, and a session then stays
+//! Active for hours. At the host tick's cadence the log scan matches
+//! the host detector's latency. This one scanner has the host
+//! detector's EXACT semantics:
 //!
 //! - **soft TTL** (default 300s, `ENGRAM_IDLE_TTL_SECS`): newest event
-//!   is `harness_idle` and older than the TTL — the agent finished a
-//!   turn and nobody followed up. (An interleaving event replaces
-//!   `harness_idle` as newest, which is the hub's clear-on-any-event
-//!   rule by construction.)
+//!   is `harness_idle` and the session has been quiet for the TTL — the
+//!   agent finished a turn and nobody followed up. (An interleaving event
+//!   replaces `harness_idle` as newest, which is the hub's
+//!   clear-on-any-event rule by construction.) Quiet time counts from the
+//!   first of a run of re-announced states: every checkpoint makes the
+//!   harness reattach and log `harness_idle` again, and a checkpoint
+//!   interval below the TTL would otherwise keep the session resident
+//!   forever.
 //! - **hard TTL** (default 28800s = 8h, `ENGRAM_IDLE_HARD_TTL_SECS`):
 //!   any-event silence — the backstop for adapters that never emit
 //!   `Idle`.
@@ -134,8 +133,7 @@ pub enum IdleKind {
 
 pub fn spawn(cfg: IdleDetectorConfig, state: SharedState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(cfg.poll_interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut tick = engram_core::periodic(cfg.poll_interval);
         // Skip the first immediate tick — right after a deploy the
         // event-append path may still be settling, and the shortest
         // TTL is minutes.
@@ -229,8 +227,7 @@ fn classify(
     if c.shell_pinned_until.is_some_and(|t| t > now) {
         return None;
     }
-    let last = c.last_event_at;
-    let age = now.signed_duration_since(last).to_std().ok()?;
+    let age = now.signed_duration_since(c.quiet_since).to_std().ok()?;
     if age >= cfg.hard_ttl {
         return Some(IdleKind::Hard);
     }
@@ -300,7 +297,7 @@ async fn nominate(
                 session_id = %c.session_id,
                 sandbox_id = ?c.sandbox_id,
                 kind = ?kind,
-                last_event_at = %c.last_event_at,
+                quiet_since = %c.quiet_since,
                 "idle detector nominated session for eviction",
             );
             let _ = state
@@ -353,13 +350,13 @@ mod tests {
             created_at: Utc::now() - chrono::Duration::seconds(30_000),
             last_active_at: Utc::now() - chrono::Duration::seconds(30_000),
             last_event_at: None,
-            live_disk_manifest: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let (state, mini, _local) = build_state_for_session(session);
-        // No events at all → last_event_at falls back to created_at
+        // No events at all → quiet_since falls back to created_at
         // (8h20m ago) → hard TTL (8h) crossed.
         run_once(&IdleDetectorConfig::default(), &state)
             .await
@@ -376,6 +373,58 @@ mod tests {
         );
     }
 
+    /// A guest checkpointed every minute reattaches its harness every
+    /// minute, and each reattach logs `harness_idle` again. The session
+    /// still went quiet when its first idle landed, so the soft TTL fires.
+    #[tokio::test]
+    async fn run_once_nominates_through_reattach_reannouncements() {
+        use crate::state::tests::build_state_for_session;
+        use engram_core::types::event::PersistedEvent;
+        let now = Utc::now();
+        let id = SessionId::new();
+        let session = engram_core::types::Session {
+            id,
+            status: engram_core::types::SessionState::Active,
+            host_id: None,
+            sandbox_id: Some(SandboxId::new()),
+            image: "test/repo:idle-reattach".into(),
+            mode: engram_core::types::session::SessionMode::Agent,
+            created_at: now - chrono::Duration::seconds(3_600),
+            last_active_at: now - chrono::Duration::seconds(3_600),
+            last_event_at: None,
+            park_rung: 0,
+            parked_at: None,
+            suggested_title: None,
+            labels: Default::default(),
+        };
+        let (state, mini, _local) = build_state_for_session(session);
+        let event = |idx: i64, kind: &str, age_secs: i64| PersistedEvent {
+            idx,
+            kind: kind.into(),
+            payload: serde_json::json!({}),
+            created_at: now - chrono::Duration::seconds(age_secs),
+            recovery_epoch: 0,
+            rewound_at: None,
+        };
+        {
+            let mut events = mini.events.lock();
+            events.push(event(0, "run_completed", 3_000));
+            // The first idle is 50 minutes old; one re-announcement a
+            // minute since then, the newest a minute ago.
+            for (idx, age) in (1..).zip((30..=3_000).rev().step_by(60)) {
+                events.push(event(idx, "harness_idle", age));
+            }
+        }
+        run_once(&IdleDetectorConfig::default(), &state)
+            .await
+            .expect("run_once");
+        assert_eq!(
+            mini.session.lock().status,
+            engram_core::types::SessionState::Evicting,
+            "re-announced idles must not keep a quiet session resident",
+        );
+    }
+
     fn cand(
         now: DateTime<Utc>,
         age_secs: i64,
@@ -386,7 +435,7 @@ mod tests {
             session_id: SessionId::new(),
             sandbox_id: Some(SandboxId::new()),
             host_id: None,
-            last_event_at: now - chrono::Duration::seconds(age_secs),
+            quiet_since: now - chrono::Duration::seconds(age_secs),
             last_event_kind: kind.map(String::from),
             shell_pinned_until: pinned_in.map(|s| now + chrono::Duration::seconds(s)),
         }

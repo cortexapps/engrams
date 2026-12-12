@@ -82,8 +82,8 @@ database:
 # `existingSecret`/`secretKey` carry the deployment bearer token(s) for the
 # MACHINE path — the host-agent's coord→internal-router calls and the app-gRPC
 # surface (see `appGrpc.tokensSecret`, which defaults to this Secret). This
-# stays set in every real deploy. An empty value disables the bearer entirely
-# (dev only).
+# must be set in every deployment. Without tokens, internal HTTP requests fail
+# authentication. Local development can set ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1.
 #
 # HUMAN authentication is NOT handled here anymore: post-ADR-0051 the coord
 # dropped its human-auth verifiers (oidc / forward-auth / synthetic / cookie),
@@ -109,6 +109,17 @@ appGrpc:
   tokensSecret:
     existingSecret: ""        # "" -> falls back to .Values.auth.existingSecret
     secretKey: ""             # "" -> falls back to .Values.auth.secretKey
+
+# ADR 0126: the drain before an incompatible upgrade. A pre-upgrade hook
+# that, when the new release's host-agent cannot adopt the VMs a host runs
+# now, cordons every such host and evicts each session to a checkpoint
+# before Helm changes anything. A no-op otherwise. It runs the new release's
+# coordinator image (`image` above) against the coordinator that still serves.
+upgradeDrain:
+  enabled: true
+  # The whole drain's budget; a session not evicted by then fails the
+  # upgrade before any change.
+  timeoutSeconds: 3600
 
 # Git forge (ADR 0023). Lets in-session agents fetch short-lived git
 # credentials and open pull/merge requests through the platform — no
@@ -497,6 +508,20 @@ orchestrator:
     bearerKey: CONTROL_PLANE_BEARER
     authSecretKey: BETTER_AUTH_SECRET
 
+  # The bearer the coordinator presents to the orchestrator's connection
+  # credential broker. The chart gives the same Secret key to the coordinator
+  # (ENGRAM_CONNECTION_BROKER_BEARER) and the orchestrator
+  # (CONNECTION_BROKER_BEARER), so the two always match.
+  #   - Default (existingSecret: ""): the broker uses CONTROL_PLANE_BEARER
+  #     (databaseSecret.bearerKey above), and the orchestrator env omits
+  #     CONNECTION_BROKER_BEARER.
+  #   - Set existingSecret to a Secret that holds a DEDICATED random value
+  #     under `key`, so a holder of the control-plane bearer cannot mint
+  #     connection credentials. A later release requires this secret.
+  connectionBrokerSecret:
+    existingSecret: ""
+    key: CONNECTION_BROKER_BEARER
+
   # ADR 0051: the orchestrator KEK-envelope-seals `user_session_secrets` at rest
   # (the user's harness tokens, e.g. CLAUDE_CODE_OAUTH_TOKEN) using the SAME
   # 32-byte key + envelope format as the coordinator's `kek.provider: env-var`
@@ -564,13 +589,17 @@ orchestrator:
     #   <orchestrator.publicUrl>/api/auth/oauth2/callback/<providerId>
     #   e.g. https://engrams.example.com/api/auth/oauth2/callback/sso
     #
-    # The provider must return a verified email (`email_verified: true`); a
+    # The provider must return a verified email (`email_verified: true`, or
+    # `xms_edov: true` from Entra ID when `email_verified` is absent); a
     # sign-in without one is refused.
     oauth:
       # The provider's issuer URL; its discovery document is fetched from
       # `<issuer>/.well-known/openid-configuration`.
       #   Google:   https://accounts.google.com
       #   Okta:     https://<org>.okta.com
+      #   Entra ID: https://login.microsoftonline.com/<tenant-id>/v2.0 (add the
+      #             optional ID-token claims `email` and `xms_edov`. Global cloud
+      #             only; national clouds and External ID are not covered.)
       #   Cognito:  https://cognito-idp.<region>.amazonaws.com/<user-pool-id>
       #   Keycloak: https://<host>/realms/<realm>
       issuer: ""

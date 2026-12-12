@@ -72,7 +72,7 @@ function errorResponse(error: unknown): Response {
 
 export function makeSessionFilesRoute(deps: SessionFileRouteDeps = {}): Hono {
   const app = new Hono();
-  const client = deps.sessions ?? (defaultSessions as unknown as SessionFileClient);
+  const client = deps.sessions ?? defaultSessions;
   const guard = makeGuard(deps.getSession, deps.resolveOwner);
 
   app.post("/api/v1/sessions/:id/files", async (c) => {
@@ -85,13 +85,22 @@ export function makeSessionFilesRoute(deps: SessionFileRouteDeps = {}): Hono {
       return c.json({ error: "x-upload-size must be a non-negative integer" }, 400);
     }
     const sizeBytes = BigInt(rawSize);
-    if (sizeBytes > BigInt(MAX_FILE_BYTES)) {
+    const contentLength = c.req.header("content-length");
+    if (
+      sizeBytes > BigInt(MAX_FILE_BYTES) ||
+      (contentLength !== undefined && /^\d+$/.test(contentLength) &&
+        BigInt(contentLength) > BigInt(MAX_FILE_BYTES))
+    ) {
       return c.json({ error: `file exceeds ${MAX_FILE_BYTES} bytes` }, 413);
     }
     const body = c.req.raw.body;
     if (body == null && sizeBytes !== 0n) {
       return c.json({ error: "request body is required" }, 400);
     }
+    // The declared size is the stream bound. Keep this error if the
+    // transport wraps the generator failure.
+    const maxBytes = Number(sizeBytes);
+    let uploadError: ConnectError | undefined;
     async function* frames() {
       yield {
         frame: {
@@ -106,27 +115,41 @@ export function makeSessionFilesRoute(deps: SessionFileRouteDeps = {}): Hono {
       };
       if (body == null) return;
       const reader = body.getReader();
+      let totalBytes = 0;
       try {
         while (true) {
           const result = await reader.read();
           if (result.done) return;
+          totalBytes += result.value.byteLength;
+          if (totalBytes > maxBytes) {
+            uploadError = new ConnectError(
+              `request body exceeds the declared ${maxBytes} bytes`,
+              Code.ResourceExhausted,
+            );
+            throw uploadError;
+          }
           yield {
             frame: { case: "chunk" as const, value: result.value },
           };
         }
       } finally {
-        reader.releaseLock();
+        try {
+          await reader.cancel(uploadError);
+        } finally {
+          reader.releaseLock();
+        }
       }
     }
     try {
       const result = await client.writeFile(frames());
+      if (uploadError) return errorResponse(uploadError);
       return c.json({
         path: result.path,
         size_bytes: Number(result.sizeBytes),
         sha256: result.sha256,
       });
     } catch (error) {
-      return errorResponse(error);
+      return errorResponse(uploadError ?? error);
     }
   });
 

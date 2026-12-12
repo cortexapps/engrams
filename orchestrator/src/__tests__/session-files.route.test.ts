@@ -90,6 +90,66 @@ describe("session file routes", () => {
     expect(called).toBeFalse();
   });
 
+  test("rejects an oversized content-length before the RPC", async () => {
+    let called = false;
+    const client: SessionFileClient = {
+      async writeFile() {
+        called = true;
+        throw new Error("not reached");
+      },
+      async *readFile() {},
+    };
+    const response = await app(client).request(
+      `/api/v1/sessions/${sessionId}/files?path=${encodeURIComponent(path)}`,
+      {
+        method: "POST",
+        body: bytes,
+        headers: {
+          "x-upload-size": String(bytes.length),
+          "content-length": String(512 * 1024 * 1024 + 1),
+        },
+      },
+    );
+    expect(response.status).toBe(413);
+    expect(called).toBeFalse();
+  });
+
+  test.each(["x-upload-size", "content-length"])(
+    "cancels a stream that exceeds its %s header",
+    async (header) => {
+      const chunk = new Uint8Array(1024);
+      let cancelled = false;
+      let forwardedBytes = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) { controller.enqueue(chunk); },
+        cancel() { cancelled = true; },
+      });
+      const client: SessionFileClient = {
+        async writeFile(input) {
+          // A transport can wrap the generator error before the route sees it.
+          try {
+            for await (const message of input) {
+              if (message.frame.case === "chunk") forwardedBytes += message.frame.value.byteLength;
+            }
+          } catch {
+            throw new Error("transport failed");
+          }
+          throw new Error("must stop before completion");
+        },
+        async *readFile() {},
+      };
+      const response = await app(client).request(
+        `/api/v1/sessions/${sessionId}/files?path=${encodeURIComponent(path)}`,
+        { method: "POST", body, headers: { [header]: "1500" } },
+      );
+      expect(response.status).toBe(413);
+      expect(await response.json()).toEqual({ error: "request body exceeds the declared 1500 bytes" });
+      expect(forwardedBytes).toBe(1024);
+      expect(cancelled).toBe(true);
+      expect(body.locked).toBe(false);
+    },
+  );
+
   test("streams authenticated downloads with verified metadata headers", async () => {
     const client: SessionFileClient = {
       async writeFile() {

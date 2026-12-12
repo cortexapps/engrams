@@ -82,9 +82,7 @@ export function makePreviewUpgradeHandler(
   deps?: PreviewWsDeps,
 ): (req: IncomingMessage, socket: Socket, head: Buffer) => Promise<boolean> {
   const baseDomain = deps?.previewBaseDomain ?? config.previewBaseDomain;
-  const relay: PortRelayClient =
-    (deps?.portRelay as PortRelayClient | undefined) ??
-    (defaultPortRelay as unknown as PortRelayClient);
+  const relay: PortRelayClient = deps?.portRelay ?? defaultPortRelay;
   let store = deps?.store;
   const getStore = (): SessionAppStore => (store ??= makeSessionAppStore());
   const resolveSession: GetSession =

@@ -21,9 +21,14 @@ description = "macOS Apple Silicon SandboxBackend driving Apple's Virtualization
 [lints.rust]
 unsafe_code = "allow"
 
+[lints.cargo]
+# `workspace-hack` is a dependency of every crate and no crate names it, and a
+# dependency that one platform uses reads as unused on the other.
+unused_dependencies = "allow"
+
 [dependencies]
+engram-host-core.workspace = true
 engram-core.workspace = true
-engram-chunk-store.workspace = true
 engram-agentd.workspace = true
 engram-harness-proto.workspace = true
 async-trait.workspace = true
@@ -53,6 +58,3 @@ libc = "0.2"
 futures.workspace = true
 tempfile = "3"
 tracing-subscriber.workspace = true
-# e2e_vz live lifecycle test: a host-local blob store backs the chunk
-# store the VZ snapshot path chunks into.
-engram-storage-local.workspace = true

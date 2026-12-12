@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 engram-tls.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+uuid.workspace = true
 engram-core.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
@@ -18,3 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+wiremock = "0.6"

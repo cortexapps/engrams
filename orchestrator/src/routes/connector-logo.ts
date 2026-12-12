@@ -12,12 +12,13 @@
  * Injectable deps (store, getSession) for tests.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { Hono } from "hono";
 
 import { getSessionFromHeaders } from "../auth/session.ts";
 import { makeConnectorLogoStore, type ConnectorLogoStore } from "../db/connector-logos.ts";
 
-export type GetSession = (headers: Headers) => Promise<{ user: unknown } | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export interface ConnectorLogoRouteDeps {
   store?: ConnectorLogoStore;

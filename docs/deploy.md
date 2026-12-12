@@ -81,7 +81,7 @@ lands where.
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string (from the coordinator Secret) |
-| `ENGRAM_AUTH_TOKENS` | Comma-separated machine bearer allow-list (host-agents + app-gRPC default) |
+| `ENGRAM_AUTH_TOKENS` | Comma-separated machine bearer allow-list (host-agents + app-gRPC default). Empty refuses every internal HTTP request |
 | `ENGRAM_BLOB_BACKEND` | `gcs` \| `s3` (\| `local` dev) |
 | `ENGRAM_GCS_BUCKET` | gcs: the chunks bucket |
 | `ENGRAM_S3_BUCKET` / `ENGRAM_S3_REGION` / `ENGRAM_S3_ENDPOINT_URL` | s3: bucket, SigV4 region, optional S3-compatible endpoint (MinIO/R2 — flips path-style) |
@@ -92,6 +92,7 @@ lands where.
 | `ENGRAM_GCP_PROJECT_ID` | gcp secrets backend: the Secret Manager project |
 | `ENGRAM_CHUNK_GC_INTERVAL_SECS` / `ENGRAM_CHUNK_GC_RETAIN_SECS` | chunk-GC cadence / unreferenced retention |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer (fail-closed when empty) |
+| `ENGRAM_CONNECTION_BROKER_BEARER` | The bearer for calls to the orchestrator's connection credential broker. Must match the orchestrator's `CONNECTION_BROKER_BEARER`. The chart reads both from `orchestrator.connectionBrokerSecret`; unset, both use `CONTROL_PLANE_BEARER` |
 
 Cloud credentials are ambient: GKE Workload Identity / EKS IRSA on
 the coordinator's ServiceAccount — no key files.
@@ -105,7 +106,6 @@ the coordinator's ServiceAccount — no key files.
 | `ENGRAM_SANDBOX_BACKEND=firecracker` | Production backend |
 | `ENGRAM_KERNEL_IMAGE_PATH` | The node-assets-staged vmlinux |
 | `ENGRAM_BLOB_BACKEND` + bucket vars | Must match the coordinator's chunk store |
-| `ENGRAM_NBD_MAX_SLOTS` / `ENGRAM_NBD_WARM_SLOTS` | The NBD slot allocator (module loaded by node-prep with `nbds_max`). `ENGRAM_NBD_FIRST_SLOT` (default 0) is only for two host agents on one machine, which must own disjoint device ranges |
 | `ENGRAM_FC_UFFD_BASE_DIR` (+ the lazy-memory knobs) | The memory substrate tmpfs |
 | `ENGRAM_FC_VM_CGROUP_PARENT` | VMs escape the pod cgroup so rolls don't kill them |
 | `ENGRAM_EGRESS_PROXY_PORT` / `ENGRAM_EGRESS_DNS_PORT` / `ENGRAM_GUEST_GATEWAY_PORT` | Mandatory listeners (non-zero; iptables REDIRECT targets) |

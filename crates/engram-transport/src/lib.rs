@@ -5,21 +5,6 @@
 //! bind / dial without knowing which VMM is hosting the VM. One impl
 //! ships: `VsockTransport` (virtio-vsock), used by **both** backends.
 //!
-//! # Why vsock everywhere
-//!
-//! - **Firecracker** exposes virtio-vsock as its only host↔guest
-//!   programmatic channel. (FC also has a 16550A serial UART, but no
-//!   virtio-console device — see the FAQ.)
-//!
-//! - **Apple Virtualization.framework (VZ)** exposes a real
-//!   `VZVirtioSocketDevice`. VZ briefly bridged these channels over a
-//!   multi-port virtio-console (single byte stream per port → head-of-line
-//!   blocking on the ADR 0066 port relay) because generic arm64
-//!   cloud-image kernels ship `CONFIG_VIRTIO_VSOCKETS` as a *module*.
-//!   But the Kata guest kernel VZ actually boots (`just pull-kernel`)
-//!   ships it built-in, so ADR 0066 Phase 2 migrated VZ back to real
-//!   vsock — the console transport is retired.
-//!
 //! # Selection
 //!
 //! The [`from_env`] factory reads `ENGRAM_TRANSPORT` (default
@@ -34,15 +19,9 @@
 //! per connection) with no head-of-line blocking — the property the
 //! ADR 0066 port relay depends on.
 //!
-//! # Cross-platform shell
+//! # Platform support
 //!
-//! The impl is Linux-only. On macOS / other hosts the crate compiles
-//! to an empty shell — the in-VM binaries themselves are Linux-only
-//! too (the workspace's `engram-agentd` / `engram-harness-*` binaries
-//! already wrap their `main` in `#[cfg(target_os = "linux")]`), so
-//! this just keeps `cargo check --workspace` green on Apple Silicon.
-
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+//! Vsock is Linux-only. Framing and transport traits are available on all hosts.
 
 use std::io;
 use std::pin::Pin;
@@ -52,6 +31,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(target_os = "linux")]
 mod vsock;
+
+pub mod framing;
 
 #[cfg(target_os = "linux")]
 pub use vsock::VsockTransport;
@@ -66,10 +47,7 @@ impl<T: AsyncRead + AsyncWrite + ?Sized> AsyncReadWrite for T {}
 /// Owned duplex byte stream over the chosen transport.
 pub type BoxedStream = Pin<Box<dyn AsyncReadWrite + Send + Unpin>>;
 
-/// Connection-accepting half of a [`Transport`]. Yields a fresh
-/// stream per [`accept`](Listener::accept) call on transports that
-/// support it (vsock); yields the stream once then EOFs on those
-/// that don't (virtio-console).
+/// Connection-accepting half of a [`Transport`]. Each accept yields a fresh stream.
 #[async_trait]
 pub trait Listener: Send {
     async fn accept(&mut self) -> io::Result<BoxedStream>;
@@ -88,15 +66,18 @@ pub trait Transport: Send + Sync {
 
 /// Build a [`Transport`] from the `ENGRAM_TRANSPORT` env var.
 ///
-/// Defaults to `vsock` if unset. Every bake sets `ENGRAM_TRANSPORT=vsock`;
-/// the knob stays a seam for a future non-vsock backend but today only
-/// `vsock` is valid (the virtio-console transport was retired in ADR 0066
-/// Phase 2).
+/// Defaults to `vsock` if unset. Only `vsock` is supported.
 #[cfg(target_os = "linux")]
 pub fn from_env() -> io::Result<Box<dyn Transport>> {
-    let raw = std::env::var("ENGRAM_TRANSPORT").unwrap_or_else(|_| "vsock".into());
-    match raw.as_str() {
-        "vsock" => Ok(Box::new(VsockTransport)),
+    let raw = std::env::var("ENGRAM_TRANSPORT").ok();
+    parse_transport(raw.as_deref())?;
+    Ok(Box::new(VsockTransport))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_transport(raw: Option<&str>) -> io::Result<()> {
+    match raw.unwrap_or("vsock") {
+        "vsock" => Ok(()),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unknown ENGRAM_TRANSPORT={other:?}; expected vsock"),
@@ -115,7 +96,6 @@ pub fn from_env() -> io::Result<Box<dyn Transport>> {
 }
 
 #[cfg(test)]
-#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
 
@@ -123,18 +103,22 @@ mod tests {
     /// reject unknown values with a clear error message.
     #[test]
     fn from_env_defaults_to_vsock_and_rejects_garbage() {
-        // SAFETY for std::env::set_var: this test is single-threaded
-        // (one #[test] per module call), but cargo test runs tests in
-        // parallel by default. We avoid races by not actually reading
-        // env in this test — we'd test the parse logic separately if
-        // we exposed it. For now the contract is documented and the
-        // dispatch is trivial.
-        // The doc-test above is the actual coverage.
+        assert!(parse_transport(None).is_ok());
+        assert!(parse_transport(Some("vsock")).is_ok());
+        for raw in ["", "garbage", "console", "VSOCK", " vsock"] {
+            let error = parse_transport(Some(raw)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                format!("unknown ENGRAM_TRANSPORT={raw:?}; expected vsock")
+            );
+        }
     }
 
     /// Smoke: VsockTransport impls Send+Sync so it can ride in
     /// `Box<dyn Transport>`.
     #[test]
+    #[cfg(target_os = "linux")]
     fn transports_are_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<VsockTransport>();

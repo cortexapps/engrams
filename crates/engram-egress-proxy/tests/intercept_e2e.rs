@@ -507,6 +507,111 @@ async fn injects_header_on_allowed_request() {
     );
 }
 
+/// A per-session header value the API caller gave at create: a static entry
+/// with no request policy.
+fn session_value_entry(value: &str) -> InjectEntry {
+    InjectEntry {
+        header_name: "Authorization".into(),
+        header_template: "{}".into(),
+        allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
+        policy: RequestPolicy::default(),
+        mint_source: None,
+        cred: RefreshableCred::new(value.into(), None),
+    }
+}
+
+/// Send one HTTP/1.1 request through `intercept::run` with `inj` and return
+/// the proxy outcome, what the guest read, and what the upstream saw.
+async fn run_one_request(
+    inj: InjectEntry,
+    request: &'static [u8],
+) -> (Result<(), InterceptError>, String, String) {
+    let ca = ca();
+    let mint = Arc::new(CertMint::new(ca.clone()));
+    let server_cfg = build_server_config(mint);
+    let client_cfg = build_client_config();
+    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_addr = fake_upstream(captured.clone()).await;
+    let (client_to_proxy, proxy_from_client) = tokio::io::duplex(64 * 1024);
+    let resolver = Arc::new(StaticResolver::new().with("fake-upstream", upstream_addr));
+    let proxy_task = tokio::spawn(async move {
+        let injects: Vec<&InjectEntry> = vec![&inj];
+        intercept::run(
+            proxy_from_client,
+            Vec::new(),
+            resolver,
+            intercept::StreamContext {
+                sni: "fake-upstream",
+                port: upstream_addr.port(),
+                secrets: &[],
+                injects: &injects,
+                observes: &[],
+                foreign_placeholders: &[],
+                session_id: SessionId::new(),
+                sink: None,
+                refresher: None,
+            },
+            server_cfg,
+            client_cfg,
+        )
+        .await
+    });
+    let mut tls_client = tls_client_to(&ca, client_to_proxy).await;
+    tls_client.write_all(request).await.unwrap();
+    tls_client.flush().await.unwrap();
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tls_client.read_to_end(&mut resp),
+    )
+    .await;
+    drop(tls_client);
+    let outcome = proxy_task.await.unwrap();
+    let seen = String::from_utf8(captured.lock().clone()).unwrap();
+    (outcome, String::from_utf8_lossy(&resp).into_owned(), seen)
+}
+
+// A per-session value with no request policy covers every method and path on
+// its host, and replaces an Authorization header the guest sent.
+#[tokio::test]
+async fn session_value_is_injected_on_any_request_and_replaces_the_guest_header() {
+    let inj = session_value_entry("Basic dXNlcjp0MQ==");
+    let (outcome, _resp, seen) = run_one_request(
+        inj,
+        b"POST /o/r.git/git-upload-pack HTTP/1.1\r\nHost: fake-upstream\r\n\
+          Authorization: Basic Z3Vlc3Q=\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    outcome.expect("the proxy must complete a permitted request");
+    assert!(
+        seen.contains("Authorization: Basic dXNlcjp0MQ==\r\n"),
+        "upstream must see the session value; got: {seen}",
+    );
+    assert!(
+        !seen.contains("Z3Vlc3Q="),
+        "the guest's own Authorization must be replaced; got: {seen}",
+    );
+}
+
+// Two sessions intercepted at the same time, for the same host name, each
+// send only their own value: the value comes from the connection's own
+// entries, and nothing is shared between connections.
+#[tokio::test]
+async fn two_sessions_on_one_host_each_send_their_own_value() {
+    const REQUEST: &[u8] = b"GET /o/r.git/info/refs HTTP/1.1\r\nHost: fake-upstream\r\n\
+          Content-Length: 0\r\n\r\n";
+    let ((first, _, seen_first), (second, _, seen_second)) = tokio::join!(
+        run_one_request(session_value_entry("Bearer session-one"), REQUEST),
+        run_one_request(session_value_entry("Bearer session-two"), REQUEST),
+    );
+    first.expect("first session's request completes");
+    second.expect("second session's request completes");
+    assert!(seen_first.contains("Authorization: Bearer session-one\r\n"));
+    assert!(!seen_first.contains("session-two"), "{seen_first}");
+    assert!(seen_second.contains("Authorization: Bearer session-two\r\n"));
+    assert!(!seen_second.contains("session-one"), "{seen_second}");
+}
+
 // 2026-07-21 regression: the gate/inject/substitute passes see only the FIRST
 // request on an intercepted connection — everything after the buffered prefix
 // streams verbatim. A keep-alive client's second request therefore reached the
@@ -812,14 +917,11 @@ async fn rejects_request_shape_outside_policy() {
     );
 }
 
-// WS4 (campaign C2 regression): a rejected request must NEVER surface to the
-// guest as an empty success-shaped response. The reject path closes the
-// connection, so the guest reads ZERO bytes (an unambiguous transport failure)
-// — not a synthesized `HTTP/1.1 204`/`200` with an empty body that a stale-token
-// branch DELETE could be mistaken for succeeding. (The stale-token root cause is
-// fixed by the TTL-aware re-mint; this pins the shape invariant regardless.)
+// A rejected request must never reach the guest as a success: a synthesized
+// `204`/`200` would let a client read a denied branch DELETE as done. The guest
+// gets one `403` that names the denied request, and the connection closes.
 #[tokio::test]
-async fn reject_writes_no_response_to_the_guest() {
+async fn reject_answers_the_guest_with_a_403_that_names_the_request() {
     let ca = ca();
     let mint = Arc::new(CertMint::new(ca.clone()));
     let server_cfg = build_server_config(mint);
@@ -859,7 +961,7 @@ async fn reject_writes_no_response_to_the_guest() {
     let mut tls_client = tls_client_to(&ca, client_to_proxy).await;
     tls_client
         .write_all(
-            b"DELETE /repos/o/r/git/refs/heads/x HTTP/1.1\r\nHost: fake-upstream\r\nContent-Length: 0\r\n\r\n",
+            b"DELETE /repos/o/r/git/refs/heads/x HTTP/1.1\r\nHost: fake-upstream\r\nContent-Length: 11\r\n\r\n{\"sha\":\"x\"}",
         )
         .await
         .unwrap();
@@ -878,11 +980,14 @@ async fn reject_writes_no_response_to_the_guest() {
         matches!(outcome, Err(InterceptError::RequestRejected { .. })),
         "expected RequestRejected, got: {outcome:?}",
     );
+    let resp = String::from_utf8_lossy(&resp);
     assert!(
-        resp.is_empty(),
-        "reject must write NO response to the guest (no synthesized 2xx/204); got: {:?}",
-        String::from_utf8_lossy(&resp),
+        resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "reject must answer 403, never a 2xx; got: {resp:?}",
     );
+    assert!(resp.contains("Connection: close\r\n"));
+    assert!(resp.contains("\"error\":\"egress_policy_denied\""));
+    assert!(resp.contains("DELETE /repos/o/r/git/refs/heads/x"));
     assert!(
         captured.lock().is_empty(),
         "upstream must see nothing on reject"

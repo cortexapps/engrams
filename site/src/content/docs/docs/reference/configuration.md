@@ -13,8 +13,9 @@ where, for anyone reading a manifest or running a component outside the charts.
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string, from the coordinator's Secret. |
-| `ENGRAM_AUTH_TOKENS` | Comma-separated bearer tokens that hosts and the orchestrator present. |
+| `ENGRAM_AUTH_TOKENS` | Comma-separated bearer tokens that hosts and the orchestrator present. Empty means every host request is refused. |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer for the coordinator's private RPC port. Empty means every call is refused. |
+| `ENGRAM_CONNECTION_BROKER_BEARER` | The bearer the coordinator sends to the orchestrator's connection credential broker. It must match the orchestrator's `CONNECTION_BROKER_BEARER`. When the orchestrator has no `CONNECTION_BROKER_BEARER`, it accepts its control-plane bearer here. |
 | `ENGRAM_BLOB_BACKEND` | `gcs`, `s3`, or `local` for development. |
 | `ENGRAM_GCS_BUCKET` | With `gcs`: the chunks bucket. |
 | `ENGRAM_S3_BUCKET`, `ENGRAM_S3_REGION`, `ENGRAM_S3_ENDPOINT_URL` | With `s3`: the bucket, the signing region, and an optional endpoint for S3-compatible stores such as MinIO or R2, which switches the client to path-style addressing. |
@@ -24,6 +25,8 @@ where, for anyone reading a manifest or running a component outside the charts.
 | `ENGRAM_SECRETS_BACKEND` | `gcp`, `aws`, or `env` for development. |
 | `ENGRAM_GCP_PROJECT_ID` | With `gcp`: the Secret Manager project. |
 | `ENGRAM_CHUNK_GC_INTERVAL_SECS`, `ENGRAM_CHUNK_GC_RETAIN_SECS` | How often chunk garbage collection runs, and how long an unreferenced chunk is kept before deletion. |
+| `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES` | Set to `1` to pull from or push to a registry whose name resolves to a private, loopback, or link-local address, such as an in-cluster registry or a cloud registry behind a private endpoint. Unset, those registries are refused. Set the same value on the coordinator and the host agents. |
+| `ENGRAM_PLACEMENT_POOL_FLOOR_BYTES` | Free space a node's session-disk pool must keep for the scheduler to place a new session on it; default 16 GiB. A node deletes the checkpoint volumes of evicted sessions it kept for a fast resume when its free space falls under twice this value, so set it on the host agents too. |
 
 Cloud credentials are ambient: Workload Identity on GKE, IRSA on EKS, bound to the
 coordinator's ServiceAccount. There are no key files.
@@ -37,12 +40,13 @@ coordinator's ServiceAccount. There are no key files.
 | `ENGRAM_SANDBOX_BACKEND` | `firecracker` in production. |
 | `ENGRAM_KERNEL_IMAGE_PATH` | The guest kernel staged on the node. |
 | `ENGRAM_BLOB_BACKEND` and the bucket variables | Must match the coordinator's. |
-| `ENGRAM_NBD_MAX_SLOTS`, `ENGRAM_NBD_WARM_SLOTS` | The NBD device pool. The node-prep step loads the module with `nbds_max` to match. |
+| `ENGRAM_THIN_POOL` | The name of the node's session-disk pool, as node-prep built it. Required for the Firecracker backend; unset, the macOS and process backends keep volumes as sparse files under the working directory. |
 | `ENGRAM_FC_UFFD_BASE_DIR` | The tmpfs that holds each image's canonical memory. |
 | `ENGRAM_FC_VM_CGROUP_PARENT` | A node-level cgroup the VMs move into, so a host-agent pod restart does not kill them. |
 | `ENGRAM_EGRESS_PROXY_PORT`, `ENGRAM_EGRESS_DNS_PORT`, `ENGRAM_GUEST_GATEWAY_PORT` | The proxy's listeners. Mandatory and non-zero; guest traffic is redirected to them. |
 | `ENGRAM_EGRESS_CA_SOURCE` | Where the proxy's certificate authority comes from. See below. |
 | `ENGRAM_WARM_STALL_SECS` | The stall budget for warm hooks during capture; default 120. |
+| `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES` | Must match the coordinator's. |
 
 ## The master key
 

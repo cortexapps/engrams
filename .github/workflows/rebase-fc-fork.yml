@@ -35,6 +35,7 @@ permissions:
   contents: read
   issues: write
   pull-requests: write
+  packages: write   # publish the build-verified fork for the bump PR's CI
 
 concurrency:
   group: rebase-fc-fork
@@ -247,6 +248,33 @@ jobs:
           git -c "$auth" push --force origin "engram-${{ steps.target.outputs.latest }}"
           echo "Rebased onto ${{ steps.target.outputs.latest }} and pushed; fork HEAD=$(git rev-parse HEAD), tagged engram-${{ steps.target.outputs.latest }}"
 
+      # The bump PR's Firecracker CI runs the fork from this artifact (the
+      # fc-setup action pulls it by the gitlink SHA), so publish the binary
+      # the build-verify made before the PR opens. build-firecracker
+      # publishes the same tag again on merge.
+      - uses: oras-project/setup-oras@v2
+        if: steps.gate.outputs.configured == 'true' && steps.rebase.outputs.ok == 'true' && steps.build.outputs.ok == 'true'
+        with:
+          version: 1.3.0
+
+      - name: Publish the rebased fork to GHCR, keyed by fork SHA
+        if: steps.gate.outputs.configured == 'true' && steps.rebase.outputs.ok == 'true' && steps.build.outputs.ok == 'true'
+        working-directory: fc
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          FORK_SHA="$(git rev-parse HEAD)"
+          REPO="ghcr.io/${{ github.repository }}/firecracker"
+          echo "$GH_TOKEN" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+          mkdir -p ../fc-dist
+          install -m 0755 build/cargo_target/x86_64-unknown-linux-musl/release/firecracker ../fc-dist/firecracker
+          cd ../fc-dist
+          oras push "$REPO:$FORK_SHA" \
+            --artifact-type application/vnd.engrams.firecracker.v1 \
+            firecracker:application/octet-stream
+          echo "Published forked firecracker -> $REPO:$FORK_SHA"
+
       # The engrams-automerge App (contents:write + pull_requests:write, scoped to
       # this repo) authors the bump branch + PR and enables auto-merge — the same
       # App auto-enqueue.yml uses to enqueue under rulesets.
@@ -270,7 +298,6 @@ jobs:
         working-directory: engrams
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-          APPROVE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LATEST: ${{ steps.target.outputs.latest }}
         run: |
           set -euo pipefail
@@ -310,12 +337,11 @@ jobs:
           url=$(GH_TOKEN="$APP_TOKEN" gh pr create --base main --head "$BRANCH" \
             --label fc-fork-bump \
             --title "build(deps): bump firecracker fork to upstream ${LATEST}" \
-            --body "Automated Firecracker-fork bump to upstream \`${LATEST}\` (ADR 0045 Phase B M4). The patch branch rebased cleanly onto \`${LATEST}\` and **build-verified (static musl)** in \`rebase-fc-fork\` before this PR opened; this bumps the submodule. On merge, build-firecracker rebuilds the fork and the R2 diff-guard re-checks stock↔fork snapshot wire-compat before node-assets bakes — the fleet roll stays gated on the deployment's own node-assets bump. Auto-merges on green; review only to hold a major.")
+            --body "Automated Firecracker-fork bump to upstream \`${LATEST}\` (ADR 0045 Phase B M4). The patch branch rebased cleanly onto \`${LATEST}\` and **build-verified (static musl)** in \`rebase-fc-fork\` before this PR opened; this bumps the submodule. On merge, build-firecracker rebuilds the fork and the R2 diff-guard re-checks stock↔fork snapshot wire-compat before node-assets bakes — the fleet roll stays gated on the deployment's own node-assets bump. Needs one approval; it then auto-merges on green.")
           echo "Opened $url"
 
-          # Approve from github-actions[bot] (a DIFFERENT identity than the App
-          # that authored the PR — required by the 1-approval ruleset), then
-          # enable auto-merge. auto-enqueue.yml enqueues it on green.
-          GH_TOKEN="$APPROVE_TOKEN" gh pr review --approve "$url" \
-            --body "Auto-approved: automated FC-fork bump, build-verified; CI re-builds + re-proves compat before merge."
+          # The 1-approval ruleset needs an identity other than the App that
+          # authored the PR, and workflows cannot approve pull requests, so a
+          # person approves it. With auto-merge enabled, auto-enqueue.yml
+          # enqueues it once it is approved and green.
           GH_TOKEN="$APP_TOKEN" gh pr merge --auto --squash "$url"

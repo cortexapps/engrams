@@ -74,9 +74,8 @@ fn outbox_rows(meta: &SimMetadataStore) -> std::collections::BTreeMap<String, Ou
 
 // ---------------------------------------------------------------------
 // Fixture: a fully-wired AppState over in-memory components, mirroring
-// tests/api.rs::build_app_with_tokens but with the app-gRPC bearer
-// allow-list (`app_grpc_tokens`) set instead of the REST `auth_tokens`.
-// `app_grpc_tokens` empty == fail closed.
+// tests/api.rs::build_app_with_tokens. The REST `auth_tokens` and the
+// app-gRPC `app_grpc_tokens` get the same list. An empty list fails closed.
 // ---------------------------------------------------------------------
 
 /// Token the test server is configured with — the happy-path credential.
@@ -112,6 +111,7 @@ fn test_state(app_grpc_tokens: Vec<String>) -> (Arc<AppState>, Arc<SimMetadataSt
     };
     let cfg = CoordinatorConfig {
         default_image_version: "warm-bootstrap".into(),
+        auth_tokens: app_grpc_tokens.clone(),
         app_grpc_tokens,
         ..CoordinatorConfig::default()
     };
@@ -721,6 +721,7 @@ async fn create_session_unknown_image_is_invalid_argument() {
             // before harness resolution.
             harness: None,
             harness_mode: None,
+            labels: Default::default(),
         })
         .await
         .expect_err("non-enabled image must error");
@@ -729,6 +730,350 @@ async fn create_session_unknown_image_is_invalid_argument() {
         tonic::Code::InvalidArgument,
         "non-enabled image → InvalidArgument: {err:?}"
     );
+
+    server.abort();
+}
+
+/// Labels are a create-time contract: a violation is InvalidArgument
+/// that names the labels, and it is checked before the image lookup.
+#[tokio::test]
+async fn create_session_invalid_labels_is_invalid_argument() {
+    let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+
+    let too_many: HashMap<String, String> = (0..=engram_core::types::labels::MAX_LABELS)
+        .map(|i| (format!("k{i}"), "v".to_string()))
+        .collect();
+    for labels in [
+        HashMap::from([("Team".to_string(), "a".to_string())]),
+        HashMap::from([(String::new(), "a".to_string())]),
+        HashMap::from([(
+            "team".to_string(),
+            "v".repeat(engram_core::types::labels::MAX_LABEL_VALUE_BYTES + 1),
+        )]),
+        too_many,
+    ] {
+        let err = client
+            .create_session(app::CreateSessionRequest {
+                image_uri: "localhost:5001/never-enabled:warm".into(),
+                mode: "agent".into(),
+                labels,
+                ..Default::default()
+            })
+            .await
+            .expect_err("invalid labels must error");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+        assert!(err.message().contains("label"), "{err:?}");
+    }
+
+    server.abort();
+}
+
+/// A policy whose one inject entry takes its value from the request's
+/// `secrets` key `GIT_AUTH`.
+fn git_policy_json(hosts: &str) -> String {
+    format!(
+        r#"{{"network":{{"allow_hosts":["git.example.test"]}},
+            "injects":[{{"hosts":[{hosts}],"header_name":"Authorization",
+            "header_template":"{{}}","session_value":"GIT_AUTH"}}]}}"#
+    )
+}
+
+const GIT_HOST: &str = r#""git.example.test""#;
+
+/// The policy's inject entries are a create-time contract: each violation
+/// is InvalidArgument, checked before the image lookup, and no message
+/// echoes the credential value.
+#[tokio::test]
+async fn create_session_invalid_inject_is_invalid_argument() {
+    let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+
+    let cases = [
+        (
+            git_policy_json(GIT_HOST),
+            "Bearer t1\r\nX-Injected: 1",
+            "visible ASCII",
+        ),
+        (
+            git_policy_json(r#""*.example.test""#),
+            "Bearer t1-0123",
+            "wildcard",
+        ),
+        (
+            git_policy_json(r#""git.example.test:443""#),
+            "Bearer t1-0123",
+            "not a DNS host name",
+        ),
+    ];
+    for (policy_json, value, expected) in cases {
+        let err = client
+            .create_session(app::CreateSessionRequest {
+                image_uri: "localhost:5001/never-enabled:warm".into(),
+                mode: "dev_vm".into(),
+                integration_policy_json: policy_json,
+                secrets: HashMap::from([("GIT_AUTH".to_string(), value.to_string())]),
+                ..Default::default()
+            })
+            .await
+            .expect_err("an invalid inject must error");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+        assert!(err.message().contains(expected), "{expected}: {err:?}");
+        assert!(!err.message().contains(value), "{err:?}");
+    }
+
+    // The named key must be in `secrets`.
+    let err = client
+        .create_session(app::CreateSessionRequest {
+            image_uri: "localhost:5001/never-enabled:warm".into(),
+            mode: "dev_vm".into(),
+            integration_policy_json: git_policy_json(GIT_HOST),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a missing value must error");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("does not hold"), "{err:?}");
+
+    server.abort();
+}
+
+/// A create whose policy names a `secrets` key persists the policy with the
+/// key, seals the value apart, and does not seal it with the env overrides.
+/// Neither the persisted policy, the sealed row, GetSession, nor the event
+/// log shows the value, and deleting the session removes it.
+#[tokio::test]
+async fn create_session_seals_a_named_value_apart_from_the_env() {
+    const VALUE: &str = "Basic dXNlcjpzZWNyZXQtdDE=";
+    let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
+    stage_enabled_image(meta.as_ref(), "localhost:5001/demo:warm").await;
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+
+    let created = client
+        .create_session(app::CreateSessionRequest {
+            image_uri: "localhost:5001/demo:warm".into(),
+            mode: "dev_vm".into(),
+            integration_policy_json: git_policy_json(GIT_HOST),
+            secrets: HashMap::from([("GIT_AUTH".to_string(), VALUE.to_string())]),
+            ..Default::default()
+        })
+        .await
+        .expect("create with a session value")
+        .into_inner();
+    // No host is registered, so the session queues with its write set
+    // committed.
+    assert_eq!(created.status, "queued", "{created:?}");
+    let sid: SessionId = uuid::Uuid::parse_str(&created.session_id)
+        .expect("session id")
+        .into();
+
+    let policy_json = meta
+        .get_session_integration_policy(sid)
+        .await
+        .expect("policy read")
+        .expect("policy persisted");
+    assert!(!policy_json.contains(VALUE), "{policy_json}");
+    let policy = engram_core::types::IntegrationPolicy::parse(&policy_json)
+        .expect("policy parses")
+        .expect("policy present");
+    assert_eq!(policy.injects[0].session_value.as_deref(), Some("GIT_AUTH"));
+
+    let sealed = meta
+        .get_session_credential_values(sid)
+        .await
+        .expect("sealed read")
+        .expect("sealed row persisted");
+    let needle = VALUE.as_bytes();
+    assert!(!sealed.ciphertext.windows(needle.len()).any(|w| w == needle));
+    // The request's only `secrets` key was the named value, so there are
+    // no env overrides to seal: the value is not replayed into the guest.
+    assert!(meta
+        .get_session_secrets(sid)
+        .await
+        .expect("secrets read")
+        .is_none());
+
+    let got = client
+        .get_session(app::GetSessionRequest {
+            session_id: sid.to_string(),
+        })
+        .await
+        .expect("GetSession")
+        .into_inner();
+    assert!(!format!("{got:?}").contains(VALUE));
+    for event in meta
+        .list_session_events_since(sid, -1, 1000)
+        .await
+        .expect("events")
+    {
+        let shown = format!("{event:?}");
+        assert!(!shown.contains(VALUE), "{shown}");
+    }
+
+    // Deleting the session ends it, and the terminal session holds no value.
+    client
+        .delete_session(app::DeleteSessionRequest {
+            session_id: sid.to_string(),
+        })
+        .await
+        .expect("DeleteSession");
+    assert!(meta.get_session(sid).await.unwrap().status.is_terminal());
+    assert!(meta
+        .get_session_credential_values(sid)
+        .await
+        .expect("sealed read")
+        .is_none());
+
+    server.abort();
+}
+
+/// ListSessions returns each session's labels and keeps only the sessions
+/// that hold every pair of the selector; an empty selector lists all; an
+/// invalid selector is InvalidArgument.
+#[tokio::test]
+async fn list_sessions_filters_by_label_selector() {
+    let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
+
+    let seed = |pairs: &[(&str, &str)]| {
+        let labels: engram_core::types::SessionLabels = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .try_into()
+            .expect("valid labels");
+        let meta = meta.clone();
+        async move {
+            let sid = SessionId::new();
+            meta.reserve_and_persist_create(
+                engram_core::traits::SessionCreateWriteSet {
+                    session_id: sid,
+                    spec: SessionSpec {
+                        image: "localhost:5001/demo:warm".to_string(),
+                        mode: Default::default(),
+                    },
+                    mem_budget_mib: 1024,
+                    cpu_budget_vcpus: 1,
+                    sealed_secrets: None,
+                    sealed_credential_values: None,
+                    capabilities: Vec::new(),
+                    integration_policy_json: None,
+                    runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                    ),
+                    oauth_binding: None,
+                    labels,
+                },
+                &[],
+                0,
+            )
+            .await
+            .expect("seed session");
+            // No hosts, so the row is queued; drive it into the active set.
+            for target in [
+                SessionState::Pending,
+                SessionState::Created,
+                SessionState::Active,
+            ] {
+                meta.transition_session(sid, target, BindingDisposition::Retain)
+                    .await
+                    .expect("transition to active");
+            }
+            sid
+        }
+    };
+    let a = seed(&[("team", "a"), ("job", "j1")]).await;
+    let b = seed(&[("team", "a"), ("job", "j2")]).await;
+    let c = seed(&[]).await;
+
+    let (addr, server) = serve(state).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+    let list = |pairs: &[(&str, &str)]| {
+        let label_selector = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut client = client.clone();
+        async move {
+            client
+                .list_sessions(app::ListSessionsRequest { label_selector })
+                .await
+        }
+    };
+    let ids = |resp: app::ListSessionsResponse| {
+        resp.sessions
+            .into_iter()
+            .filter_map(|item| item.session.map(|s| s.id))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+
+    let all = list(&[]).await.expect("unfiltered list").into_inner();
+    let listed_a = all
+        .sessions
+        .iter()
+        .filter_map(|item| item.session.as_ref())
+        .find(|s| s.id == a.to_string())
+        .expect("a is listed");
+    assert_eq!(
+        listed_a.labels,
+        HashMap::from([
+            ("team".to_string(), "a".to_string()),
+            ("job".to_string(), "j1".to_string()),
+        ])
+    );
+    assert_eq!(
+        ids(all),
+        [a, b, c].iter().map(ToString::to_string).collect()
+    );
+    assert_eq!(
+        ids(list(&[("team", "a")]).await.expect("team=a").into_inner()),
+        [a, b].iter().map(ToString::to_string).collect()
+    );
+    assert_eq!(
+        ids(list(&[("team", "a"), ("job", "j1")])
+            .await
+            .expect("team=a,job=j1")
+            .into_inner()),
+        [a.to_string()].into_iter().collect()
+    );
+    assert!(ids(list(&[("team", "b")]).await.expect("team=b").into_inner()).is_empty());
+
+    let err = list(&[("Team", "a")])
+        .await
+        .expect_err("invalid selector must error");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+
+    let got = client
+        .get_session(app::GetSessionRequest {
+            session_id: a.to_string(),
+        })
+        .await
+        .expect("GetSession")
+        .into_inner()
+        .session
+        .expect("session present");
+    assert_eq!(got.labels.get("job").map(String::as_str), Some("j1"));
 
     server.abort();
 }
@@ -761,9 +1106,8 @@ async fn fleet_list_hosts_and_storage_summary() {
         .await
         .expect("GetStorageSummary must succeed")
         .into_inner();
-    assert_eq!(summary.tracked_sandboxes, 0, "empty fleet: no sandboxes");
     assert_eq!(summary.snapshots, 0, "empty fleet: no snapshots");
-    assert_eq!(summary.dirty_chunks, 0, "empty fleet: no dirty chunks");
+    assert_eq!(summary.gc_pending, 0, "empty fleet: no GC backlog");
 
     server.abort();
 }
@@ -1273,10 +1617,9 @@ async fn session_list_events_windows_backward_and_filters() {
 /// ADR 0105 end-to-end: `StreamEvents` must deliver a transcript LONGER
 /// than the replay page size over the real RPC.
 ///
-/// This is the prod regression from session
-/// `eafd98b5-f748-484e-a27b-ed6de8343204`: the replay took ONE capped page
-/// and every event behind it became unreachable — not returned by the read
-/// (past the limit) and not on the live bus (already published). The web
+/// Failure mode: if the replay takes ONE capped page, every event behind it
+/// becomes unreachable: not returned by the read (past the limit) and not
+/// on the live bus (already published). The web
 /// transcript, Slack and every CLI watcher share this RPC, so the coverage
 /// belongs at the transport, not just on the merge function.
 ///
@@ -1341,4 +1684,158 @@ async fn session_stream_events_replays_past_one_page() {
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn admin_pause_resume_preserves_state_and_error_mapping() {
+    let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
+    let service = grpc_app::AppSessionService {
+        state: state.clone(),
+        auth: Arc::new(grpc_app::auth::BearerAuth::new(vec![TEST_TOKEN.into()])),
+    };
+    let sid = meta
+        .create_session(SessionSpec {
+            image: "test-image".into(),
+            mode: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    async fn invoke(
+        service: &grpc_app::AppSessionService,
+        pause: bool,
+        id: &str,
+        token: Option<&str>,
+    ) -> Result<(String, String), tonic::Status> {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        if let Some(token) = token {
+            metadata.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        if pause {
+            let mut req = tonic::Request::new(app::PauseSessionRequest {
+                session_id: id.into(),
+            });
+            *req.metadata_mut() = metadata;
+            let result = service.pause_session(req).await?.into_inner();
+            Ok((result.session_id, result.note))
+        } else {
+            let mut req = tonic::Request::new(app::ResumeSessionRequest {
+                session_id: id.into(),
+            });
+            *req.metadata_mut() = metadata;
+            let result = service.resume_session(req).await?.into_inner();
+            Ok((result.session_id, result.note))
+        }
+    }
+
+    for pause in [true, false] {
+        for token in [None, Some("wrong")] {
+            assert_eq!(
+                invoke(&service, pause, "invalid", token)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::Unauthenticated
+            );
+        }
+        assert_eq!(
+            invoke(&service, pause, "bad/id?query", Some(TEST_TOKEN))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        for id in [sid, SessionId::new()] {
+            let error = invoke(&service, pause, &id.to_string(), Some(TEST_TOKEN))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                error.metadata().get("engram-error-slug").unwrap(),
+                "conflict"
+            );
+        }
+    }
+
+    use engram_core::types::sandbox::{CpuLimit, DiskLimit, MemoryLimit, SandboxSpec};
+    let sandbox = state
+        .services
+        .host
+        .create(SandboxSpec {
+            image: "test-image".into(),
+            rootfs_source: None,
+            image_uri: None,
+            rootfs_manifest: None,
+            cpu: CpuLimit { vcpus: 1 },
+            memory: MemoryLimit { max_mib: 256 },
+            disk: DiskLimit { max_gib: 1 },
+            ttl: None,
+            env: HashMap::new(),
+            workdir: None,
+            network: Default::default(),
+            aux_ro_drives: Vec::new(),
+            swap_mib: None,
+            swap_source: None,
+            swap_manifest: None,
+        })
+        .await
+        .unwrap();
+    meta.rebind_session(sid, engram_core::HostId::new(), sandbox)
+        .await
+        .unwrap();
+    for target in [SessionState::Created, SessionState::Active] {
+        meta.transition_session(sid, target, BindingDisposition::Retain)
+            .await
+            .unwrap();
+    }
+    let before = meta.get_session(sid).await.unwrap();
+    for (pause, note) in [(true, "paused"), (false, "resumed")] {
+        let response = invoke(&service, pause, &sid.to_string(), Some(TEST_TOKEN))
+            .await
+            .unwrap();
+        assert_eq!(response, (sid.to_string(), note.into()));
+        use tower::ServiceExt as _;
+        let operation = if pause { "pause" } else { "resume" };
+        let http = engram_coordinator::api::router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/admin/sessions/{sid}/{operation}"))
+                    .header("authorization", format!("Bearer {TEST_TOKEN}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(http.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(http.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"session_id": sid.to_string(), "note": note})
+        );
+        let after = meta.get_session(sid).await.unwrap();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.sandbox_id, before.sandbox_id);
+        assert_eq!(after.last_active_at, before.last_active_at);
+        assert_eq!(after.park_rung, before.park_rung);
+    }
+
+    // A stale binding reaches the host and retains the HTTP core's Internal error.
+    meta.rebind_session(
+        sid,
+        engram_core::HostId::new(),
+        engram_core::SandboxId::new(),
+    )
+    .await
+    .unwrap();
+    for pause in [true, false] {
+        let error = invoke(&service, pause, &sid.to_string(), Some(TEST_TOKEN))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(
+            error.metadata().get("engram-error-slug").unwrap(),
+            "internal"
+        );
+    }
 }

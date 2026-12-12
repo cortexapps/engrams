@@ -202,20 +202,23 @@ describe("ImagesPanel RPC contract", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /enable a new image/i }));
 
-    await user.type(
-      screen.getByPlaceholderText("ghcr.io/cortex/api:warm-1"),
-      "ghcr.io/cortex/api:warm-1",
-    );
-    await user.type(screen.getByLabelText("Name"), "cortex-api");
+    // Paste fixture values; this test checks the serialized config.
+    await user.click(screen.getByPlaceholderText("ghcr.io/cortex/api:warm-1"));
+    await user.paste("ghcr.io/cortex/api:warm-1");
+    await user.click(screen.getByLabelText("Name"));
+    await user.paste("cortex-api");
     // ADR 0080: capture env rides the [warm] block, so it needs a command
     // (space-separated argv).
-    await user.type(screen.getByLabelText(/warm command/i), "/opt/warm.sh --all");
+    await user.click(screen.getByLabelText(/warm command/i));
+    await user.paste("/opt/warm.sh --all");
 
     // Add a literal capture var (the default type). A row with an empty name
     // is skipped, so only the named row should reach the request.
     await user.click(screen.getByRole("button", { name: /add variable/i }));
-    await user.type(screen.getByLabelText("Variable name"), "FEATURE_FLAGS");
-    await user.type(screen.getByLabelText("Variable value"), "beta,fast");
+    await user.click(screen.getByLabelText("Variable name"));
+    await user.paste("FEATURE_FLAGS");
+    await user.click(screen.getByLabelText("Variable value"));
+    await user.paste("beta,fast");
 
     await user.click(screen.getByRole("button", { name: /^enable$/i }));
 

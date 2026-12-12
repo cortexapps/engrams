@@ -18,7 +18,7 @@ use engram_app_client::{Auth, Clients, Transport};
 use output::{fail, CliError, CliResult};
 
 /// The release version. `scripts/release-version.sh` rewrites this line.
-const VERSION: &str = "0.12.0";
+const VERSION: &str = "0.13.0";
 
 /// The version the binary reports. A nightly build (nightly.yml) sets
 /// `ENGRAMS_BUILD_VERSION` to its prerelease version, for example
@@ -329,11 +329,6 @@ enum ApikeyCmd {
 
 #[derive(Subcommand, Debug)]
 enum AdminCmd {
-    /// force an immediate chunked-disk flush of one session
-    Flush {
-        #[arg(value_name = "session-id")]
-        session_id: String,
-    },
     /// run the idle-eviction pipeline now (synchronous; session ends Idle)
     EvictIdle {
         #[arg(value_name = "session-id")]
@@ -361,7 +356,7 @@ impl Ctx {
     /// pointer when no key is resolvable — every RPC verb calls through
     /// here, so the logged-out failure mode is one consistent message.
     fn clients(&self) -> CliResult<Clients> {
-        let Some(key) = resolve_api_key(&self.host) else {
+        let Some(key) = resolve_api_key(&self.host)? else {
             return fail(format!(
                 "not logged in to {} — run `engrams auth login` (or set ENGRAMS_API_KEY)",
                 self.host
@@ -509,7 +504,6 @@ async fn run(cli: Cli) -> CliResult {
         Commands::Admin { cmd } => {
             let c = ctx.clients()?;
             match cmd {
-                AdminCmd::Flush { session_id } => admin::flush(&c, &session_id, json).await,
                 AdminCmd::EvictIdle { session_id } => {
                     admin::evict_idle(&c, &session_id, json).await
                 }

@@ -11,6 +11,10 @@ use engram_core::HostId;
 use engram_postgres::PostgresStore;
 use engram_secrets_dev::EnvSecretStore;
 
+// jemalloc on Linux, with the sampled heap profiler. See
+// engram-heap-profile.
+engram_heap_profile::global_allocator!();
+
 #[derive(Parser, Debug)]
 #[command(name = "engram-coordinator", version, about)]
 struct Cli {
@@ -52,10 +56,8 @@ struct Cli {
     #[arg(long, env = "ENGRAM_DEFAULT_IMAGE", default_value = "warm-bootstrap")]
     default_image_version: String,
 
-    /// Comma-separated list of bearer tokens accepted on protected
-    /// endpoints. Empty (the default) disables auth and is intended
-    /// for local dev only. Production deployments populate this from
-    /// `ENGRAM_AUTH_TOKENS`.
+    /// Comma-separated bearer tokens for internal HTTP routes.
+    /// Empty rejects all requests unless ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1.
     #[arg(
         long,
         env = "ENGRAM_AUTH_TOKENS",
@@ -73,17 +75,13 @@ struct Cli {
     )]
     harness_listen_addr: std::net::SocketAddr,
 
-    /// Address the orchestrator-facing app gRPC server binds to (ADR 0051).
+    /// Address the orchestrator-facing app gRPC server binds to.
     #[arg(long, env = "ENGRAM_APP_GRPC_ADDR", default_value = "127.0.0.1:50061")]
     app_grpc_addr: std::net::SocketAddr,
 
-    /// Comma-separated bearer tokens accepted on the app gRPC surface
-    /// (ADR 0051 §5) — the orchestrator's machine credential, separate
-    /// from `--auth-tokens` (different caller, different blast radius,
-    /// independently rotatable; >1 entry only during rotation overlap).
-    /// Unlike `--auth-tokens`, empty does NOT disable auth: the app
-    /// surface fails closed and rejects every call until a token is
-    /// configured. Boot is unaffected.
+    /// Comma-separated bearer tokens for the app gRPC surface.
+    /// These are separate from the internal HTTP tokens. An empty list rejects
+    /// every app gRPC call, including when insecure internal HTTP is enabled.
     #[arg(
         long,
         env = "ENGRAM_APP_GRPC_TOKENS",
@@ -334,6 +332,12 @@ async fn main() -> Result<(), CoordinatorError> {
     // spans on shutdown (ADR 0019).
     let _telemetry = init_tracing();
 
+    // The chart's pre-upgrade hook runs this image with `upgrade-drain`.
+    if std::env::args().nth(1).as_deref() == Some("upgrade-drain") {
+        engram_upgrade_drain::run_from_env().await?;
+        return Ok(());
+    }
+
     // ADR 0098 D1: time/entropy are injected world inputs. Built once
     // here so pre-`Services` boot code (host-row upsert, heartbeat
     // loop) reads the same clock the rest of the coordinator gets.
@@ -349,6 +353,9 @@ async fn main() -> Result<(), CoordinatorError> {
     // inside `init`; we don't want a busy 9090 to keep the coord
     // from coming up.
     engram_coordinator::metrics::init(cli.metrics_addr);
+    // SIGUSR2 → symbolized pprof heap dump in /tmp (the pod's writable
+    // emptyDir); allocator stats as Prometheus gauges every 30 s.
+    engram_heap_profile::spawn(PathBuf::from("/tmp"), "engram_coordinator");
 
     let cfg = CoordinatorConfig {
         bind_addr: cli.bind_addr.clone(),
@@ -357,29 +364,14 @@ async fn main() -> Result<(), CoordinatorError> {
         local_path: cli.local_path.clone(),
         sandbox_backend: cli.sandbox_backend,
         default_image_version: cli.default_image_version.clone(),
-        // clap's value_delimiter splits even an empty default into a
-        // single "" entry — strip those so an unset env reads as truly
-        // empty (auth-off) rather than "exactly one token: empty string".
-        auth_tokens: cli
-            .auth_tokens
-            .iter()
-            .filter(|t| !t.is_empty())
-            .cloned()
-            .collect(),
+        auth_tokens: cli.auth_tokens.clone(),
+        allow_insecure_internal_auth: std::env::var("ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH")
+            .as_deref()
+            == Ok("1"),
         harness_listen_addr: cli.harness_listen_addr,
         app_grpc_addr: cli.app_grpc_addr,
-        // Same empty-entry stripping as `auth_tokens` above (clap's
-        // value_delimiter turns an unset env into one "" entry), plus
-        // trim so `a, b` rotation lists don't mint a " b" token. An
-        // empty result fails closed in grpc_app — never auth-off.
-        app_grpc_tokens: cli
-            .app_grpc_tokens
-            .iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect(),
-        // Treat a set-but-empty env var as unset (same reasoning as the
-        // token lists above) — an empty committer email must not stamp.
+        app_grpc_tokens: cli.app_grpc_tokens.clone(),
+        // An empty committer email must not stamp.
         git_committer_email: cli.git_committer_email.clone().filter(|e| !e.is_empty()),
         git_committer_name: cli.git_committer_name.clone(),
     };
@@ -476,15 +468,20 @@ async fn main() -> Result<(), CoordinatorError> {
     let host_registry = Arc::new(HostRegistry::new(meta_arc.clone()));
 
     // ADR 0044 K4: emit the fleet-demand gauges on a tick (the node-pool
-    // autoscaler scales on these). Also wires HOSTS_READY, defined in
-    // metrics.rs but previously never emitted.
+    // autoscaler scales on these), with HOSTS_READY and the Postgres pool
+    // gauges.
     {
         let meta = meta_arc.clone();
         let clock = clock.clone();
+        let pool = pg.pool().clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut tick = engram_core::periodic(std::time::Duration::from_secs(15));
             loop {
                 tick.tick().await;
+                ::metrics::gauge!(engram_coordinator::metrics::PG_POOL_CONNECTIONS)
+                    .set(f64::from(pool.size()));
+                ::metrics::gauge!(engram_coordinator::metrics::PG_POOL_IDLE_CONNECTIONS)
+                    .set(pool.num_idle() as f64);
                 // ADR 0047: counts from the hosts rows (replica-consistent).
                 // Leave gauges at their last value on a transient query error.
                 if let Ok(m) =
@@ -655,8 +652,7 @@ async fn main() -> Result<(), CoordinatorError> {
         let pg_for_hb = pg.clone();
         let ready_images_for_hb = process_ready_images;
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut tick = engram_core::periodic(std::time::Duration::from_secs(5));
             // Startup published a synchronous heartbeat. Wait one full
             // interval before the recurring heartbeat.
             tick.tick().await;
@@ -779,7 +775,8 @@ async fn main() -> Result<(), CoordinatorError> {
     // ADR 0057 C2: the broker carries the static mint-kind registry; engines are
     // built lazily from `services.secrets` (org store → deployment → the boot-env
     // fallback layered above), so no eager GitHub App build at boot.
-    let integrations = engram_coordinator::integrations::IntegrationBroker::new();
+    let integrations = engram_coordinator::integrations::IntegrationBroker::new()
+        .with_remote(engram_coordinator::integrations::RemoteConnectionBroker::from_env());
 
     // ADR 0051: the coordinator no longer assembles a human auth runtime.
     // The orchestrator owns auth/authz; the coordinator authenticates only

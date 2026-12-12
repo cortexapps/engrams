@@ -6,9 +6,8 @@
 //! registry maps `guest_ip → SessionState` for fast accept-time
 //! lookup.
 //!
-//! `register` / `unregister` are called by the coordinator at session
-//! create / destroy. We keep both maps (`by_guest_ip`,
-//! `by_session`) so unregister-by-session-id is O(1).
+//! Host policy updates register and unregister sessions. The guest-IP and
+//! session-ID maps stay in sync so cleanup cannot remove another session.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -73,7 +72,7 @@ pub struct SessionState {
     pub apps: Vec<AppEndpoint>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SecretEntry {
     /// `engram_ph_<sess>_<hash>`. Embedded by `apply_secrets_to_env`
     /// in the guest's environment; substituted on outbound traffic
@@ -84,6 +83,17 @@ pub struct SecretEntry {
     /// Hosts the real value may be substituted on. SNI matched against
     /// this list at MITM time.
     pub allow: HostList,
+}
+
+/// `Debug` never shows `real_value`.
+impl std::fmt::Debug for SecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretEntry")
+            .field("placeholder", &self.placeholder)
+            .field("real_value", &"<redacted>")
+            .field("allow", &self.allow)
+            .finish()
+    }
 }
 
 /// ADR 0056 (Plane B): a credential the proxy injects host-side. The
@@ -198,11 +208,22 @@ pub struct RefreshableCred {
     failure_backoff_until: RwLock<Option<DateTime<Utc>>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CredState {
     secret: String,
     /// `None` for a static secret (never refreshed).
     expires_at: Option<DateTime<Utc>>,
+}
+
+/// `Debug` never shows `secret`, so every type that holds a credential
+/// (`RefreshableCred`, `InjectEntry`, `Decision`) prints without it.
+impl std::fmt::Debug for CredState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredState")
+            .field("secret", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl RefreshableCred {
@@ -256,10 +277,20 @@ pub trait InjectRefresher: Send + Sync {
 /// WS4: the result of an [`InjectRefresher::refresh`] — the fresh rendered header
 /// value + its new expiry. `header_name` is unchanged across a refresh (same
 /// scheme), so it isn't carried here.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RefreshedInject {
     pub secret: String,
     pub expires_at: DateTime<Utc>,
+}
+
+/// `Debug` never shows `secret`.
+impl std::fmt::Debug for RefreshedInject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshedInject")
+            .field("secret", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// ADR 0059: a GraphQL operation type. The body-parsed operation must equal this
@@ -303,22 +334,11 @@ impl GraphqlMatch {
     }
 }
 
-/// ADR 0056: the request shapes a Plane-B injection gates + applies to.
-/// Layered on top of the SNI host match. `methods` empty = any method;
-/// `path_globs` empty = any path.
-///
-/// `path_globs` are **glob patterns** — a `*` matches any run of characters
-/// (including `/`) — matched against the whole request path (the connector op's
-/// full `match.path`). So `POST /repos/o/r/pulls` matches `/repos/*/pulls` while
-/// `POST /repos/o/r/git/refs` does not. (These were once truncated at the first
-/// `*` and prefix-matched — a coarse over-match where `/repos/*/pulls` collapsed
-/// to `/repos/` and the gate fired on *any* `/repos/…` request; fixed in #413,
-/// renamed from `path_prefixes` to match.)
-///
-/// ADR 0059: when `graphql` is `Some`, this entry gates a GraphQL operation — the
-/// request must still satisfy `methods`/`path_globs` (the `POST /graphql`
-/// endpoint), AND the body-parsed top-level operation must match. REST entries
-/// leave `graphql` `None`; their `allows(method, path)` semantics are unchanged.
+/// Request shapes permitted for a host-matched injection.
+/// Empty method and path lists allow any method and any path.
+/// Path globs match the whole target; `*` includes `/` unless the pattern has
+/// a `segment:` or `segment-path:` prefix. GraphQL entries also require a
+/// matching body-parsed operation and field.
 #[derive(Clone, Debug, Default)]
 pub struct RequestPolicy {
     pub methods: Vec<String>,
@@ -342,14 +362,19 @@ impl RequestPolicy {
     }
 
     /// Glob path match over the whole path; empty `path_globs` = any path.
-    /// An internal `segment:` prefix makes each `*` stop at `/`.
-    /// `segment-path:` also excludes the query string from matching. Google
-    /// Cloud policies use the latter form because API clients add transport
-    /// parameters such as `alt=json`, while the permission boundary is the
-    /// resource path.
+    /// A non-empty list matches only an unambiguous path (see
+    /// [`path_is_unambiguous`]), because the upstream must route the same
+    /// resource that the glob saw.
+    /// A `segment:` prefix makes each `*` stop at `/`. `segment-path:` also
+    /// excludes the query string from matching; Google Cloud policies and
+    /// connector operations that gate one resource path use it, because
+    /// clients add query parameters such as `alt=json` or `per_page`.
     pub fn path_matches(&self, path: &str) -> bool {
-        self.path_globs.is_empty()
-            || self.path_globs.iter().any(|pattern| {
+        if self.path_globs.is_empty() {
+            return true;
+        }
+        path_is_unambiguous(path)
+            && self.path_globs.iter().any(|pattern| {
                 if let Some(pattern) = pattern.strip_prefix("segment-path:") {
                     segment_glob_match(pattern, path.split_once('?').map_or(path, |(path, _)| path))
                 } else if let Some(pattern) = pattern.strip_prefix("segment:") {
@@ -359,6 +384,59 @@ impl RequestPolicy {
                 }
             })
     }
+}
+
+/// Can an upstream normalize this request target to a different path?
+///
+/// Rejects a fragment, an empty segment, a backslash, a control byte, an
+/// encoded `%` (a second decoding pass), and a dot segment in any spelling:
+/// literal, percent-encoded, with `;` parameters, or behind an encoded `/`.
+/// An encoded `/` alone is accepted, because APIs such as GitLab, npm and
+/// Cloud Storage use it inside one segment. The query string is not checked.
+fn path_is_unambiguous(target: &str) -> bool {
+    if target == "*" {
+        return true;
+    }
+    if target.contains('#') {
+        return false;
+    }
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    !rest.contains("//") && rest.split('/').all(segment_is_unambiguous)
+}
+
+fn segment_is_unambiguous(segment: &str) -> bool {
+    let Some(decoded) = percent_decode(segment) else {
+        return false;
+    };
+    decoded
+        .iter()
+        .all(|&byte| !byte.is_ascii_control() && byte != b'\\' && byte != b'%')
+        && decoded.split(|&byte| byte == b'/').all(|piece| {
+            let name = piece.split(|&byte| byte == b';').next().unwrap_or(piece);
+            name != b"." && name != b".."
+        })
+}
+
+/// Decode `%XX` escapes. `None` for a malformed escape or a raw space or
+/// control byte, which a request target cannot carry.
+fn percent_decode(segment: &str) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(segment.len());
+    let mut bytes = segment.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            decoded.push(u8::try_from(high * 16 + low).ok()?);
+        } else if byte.is_ascii_control() || byte == b' ' {
+            return None;
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Some(decoded)
 }
 
 /// Glob match: `*` matches any run of characters (including `/`); the pattern
@@ -481,20 +559,23 @@ impl Registry {
         Self::default()
     }
 
-    /// Replaces any prior registration for this `session_id`.
+    /// Replace prior registrations for this session or guest IP.
     pub fn register(&self, state: SessionState) {
         let guest_ip = state.guest_ip;
         let session_id = state.session_id;
         let arc = Arc::new(state);
         let mut g = self.inner.write();
-        // Remove any stale guest_ip mapping if the session moved
-        // (shouldn't happen — sandbox ids are stable — but defensive).
+        // A session can move to a different guest IP.
         if let Some(old_ip) = g.by_session.insert(session_id, guest_ip) {
             if old_ip != guest_ip {
                 g.by_guest_ip.remove(&old_ip);
             }
         }
-        g.by_guest_ip.insert(guest_ip, arc);
+        if let Some(displaced) = g.by_guest_ip.insert(guest_ip, arc) {
+            if displaced.session_id != session_id {
+                g.by_session.remove(&displaced.session_id);
+            }
+        }
     }
 
     pub fn unregister(&self, session_id: SessionId) {
@@ -830,6 +911,46 @@ mod tests {
     }
 
     #[test]
+    fn reused_guest_ip_keeps_the_new_sessions_policy() {
+        let registry = Registry::new();
+        let old = state();
+        let old_id = old.session_id;
+        let new = state();
+        let new_id = new.session_id;
+        let ip = new.guest_ip;
+        registry.register(old);
+        registry.register(new);
+        registry.unregister(old_id);
+        assert_eq!(registry.lookup(ip).unwrap().session_id, new_id);
+        assert_eq!(registry.session_ids(), vec![new_id]);
+        assert_eq!(registry.live_count(), 1);
+        registry.unregister(new_id);
+        assert!(registry.lookup(ip).is_none());
+        assert_eq!(registry.live_count(), 0);
+    }
+
+    #[test]
+    fn displaced_session_can_register_at_a_new_ip() {
+        let registry = Registry::new();
+        let mut moved = state();
+        let original_ip = moved.guest_ip;
+        let replacement = state();
+        let replacement_id = replacement.session_id;
+        registry.register(moved.clone());
+        registry.register(replacement);
+        moved.guest_ip = Ipv4Addr::new(10, 200, 0, 6);
+        let moved_ip = moved.guest_ip;
+        let moved_id = moved.session_id;
+        registry.register(moved);
+        assert_eq!(
+            registry.lookup(original_ip).unwrap().session_id,
+            replacement_id
+        );
+        assert_eq!(registry.lookup(moved_ip).unwrap().session_id, moved_id);
+        assert_eq!(registry.live_count(), 2);
+    }
+
+    #[test]
     fn unregister_unknown_session_is_noop() {
         let r = Registry::new();
         r.unregister(SessionId::new());
@@ -866,6 +987,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn debug_output_never_shows_a_secret() {
+        let s = state();
+        let entry = mint_entry("minted-secret", Some(Utc::now()));
+        let refreshed = RefreshedInject {
+            secret: "refreshed-secret".into(),
+            expires_at: Utc::now(),
+        };
+        let decision = s.decide("api.datadoghq.com");
+        assert!(matches!(decision, Decision::Intercept { .. }));
+        let shown = format!(
+            "{s:?} {entry:?} {:?} {refreshed:?} {decision:?} {:?}",
+            entry.cred, s.secrets[0]
+        );
+        for secret in ["sk-real", "dd-secret", "minted-secret", "refreshed-secret"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("<redacted>"));
+    }
+
     fn mint_entry(secret: &str, expires_at: Option<DateTime<Utc>>) -> InjectEntry {
         InjectEntry {
             header_name: "Authorization".into(),
@@ -897,6 +1038,46 @@ mod tests {
         e.refresh_if_stale(SessionId::new(), &r).await;
         assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(e.secret(), "static");
+    }
+
+    /// Two sessions inject different values for the same host name. Each
+    /// guest IP resolves to its own session, so each gets its own value.
+    #[test]
+    fn two_sessions_get_their_own_value_for_the_same_host() {
+        let session = |ip: &str, value: &str| SessionState {
+            session_id: SessionId::new(),
+            guest_ip: Ipv4Addr::from_str(ip).unwrap(),
+            network_allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+            secrets: Vec::new(),
+            injects: vec![InjectEntry {
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+                policy: RequestPolicy::default(),
+                mint_source: None,
+                cred: RefreshableCred::new(value.into(), None),
+            }],
+            observes: Vec::new(),
+            ..state()
+        };
+        let registry = Registry::new();
+        registry.register(session("10.200.0.2", "Bearer t1"));
+        registry.register(session("10.200.0.6", "Bearer t2"));
+        let value_for = |ip: &str| {
+            let state = registry.lookup(Ipv4Addr::from_str(ip).unwrap()).unwrap();
+            let Decision::Intercept { injects, .. } = state.decide("git.example.test") else {
+                panic!("an inject host is intercepted");
+            };
+            crate::inject::rendered_headers(&injects).unwrap()
+        };
+        assert_eq!(
+            value_for("10.200.0.2"),
+            vec![("Authorization".to_string(), "Bearer t1".to_string())]
+        );
+        assert_eq!(
+            value_for("10.200.0.6"),
+            vec![("Authorization".to_string(), "Bearer t2".to_string())]
+        );
     }
 
     #[tokio::test]
@@ -1092,6 +1273,76 @@ mod tests {
     }
 
     #[test]
+    fn path_globs_reject_ambiguous_paths() {
+        for pattern in [
+            "/allowed/*",
+            "segment:/allowed/*/forbidden",
+            "segment-path:/allowed/*/forbidden",
+        ] {
+            let policy = RequestPolicy {
+                path_globs: vec![pattern.into()],
+                ..RequestPolicy::default()
+            };
+            assert!(policy.path_matches("/allowed/item/forbidden"));
+            for path in [
+                "/allowed/../forbidden",
+                "/allowed/./forbidden",
+                "/allowed/%2e%2e/forbidden",
+                "/allowed/%2E./forbidden",
+                "/allowed/..;/forbidden",
+                "/allowed/%2e%2e;x=1/forbidden",
+                "/allowed/%2f../forbidden",
+                "/allowed/x%2F..%2Fforbidden",
+                "/allowed/%5c../forbidden",
+                "/allowed/%5C../forbidden",
+                "/allowed/\\../forbidden",
+                "/allowed//forbidden",
+                "/allowed/%252e%252e/forbidden",
+                "/allowed/%/forbidden",
+                "/allowed/%2/forbidden",
+                "/allowed/%zz/forbidden",
+                "/allowed/%00/forbidden",
+                "/allowed/%7f/forbidden",
+                "/allowed/a b/forbidden",
+                "/allowed/../forbidden?alt=json",
+                "//allowed/item/forbidden",
+                "/allowed/item/forbidden#fragment",
+                "allowed/item/forbidden",
+            ] {
+                assert!(!policy.path_matches(path), "{pattern}: {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn path_globs_accept_encoded_slashes_and_ordinary_escapes() {
+        let policy = RequestPolicy {
+            path_globs: vec!["/allowed*".into()],
+            ..RequestPolicy::default()
+        };
+        for path in [
+            "/allowed/",
+            "/allowed/file.json",
+            "/allowed/...",
+            "/allowed/a%20b",
+            "/allowed/%E2%82%AC",
+            "/allowed/group%2Fproject/merge_requests",
+            "/allowed/lib%2Fclass%2Erb",
+            "/allowed/@scope%2fpackage",
+            "/allowed/item?next=../%2f//%5c",
+        ] {
+            assert!(policy.path_matches(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn empty_path_globs_match_every_path() {
+        for path in ["/", "*", "/a//b", "/a/../b", "/a/%252e"] {
+            assert!(RequestPolicy::default().path_matches(path), "{path}");
+        }
+    }
+
+    #[test]
     fn glob_match_semantics() {
         // No metacharacter → exact, whole-string match (the granularity fix:
         // `/repos/*/pulls` must NOT leak into `/repos/o/r/git/refs`).
@@ -1146,5 +1397,15 @@ mod tests {
         assert!(
             !google.path_matches("/v3/projects/example-project/metricDescriptors/delete?alt=json")
         );
+
+        // The GitHub repository-root operation: the repository, never a path below it.
+        let repository = RequestPolicy {
+            path_globs: vec!["segment-path:/repos/*/*".into()],
+            ..RequestPolicy::default()
+        };
+        assert!(repository.path_matches("/repos/acme/app"));
+        assert!(repository.path_matches("/repos/acme/app?per_page=1"));
+        assert!(!repository.path_matches("/repos/acme/app/dependabot/alerts"));
+        assert!(!repository.path_matches("/repos/acme/app/actions/secrets"));
     }
 }

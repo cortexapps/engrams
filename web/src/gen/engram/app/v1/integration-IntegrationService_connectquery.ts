@@ -59,9 +59,11 @@ export const uploadConnectorLogo = IntegrationService.method.uploadConnectorLogo
 /**
  * Admin-only: test a connector's credential. Builds the resolved spec from the
  * registry and delegates the actual unseal/mint + benign GET to the coordinator
- * (MintService.RunConnectorTest). `draft_values` carries an about-to-be-saved
- * credential to test before sealing (inject: the single value under any key;
- * mint: the field map); empty tests the stored credential.
+ * (IntegrationOpService.RunIntegrationOp). `draft_values` carries an
+ * about-to-be-saved credential to test before sealing (inject: the single
+ * value under any key; mint: the field map); empty tests the stored
+ * credential. A federated connector holds no secret: the orchestrator runs
+ * the token exchange and the probe itself.
  *
  * @generated from rpc engram.app.v1.IntegrationService.TestConnector
  */
@@ -115,3 +117,11 @@ export const setConnectionEnabled = IntegrationService.method.setConnectionEnabl
  * @generated from rpc engram.app.v1.IntegrationService.GetGoogleCloudSetup
  */
 export const getGoogleCloudSetup = IntegrationService.method.getGoogleCloudSetup;
+
+/**
+ * Admin-only: the values an identity provider needs to trust a federated
+ * connection of this deployment.
+ *
+ * @generated from rpc engram.app.v1.IntegrationService.GetConnectionSetup
+ */
+export const getConnectionSetup = IntegrationService.method.getConnectionSetup;

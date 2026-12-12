@@ -1,3 +1,4 @@
+import { apiRequest } from "@/lib/api-fetch";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { API_BASE } from "../lib/base";
 
@@ -63,22 +64,11 @@ function invalidateCredentialList(queryClient: ReturnType<typeof useQueryClient>
   return queryClient.invalidateQueries({ queryKey: QUERY_KEY, exact: true });
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    credentials: "include",
-    headers: { Accept: "application/json", ...init?.headers },
-    ...init,
-  });
-  if (!response.ok) throw new Error(`${path} → ${response.status}`);
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
-}
-
 export function useCredentials(enabled = true) {
   return useQuery({
     queryKey: QUERY_KEY,
     queryFn: async () =>
-      (await request<{ credentials?: CredentialEntry[] }>("/me/credentials")).credentials ?? [],
+      (await apiRequest<{ credentials?: CredentialEntry[] }>("/me/credentials")).credentials ?? [],
     enabled,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -88,7 +78,7 @@ export function useCredentials(enabled = true) {
 export function useConnectOAuth() {
   return useMutation({
     mutationFn: (provider: string) =>
-      request<{ flow: OAuthFlow; verificationUrl: string; userCode: string }>(
+      apiRequest<{ flow: OAuthFlow; verificationUrl: string; userCode: string }>(
         `/me/credentials/${encodeURIComponent(provider)}/connect`,
         { method: "POST" },
       ),
@@ -100,7 +90,7 @@ export function useOAuthFlow(flowId: string | null) {
   return useQuery({
     queryKey: ["me", "credentials", "flow", flowId],
     queryFn: async () => {
-      const result = await request<{ flow: OAuthFlow }>(
+      const result = await apiRequest<{ flow: OAuthFlow }>(
         `/me/credentials/flows/${encodeURIComponent(flowId!)}`,
       );
       if (result.flow.status !== "pending") {
@@ -121,9 +111,12 @@ export function useCancelOAuth() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (flowId: string) =>
-      request<{ flow: OAuthFlow }>(`/me/credentials/flows/${encodeURIComponent(flowId)}/cancel`, {
-        method: "POST",
-      }),
+      apiRequest<{ flow: OAuthFlow }>(
+        `/me/credentials/flows/${encodeURIComponent(flowId)}/cancel`,
+        {
+          method: "POST",
+        },
+      ),
     onSuccess: () => void invalidateCredentialList(queryClient),
   });
 }
@@ -132,7 +125,7 @@ export function useDisconnectOAuth() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (provider: string) =>
-      request<void>(`/me/credentials/${encodeURIComponent(provider)}`, { method: "DELETE" }),
+      apiRequest<void>(`/me/credentials/${encodeURIComponent(provider)}`, { method: "DELETE" }),
     onSuccess: () => void invalidateCredentialList(queryClient),
   });
 }
@@ -144,7 +137,7 @@ export function useSetConnectorCredential() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ provider, value }: { provider: string; value: string }) =>
-      request<void>(`/me/connector-credentials/${encodeURIComponent(provider)}`, {
+      apiRequest<void>(`/me/connector-credentials/${encodeURIComponent(provider)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ value }),
@@ -158,7 +151,7 @@ export function useDeleteConnectorCredential() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (provider: string) =>
-      request<void>(`/me/connector-credentials/${encodeURIComponent(provider)}`, {
+      apiRequest<void>(`/me/connector-credentials/${encodeURIComponent(provider)}`, {
         method: "DELETE",
       }),
     onSuccess: () => void invalidateCredentialList(queryClient),
@@ -170,4 +163,19 @@ export function useDeleteConnectorCredential() {
 export function connectorOAuthAuthorizeUrl(provider: string, force = false): string {
   const qs = force ? "?force=1" : "";
   return `${API_BASE}/me/connector-credentials/${encodeURIComponent(provider)}/oauth/authorize${qs}`;
+}
+
+/** The account behind the caller's personal credential for a connector, as
+ * the provider named it when the credential was saved (GitHub: the login). */
+export function useConnectorAccount(provider: string): {
+  isPending: boolean;
+  connected: boolean;
+  name: string | undefined;
+} {
+  const { data, isPending } = useCredentials();
+  const entry = data?.find(
+    (c): c is ConnectorCredentialEntry => c.kind === "connector" && c.provider === provider,
+  );
+  const connected = entry?.connected ?? false;
+  return { isPending, connected, name: connected ? entry?.account?.displayName : undefined };
 }

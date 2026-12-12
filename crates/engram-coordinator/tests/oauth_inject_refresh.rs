@@ -30,9 +30,10 @@ struct Fixture {
     meta: Arc<SimMetadataStore>,
     clock: Arc<ManualClock>,
     kek: EnvVarKeyProvider,
+    session_id: engram_core::SessionId,
 }
 
-fn fixture() -> Fixture {
+async fn fixture() -> Fixture {
     let clock = ManualClock::new();
     let entropy = Arc::new(SimEntropy::seeded(24));
     let meta = SimMetadataStore::new(clock.clone(), entropy.clone());
@@ -64,9 +65,27 @@ fn fixture() -> Fixture {
         clock: clock.clone(),
         entropy,
     };
-    let state = Arc::new(AppState::new(CoordinatorConfig::default(), services));
+    let session_id = meta
+        .create_session(engram_core::types::session::SessionSpec {
+            image: "test/image:v1".into(),
+            mode: Default::default(),
+        })
+        .await
+        .unwrap();
+    meta.assign_session_host(
+        session_id,
+        Some(engram_core::HostId::from(uuid::Uuid::from_u128(1))),
+    )
+    .await
+    .unwrap();
+    let cfg = CoordinatorConfig {
+        allow_insecure_internal_auth: true,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(cfg, services));
     Fixture {
         app: api::router(state),
+        session_id,
         meta,
         clock,
         kek: EnvVarKeyProvider::from_bytes([0u8; 32], "test:v1"),
@@ -121,9 +140,9 @@ async fn seed_bundle_for(fx: &Fixture, key: OAuthCredentialKey, bundle: &Connect
         .expect("seed credential");
 }
 
-async fn refresh_call(app: axum::Router) -> (StatusCode, Value) {
+async fn refresh_call(fx: &Fixture) -> (StatusCode, Value) {
     refresh_call_with(
-        app,
+        fx,
         json!({
             "mint_source": {
                 "oauth_connector": {
@@ -136,18 +155,18 @@ async fn refresh_call(app: axum::Router) -> (StatusCode, Value) {
     .await
 }
 
-async fn refresh_call_with(app: axum::Router, body: Value) -> (StatusCode, Value) {
+async fn refresh_call_with(fx: &Fixture, body: Value) -> (StatusCode, Value) {
     let req = Request::builder()
         .method(Method::POST)
         .uri(format!(
             "/api/v1/hosts/{}/sessions/{}/inject/refresh",
             uuid::Uuid::from_u128(1),
-            uuid::Uuid::from_u128(2),
+            fx.session_id,
         ))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = fx.app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
         .await
@@ -158,7 +177,7 @@ async fn refresh_call_with(app: axum::Router, body: Value) -> (StatusCode, Value
 
 #[tokio::test]
 async fn refresh_route_returns_the_sealed_raw_token() {
-    let fx = fixture();
+    let fx = fixture().await;
     seed_bundle(
         &fx,
         &ConnectorOAuthBundle {
@@ -175,7 +194,7 @@ async fn refresh_route_returns_the_sealed_raw_token() {
         },
     )
     .await;
-    let (status, body) = refresh_call(fx.app.clone()).await;
+    let (status, body) = refresh_call(&fx).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["secret"], "at-sealed");
 }
@@ -205,7 +224,7 @@ async fn refresh_route_refreshes_an_expired_bundle_against_the_provider() {
         axum::serve(listener, router).await.unwrap();
     });
 
-    let fx = fixture();
+    let fx = fixture().await;
     let now = fx.clock.now_utc();
     seed_bundle(
         &fx,
@@ -230,7 +249,7 @@ async fn refresh_route_refreshes_an_expired_bundle_against_the_provider() {
         },
     )
     .await;
-    let (status, body) = refresh_call(fx.app.clone()).await;
+    let (status, body) = refresh_call(&fx).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["secret"], "at-rotated");
     assert_eq!(
@@ -242,8 +261,8 @@ async fn refresh_route_refreshes_an_expired_bundle_against_the_provider() {
 
 #[tokio::test]
 async fn refresh_route_fails_when_no_credential_exists() {
-    let fx = fixture();
-    let (status, _body) = refresh_call(fx.app.clone()).await;
+    let fx = fixture().await;
+    let (status, _body) = refresh_call(&fx).await;
     assert_eq!(
         status,
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -269,7 +288,7 @@ fn oauth_user_body() -> Value {
 /// sessions within a day.
 #[tokio::test]
 async fn refresh_route_resolves_a_user_static_token_with_a_daily_horizon() {
-    let fx = fixture();
+    let fx = fixture().await;
     seed_bundle_for(
         &fx,
         user_key(),
@@ -286,7 +305,7 @@ async fn refresh_route_resolves_a_user_static_token_with_a_daily_horizon() {
         },
     )
     .await;
-    let (status, body) = refresh_call_with(fx.app.clone(), oauth_user_body()).await;
+    let (status, body) = refresh_call_with(&fx, oauth_user_body()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["secret"], "personal-pat");
     let expires: chrono::DateTime<chrono::Utc> = body["expires_at"]
@@ -306,7 +325,7 @@ async fn refresh_route_resolves_a_user_static_token_with_a_daily_horizon() {
 /// user credential fails the route so the proxy keeps its stale secret.
 #[tokio::test]
 async fn refresh_route_keeps_user_and_connector_subjects_apart() {
-    let fx = fixture();
+    let fx = fixture().await;
     seed_bundle(
         &fx,
         &ConnectorOAuthBundle {
@@ -322,7 +341,7 @@ async fn refresh_route_keeps_user_and_connector_subjects_apart() {
         },
     )
     .await;
-    let (status, _body) = refresh_call_with(fx.app.clone(), oauth_user_body()).await;
+    let (status, _body) = refresh_call_with(&fx, oauth_user_body()).await;
     assert_eq!(
         status,
         StatusCode::INTERNAL_SERVER_ERROR,

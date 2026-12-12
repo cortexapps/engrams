@@ -580,9 +580,7 @@ function previewErrorResponse(err: unknown): Response {
 export function makePreviewProxyMiddleware(deps?: PreviewProxyDeps): MiddlewareHandler {
   const baseDomain = deps?.previewBaseDomain ?? config.previewBaseDomain;
   const loginUrl = deps?.loginUrl ?? defaultLoginUrl();
-  const relay: PortRelayClient =
-    (deps?.portRelay as PortRelayClient | undefined) ??
-    (defaultPortRelay as unknown as PortRelayClient);
+  const relay: PortRelayClient = deps?.portRelay ?? defaultPortRelay;
   // Lazy store so importing this module doesn't call getDb() at load.
   let store = deps?.store;
   const getStore = (): SessionAppStore => (store ??= makeSessionAppStore());

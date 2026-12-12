@@ -14,7 +14,7 @@
 //! ```
 //!
 //! Coverage:
-//! - `pin_set_covers_all_three_sources_and_dry_run_is_pure` —
+//! - `pin_set_covers_every_source_and_dry_run_is_pure` —
 //!   enabled image (rootfs + base-snapshot disk/memory, ADR 0022
 //!   sources #5/#6) + live session manifest + recoverable snapshot
 //!   all pin their chunks; a planted orphan ends up in the
@@ -46,7 +46,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use engram_chunk_store::{ChunkHash, ChunkRef, ChunkStore, Manifest, ManifestKind, ManifestRef};
+use engram_chunk_store::{
+    ChunkHash, ChunkRef, ChunkStore, Manifest, ManifestKind, ManifestRef, SHARD_SPACE,
+};
 use engram_coordinator::chunk_gc::{run_one_sweep_inner, ChunkGcConfig, SweepMode, SweepReport};
 use engram_core::traits::{BlobStorage, MetadataStore, GC_CANDIDATE_EXACT_CAP};
 use engram_core::types::registry::EnabledImage;
@@ -114,6 +116,55 @@ async fn seed_manifest(
     r
 }
 
+/// Pin `disk` through a recoverable disk-only snapshot of `session_id`.
+async fn record_disk_snapshot(
+    rig: &TestRig,
+    session_id: engram_core::SessionId,
+    disk: ManifestRef,
+) {
+    rig.meta
+        .record_snapshot(SnapshotRecord {
+            id: SnapshotId::new(),
+            session_id: Some(session_id),
+            host_id: None,
+            image_version: "disk-only".into(),
+            size_bytes: 0,
+            created_at: Utc::now(),
+            last_accessed_at: Utc::now(),
+            swap_manifest: None,
+            disk_manifest: Some(disk),
+            memory_manifest: None,
+            recoverable: true,
+            aux_bundles: vec![],
+            events_cursor: None,
+            fc_snapshot_version: None,
+        })
+        .await
+        .expect("record disk-only snapshot");
+}
+
+/// Pin 64 chunks, which land across many shards, through a recoverable
+/// snapshot of a new session.
+async fn pin_chunks_across_shards(rig: &TestRig) {
+    let bodies: Vec<Vec<u8>> = (0..64u8).map(|i| vec![b'p', i]).collect();
+    let refs: Vec<&[u8]> = bodies.iter().map(|b| b.as_slice()).collect();
+    let pinned_mref = seed_manifest(&rig.chunk_store, &refs, ManifestKind::Disk).await;
+
+    let session_id = rig
+        .meta
+        .create_session(SessionSpec {
+            image: format!("pin-filter:{}", Uuid::new_v4()),
+            mode: SessionMode::Agent,
+        })
+        .await
+        .expect("create session");
+    rig.meta
+        .transition_session_created(session_id, SandboxId::new())
+        .await
+        .expect("assign sandbox");
+    record_disk_snapshot(rig, session_id, pinned_mref).await;
+}
+
 /// Plant an orphan chunk under `chunks/sha256/<2>/<62>` with
 /// content unique to this test invocation. Returns its hash so
 /// assertions can compare against the swept candidate set.
@@ -128,7 +179,7 @@ async fn plant_orphan(blob: &dyn BlobStorage) -> ChunkHash {
 
 #[tokio::test]
 #[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
-async fn pin_set_covers_all_three_sources_and_dry_run_is_pure() {
+async fn pin_set_covers_every_source_and_dry_run_is_pure() {
     let Some(rig) = rig().await else { return };
 
     // ---- enabled image with chunked-disk manifest ----
@@ -184,7 +235,7 @@ async fn pin_set_covers_all_three_sources_and_dry_run_is_pure() {
         .await
         .expect("upsert enabled image");
 
-    // ---- session with live_disk_manifest ----
+    // ---- session with an earlier disk-only recoverable snapshot ----
     let session_disk = seed_manifest(
         &rig.chunk_store,
         &[b"sess-a", b"sess-b"],
@@ -205,10 +256,7 @@ async fn pin_set_covers_all_three_sources_and_dry_run_is_pure() {
         .transition_session_created(session_id, sandbox_id)
         .await
         .expect("assign sandbox (fused Pending → Created)");
-    rig.meta
-        .update_live_disk_manifest(session_id, sandbox_id, session_disk)
-        .await
-        .expect("update live manifest");
+    record_disk_snapshot(&rig, session_id, session_disk).await;
 
     // ---- recoverable snapshot with disk + memory manifests ----
     let snap_disk = seed_manifest(&rig.chunk_store, &[b"snap-d-a"], ManifestKind::Disk).await;
@@ -238,7 +286,6 @@ async fn pin_set_covers_all_three_sources_and_dry_run_is_pure() {
 
     // ---- dry-run sweep ----
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         enabled: true,
         interval: Duration::from_secs(3600),
         grace_period: Duration::from_secs(0),
@@ -256,10 +303,11 @@ async fn pin_set_covers_all_three_sources_and_dry_run_is_pure() {
     )
     .await;
 
-    // Assertions: pin set covers all six sources' chunks: image disk (2)
-    // + base-snapshot disk #6 (1) + base-snapshot memory #5 (1) + session
-    // live (2) + recoverable snapshot disk (1) + memory (1) = 8 distinct
-    // ChunkHashes. The orphan is the lone candidate. Dry-run promotes nothing.
+    // Assertions: pin set covers every source's chunks: image disk (2)
+    // + base-snapshot disk (1) + base-snapshot memory (1) + the earlier
+    // snapshot's disk (2) + the latest snapshot's disk (1) + memory (1) =
+    // 8 distinct ChunkHashes. The orphan is the lone candidate. Dry-run
+    // promotes nothing.
     assert_eq!(
         report.pin_set_size, 8,
         "pin set should cover all 6 manifests' chunks"
@@ -368,7 +416,6 @@ async fn full_sweep_with_zero_grace_promotes_orphan_and_keeps_pinned() {
 
     // grace_period=0 → orphan promotes on the same sweep.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -508,7 +555,6 @@ async fn promote_skips_candidate_that_became_repinned() {
     // grace=0 → the candidate row is "expired" on this sweep, so promote
     // considers it for deletion — and must skip it because it's pinned.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -566,7 +612,6 @@ async fn nonzero_grace_protects_recent_candidates() {
     // grace=1h — candidate ends up in the table but does NOT
     // delete on this sweep.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(3600),
         ..ChunkGcConfig::default()
     };
@@ -610,7 +655,6 @@ async fn nonzero_grace_protects_recent_candidates() {
     // promotes (proves first_seen_at didn't get bumped on re-
     // sighting, which would extend the window).
     let cfg_zero = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -684,7 +728,6 @@ async fn non_recoverable_snapshots_do_not_pin() {
         .expect("record snapshot");
 
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -797,7 +840,6 @@ async fn base_snapshot_memfile_pinned_even_when_snapshot_not_recoverable() {
         .expect("upsert enabled image");
 
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..ChunkGcConfig::default()
     };
@@ -844,7 +886,6 @@ async fn mark_failure_still_promotes_already_expired_candidates() {
     // Sweep 1: healthy listing, non-zero grace — the orphan is recorded as
     // a candidate but not yet deletable.
     let marking = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -884,7 +925,6 @@ async fn mark_failure_still_promotes_already_expired_candidates() {
     );
     let faulty_store = ChunkStore::new(faulty.clone());
     let promoting = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         ..Default::default()
     };
@@ -947,7 +987,6 @@ async fn promote_drains_multiple_batches_in_one_sweep() {
 
     // Batch size 10 over 25 orphans: a single-page promote would leave 15.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         promote_batch_size: 10,
         ..Default::default()
@@ -1002,7 +1041,6 @@ async fn promote_respects_the_wall_clock_budget() {
     // Zero budget: the pass must decline to delete anything even though
     // every candidate is past its (zero) grace.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         promote_budget: Duration::from_secs(0),
         ..Default::default()
@@ -1048,12 +1086,13 @@ async fn mark_pass_resumes_from_the_shard_cursor() {
     for _ in 0..40 {
         orphans.push(plant_orphan(rig.blob.as_ref()).await);
     }
+    pin_chunks_across_shards(&rig).await;
 
-    // One shard group per tick, so a single sweep cannot cover all 256.
+    // A zero memory budget keeps only the shards up to the next one that
+    // holds a pin, so the walk genuinely spans several ticks — that is
+    // the property under test.
     let cfg = ChunkGcConfig {
-        // A SMALL group so the walk genuinely spans several ticks —
-        // that is the property under test.
-        shards_per_tick: 8,
+        pin_set_budget_bytes: 0,
         grace_period: Duration::from_secs(3600),
         shard_concurrency: 8,
         ..Default::default()
@@ -1078,18 +1117,20 @@ async fn mark_pass_resumes_from_the_shard_cursor() {
         total_marked += report.candidates_marked;
         start = report.next_shard;
         ticks += 1;
-        if report.full_cycle_completed || ticks > 64 {
+        if report.full_cycle_completed || ticks > SHARD_SPACE {
             break;
         }
     }
 
     assert!(
-        ticks <= 64,
+        ticks > 1 && ticks <= SHARD_SPACE,
         "the cursor must advance and the walk must terminate"
     );
-    assert_eq!(
-        total_marked, 40,
-        "every orphan is found exactly once across the full cycle"
+    // The tick that passes shard 255 goes on into the next cycle, so the
+    // first shards can be walked twice. A re-walk only re-marks.
+    assert!(
+        total_marked >= 40,
+        "every orphan is found across the full cycle (marked {total_marked})"
     );
     assert_eq!(
         rig.meta
@@ -1098,7 +1139,7 @@ async fn mark_pass_resumes_from_the_shard_cursor() {
             .expect("count")
             .count,
         40,
-        "all 40 recorded, none double-counted"
+        "the 40 orphans are recorded once each, and no pinned chunk is marked"
     );
 }
 
@@ -1111,7 +1152,6 @@ async fn full_cycle_wraps_the_cursor() {
     plant_orphan(rig.blob.as_ref()).await;
 
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(3600),
         shard_concurrency: 64,
         ..Default::default()
@@ -1151,7 +1191,6 @@ async fn mark_pass_walks_every_page_of_the_chunk_space() {
     // 37 chunks at 5 keys per page = 8 pages. A single-page mark pass
     // would see 5.
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(3600),
         list_page_size: 5,
         ..Default::default()
@@ -1188,7 +1227,8 @@ async fn mark_pass_walks_every_page_of_the_chunk_space() {
 }
 
 /// A promote-pass failure must NOT throw away the mark pass's cursor
-/// progress.
+/// progress. The fault is a manifest published during the mark pass
+/// that the promote pass's refresh cannot read.
 ///
 /// The two passes fail independently, and the mark pass is what advances
 /// the shard cursor. Propagating a promote error out of
@@ -1202,10 +1242,7 @@ async fn mark_pass_walks_every_page_of_the_chunk_space() {
 async fn promote_failure_preserves_mark_cursor_progress() {
     let Some(rig) = rig().await else { return };
 
-    // One pinned manifest, so each pin-set collect is exactly one
-    // manifest GET: the mark pass takes the first, the promote pass the
-    // second.
-    let session_disk = seed_manifest(&rig.chunk_store, &[b"keepme"], ManifestKind::Disk).await;
+    let kept = seed_manifest(&rig.chunk_store, &[b"keepme"], ManifestKind::Disk).await;
     let session_id = rig
         .meta
         .create_session(SessionSpec {
@@ -1214,42 +1251,37 @@ async fn promote_failure_preserves_mark_cursor_progress() {
         })
         .await
         .expect("create session");
-    let sandbox_id = SandboxId::new();
     rig.meta
-        .transition_session_created(session_id, sandbox_id)
+        .transition_session_created(session_id, SandboxId::new())
         .await
         .expect("assign sandbox");
-    rig.meta
-        .update_live_disk_manifest(session_id, sandbox_id, session_disk)
-        .await
-        .expect("update live manifest");
-
+    record_disk_snapshot(&rig, session_id, kept).await;
     let orphan = plant_orphan(rig.blob.as_ref()).await;
 
-    // Fail manifest GETs from the SECOND one on: the mark pass's collect
-    // succeeds, the promote pass's collect does not.
-    let (faulty, _counters) = engram_testkit::storage::FaultyBlobStorage::arc(
-        rig.blob.clone(),
-        engram_testkit::storage::FaultPlan::new().with_get(engram_testkit::storage::GetFault {
-            key: engram_testkit::storage::KeyMatch::Contains("manifests/".to_string()),
-            when: engram_testkit::storage::When::FromNth(2),
-            kind: engram_testkit::storage::GetFaultKind::NotFound(
-                engram_testkit::storage::InjectedError::Sdk("injected promote fault".into()),
-            ),
-        }),
-    );
-    let faulty_store = ChunkStore::new(faulty.clone());
+    // While the mark pass walks, a snapshot is recorded whose manifest
+    // cannot be read. That moves the generation, so the promote pass
+    // refreshes its pin set before its first batch, and the refresh
+    // fails: the promote pass fails after a complete mark pass.
+    let late = seed_manifest(&rig.chunk_store, &[b"late"], ManifestKind::Disk).await;
+    let blob: Arc<dyn BlobStorage> = Arc::new(PublishDuringMark {
+        inner: rig.blob.clone(),
+        meta: rig.meta.clone(),
+        session_id,
+        late,
+        refuse_late: true,
+        published: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store = ChunkStore::new(blob.clone());
 
     let cfg = ChunkGcConfig {
-        shards_per_tick: 256,
         grace_period: Duration::from_secs(0),
         shard_concurrency: 64,
         ..Default::default()
     };
     let report = run_one_sweep_inner(
         rig.meta.clone(),
-        faulty.clone(),
-        &faulty_store,
+        blob.clone(),
+        &store,
         &cfg,
         SweepMode::Full,
         &system_clock(),
@@ -1264,28 +1296,30 @@ async fn promote_failure_preserves_mark_cursor_progress() {
     );
     assert!(
         report.promote_error.is_some(),
-        "the injected fault should have failed the promote pass"
+        "the refresh of the unreadable manifest should have failed the promote pass"
     );
     assert_eq!(
         report.promoted_deletes, 0,
         "nothing deleted when promote could not verify the pin set"
     );
-
     // The load-bearing assertions: the mark pass's work survives.
     assert!(
         report.full_cycle_completed,
         "the mark pass walked the space"
     );
     assert_eq!(report.shards_scanned, 256);
-    assert_eq!(report.candidates_marked, 1, "the orphan was still marked");
+    // The orphan, and the late manifest's chunk: it was unpinned when the
+    // mark pass collected. The promote pass's re-check is what rescues a
+    // chunk pinned after that, and here it fails before any delete.
+    assert_eq!(report.candidates_marked, 2, "the orphan was still marked");
     assert_eq!(
         rig.meta
             .count_gc_candidates(GC_CANDIDATE_EXACT_CAP)
             .await
             .expect("count")
             .count,
-        1,
-        "the candidate row is committed despite the promote failure"
+        2,
+        "the candidate rows are committed despite the promote failure"
     );
     // And the orphan's blob is untouched — a failed promote deletes
     // nothing, it does not delete blindly.
@@ -1298,45 +1332,182 @@ async fn promote_failure_preserves_mark_cursor_progress() {
     );
 }
 
-/// The pin set is FILTERED to the tick's shards. This is the property
-/// that stops coordinator heap scaling with the fleet — an unfiltered
-/// ~14M-hash set is what OOMKilled the sweep on 2026-09-03 and froze
-/// reclamation for four days.
-///
-/// Asserted through `pin_set_size`: pin the same manifests, sweep a
-/// narrow shard group, and only the pinned chunks whose hash falls in
-/// that group may be resident.
+/// A chunk pinned while the mark pass walks is marked, because the mark
+/// pass's pin set predates the pin. The promote pass reuses that set, and
+/// the moved generation makes it refresh before its first batch: the
+/// refresh folds the new manifest in, so the chunk is rescued, not
+/// deleted. Deleting it would lose data the new snapshot references.
 #[tokio::test]
 #[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
-async fn pin_set_is_filtered_to_the_tick_shards() {
+async fn a_chunk_pinned_during_the_mark_pass_is_not_deleted() {
     let Some(rig) = rig().await else { return };
-
-    // Enough pinned chunks that they land across many shards.
-    let bodies: Vec<Vec<u8>> = (0..64u8).map(|i| vec![b'p', i]).collect();
-    let refs: Vec<&[u8]> = bodies.iter().map(|b| b.as_slice()).collect();
-    let pinned_mref = seed_manifest(&rig.chunk_store, &refs, ManifestKind::Disk).await;
-
     let session_id = rig
         .meta
         .create_session(SessionSpec {
-            image: format!("pin-filter:{}", Uuid::new_v4()),
+            image: format!("pin-during-mark:{}", Uuid::new_v4()),
             mode: SessionMode::Agent,
         })
         .await
         .expect("create session");
-    let sandbox_id = SandboxId::new();
     rig.meta
-        .transition_session_created(session_id, sandbox_id)
+        .transition_session_created(session_id, SandboxId::new())
         .await
         .expect("assign sandbox");
-    rig.meta
-        .update_live_disk_manifest(session_id, sandbox_id, pinned_mref)
+    let orphan = plant_orphan(rig.blob.as_ref()).await;
+    let late = seed_manifest(&rig.chunk_store, &[b"pinned-mid-mark"], ManifestKind::Disk).await;
+    let blob: Arc<dyn BlobStorage> = Arc::new(PublishDuringMark {
+        inner: rig.blob.clone(),
+        meta: rig.meta.clone(),
+        session_id,
+        late,
+        refuse_late: false,
+        published: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store = ChunkStore::new(blob.clone());
+    let cfg = ChunkGcConfig {
+        grace_period: Duration::from_secs(0),
+        shard_concurrency: 64,
+        ..Default::default()
+    };
+    let report = run_one_sweep_inner(
+        rig.meta.clone(),
+        blob.clone(),
+        &store,
+        &cfg,
+        SweepMode::Full,
+        &system_clock(),
+        0,
+    )
+    .await;
+
+    assert!(report.mark_error.is_none() && report.promote_error.is_none());
+    assert_eq!(report.candidates_marked, 2, "the orphan and the late chunk");
+    assert_eq!(report.promoted_deletes, 1, "only the orphan");
+    assert_eq!(
+        report.promote_repinned_skips, 1,
+        "the late chunk is rescued"
+    );
+    let pinned = ChunkHash::of(b"pinned-mid-mark");
+    assert!(
+        rig.blob
+            .exists(&pinned.storage_key())
+            .await
+            .expect("exists"),
+        "a chunk the new snapshot references must survive"
+    );
+    assert!(!rig
+        .blob
+        .exists(&orphan.storage_key())
         .await
-        .expect("update live manifest");
+        .expect("exists"));
+}
+
+/// Blob storage that records a snapshot of `late` on the first chunk
+/// listing (the mark pass's walk), and with `refuse_late` fails every
+/// read of that manifest. Everything else goes to `inner`.
+struct PublishDuringMark {
+    inner: Arc<dyn BlobStorage>,
+    meta: Arc<dyn MetadataStore>,
+    session_id: engram_core::SessionId,
+    late: ManifestRef,
+    refuse_late: bool,
+    published: std::sync::atomic::AtomicBool,
+}
+
+impl PublishDuringMark {
+    fn refuse(&self, key: &str) -> Result<(), engram_core::BlobError> {
+        if self.refuse_late && key == self.late.storage_key() {
+            return Err(engram_core::BlobError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStorage for PublishDuringMark {
+    async fn put_streaming(
+        &self,
+        key: &str,
+        body: engram_core::traits::ByteStream,
+    ) -> Result<u64, engram_core::BlobError> {
+        self.inner.put_streaming(key, body).await
+    }
+    async fn get_streaming(
+        &self,
+        key: &str,
+    ) -> Result<engram_core::traits::ByteStream, engram_core::BlobError> {
+        self.refuse(key)?;
+        self.inner.get_streaming(key).await
+    }
+    async fn get(&self, key: &str) -> Result<bytes::Bytes, engram_core::BlobError> {
+        self.refuse(key)?;
+        self.inner.get(key).await
+    }
+    async fn head(
+        &self,
+        key: &str,
+    ) -> Result<engram_core::traits::BlobObjectMeta, engram_core::BlobError> {
+        self.inner.head(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), engram_core::BlobError> {
+        self.inner.delete(key).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, engram_core::BlobError> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<engram_core::traits::ListPage, engram_core::BlobError> {
+        if prefix.starts_with("chunks/")
+            && !self
+                .published
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.meta
+                .record_snapshot(SnapshotRecord {
+                    id: SnapshotId::new(),
+                    session_id: Some(self.session_id),
+                    host_id: None,
+                    image_version: "disk-only".into(),
+                    size_bytes: 0,
+                    created_at: Utc::now(),
+                    last_accessed_at: Utc::now(),
+                    swap_manifest: None,
+                    disk_manifest: Some(self.late),
+                    memory_manifest: None,
+                    recoverable: true,
+                    aux_bundles: vec![],
+                    events_cursor: None,
+                    fc_snapshot_version: None,
+                })
+                .await
+                .expect("record snapshot during mark");
+        }
+        self.inner.list_prefix_page(prefix, cursor, limit).await
+    }
+}
+
+/// The pin set stays within `pin_set_budget_bytes` by covering fewer
+/// shards. This is the property that stops coordinator heap scaling
+/// with the fleet: a pin set sized by a shard count grows until it
+/// passes the container memory limit.
+///
+/// Asserted through the report: pin the same manifests, sweep with no
+/// budget and with a zero budget, and the zero-budget tick must hold
+/// fewer keys, cover fewer shards, and walk only the shards it covers.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn pin_set_stays_within_its_memory_budget() {
+    let Some(rig) = rig().await else { return };
+
+    pin_chunks_across_shards(&rig).await;
 
     // Whole space in one tick: every pinned chunk is resident.
     let wide = ChunkGcConfig {
-        shards_per_tick: 256,
+        pin_set_budget_bytes: usize::MAX,
         grace_period: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -1355,9 +1526,10 @@ async fn pin_set_is_filtered_to_the_tick_shards() {
         "an unfiltered tick holds every pinned chunk"
     );
 
-    // One shard: only the pinned chunks whose hash starts with that byte.
+    // No budget: the tick keeps only the shards before the second one
+    // that holds a pin.
     let narrow = ChunkGcConfig {
-        shards_per_tick: 1,
+        pin_set_budget_bytes: 0,
         grace_period: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -1371,15 +1543,157 @@ async fn pin_set_is_filtered_to_the_tick_shards() {
         0,
     )
     .await;
+    assert_eq!(all.pin_set_shards, SHARD_SPACE);
     assert!(
         one.pin_set_size < all.pin_set_size,
-        "a 1/256th tick must hold strictly less than the whole pin set \
+        "a budgeted tick must hold strictly less than the whole pin set \
          (got {} vs {})",
         one.pin_set_size,
         all.pin_set_size
     );
-    assert_eq!(
-        one.shards_scanned, 1,
-        "the tick covered exactly its one shard"
+    assert!(
+        one.pin_set_shards < SHARD_SPACE,
+        "the budget dropped shards"
     );
+    assert_eq!(
+        one.shards_scanned, one.pin_set_shards,
+        "the tick walked exactly the shards its pin set covers"
+    );
+}
+
+/// Plant orphans until `n` of them sit in distinct shards. Returns them in
+/// planting order.
+async fn orphans_in_distinct_shards(blob: &dyn BlobStorage, n: usize) -> Vec<ChunkHash> {
+    let mut out: Vec<ChunkHash> = Vec::new();
+    while out.len() < n {
+        let orphan = plant_orphan(blob).await;
+        if out.iter().all(|o| o.as_bytes()[0] != orphan.as_bytes()[0]) {
+            out.push(orphan);
+        } else {
+            blob.delete(&orphan.storage_key()).await.expect("delete");
+        }
+    }
+    out
+}
+
+/// A shard whose deletes keep failing is skipped, so the shards after it
+/// are still drained. When the walk covers every shard in one tick, the
+/// cursor comes back to the same shard each tick, so stopping at the
+/// failing shard would starve every shard behind it for good.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn a_shard_whose_deletes_fail_does_not_starve_later_shards() {
+    let Some(rig) = rig().await else { return };
+    let orphans = orphans_in_distinct_shards(rig.blob.as_ref(), 2).await;
+    let (stuck, healthy) = (orphans[0], orphans[1]);
+    let stuck_shard = stuck.as_bytes()[0];
+
+    let (faulty, _counters) = engram_testkit::storage::FaultyBlobStorage::arc(
+        rig.blob.clone(),
+        engram_testkit::storage::FaultPlan::new().fail_delete(
+            &format!("chunks/sha256/{stuck_shard:02x}/"),
+            engram_testkit::storage::InjectedError::Sdk("object is retention-locked".into()),
+        ),
+    );
+    let store = ChunkStore::new(faulty.clone());
+    let cfg = ChunkGcConfig {
+        grace_period: Duration::from_secs(0),
+        ..Default::default()
+    };
+    // Start at the failing shard, so it is the first one the promote
+    // pass drains.
+    run_one_sweep_inner(
+        rig.meta.clone(),
+        faulty.clone(),
+        &store,
+        &cfg,
+        SweepMode::Full,
+        &system_clock(),
+        stuck_shard as u32,
+    )
+    .await;
+
+    assert!(
+        rig.blob.exists(&stuck.storage_key()).await.expect("exists"),
+        "the failing delete leaves its blob"
+    );
+    assert!(
+        !rig.blob
+            .exists(&healthy.storage_key())
+            .await
+            .expect("exists"),
+        "the shard after the failing one is still drained"
+    );
+}
+
+/// Whole batches that fail in two shards in a row mean storage is down:
+/// the promote pass stops instead of failing a batch in every shard.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn deletes_failing_in_consecutive_shards_stop_the_promote_pass() {
+    let Some(rig) = rig().await else { return };
+    let orphans = orphans_in_distinct_shards(rig.blob.as_ref(), 3).await;
+    let mut shards: Vec<u8> = orphans.iter().map(|o| o.as_bytes()[0]).collect();
+    shards.sort_unstable();
+
+    let (faulty, counters) = engram_testkit::storage::FaultyBlobStorage::arc(
+        rig.blob.clone(),
+        engram_testkit::storage::FaultPlan::new().fail_delete(
+            "chunks/",
+            engram_testkit::storage::InjectedError::Sdk("service unavailable".into()),
+        ),
+    );
+    let store = ChunkStore::new(faulty.clone());
+    let cfg = ChunkGcConfig {
+        grace_period: Duration::from_secs(0),
+        ..Default::default()
+    };
+    let report = run_one_sweep_inner(
+        rig.meta.clone(),
+        faulty.clone(),
+        &store,
+        &cfg,
+        SweepMode::Full,
+        &system_clock(),
+        shards[0] as u32,
+    )
+    .await;
+
+    assert_eq!(report.promoted_deletes, 0);
+    assert_eq!(
+        counters.deletes_attempted(),
+        2,
+        "one failed delete in each of the first two shards, then the pass stops"
+    );
+}
+
+/// A spent mark budget still walks one group of shards, so the cursor
+/// moves. The budget counts from the end of the pin-set collect; when it
+/// counted the collect too, a slow collect left `scanned=0` every tick.
+#[tokio::test]
+#[ignore = "requires live Postgres at ENGRAM_TEST_DATABASE_URL"]
+async fn a_spent_mark_budget_still_walks_one_group() {
+    let Some(rig) = rig().await else { return };
+    let cfg = ChunkGcConfig {
+        mark_budget: Duration::from_secs(0),
+        shard_concurrency: 4,
+        grace_period: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let report = run_one_sweep_inner(
+        rig.meta.clone(),
+        rig.blob.clone(),
+        &rig.chunk_store,
+        &cfg,
+        SweepMode::DryRun,
+        &system_clock(),
+        10,
+    )
+    .await;
+    assert_eq!(
+        report.shards_scanned, 4,
+        "one group of shard_concurrency shards"
+    );
+    assert_eq!(report.next_shard, 14, "the cursor moves past the group");
+    assert!(report.mark_error.is_none());
 }

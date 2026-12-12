@@ -51,8 +51,6 @@ pub enum DisableEnabledImageOutcome {
 /// to commit in a single transaction, before any host RPC.
 #[derive(Clone, Debug)]
 pub struct SessionCreateWriteSet {
-    /// One root slot plus one slot when swap is enabled.
-    pub nbd_slot_need: u32,
     pub session_id: SessionId,
     pub spec: SessionSpec,
     pub mem_budget_mib: i64,
@@ -60,10 +58,13 @@ pub struct SessionCreateWriteSet {
     /// KEK-sealed BEFORE this call — async crypto has no place inside a DB
     /// transaction. `None` when there are no per-request secret overrides.
     pub sealed_secrets: Option<SessionSecrets>,
+    /// The values named by the policy's `session_value` entries, KEK-sealed before this
+    /// call like `sealed_secrets`. `None` when the request gave none.
+    pub sealed_credential_values: Option<SessionSecrets>,
     /// ADR 0056: profile-granted capabilities, already parsed + validated.
     pub capabilities: Vec<Capability>,
     /// ADR 0056 (B′): the compiled integration policy, pre-serialized to
-    /// JSON (mirrors `bind_session_integration_policy`'s wire shape).
+    /// JSON, stored verbatim in `session_integration_policy`.
     pub integration_policy_json: Option<String>,
     /// ADR 0077 phase 3: the session's boot inputs as ONE persisted
     /// document — `selected_skills` (the TODO(P1-D) fix), `selected_harness`
@@ -78,11 +79,13 @@ pub struct SessionCreateWriteSet {
     /// ADR 0106: human OAuth authorization, containing only the provider and
     /// opaque subject. Written atomically before a harness can attach.
     pub oauth_binding: Option<crate::types::oauth::SessionOAuthBinding>,
+    /// Operator labels, stored on the session row.
+    pub labels: crate::types::labels::SessionLabels,
 }
 
 /// One candidate host's fit verdict from
 /// [`MetadataStore::placement_no_fit_details`]. `reason` is a bounded
-/// vocabulary (metric-label safe): `nbd_slots` / `ram_full` / `cpu_full` /
+/// vocabulary (metric-label safe): `ram_full` / `cpu_full` /
 /// `unmeasured` (no allocatable measurement yet) / `not_lockable`
 /// (status/cordon changed between ranking and the pick) / `fits_now`
 /// (freed up since the failed pick — indicates a race, not a bug).
@@ -115,12 +118,87 @@ pub struct IdleScanCandidate {
     pub session_id: SessionId,
     pub sandbox_id: Option<crate::SandboxId>,
     pub host_id: Option<crate::HostId>,
-    /// Newest session_event time, falling back to the session's
-    /// created_at when no events exist yet.
-    pub last_event_at: chrono::DateTime<chrono::Utc>,
+    /// When the session last did something: see [`quiet_since`].
+    pub quiet_since: chrono::DateTime<chrono::Utc>,
     /// Kind of the newest event (`None` = no events yet).
     pub last_event_kind: Option<String>,
     pub shell_pinned_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Harness states that a harness announces again on every reattach.
+/// Every Firecracker snapshot resets vsock, so each checkpoint makes the
+/// harness reattach and log its current state again.
+pub const REANNOUNCED_EVENT_KINDS: [&str; 3] = ["harness_idle", "harness_parked", "harness_busy"];
+
+/// When a session last did something, from its events newest first
+/// (falling back to `created_at` when there are none), and the newest
+/// event's kind. A trailing run of one re-announced state counts from
+/// the run's first event: the later ones are reattaches, not activity.
+pub fn quiet_since<'a>(
+    newest_first: impl IntoIterator<Item = (&'a str, chrono::DateTime<chrono::Utc>)>,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> (chrono::DateTime<chrono::Utc>, Option<String>) {
+    let mut events = newest_first.into_iter();
+    let Some((kind, mut since)) = events.next() else {
+        return (created_at, None);
+    };
+    if REANNOUNCED_EVENT_KINDS.contains(&kind) {
+        for (_, at) in events.take_while(|(older, _)| *older == kind) {
+            since = at;
+        }
+    }
+    (since, Some(kind.to_owned()))
+}
+
+#[cfg(test)]
+mod quiet_since_tests {
+    use super::quiet_since;
+    use chrono::{DateTime, Duration, Utc};
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + Duration::seconds(secs)
+    }
+
+    #[test]
+    fn no_events_is_quiet_since_creation() {
+        assert_eq!(quiet_since([], at(5)), (at(5), None));
+    }
+
+    #[test]
+    fn a_run_of_one_reannounced_state_counts_from_its_first_event() {
+        let newest_first = [
+            ("harness_idle", at(40)),
+            ("harness_idle", at(30)),
+            ("harness_idle", at(20)),
+            ("run_completed", at(10)),
+        ];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(20), Some("harness_idle".into()))
+        );
+    }
+
+    #[test]
+    fn a_change_of_state_starts_a_new_run() {
+        let newest_first = [
+            ("harness_idle", at(40)),
+            ("harness_busy", at(30)),
+            ("harness_idle", at(20)),
+        ];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(40), Some("harness_idle".into()))
+        );
+    }
+
+    #[test]
+    fn other_kinds_count_from_the_newest_event() {
+        let newest_first = [("agent_message", at(40)), ("agent_message", at(30))];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(40), Some("agent_message".into()))
+        );
+    }
 }
 
 /// ADR 0103: the two durable-exec lifecycle markers in the session event
@@ -293,7 +371,7 @@ pub trait MetadataStore: Send + Sync {
     /// ADR 0090: reverse ownership lookup — which session (if any)
     /// currently binds `sandbox_id` on `host_id`? Answers the teardown
     /// reconciler's unknown-binding arm: a host-agent generation whose
-    /// in-memory binding table missed a sandbox (NBD rehydrate failed
+    /// in-memory binding table missed a sandbox (binding rehydrate failed
     /// mid-roll) must ask the coordinator before counting an orphan
     /// strike — local absence-of-binding is NOT ownership truth
     /// (2026-07-11 campaign: a healthy pidfd-reattached VM was SIGKILLed
@@ -316,7 +394,18 @@ pub trait MetadataStore: Send + Sync {
     /// included: the sandbox stays bound while the eviction pipeline
     /// runs) MUST be listed here, or a coord restart strands the
     /// session with an unroutable sandbox.
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError>;
+    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+        self.list_active_sessions_with_labels(&crate::types::labels::SessionLabels::default())
+            .await
+    }
+
+    /// The [`Self::list_active_sessions`] set, narrowed to sessions whose
+    /// labels hold every key=value pair of `selector`. An empty selector
+    /// returns the whole set.
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &crate::types::labels::SessionLabels,
+    ) -> Result<Vec<Session>, MetaError>;
 
     /// Diagnostic twin of the `reserve_and_persist_create` /
     /// `place_queued_session` 2D pick: for each candidate host, why the
@@ -332,7 +421,6 @@ pub trait MetadataStore: Send + Sync {
         _candidates: &[HostId],
         _mem_budget_mib: i64,
         _cpu_budget_vcpus: i32,
-        _nbd_slot_need: u32,
     ) -> Result<Vec<PlacementNoFit>, MetaError> {
         Ok(Vec::new())
     }
@@ -694,8 +782,8 @@ pub trait MetadataStore: Send + Sync {
     /// ADR 0047/0048: per-host reserved budget (Σ `mem_budget_mib` AND
     /// Σ `cpu_budget_vcpus` over the memory-reserving session states) —
     /// the read-side twin of `reserve_and_persist_create`'s aggregate, for the
-    /// capacity-soft resume/evac picker and the fleet view. Default impl
-    /// (mocks): empty map (no reservations).
+    /// capacity-soft resume/evac picker, the fleet view and the parking
+    /// headroom gate. Default impl (mocks): empty map (no reservations).
     async fn per_host_reserved(
         &self,
     ) -> Result<std::collections::HashMap<HostId, crate::types::host::ReservedBudget>, MetaError>
@@ -703,16 +791,12 @@ pub trait MetadataStore: Send + Sync {
         Ok(std::collections::HashMap::new())
     }
 
-    /// ADR 0009 reconcile pass: enumerate the `(session_id, sandbox_id,
-    /// status)` triples for every RESIDENT session (any
-    /// `reserves_host_memory` state — a paused `parked` VM is exactly as
-    /// resident as an `active` one) assigned to `host_id` whose
-    /// `sandbox_id` is populated. The reconcile pass intersects this
-    /// against the host's heartbeat-reported `running_sandboxes` (which
-    /// is the backend's whole live set, not just Active). Was
-    /// `status='active'`-only until 2026-07-21 (status-set audit
-    /// finding 3): a vanished parked VM accrued no strikes and never
-    /// flipped HostLost.
+    /// The `(session_id, sandbox_id, status)` triples for every RESIDENT
+    /// session (any `reserves_host_memory` state; a paused `parked` VM is
+    /// as resident as an `active` one) bound to `host_id`. The reconcile
+    /// pass intersects this against the host's reported
+    /// `running_sandboxes`; the register handler hands it to a restarted
+    /// host as its rehydrate list.
     ///
     /// The listing is the full resident set; each caller filters to the
     /// statuses its own semantics need — reconcile strikes only
@@ -741,6 +825,14 @@ pub trait MetadataStore: Send + Sync {
                 _ => None,
             })
             .collect())
+    }
+
+    /// The `(mem_budget_mib, cpu_budget_vcpus)` the session reserves: the
+    /// figures its VM was created with, which every later restore of that
+    /// VM keeps. `None` when the row records no memory budget. The default
+    /// is `None` (mocks carry no budgets).
+    async fn session_budget(&self, _id: SessionId) -> Result<Option<(i64, i32)>, MetaError> {
+        Ok(None)
     }
 
     /// ADR 0048 C8: the RESIDENT assignments on `host_id` WITH their
@@ -782,59 +874,6 @@ pub trait MetadataStore: Send + Sync {
         Ok(DeleteHostOutcome::Deleted)
     }
 
-    /// ADR 0016 Phase B commit 7 — restart-time rehydration source.
-    /// Returns one record per session with a VM resident on
-    /// `host_id` (any [`SessionState::reserves_host_memory`] state
-    /// with `sandbox_id` bound — NOT just `Active`: a rung-parked
-    /// `Evicting` session's paused VM survives a host-agent pod roll
-    /// exactly like an active one, and session 731df805 (2026-07-17)
-    /// showed what excluding it does — the successor pod's rehydrate
-    /// pass never re-claims the parked survivor's NBD device, the
-    /// stale-binding sweep then disconnects the live rootfs, and the
-    /// un-pause resumes the guest onto a dead data plane), including
-    /// the effective disk manifest the host should rebuild
-    /// `ChunkedDiskBackend` from: the newer of
-    /// `sessions.live_disk_manifest_*` (last FlushScheduler publish)
-    /// and the latest recoverable snapshot's `disk_manifest`.
-    /// Same resolver semantic as `effective_resume_disk_manifest`
-    /// (commit 6); kept server-side so the host issues one query
-    /// per restart instead of N+1 round-trips.
-    ///
-    /// Default impl: scans `list_active_sessions()` + walks
-    /// `list_session_snapshots(...)` per row. Postgres overrides
-    /// with a single LEFT JOIN. The default exists so test mocks
-    /// without a snapshot index still satisfy the trait.
-    ///
-    /// `Option<ManifestRef>` is `None` when:
-    /// - The session never published a live manifest AND has no
-    ///   recoverable snapshot — legacy session or sandbox without
-    ///   chunked-disk tracking. Host skips rehydration (no
-    ///   `attach_chunked_disk` to call).
-    /// - The session's status changed mid-query (defensive).
-    async fn list_resident_sandboxes_on_host_with_disk_manifest(
-        &self,
-        host_id: HostId,
-    ) -> Result<Vec<(SessionId, SandboxId, Option<ManifestRef>)>, MetaError> {
-        let all = self.list_active_sessions().await?;
-        let mut out = Vec::new();
-        for s in all {
-            if !s.status.reserves_host_memory() {
-                continue;
-            }
-            let (Some(h), Some(sb)) = (s.host_id, s.sandbox_id) else {
-                continue;
-            };
-            if h != host_id {
-                continue;
-            }
-            // Pick newer of live vs. latest snapshot. The default
-            // impl can't cheaply query "latest snapshot"; default
-            // to live_disk_manifest only and let PgMeta's override
-            // do the JOIN.
-            out.push((s.id, sb, s.live_disk_manifest));
-        }
-        Ok(out)
-    }
     /// ADR 0015 M2: the single validated entry point for `UPDATE
     /// sessions SET status = ...`. Reads the current state, runs
     /// [`SessionState::try_transition_to`] against `target`, and
@@ -908,7 +947,7 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<(), MetaError>;
 
     /// ADR 0073 phase 4: one row per Active+bound session for the idle
-    /// scan — newest event (kind + time), host, and the shell pin. The
+    /// scan — newest event kind, [`quiet_since`], host, and the shell pin. The
     /// detector classifies soft/hard client-side so the TTL policy
     /// lives in one place.
     async fn list_idle_scan_candidates(
@@ -1095,6 +1134,20 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<bool, MetaError> {
         let _ = (op_id, epoch, backoff, error);
         Ok(true)
+    }
+
+    /// A fixed-cadence wait, not a failure: requeue as
+    /// [`Self::op_requeue_with_backoff`] does and give back the attempt the
+    /// claim counted, so the wait does not grow a later backoff or spend
+    /// an attempt budget. Fenced.
+    async fn op_requeue_wait(
+        &self,
+        _op_id: i64,
+        _epoch: i64,
+        _delay: std::time::Duration,
+        _reason: &str,
+    ) -> Result<bool, MetaError> {
+        unimplemented!("op_requeue_wait")
     }
 
     /// Make every QUEUED op of `kind` for this session due now
@@ -1319,11 +1372,9 @@ pub trait MetadataStore: Send + Sync {
         ))
     }
 
-    /// A set returns the new binding epoch; a clear returns None.
-    /// A stale fence returns Conflict. Both writes reset missing-sandbox strikes;
-    /// a clear also removes the live manifest and bumps chunk_generation.
-    /// Fenced sandbox (re)bind — subsumes `rebind_session_guarded`'s
-    /// bespoke expected-state list with the one epoch predicate.
+    /// Fenced sandbox (re)bind. A set returns the new binding epoch; a
+    /// clear returns None; a stale fence returns Conflict. Both reset the
+    /// missing-sandbox strikes.
     async fn fenced_assign_sandbox(
         &self,
         session_id: SessionId,
@@ -1438,7 +1489,7 @@ pub trait MetadataStore: Send + Sync {
     /// for a session back to due (`not_before := now`), for when fresh
     /// evidence (an attach signal, a heartbeat disagreement) proves the
     /// wait is pointless — e.g. a row waiting out `ACK_TIMEOUT` after a
-    /// forward into a dead harness link (prod 7eddce62). Returns the
+    /// forward into a dead harness link. Returns the
     /// number of rows moved. Two REQUIRED properties: (a) `attempts` is
     /// NEVER bumped — this cancels a provably-pointless wait, it is not
     /// a delivery try, and a bump would inflate `failure_backoff` for
@@ -1965,7 +2016,7 @@ pub trait MetadataStore: Send + Sync {
     /// Returns `Ok(false)` when the op executor has been fenced by a
     /// successor's re-claim (the epoch moved) — NOTHING is written, so a
     /// reclaimed-out predecessor can never land a phantom `recoverable` row
-    /// a resume would later pick (the 89f7984d durability-lie class). The
+    /// a resume would later pick. The
     /// op-driven capture sites (idle eviction, manual snapshot) use this
     /// instead of the plain insert; the host-heartbeat reconcile and
     /// image-enable base captures keep [`record_snapshot`] (not op-fenced).
@@ -2084,35 +2135,9 @@ pub trait MetadataStore: Send + Sync {
         Ok(None)
     }
 
-    /// Enumerate every disk `manifest_id` referenced by a live
-    /// snapshot row. Today's sole caller is `reap_materialize_dir`,
-    /// which uses the result as the "do not delete" filter when
-    /// pruning assembled `<manifest_id>-vN.ext4` files on hosts.
-    /// (The chunk-store GC that previously consumed this set was
-    /// removed 2026-05-23 — see ADR 0015 M5.)
-    ///
-    /// Returns DISTINCT ids; versions aren't surfaced. Default
-    /// `Ok(vec![])` keeps in-memory test impls quiet — the real
-    /// query lives in `engram-postgres`.
-    async fn list_live_disk_manifest_ids(&self) -> Result<Vec<uuid::Uuid>, MetaError> {
-        Ok(Vec::new())
-    }
-
-    /// Symmetric memory-side companion to
-    /// `list_live_disk_manifest_ids`. Currently unused by any
-    /// in-tree caller after the chunk-store GC was removed, but
-    /// kept on the trait so a future reintroduction has a
-    /// pre-shaped seam.
-    async fn list_live_memory_manifest_ids(&self) -> Result<Vec<uuid::Uuid>, MetaError> {
-        Ok(Vec::new())
-    }
-
-    /// ADR 0016 Phase C: pin-set source #3 — every recoverable
-    /// snapshot's root and swap `ManifestRef` pair (id + version). Unlike
-    /// `list_live_disk_manifest_ids` (which returns Uuid-only for
-    /// the `reap_materialize_dir` reaper), the pin-set query needs
-    /// the version so `chunk_store.get_manifest` reads the exact
-    /// manifest that snapshot row depends on.
+    /// Pin-set source: every recoverable snapshot's root and swap
+    /// `ManifestRef` pair (id + version), so `chunk_store.get_manifest`
+    /// reads the exact manifest that snapshot row depends on.
     ///
     /// Filtered to `recoverable=true` per the ADR's pin-set
     /// definition: non-recoverable snapshot rows are informational
@@ -3097,6 +3122,15 @@ pub trait MetadataStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The disk manifest of every non-terminal capture job, without
+    /// duplicates — the `HeartbeatAck.capturing_disk_manifests` source.
+    /// Hosts stage these as image volumes while the capture runs, so the
+    /// captured disk stages as a delta over them. Read every heartbeat
+    /// tick. Default: empty.
+    async fn capturing_disk_manifests(&self) -> Result<Vec<ManifestRef>, MetaError> {
+        Ok(Vec::new())
+    }
+
     /// Active (non-terminal) job assignments currently on `host` — the
     /// `HeartbeatAck.capture_assignments` source, read every heartbeat
     /// regardless of whether any capture jobs exist fleet-wide.
@@ -3246,16 +3280,25 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Option<SessionSecrets>, MetaError>;
     async fn delete_session_secrets(&self, session_id: SessionId) -> Result<(), MetaError>;
 
+    /// The sealed values named by the session policy's `session_value` entries
+    /// (`session_credential_values`), or `None` when the create gave none or
+    /// the session is terminal. The row is written inside
+    /// `reserve_and_persist_create`'s transaction and deleted by the store
+    /// in the same transaction as the session's terminal transition.
+    async fn get_session_credential_values(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError>;
+
     // ---- session capabilities (ADR 0056) ----
     //
     // The `(provider, action, resource)` grants a profile declared, bound
     // to the session at create (`session_capabilities`). The broker reads
-    // them to clamp every guest credential/action request. Default impls so
-    // stores that don't model capabilities (test doubles) compile unchanged;
-    // `PostgresStore` is the authority. `bind` is idempotent and a no-op on
-    // an empty set — both create paths (boot + enqueue) call it, and the
-    // queued-then-booted re-prepare carries an empty set (the rows were
-    // bound at enqueue), so the no-op preserves them.
+    // them to clamp every guest credential/action request. `PostgresStore`
+    // is the authority, and every store states what `get` returns. `bind`
+    // is idempotent and a no-op on an empty set: both create paths (boot +
+    // enqueue) call it, and the queued-then-booted re-prepare carries an
+    // empty set (the rows were bound at enqueue), so the no-op keeps them.
     async fn bind_session_capabilities(
         &self,
         session_id: SessionId,
@@ -3267,33 +3310,18 @@ pub trait MetadataStore: Send + Sync {
     async fn get_session_capabilities(
         &self,
         session_id: SessionId,
-    ) -> Result<Vec<Capability>, MetaError> {
-        let _ = session_id;
-        Ok(Vec::new())
-    }
+    ) -> Result<Vec<Capability>, MetaError>;
 
     // ---- session integration policy (ADR 0056 B′) ----
     //
     // The orchestrator-compiled per-session policy, persisted verbatim as its
     // JSON string so the queued re-prepare + resume can rebuild the egress
-    // injects without the orchestrator. One blob per session (upsert). Default
-    // impls (no-op / None) so test doubles compile; `PostgresStore` is the
-    // authority.
-    async fn bind_session_integration_policy(
-        &self,
-        session_id: SessionId,
-        policy_json: &str,
-    ) -> Result<(), MetaError> {
-        let _ = (session_id, policy_json);
-        Ok(())
-    }
+    // injects without the orchestrator. One blob per session, written by
+    // `reserve_and_persist_create`'s transaction.
     async fn get_session_integration_policy(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<String>, MetaError> {
-        let _ = session_id;
-        Ok(None)
-    }
+    ) -> Result<Option<String>, MetaError>;
 
     /// ADR 0062: the session's persisted harness selection, or `None`. The
     /// write happens inside `reserve_and_persist_create`'s transaction
@@ -3306,47 +3334,15 @@ pub trait MetadataStore: Send + Sync {
         Ok(None)
     }
 
-    /// ADR 0016 Phase B: write the host's freshly-flushed disk
-    /// manifest into `sessions.live_disk_manifest_*`, gated by a
-    /// `sandbox_id` match so a stale publish from a destroyed
-    /// sandbox can't clobber a fresh binding. Bumps
-    /// `chunk_generation` in the same transaction on `Applied` so
-    /// Phase C's GC barrier sees an atomic step from "old pin set
-    /// → write → new pin set" (no mid-sweep window where the new
-    /// manifest exists but the generation hasn't ticked).
-    ///
-    /// `DroppedStale` means the UPDATE matched zero rows — either
-    /// the session was destroyed between flush and publish, or the
-    /// sandbox was rebound. Coord-side handler logs a `warn!` with
-    /// the mismatch and returns 200 to the host (the host shouldn't
-    /// retry; the staleness is structural).
-    ///
-    /// Default returns `Applied` and does nothing, so test mocks
-    /// don't need to plumb the columns until they exercise Phase B.
-    async fn update_live_disk_manifest(
-        &self,
-        _session_id: SessionId,
-        _sandbox_id: SandboxId,
-        _manifest_ref: ManifestRef,
-    ) -> Result<UpdateOutcome, MetaError> {
-        Ok(UpdateOutcome::Applied)
-    }
-
-    /// ADR 0016 Phase C support: read the one-row `chunk_generation`
-    /// counter. Phase C's GC sweep reads this before listing the
-    /// pin set and again at the end; if it ticked, the sweep
-    /// restarts with a fresh pin set. Default `0` so non-PG
-    /// backends don't have to track it.
+    /// Read the one-row `chunk_generation` counter: the GC promote pass
+    /// re-checks its candidates when it ticks. Default `0` for stores
+    /// that do not track it.
     async fn chunk_generation(&self) -> Result<u64, MetaError> {
         Ok(0)
     }
 
-    /// ADR 0016 Phase C: bump `chunk_generation` independent of a
-    /// flush. Used by `enable_image` and `record_snapshot` writes
-    /// (commit 2 of the Phase C chain) to keep the barrier complete
-    /// across all manifest-lineage-producing paths, not just live
-    /// disk flushes. Default is a no-op so non-PG backends opt out
-    /// cleanly. PG override increments the single row.
+    /// Barrier bump for manifest-lineage writes (`enable_image`,
+    /// `record_snapshot`). Default no-op for stores that do not track it.
     async fn bump_chunk_generation(&self) -> Result<(), MetaError> {
         Ok(())
     }
@@ -3397,21 +3393,6 @@ pub trait MetadataStore: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// ADR 0016 Phase C: enumerate every `(live_disk_manifest_id,
-    /// live_disk_manifest_version)` pair currently advertised by a
-    /// session row. Pin-set source #2 (the other two are
-    /// `list_enabled_image_disk_manifest_ids` and
-    /// `list_live_disk_manifest_ids` / `list_live_memory_manifest_ids`
-    /// over snapshots).
-    ///
-    /// Returns DISTINCT (id, version) tuples wrapped as `ManifestRef`.
-    /// Default `Ok(vec![])` keeps in-memory mocks quiet; PG impl
-    /// runs an indexed `WHERE live_disk_manifest_id IS NOT NULL`
-    /// query against the partial index added by migration 0034.
-    async fn list_live_session_disk_manifest_ids(&self) -> Result<Vec<ManifestRef>, MetaError> {
-        Ok(Vec::new())
-    }
-
     /// ADR 0016 Phase C: upsert a chunk into the GC candidate table.
     /// Idempotent under `ON CONFLICT (content_hash) DO UPDATE SET
     /// last_seen_at = now()` so re-seeing a candidate refreshes the
@@ -3458,6 +3439,19 @@ pub trait MetadataStore: Send + Sync {
         Ok(Some(0))
     }
 
+    /// Persist the shard cursor and renew the sweep lease, keeping it.
+    /// The sweep calls this when its mark pass ends, so a sweep that dies
+    /// in its promote pass still advances the cursor. Guarded on
+    /// `claimant`, like the release. Default (mock): no-op.
+    async fn checkpoint_chunk_gc_sweep(
+        &self,
+        claimant: &str,
+        next_shard: u32,
+    ) -> Result<(), MetaError> {
+        let _ = (claimant, next_shard);
+        Ok(())
+    }
+
     /// Persist the shard cursor and release the sweep lease. Guarded on
     /// `claimant` so a stale holder that was taken over cannot clobber
     /// the new holder's cursor. Idempotent. Default (mock): no-op.
@@ -3493,14 +3487,11 @@ pub trait MetadataStore: Send + Sync {
     /// Expired candidates whose `content_hash` falls in `[lo, hi)`.
     ///
     /// The shard-scoped form of [`Self::list_expired_gc_candidates`].
-    /// Deliberately UNORDERED: the range predicate rides the
-    /// `content_hash` primary key, and adding `ORDER BY first_seen_at`
-    /// would force a sort of the whole range. Ordering only ever bought
-    /// oldest-first fairness, which shard-scoped promotion supersedes —
-    /// every shard is visited each cycle regardless.
-    ///
-    /// Verified against the 67M-row prod table: Bitmap Index Scan on
-    /// `chunk_gc_candidates_pkey`, no sort.
+    /// Ascending by `content_hash`, the primary key's own order, so a
+    /// caller pages by key: the next page starts just after the last hash
+    /// returned. Restarting each page at the shard's start would walk the
+    /// index entries of every row the earlier pages deleted, dead until
+    /// vacuum, so each page would cost more than the one before.
     async fn list_expired_gc_candidates_in_range(
         &self,
         _cutoff: chrono::DateTime<chrono::Utc>,
@@ -3870,17 +3861,4 @@ pub struct GcCandidateRow {
     pub content_hash: [u8; 32],
     pub first_seen_at: chrono::DateTime<chrono::Utc>,
     pub last_seen_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// Outcome of [`MetadataStore::update_live_disk_manifest`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UpdateOutcome {
-    /// The session row was updated and `chunk_generation` ticked.
-    /// Coord handler logs `info!`; host's coalescing mpsc moves on.
-    Applied,
-    /// The UPDATE matched zero rows — `sessions.sandbox_id !=
-    /// publish.sandbox_id` (destroyed/rebound) or the session is
-    /// gone. Coord handler logs `warn!` with the mismatch fields;
-    /// host shouldn't retry.
-    DroppedStale,
 }

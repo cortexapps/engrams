@@ -564,6 +564,7 @@ const fakeConnections: IntegrationConnectionStore = {
     provider: id.startsWith("default-") ? id.slice(8) : "gcp",
     displayName: id,
     isDefault: id.startsWith("default-"),
+    genericOidcIssuer: true,
     config: {},
     enabled: true,
     testedAt: new Date(0),

@@ -33,9 +33,11 @@ service IntegrationService {
   rpc UploadConnectorLogo(UploadConnectorLogoRequest) returns (UploadConnectorLogoResponse);
   // Admin-only: test a connector's credential. Builds the resolved spec from the
   // registry and delegates the actual unseal/mint + benign GET to the coordinator
-  // (MintService.RunConnectorTest). `draft_values` carries an about-to-be-saved
-  // credential to test before sealing (inject: the single value under any key;
-  // mint: the field map); empty tests the stored credential.
+  // (IntegrationOpService.RunIntegrationOp). `draft_values` carries an
+  // about-to-be-saved credential to test before sealing (inject: the single
+  // value under any key; mint: the field map); empty tests the stored
+  // credential. A federated connector holds no secret: the orchestrator runs
+  // the token exchange and the probe itself.
   rpc TestConnector(TestConnectorRequest) returns (TestConnectorResponse);
   // Admin-only: store the values of a connector's declared `settings` (non-
   // secret parameters such as the API host a regional or self-hosted provider
@@ -52,6 +54,9 @@ service IntegrationService {
   rpc TestConnection(TestConnectionRequest) returns (TestConnectionResponse);
   rpc SetConnectionEnabled(SetConnectionEnabledRequest) returns (SetConnectionEnabledResponse);
   rpc GetGoogleCloudSetup(GetGoogleCloudSetupRequest) returns (GetGoogleCloudSetupResponse);
+  // Admin-only: the values an identity provider needs to trust a federated
+  // connection of this deployment.
+  rpc GetConnectionSetup(GetConnectionSetupRequest) returns (GetConnectionSetupResponse);
 }
 
 message GoogleCloudConnectionConfig {
@@ -76,8 +81,16 @@ message IntegrationConnection {
   string tested_at = 6;
   string created_at = 7;
   string updated_at = 8;
+  // Set for a Google Cloud connection, for clients that predate `config_json`.
   GoogleCloudConnectionConfig google_cloud = 9;
   bool is_default = 10;
+  // The connection's setting values as JSON: {"settings": {"<name>": "<value>"}}.
+  // The names are the connector's `settings`.
+  string config_json = 11;
+  // False for a connection whose identity provider still trusts the issuer
+  // path that only Google Cloud connections had. Such a connection keeps that
+  // issuer until an administrator moves it (UpdateConnection.use_generic_issuer).
+  bool generic_oidc_issuer = 12;
 }
 
 message ListConnectionsRequest {}
@@ -87,7 +100,10 @@ message CreateConnectionRequest {
   string alias = 1;
   string provider = 2;
   string display_name = 3;
+  // Read only when `config_json` is empty.
   GoogleCloudConnectionConfig google_cloud = 4;
+  // The setting values, in the form of IntegrationConnection.config_json.
+  string config_json = 5;
 }
 message CreateConnectionResponse { IntegrationConnection connection = 1; }
 
@@ -95,14 +111,25 @@ message UpdateConnectionRequest {
   string id = 1;
   string alias = 2;
   string display_name = 3;
+  // Read only when `config_json` is empty.
   GoogleCloudConnectionConfig google_cloud = 4;
+  // The setting values, in the form of IntegrationConnection.config_json.
+  string config_json = 5;
+  // Move the connection to the deployment's issuer. The identity provider
+  // must trust that issuer before the next test. False keeps the current one.
+  bool use_generic_issuer = 6;
 }
 message UpdateConnectionResponse { IntegrationConnection connection = 1; }
 
 message DeleteConnectionRequest { string id = 1; }
 message DeleteConnectionResponse { bool deleted = 1; }
 
-message TestConnectionRequest { string id = 1; }
+message TestConnectionRequest {
+  string id = 1;
+  // The profile to mint as. Required when the connector's subject scope is
+  // "profile"; the profile must grant the connection.
+  string profile_id = 2;
+}
 message TestConnectionResponse { bool ok = 1; string message = 2; }
 
 message SetConnectionEnabledRequest { string id = 1; bool enabled = 2; }
@@ -116,6 +143,35 @@ message GetGoogleCloudSetupResponse {
   string connection_attribute = 4;
   string gcloud_script = 5;
   string terraform = 6;
+}
+
+message GetConnectionSetupRequest {
+  // The connection id (for a singleton connector, its default connection).
+  string id = 1;
+  // The profile to compute the subject for. Used only when the subject scope
+  // is "profile".
+  string profile_id = 2;
+}
+message GetConnectionSetupResponse {
+  string issuer = 1;
+  string jwks_uri = 2;
+  // Empty while a setting that the audience refers to has no value.
+  string audience = 3;
+  // "connection" | "profile" | "session".
+  string subject_scope = 4;
+  // The exact `sub` claim. Empty for the "session" scope, where each session
+  // has its own subject, and for the "profile" scope without a `profile_id`.
+  string subject = 5;
+  // The form of the subject, with placeholders, for the scopes where `subject`
+  // is empty.
+  string subject_format = 6;
+  // A shell script that configures the provider side, when the connector has one.
+  string script = 7;
+  // The same configuration as Terraform, when the connector has one.
+  string terraform = 8;
+  // The issuer of a connection that the deployment creates now. It differs
+  // from `issuer` while the connection still uses an older issuer.
+  string current_issuer = 9;
 }
 
 message Connector {
@@ -198,12 +254,15 @@ message CatalogCapability {
   // For a host-less operation, the kind of endpoint that makes it usable:
   // "google-api" | "non-google-api". Empty for a curated operation.
   string endpoint_rule = 6;
+  // The connection setting that must have a value for the operation to be
+  // usable. Empty when the operation needs none.
+  string requires_setting = 7;
 }
 
 message ProviderCatalogEntry {
   string provider = 1;
   ConnectorDisplay display = 2;
-  string credential_source = 3; // "mint" | "inject"
+  string credential_source = 3; // "mint" | "inject" | "federated"
   repeated string hosts = 4;
   repeated CatalogCapability capabilities = 5;
   // Stable opaque ID for the provider's existing singleton credential slot.
@@ -273,6 +332,9 @@ message TestConnectorRequest {
   // e.g. the API host; a setting not present here uses the stored value, else
   // the connector's default.
   map<string, string> draft_settings = 3;
+  // The profile to mint as, for a federated connector whose subject scope is
+  // "profile". It must grant the connector.
+  string profile_id = 4;
 }
 
 message TestConnectorResponse {
@@ -283,8 +345,9 @@ message TestConnectorResponse {
 message SetConnectorSettingsRequest {
   string provider = 1;
   // Setting name → value. Every declared setting is validated against its
-  // facet (a `host` setting must be a bare hostname); an unknown name is
-  // rejected. Omitted settings are cleared back to their defaults.
+  // facet (a `host` setting must be a bare hostname; a `hosts` setting is
+  // exact hostnames joined by commas); an unknown name is rejected. Omitted
+  // settings are cleared back to their defaults.
   map<string, string> settings = 2;
 }
 

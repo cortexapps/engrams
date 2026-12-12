@@ -9,13 +9,7 @@ import {
 import type { EnableJob } from "../lib/types";
 import type { EnableJob as ProtoEnableJob } from "../gen/engram/app/v1/image_pb";
 
-// ADR 0036: enabling an image is asynchronous. POST returns 202 with
-// an EnableJob; the coordinator's scanner drives the pipeline
-// (pending → materializing → capturing → prestaging → ready | failed,
-// "prestaging" added by the ADR 0036 amendment / issue #538), updating
-// `chunks_done/chunks_total` as chunks materialize. This hook polls
-// the job list while anything is in flight — REAL progress from the
-// server, replacing the old wall-clock-driven stage guesser.
+// Image enable jobs report progress from the coordinator.
 
 export const ENABLE_JOBS_KEY = createConnectQueryKey({
   schema: listEnableJobs,
@@ -46,7 +40,7 @@ function protoEnableJobToLegacy(j: ProtoEnableJob): EnableJob {
   };
 }
 
-export function isJobActive(job: EnableJob): boolean {
+export function isJobActive(job: { state: string }): boolean {
   return job.state !== "ready" && job.state !== "failed";
 }
 
@@ -64,16 +58,7 @@ export function useEnableJobs() {
       // Poll only while something is moving. 2s matches the
       // coordinator-side checkpoint cadence — faster would just
       // re-read the same counters.
-      refetchInterval: (q) => {
-        // q.state.data may be the raw ListEnableJobsResponse (with .jobs array)
-        // or the selected EnableJob[] depending on tanstack query internals.
-        // Handle both shapes safely.
-        const raw = q.state.data;
-        if (!raw) return false;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const jobs: EnableJob[] = Array.isArray(raw) ? raw : ((raw as any).jobs ?? []);
-        return jobs.some(isJobActive) ? 2000 : false;
-      },
+      refetchInterval: (q) => (q.state.data?.jobs.some(isJobActive) ? 2000 : false),
     },
   );
 

@@ -112,7 +112,7 @@ fn enter_runs_the_named_command() {
 
     type_str(&mut app, "/sessions");
     key(&mut app, KeyCode::Enter);
-    assert_eq!(app.screen, Screen::Sessions);
+    assert_eq!(app.screen(), Screen::Sessions);
 }
 
 #[test]

@@ -44,10 +44,10 @@ impl MetadataStore for MiniMeta {
                 mode: spec.mode,
                 last_active_at: Utc::now(),
                 last_event_at: None,
-                live_disk_manifest: None,
                 park_rung: 0,
                 parked_at: None,
                 suggested_title: None,
+                labels: Default::default(),
             },
         );
         Ok(id)
@@ -79,8 +79,17 @@ impl MetadataStore for MiniMeta {
             .cloned()
             .ok_or(MetaError::NotFound)
     }
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
-        Ok(self.sessions.lock().values().cloned().collect())
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &engram_core::types::SessionLabels,
+    ) -> Result<Vec<Session>, MetaError> {
+        Ok(self
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| selector.matches(&s.labels))
+            .cloned()
+            .collect())
     }
     async fn transition_session(
         &self,
@@ -264,6 +273,24 @@ impl MetadataStore for MiniMeta {
     }
     async fn delete_session_secrets(&self, _: SessionId) -> Result<(), MetaError> {
         Ok(())
+    }
+    async fn get_session_capabilities(
+        &self,
+        _: engram_core::SessionId,
+    ) -> Result<Vec<engram_core::types::capability::Capability>, engram_core::MetaError> {
+        Ok(Vec::new())
+    }
+    async fn get_session_credential_values(
+        &self,
+        _: engram_core::SessionId,
+    ) -> Result<Option<engram_core::types::SessionSecrets>, engram_core::MetaError> {
+        unreachable!("no dead-host test resolves a session_value entry")
+    }
+    async fn get_session_integration_policy(
+        &self,
+        _: engram_core::SessionId,
+    ) -> Result<Option<String>, engram_core::MetaError> {
+        Ok(None)
     }
 }
 

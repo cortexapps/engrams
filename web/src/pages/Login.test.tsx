@@ -1,3 +1,5 @@
+import { usePreviewBaseDomain } from "@/hooks/usePreviewBaseDomain";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -67,7 +69,11 @@ afterEach(() => {
 describe("Login — oauth mode", () => {
   it("shows the provider button and no password form", async () => {
     serveAuthConfig(OAUTH);
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     expect(await screen.findByRole("button", { name: "Continue with Google" })).toBeTruthy();
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(screen.queryByText("Sign up")).toBeNull();
@@ -76,7 +82,11 @@ describe("Login — oauth mode", () => {
   it("starts the round trip and navigates to the provider", async () => {
     serveAuthConfig(OAUTH);
     startOAuthSignIn.mockResolvedValue({ url: "https://accounts.google.com/o/oauth2/v2/auth?x=1" });
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     await userEvent.click(await screen.findByRole("button", { name: "Continue with Google" }));
 
     expect(startOAuthSignIn).toHaveBeenCalledWith({
@@ -94,7 +104,11 @@ describe("Login — oauth mode", () => {
     atLogin(search);
     serveAuthConfig(OAUTH);
     startOAuthSignIn.mockResolvedValue({ url: "https://idp.example/authorize" });
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     await userEvent.click(await screen.findByRole("button", { name: "Continue with Google" }));
     expect(startOAuthSignIn).toHaveBeenCalledWith(
       expect.objectContaining({ callbackURL: `${ORIGIN}/login${search}` }),
@@ -105,7 +119,11 @@ describe("Login — oauth mode", () => {
     atLogin("?next=https%3A%2F%2Fweb-abc.preview.example.com%2F");
     serveAuthConfig(OAUTH);
     getSession.mockResolvedValue({ data: { session: { id: "s" } } });
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     await waitFor(() =>
       expect(assign).toHaveBeenCalledWith("https://web-abc.preview.example.com/"),
     );
@@ -115,14 +133,22 @@ describe("Login — oauth mode", () => {
     atLogin("?next=https%3A%2F%2Fevil.example%2F");
     serveAuthConfig(OAUTH);
     getSession.mockResolvedValue({ data: { session: { id: "s" } } });
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
   });
 
   it("explains a refused sign-in and still offers the button", async () => {
     atLogin("?error=account_not_allowed");
     serveAuthConfig(OAUTH);
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     expect((await screen.findByRole("alert")).textContent).toMatch(/does not have access/);
     expect(screen.getByRole("button", { name: "Continue with Google" })).toBeTruthy();
   });
@@ -130,7 +156,11 @@ describe("Login — oauth mode", () => {
   it("shows the server's reason when the round trip cannot start", async () => {
     serveAuthConfig(OAUTH);
     startOAuthSignIn.mockResolvedValue({ error: "Invalid callbackURL" });
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     await userEvent.click(await screen.findByRole("button", { name: "Continue with Google" }));
     expect((await screen.findByRole("alert")).textContent).toBe("Invalid callbackURL");
     expect(assign).not.toHaveBeenCalled();
@@ -140,7 +170,11 @@ describe("Login — oauth mode", () => {
 describe("Login — password mode", () => {
   it("sign-up open: the form, with the registration toggle", async () => {
     serveAuthConfig({ mode: "password", passwordAuth: true, signup: true });
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     expect(await screen.findByLabelText("Password")).toBeTruthy();
     expect(screen.getByText("Sign up")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Continue with/ })).toBeNull();
@@ -148,7 +182,11 @@ describe("Login — password mode", () => {
 
   it("sign-up closed: the form, without the registration toggle", async () => {
     serveAuthConfig({ mode: "password", passwordAuth: true, signup: false });
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     expect(await screen.findByLabelText("Password")).toBeTruthy();
     expect(screen.queryByText("Sign up")).toBeNull();
   });
@@ -157,7 +195,11 @@ describe("Login — password mode", () => {
 describe("Login — iap mode", () => {
   it("renders no door", async () => {
     serveAuthConfig({ mode: "iap", passwordAuth: false, signup: false });
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     expect(await screen.findByText("Single sign-on")).toBeTruthy();
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(screen.queryByRole("button", { name: /Continue with/ })).toBeNull();
@@ -169,7 +211,11 @@ describe("Login — posture unavailable", () => {
   // form on an OAuth deployment), so the failure is shown as a failure.
   it("shows the failure and retries on request", async () => {
     serveAuthConfig("fail");
-    render(<Login />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Login />
+      </QueryClientProvider>,
+    );
     expect(await screen.findByText("Sign-in is unavailable")).toBeTruthy();
     expect(screen.queryByLabelText("Password")).toBeNull();
 
@@ -177,4 +223,20 @@ describe("Login — posture unavailable", () => {
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("button", { name: "Continue with Google" })).toBeTruthy();
   });
+});
+
+it("shares auth config between sign-in and preview hints", async () => {
+  serveAuthConfig(OAUTH);
+  function PreviewHint() {
+    return <p>{usePreviewBaseDomain()}</p>;
+  }
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Login />
+      <PreviewHint />
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByRole("button", { name: "Continue with Google" })).toBeTruthy();
+  expect(screen.getByText("preview.example.com")).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(1);
 });

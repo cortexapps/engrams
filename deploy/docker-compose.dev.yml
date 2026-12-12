@@ -51,8 +51,8 @@ services:
       retries: 10
 
   # Local OCI registry for dev. Anonymous pull/push over plaintext HTTP.
-  # Engram's OCI client allows HTTP only when the registry host is a
-  # loopback address, so this is safe-by-construction for dev only.
+  # Engram's OCI client allows HTTP only to a loopback registry host, and
+  # only when ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1 (the Tiltfile sets it).
   # `engram image build --push localhost:5001/cortex/api` lands here;
   # `engram session create --image localhost:5001/cortex/api:warm-X`
   # pulls from here on the host-agent side.

@@ -1,3 +1,4 @@
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, PanelsTopLeft, Pencil } from "lucide-react";
@@ -290,13 +291,15 @@ export function SessionDetail() {
   }, [paneOpen, isMobile]);
 
   const transcript = (
-    <SessionThread
-      sessionId={id}
-      events={events}
-      status={session?.status}
-      streamingText={streamingText}
-      transcriptWindow={{ hasMore, loadingOlder, loadOlder, oldestIdx, opening }}
-    />
+    <ErrorBoundary key={id}>
+      <SessionThread
+        sessionId={id}
+        events={events}
+        status={session?.status}
+        streamingText={streamingText}
+        transcriptWindow={{ hasMore, loadingOlder, loadOlder, oldestIdx, opening }}
+      />
+    </ErrorBoundary>
   );
 
   // ADR 0107: the session is waiting on the user (a plan review or an

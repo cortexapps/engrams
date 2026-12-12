@@ -4,20 +4,17 @@
 //!   env var (base64-encoded). Used for dev (`just bootstrap` writes
 //!   the key into `.env`) and for prod deployments that source secrets
 //!   from k8s Secrets / Doppler / Vault into env.
-//! - [`GcpKmsProvider`]: stub for prod KMS-backed wrap/unwrap. Wired
-//!   when needed; placeholder today, mirroring `engram-secrets-gcp`.
+//! - [`GcpKmsProvider`]: unsupported KMS configuration; operations return errors.
 
 use async_trait::async_trait;
 use base64::Engine;
+use zeroize::Zeroizing;
 
 use crate::{CryptoError, MasterKeyProvider};
 
 /// 32-byte AES-256 key sourced from a process env var (base64).
 ///
-/// The wrap format is the simplest envelope: AES-256-GCM encrypt the
-/// DEK with a deterministic nonce derived from the DEK plaintext is
-/// **not** safe — instead we use a random 12-byte nonce per wrap and
-/// prepend it to the wrapped output. So `wrapped_dek` is laid out as:
+/// Each wrap uses a random 12-byte nonce, stored before the ciphertext:
 ///
 /// ```text
 ///   [0..12]   nonce_for_dek
@@ -28,7 +25,7 @@ use crate::{CryptoError, MasterKeyProvider};
 /// returns the plaintext DEK. Tag validation guarantees that wrapped
 /// values from a different KEK fail to unwrap.
 pub struct EnvVarKeyProvider {
-    key_bytes: [u8; 32],
+    key_bytes: Zeroizing<[u8; 32]>,
     key_id: String,
 }
 
@@ -37,18 +34,22 @@ impl EnvVarKeyProvider {
     /// holds). Padding-tolerant. Errors if the decoded length is not
     /// 32 bytes.
     pub fn from_base64(b64: &str, key_id: impl Into<String>) -> Result<Self, CryptoError> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
-            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64.trim()))
+        // Decode into owned zeroizing storage, including partial decode failures.
+        let mut bytes = Zeroizing::new(vec![0u8; b64.trim().len()]);
+        let len = base64::engine::general_purpose::STANDARD
+            .decode_slice(b64.trim(), &mut bytes[..])
+            .or_else(|_| {
+                base64::engine::general_purpose::STANDARD_NO_PAD
+                    .decode_slice(b64.trim(), &mut bytes[..])
+            })
             .map_err(|e| CryptoError::Provider(format!("base64 decode: {e}")))?;
-        if bytes.len() != 32 {
+        if len != 32 {
             return Err(CryptoError::Provider(format!(
-                "KEK must be 32 bytes after base64 decode, got {}",
-                bytes.len()
+                "KEK must be 32 bytes after base64 decode, got {len}"
             )));
         }
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(&bytes);
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        key_bytes.copy_from_slice(&bytes[..len]);
         Ok(Self {
             key_bytes,
             key_id: key_id.into(),
@@ -59,12 +60,12 @@ impl EnvVarKeyProvider {
     /// provider. Fails closed if the var is missing, empty, or not
     /// 32 bytes.
     pub fn from_env(var_name: &str) -> Result<Self, CryptoError> {
-        let raw = std::env::var(var_name).map_err(|_| {
+        let raw = Zeroizing::new(std::env::var(var_name).map_err(|_| {
             CryptoError::Provider(format!(
                 "required env var `{var_name}` is unset; \
                  generate a 32-byte key (base64) and export it before starting the coordinator"
             ))
-        })?;
+        })?);
         let key_id = format!("env:{var_name}:v1");
         Self::from_base64(&raw, key_id)
     }
@@ -72,14 +73,14 @@ impl EnvVarKeyProvider {
     /// For tests only. Skip the env-var dance.
     pub fn from_bytes(key_bytes: [u8; 32], key_id: impl Into<String>) -> Self {
         Self {
-            key_bytes,
+            key_bytes: Zeroizing::new(key_bytes),
             key_id: key_id.into(),
         }
     }
 
     fn cipher(&self) -> aes_gcm::Aes256Gcm {
         use aes_gcm::KeyInit;
-        aes_gcm::Aes256Gcm::new((&self.key_bytes).into())
+        aes_gcm::Aes256Gcm::new((&*self.key_bytes).into())
     }
 }
 
@@ -90,9 +91,6 @@ impl MasterKeyProvider for EnvVarKeyProvider {
         use rand::rngs::SysRng;
         use rand::TryRng;
 
-        // rand 0.10: the OS RNG is fallible (`TryRng`), where 0.9's
-        // `OsRng` panicked internally instead. Propagate — a wrap nonce
-        // must never come from a degraded source.
         let mut nonce = [0u8; 12];
         SysRng
             .try_fill_bytes(&mut nonce)
@@ -134,10 +132,7 @@ impl MasterKeyProvider for EnvVarKeyProvider {
     }
 }
 
-/// Stub for GCP KMS-backed wrap/unwrap. The real implementation calls
-/// `projects.locations.keyRings.cryptoKeys.encrypt` and `.decrypt`
-/// against a customer-managed key. Wired when needed; today returns
-/// errors, mirroring the `engram-secrets-gcp` stub pattern.
+/// Unsupported GCP KMS configuration. Wrap and unwrap return errors.
 pub struct GcpKmsProvider {
     key_id: String,
 }

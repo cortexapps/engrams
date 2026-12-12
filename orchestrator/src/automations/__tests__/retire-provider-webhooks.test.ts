@@ -100,6 +100,7 @@ function connection(provider: string): IntegrationConnectionRow {
     provider,
     displayName: `${provider} (default)`,
     isDefault: true,
+    genericOidcIssuer: true,
     config: {},
     enabled: true,
     testedAt: null,

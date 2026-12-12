@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { specRequest, SpecRequestError } from "@/lib/spec-api";
+import { apiRequest, ApiRequestError } from "@/lib/api-fetch";
 
 export interface SpecPublishQuestion {
   id: string;
@@ -54,7 +54,7 @@ export function specPublishKey(specId: string) {
 export function useSpecPublish(specId: string) {
   return useQuery({
     queryKey: specPublishKey(specId),
-    queryFn: () => specRequest<SpecPublishStatus>(`/specs/${specId}/publish`),
+    queryFn: () => apiRequest<SpecPublishStatus>(`/specs/${specId}/publish`),
     refetchInterval: (query) => {
       const data = query.state.data;
       const publish = data?.publish;
@@ -78,7 +78,7 @@ export function usePublishSpec(specId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: PublishSpecInput) =>
-      specRequest<SpecPublishStatus>(`/specs/${specId}/publish`, {
+      apiRequest<SpecPublishStatus>(`/specs/${specId}/publish`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -95,7 +95,7 @@ export function usePublishSpec(specId: string) {
 
 /** Read a refusal. The server can include the current questions with it. */
 export function specPublishRefusal(error: unknown): SpecPublishRefusal | null {
-  if (!(error instanceof SpecRequestError)) return null;
+  if (!(error instanceof ApiRequestError)) return null;
   const body = error.body;
   if (typeof body !== "object" || body === null || !("reason" in body)) return null;
   const reason = (body as { reason: unknown }).reason;

@@ -13,6 +13,7 @@
  * Injectable deps (getSession, store, images) for tests.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
 
@@ -57,12 +58,9 @@ import {
 import {
   grantsToCapabilities,
   resolveIntegrationGrants,
+  validateExtensionGrants,
   type ResolvedIntegrationGrant,
 } from "../integrations/grants.ts";
-import {
-  isProviderCapability,
-  validateProviderGrants,
-} from "../integrations/providers/index.ts";
 import { normalizeRepos, type DiscoveredRepo } from "./profile-repos.ts";
 import {
   discoverProfileRepos as runRepoDiscovery,
@@ -94,9 +92,7 @@ export interface HarnessCatalogClient {
   }>;
 }
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string; role?: string | null; email?: string | null } } | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export interface ProfileDeps {
   getSession?: GetSession;
@@ -277,9 +273,9 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
     deps?.getSession ??
     getSessionFromHeaders;
   const store: ProfileStore = deps?.store ?? makeProfileStore(getDb());
-  const images: ImagesClient = deps?.images ?? (defaultImages as unknown as ImagesClient);
+  const images: ImagesClient = deps?.images ?? defaultImages;
   const harnessCatalog: HarnessCatalogClient =
-    deps?.harnessCatalog ?? (defaultHarnessCatalog as unknown as HarnessCatalogClient);
+    deps?.harnessCatalog ?? defaultHarnessCatalog;
   const mountCatalog: MountCatalogClient = deps?.mountCatalog ?? defaultCatalog();
   // Lazy default: construct the store (and thus touch getDb()) only when a
   // handler actually reads connectors, so importing/registering without a DB
@@ -308,12 +304,12 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
         // The compile path needs the RICHER catalog view (auth env vars), so
         // the default wiring binds the production client, not the narrow
         // validation-only dep. Tests inject `discoverRepos` wholesale.
-        harnessCatalog: defaultHarnessCatalog as unknown as DiscoverReposDeps["harnessCatalog"],
+        harnessCatalog: defaultHarnessCatalog,
         connections,
         // The probe boots ownerless (programmatic credentials); user tokens
         // are never resolved.
         secrets: { get: async () => null, getAll: async () => ({}) },
-        sessions: defaultSessions as unknown as DiscoverReposDeps["sessions"],
+        sessions: defaultSessions,
       };
       return runRepoDiscovery(discoverDeps, profileId);
     });
@@ -418,13 +414,9 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
     // endpoint membership) is enforced at session-create — editing a
     // connection auto-disables it, and that must never block unrelated edits
     // of every profile that grants it.
-    validateProviderGrants(resolved);
+    validateExtensionGrants(resolved);
     const capabilities = grantsToCapabilities(resolved);
     for (const c of capabilities) {
-      // A named-connection capability is authorized by its CONNECTION, not by a
-      // connector in the registry, so the "which connector grants this?" check
-      // below does not apply to it.
-      if (isProviderCapability(c)) continue;
       if (builtInToolCapabilities.has(c)) continue;
       const parsed = parseCapability(c);
       if (!parsed) {

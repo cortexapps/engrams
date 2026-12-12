@@ -14,11 +14,11 @@
 // session query re-initialises from scratch and the router re-evaluates the
 // appLayoutRoute.beforeLoad guard with the fresh session.
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { authClient, startOAuthSignIn } from "@/lib/auth-client";
-import { API_BASE } from "@/lib/base";
+import { useAuthConfig } from "@/hooks/useAuthConfig";
 import { safeNextUrl, hasNextParam } from "@/lib/next-url";
-import { oauthErrorMessage, oauthReturnUrls, type AuthConfig } from "@/lib/sign-in";
+import { oauthErrorMessage, oauthReturnUrls } from "@/lib/sign-in";
 import { EngramMark } from "@/components/EngramMark";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -27,10 +27,7 @@ import { Label } from "@/components/ui/label";
 import { SkeletonRows } from "@/components/skeleton-rows";
 
 export function Login() {
-  // Auth posture from the server: `undefined` while loading, `"unavailable"`
-  // when the fetch failed. A failure is shown as a failure — guessing a door
-  // would render a form (or a button) that this deployment may not have.
-  const [authConfig, setAuthConfig] = useState<AuthConfig | "unavailable" | undefined>(undefined);
+  const { data: posture, isPending, isFetching, refetch } = useAuthConfig();
   const [mode, setMode] = useState<"sign-in" | "sign-up">("sign-in");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -40,27 +37,6 @@ export function Login() {
     oauthErrorMessage(window.location.search),
   );
   const [loading, setLoading] = useState(false);
-
-  const loadAuthConfig = useCallback(async (isCancelled: () => boolean = () => false) => {
-    try {
-      const res = await fetch(`${API_BASE}/auth-config`, { credentials: "include" });
-      if (!res.ok) throw new Error(`auth-config ${res.status}`);
-      const cfg = (await res.json()) as AuthConfig;
-      if (!isCancelled()) setAuthConfig(cfg);
-    } catch {
-      if (!isCancelled()) setAuthConfig("unavailable");
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    void loadAuthConfig(() => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [loadAuthConfig]);
-
-  const posture = typeof authConfig === "object" ? authConfig : undefined;
 
   // ADR 0118: a `?next=` arrival with a session already in place is a round
   // trip that is complete — the OAuth provider just returned the person here,
@@ -158,7 +134,7 @@ export function Login() {
           <span className="text-base font-semibold tracking-tight">engrams</span>
         </div>
 
-        {authConfig === undefined ? (
+        {isPending || (isFetching && !posture) ? (
           // Posture still loading — keep the chrome stable, no flash of a form.
           <Card className="w-full">
             <CardContent className="py-4">
@@ -174,13 +150,7 @@ export function Login() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <Button
-                className="w-full"
-                onClick={() => {
-                  setAuthConfig(undefined);
-                  void loadAuthConfig();
-                }}
-              >
+              <Button className="w-full" onClick={() => void refetch()}>
                 Try again
               </Button>
             </CardContent>

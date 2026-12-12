@@ -24,6 +24,7 @@ import {
   invalidateRegistry,
   connectorStatus,
   buildProviderCatalog,
+  powerAccess,
   defaultDisplayName,
   defaultIconMono,
   effectiveHosts,
@@ -786,7 +787,7 @@ describe("on-disk registry", () => {
         "GET /v1/postmortem_documents/*/content",
       ],
     };
-    const catalog = buildProviderCatalog(reg, new Map()).find((entry) => entry.provider === "incident_io");
+    const catalog = buildProviderCatalog(reg).find((entry) => entry.provider === "incident_io");
     expect(catalog?.display).toMatchObject({ name: "incident.io", category: "Incident management" });
     expect(catalog?.capabilities.map(({ action }) => action).sort())
       .toEqual(Object.keys(expectedRoutes).sort());
@@ -864,12 +865,35 @@ describe("on-disk registry", () => {
     expect(userScopes).toContain("chat:write");
     expect(reg.get("sentry")!.userCredential?.token?.hint).toContain("User Auth Tokens");
     expect(reg.get("github")!.userCredential?.oauth).toBeUndefined();
+    expect(reg.get("github")!.userCredential?.token?.identity).toEqual({
+      path: "/user",
+      map: { displayName: "login" },
+    });
     expect(reg.get("github")!.userCredential?.inject).toEqual({
       header: "Authorization",
       template: "Bearer {}",
     });
     // Multi-header connectors stay org-only.
     expect(reg.get("datadog")!.userCredential).toBeUndefined();
+  });
+
+  test("the shipped github metadata:read power reaches the repository, not every path below it", () => {
+    const globs = (capability: string) =>
+      compileIntegrationPolicy([capability]).injects
+        .filter((i) => i.methods.includes("GET"))
+        .flatMap((i) => i.path_globs);
+    const metadata = globs("github:metadata:read");
+    expect(metadata).toContain("segment-path:/repos/*/*");
+    expect(metadata).not.toContain("/repos/*");
+    // Every metadata glob is one exact path below the owner/name prefix.
+    for (const glob of metadata.filter((g) => g.startsWith("/repos/"))) {
+      expect(["/repos/*/languages", "/repos/*/topics", "/repos/*/contributors*", "/repos/*/collaborators*"]).toContain(glob);
+    }
+    expect(metadata.some((glob) => glob.includes("dependabot"))).toBe(false);
+    expect(globs("github:vulnerability_alerts:read")).toEqual([
+      "segment-path:/repos/*/*/dependabot/alerts",
+      "segment-path:/repos/*/*/dependabot/alerts/*",
+    ]);
   });
 
   test("the shipped datadog connector scopes REST and MCP header spellings to their hosts", () => {
@@ -1210,7 +1234,7 @@ describe("buildProviderCatalog", () => {
   const reg = registryOf(datadogRaw, githubRaw); // datadog logs:read (GET); github issues:write (POST)
 
   test("derives a member-safe, secret-free catalog with read/write access", () => {
-    const cat = buildProviderCatalog(reg, new Map());
+    const cat = buildProviderCatalog(reg);
     expect(cat.map((e) => e.provider)).toEqual(["datadog", "github"]); // sorted
     const dd = cat.find((e) => e.provider === "datadog")!;
     expect(dd.credentialSource).toBe("inject");
@@ -1223,8 +1247,19 @@ describe("buildProviderCatalog", () => {
     expect(JSON.stringify(cat)).not.toMatch(/secretRef|header|template|github_app|datadog-api-key/);
   });
 
+  test("a power's declared level decides its access, so POST-only APIs read", () => {
+    const cat = buildProviderCatalog(connectorRegistry());
+    const slack = cat.find((e) => e.provider === "slack")!;
+    const access = Object.fromEntries(slack.capabilities.map((c) => [c.action, c.access]));
+    expect(access["channels:read"]).toBe("read");
+    expect(access["users:read"]).toBe("read");
+    expect(access["chat:write"]).toBe("write");
+    expect(access["channels:manage"]).toBe("write");
+    expect(powerAccess("cloudsql.postgres.connect", "read")).toBe("read");
+  });
+
   test("carries the asset kind for an asset-bearing op (from the on-disk seeds)", () => {
-    const cat = buildProviderCatalog(connectorRegistry(), new Map());
+    const cat = buildProviderCatalog(connectorRegistry());
     const gh = cat.find((e) => e.provider === "github")!;
     expect(gh.capabilities.find((c) => c.action === "pulls:write")).toEqual({
       action: "pulls:write",
@@ -1527,6 +1562,35 @@ describe("user-scoped credentials (ADR 0115)", () => {
       expect(c.userCredential?.inject).toEqual({ header: "Authorization", template: "Bearer {}" });
     });
 
+    test("accepts a token identity probe against one of the connector's hosts", () => {
+      const withIdentity = {
+        ...acmeRaw,
+        userCredential: {
+          token: { hint: "x", identity: { path: "/me", map: { displayName: "login" } } },
+        },
+      };
+      expect(parseConnector(withIdentity, "acme").userCredential?.token).toEqual({
+        hint: "x",
+        identity: { path: "/me", map: { displayName: "login" } },
+      });
+    });
+
+    test("rejects a token identity probe that maps accountId or leaves the hosts", () => {
+      const token = (identity: unknown) => ({
+        ...acmeRaw,
+        userCredential: { token: { hint: "x", identity } },
+      });
+      expect(() =>
+        parseConnector(token({ path: "/me", map: { accountId: "id" } }), "t"),
+      ).toThrow(/must not map "accountId"/);
+      expect(() =>
+        parseConnector(token({ host: "evil.test", path: "/me", map: { displayName: "login" } }), "t"),
+      ).toThrow(/token.identity.host/);
+      expect(() => parseConnector(token({ path: "/me", map: {} }), "t")).toThrow(
+        /token.identity.map/,
+      );
+    });
+
     test("rejects an empty facet (no mode)", () => {
       expect(() => parseConnector({ ...acmeRaw, userCredential: {} }, "t")).toThrow(/at least one mode/);
     });
@@ -1645,7 +1709,7 @@ describe("user-scoped credentials (ADR 0115)", () => {
 
   describe("catalog projection", () => {
     test("surfaces modes + token hint, member-safe", () => {
-      const catalog = buildProviderCatalog(registryOf(acmeRaw, datadogRaw), new Map());
+      const catalog = buildProviderCatalog(registryOf(acmeRaw, datadogRaw));
       const acme = catalog.find((entry) => entry.provider === "acme");
       expect(acme?.userCredential).toEqual({
         oauth: false,
@@ -1809,7 +1873,7 @@ describe("settings facet", () => {
   test("rejects malformed settings", () => {
     const withSetting = (over: Record<string, unknown>) =>
       parseConnector({ ...acmeRaw, settings: [{ ...acmeRaw.settings[0], ...over }] }, "acme");
-    expect(() => withSetting({ kind: "string" })).toThrow(/"kind" must be "host"/);
+    expect(() => withSetting({ kind: "text" })).toThrow(/"kind" must be "host", "hosts", or "string"/);
     expect(() => withSetting({ name: "Api-Host" })).toThrow(/"name" must be an identifier/);
     expect(() => withSetting({ options: [{ value: "*.acme.com", label: "any" }] })).toThrow(/exact hostname/);
     expect(() => withSetting({ options: [{ value: "https://api.acme.com", label: "url" }] })).toThrow(/bare hostname/);
@@ -1904,9 +1968,8 @@ describe("settings facet", () => {
 
   test("buildProviderCatalog lists the effective host", () => {
     const reg = registryOf(acmeRaw);
-    const none = new Map();
-    expect(buildProviderCatalog(reg, none)[0]!.hosts).toEqual(["api.acme.com"]);
-    expect(buildProviderCatalog(reg, none, { acme: { api_host: "api.eu.acme.com" } })[0]!.hosts).toEqual([
+    expect(buildProviderCatalog(reg)[0]!.hosts).toEqual(["api.acme.com"]);
+    expect(buildProviderCatalog(reg, { acme: { api_host: "api.eu.acme.com" } })[0]!.hosts).toEqual([
       "api.eu.acme.com",
     ]);
   });

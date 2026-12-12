@@ -15,7 +15,13 @@ description = "Production SandboxBackend driving Firecracker microVMs over its H
 [lints.rust]
 unsafe_code = "allow"
 
+[lints.cargo]
+# `workspace-hack` is a dependency of every crate and no crate names it, and a
+# dependency that one platform uses reads as unused on the other.
+unused_dependencies = "allow"
+
 [dependencies]
+engram-host-core.workspace = true
 engram-chunk-store.workspace = true
 engram-core.workspace = true
 engram-telemetry.workspace = true

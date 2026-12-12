@@ -20,6 +20,8 @@ export interface IntegrationConnectionRow {
   displayName: string;
   isDefault: boolean;
   config: Record<string, unknown>;
+  /** See `connectionIssuer`. Set on create; no ordinary update changes it. */
+  genericOidcIssuer: boolean;
   enabled: boolean;
   testedAt: Date | null;
   createdAt: Date;
@@ -40,7 +42,15 @@ export interface IntegrationConnectionStore {
   getMany(ids: readonly string[]): Promise<IntegrationConnectionRow[]>;
   getDefault(provider: string): Promise<IntegrationConnectionRow | null>;
   create(input: IntegrationConnectionInput): Promise<IntegrationConnectionRow>;
-  update(id: string, input: Omit<IntegrationConnectionInput, "provider">): Promise<IntegrationConnectionRow | null>;
+  /**
+   * Replace the editable fields. The connection is disabled and must pass its
+   * test again. `genericOidcIssuer: true` moves it to the deployment's issuer;
+   * without it the issuer does not change.
+   */
+  update(
+    id: string,
+    input: Omit<IntegrationConnectionInput, "provider"> & { genericOidcIssuer?: true },
+  ): Promise<IntegrationConnectionRow | null>;
   delete(id: string): Promise<boolean>;
   markTested(id: string, testedAt: Date): Promise<IntegrationConnectionRow | null>;
   setEnabled(id: string, enabled: boolean): Promise<IntegrationConnectionRow | null>;
@@ -59,6 +69,7 @@ function toRow(r: typeof connectionTable.$inferSelect): IntegrationConnectionRow
     displayName: r.displayName,
     isDefault: r.isDefault,
     config: (r.config ?? {}) as Record<string, unknown>,
+    genericOidcIssuer: r.genericOidcIssuer,
     enabled: r.enabled,
     testedAt: r.testedAt ?? null,
     createdAt: r.createdAt,
@@ -109,7 +120,7 @@ export function makeIntegrationConnectionStore(
     async create(input) {
       const rows = await db
         .insert(connectionTable)
-        .values({ id: crypto.randomUUID(), ...input, enabled: false })
+        .values({ id: crypto.randomUUID(), ...input, genericOidcIssuer: true, enabled: false })
         .returning();
       return toRow(rows[0]!);
     },
@@ -168,6 +179,7 @@ export function makeIntegrationConnectionStore(
         displayName,
         isDefault: true,
         config: {},
+        genericOidcIssuer: true,
         enabled: true,
         testedAt: new Date(0),
       }).onConflictDoNothing();

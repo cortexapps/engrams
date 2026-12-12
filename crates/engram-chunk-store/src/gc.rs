@@ -1,47 +1,44 @@
 //! ADR 0016 Phase C: chunk-GC pin-set collection.
 //!
 //! [`PinSet`] is the union of every chunk hash currently referenced
-//! by a live row in the metadata store. Eight pin-set sources:
+//! by a live row in the metadata store. Seven pin-set sources:
 //!
 //! 1. `enabled_images.disk_manifest_*` — every chunked-disk enabled
 //!    image pins its base manifest's chunks.
-//! 2. `sessions.live_disk_manifest_*` — every Active session pins
-//!    its current `FlushScheduler` manifest version.
-//! 3. `snapshots.disk_manifest_*` WHERE `recoverable=true` — every
+//! 2. `snapshots.disk_manifest_*` WHERE `recoverable=true` — every
 //!    recoverable snapshot pins its captured disk manifest.
-//! 4. `snapshots.memory_manifest_*` WHERE `recoverable=true` —
+//! 3. `snapshots.memory_manifest_*` WHERE `recoverable=true` —
 //!    memory-side mirror.
-//! 5. `enabled_images.base_snapshot_memory_manifest_*` (ADR 0022) —
+//! 4. `enabled_images.base_snapshot_memory_manifest_*` (ADR 0022) —
 //!    the per-template base memfile's backing chunks. Pinned for the
 //!    template's enabled lifetime, independent of the base snapshot
 //!    row's `recoverable` flag (the memfile is a shared inode every
 //!    same-template `session.create` sibling `MAP_PRIVATE`s).
-//! 6. `enabled_images.base_snapshot_disk_manifest_*` (ADR 0022) —
-//!    the disk companion to #5: the rootfs a base `session.create`
+//! 5. `enabled_images.base_snapshot_disk_manifest_*` (ADR 0022) —
+//!    the disk companion to #4: the rootfs a base `session.create`
 //!    restores from, also recoverable-flag-independent.
-//! 7. `cold_bases.{disk,memory}_manifest` (ADR 0084 §B6) — a cold
+//! 6. `cold_bases.{disk,memory}_manifest` (ADR 0084 §B6) — a cold
 //!    base's chunks have NO other root: it never gets its own
 //!    `snapshots` row (only the warm overlay it seeds does), so
 //!    without this a live `cold_bases` row's chunks would be reaped
 //!    right out from under it.
-//! 8. `snapshots.swap_manifest_*` WHERE `recoverable=true` pins swap chunks.
+//! 7. `snapshots.swap_manifest_*` WHERE `recoverable=true` pins swap chunks.
 //!
-//! Sources 5 & 6 frequently dedup against #3/#4 (the base snapshot is
+//! Sources 4 & 5 frequently dedup against #2/#3 (the base snapshot is
 //! usually still `recoverable`); their distinct value is keeping the
 //! memfile + rootfs pinned even if that flag is ever cleared while an
 //! enabled template still has live sharers.
 //!
 //! The root and swap snapshot refs share one query. We dedup at the
-//! `ManifestRef` level (a manifest referenced by both a session and
-//! a snapshot is fetched once), fetch the manifest JSON from the
-//! chunk store (bounded by a 16-permit semaphore), and fold
-//! `manifest.chunks[].hash` into a single `HashSet<ChunkHash>`.
+//! `ManifestRef` level (a manifest referenced by two sources is
+//! fetched once), fetch each manifest from the chunk store with a
+//! bounded fan-out, and fold its chunk hashes into a [`PinSet`].
 //!
 //! Failure surface: a `MetaError` from any list query, or a
 //! `ChunkStoreError` from any manifest fetch, fails the whole
 //! collection. A partial pin set is dangerous — the sweep would
-//! mark currently-live chunks as candidates. The caller (commit 4's
-//! sweep orchestrator) retries on the next interval tick.
+//! mark currently-live chunks as candidates. The sweep retries on the
+//! next interval tick.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -56,19 +53,13 @@ use crate::error::ChunkStoreError;
 use crate::manifest::ChunkHash;
 use crate::store::ChunkStore;
 
-/// Concurrency cap on parallel manifest fetches during pin-set
-/// collection. Sized for fleet-scale (100s of manifests) without
-/// saturating BlobStorage egress. Override via
-/// [`PinSet::collect_with_concurrency`] in tests or future
-/// operator tuning.
-pub const DEFAULT_COLLECT_CONCURRENCY: usize = 16;
-
 /// Hash-prefix shards the chunk space splits into — one per value of a
 /// hash's first byte. Mirrors the coordinator's sweep sharding.
 pub const SHARD_SPACE: usize = 256;
 
-/// Every shard enabled: the unfiltered pin set.
-pub const ALL_SHARDS: [bool; SHARD_SPACE] = [true; SHARD_SPACE];
+/// Table bytes per bucket of a shard set: the 8-byte key and the
+/// 1-byte control word of the std `HashSet`.
+const BYTES_PER_BUCKET: usize = std::mem::size_of::<u64>() + 1;
 
 /// Inclusive-exclusive `content_hash` bounds for one shard, for a PK
 /// range scan on `chunk_gc_candidates`.
@@ -86,16 +77,51 @@ pub fn shard_hash_bounds(shard: u8) -> (Vec<u8>, Vec<u8>) {
     (lo, hi)
 }
 
-/// Outcome of [`PinSet::collect_converging`].
+/// Every shard, starting at `start` and wrapping past 255: the order a
+/// sweep that resumes at `start` covers them in.
+pub fn shard_order(start: u8) -> Vec<u8> {
+    (0..SHARD_SPACE)
+        .map(|i| start.wrapping_add(i as u8))
+        .collect()
+}
+
+/// What [`PinSet::collect`] gathers.
+#[derive(Clone, Debug)]
+pub struct CollectSpec {
+    /// The shards to cover, most wanted first. The memory budget drops
+    /// shards from the END, so the covered shards are always a prefix
+    /// of this list.
+    pub shards: Vec<u8>,
+    /// Upper limit for the estimated table bytes of the pin set,
+    /// including the peak while a table resizes (old and new tables are
+    /// both alive). One shard is always kept, even when it alone is
+    /// larger: a sweep that covers nothing never makes progress.
+    pub budget_bytes: usize,
+    /// Concurrent manifest fetches.
+    pub concurrency: usize,
+    /// Fetch rounds before the collect stops waiting for the ref set to
+    /// go quiet.
+    pub max_rounds: usize,
+}
+
+/// Outcome of [`PinSet::collect`].
 #[derive(Debug)]
 pub struct PinSetCollection {
-    /// A superset of the live pin set as of the final ref read.
+    /// A superset of the live pin set as of the final ref read, for the
+    /// shards it covers.
     pub pin_set: PinSet,
+    pub convergence: Convergence,
+}
+
+/// How a collect or a refresh ended.
+#[derive(Clone, Copy, Debug)]
+pub struct Convergence {
     /// Fetch rounds it took. `1` means nothing was published while the
-    /// manifests were being read — the common case.
+    /// manifests were being read — the common case. `0` is a refresh
+    /// that found no new ref.
     pub rounds: usize,
     /// Whether the ref set went quiet before `max_rounds`. `false` still
-    /// yields a usable set (see the method docs); it signals publish
+    /// yields a usable set (see [`PinSet::refresh`]); it signals publish
     /// pressure, not an error.
     pub converged: bool,
 }
@@ -103,7 +129,7 @@ pub struct PinSetCollection {
 /// Errors from [`PinSet::collect`].
 #[derive(Debug)]
 pub enum GcError {
-    /// One of the four PG list queries failed. Partial pin set is
+    /// One of the pin-source list queries failed. Partial pin set is
     /// not safe to expose — caller retries.
     Meta(MetaError),
     /// A manifest fetch from the chunk store failed. Partial pin
@@ -141,137 +167,233 @@ impl From<ChunkStoreError> for GcError {
     }
 }
 
-/// The set of chunk hashes pinned by live PG rows. Phase C's sweep
-/// collects this once per iteration and compares each blob in
-/// `chunks/sha256/` against it; anything not in the set becomes a
-/// GC candidate.
-#[derive(Debug, Default, Clone)]
+/// The chunk hashes pinned by live PG rows, for a set of shards.
+///
+/// Each shard has its own set, keyed by 8 bytes of the hash (bytes 1..9;
+/// byte 0 is the shard). That is 9 table bytes per bucket instead of 33
+/// for the full hash, and a resize only ever copies one shard's table.
+///
+/// The short key makes the set a SUPERSET of the pinned hashes: an
+/// unpinned hash whose key matches a pinned one reads as pinned. That
+/// is the safe direction for the sweep — the chunk is kept, never
+/// deleted — and for sha256 hashes it happens with probability about
+/// `entries / 2^64` per lookup.
+///
+/// A hash in a shard the set does not cover also reads as pinned, so a
+/// caller that tests outside the covered shards keeps data instead of
+/// deleting it. Callers walk [`Self::covered_shards`] only.
+#[derive(Debug, Default)]
 pub struct PinSet {
-    chunks: HashSet<ChunkHash>,
+    /// One set per shard, indexed by the shard byte. `None` = not covered.
+    by_shard: Vec<Option<HashSet<u64>>>,
+    /// The covered shards, in the order the spec gave them.
+    covered: Vec<u8>,
+    /// Estimated table bytes of every covered set.
+    bytes: usize,
+    /// See [`CollectSpec::budget_bytes`].
+    budget_bytes: usize,
+    /// The refs already folded in. A manifest version is written once,
+    /// so a ref's chunks never change and a refresh skips it.
+    fetched: HashSet<ManifestRef>,
+}
+
+/// Estimated heap bytes of one table. The std `HashSet` allocates a
+/// power-of-two bucket count and fills it to 7/8 before it grows.
+fn table_bytes(set: &HashSet<u64>) -> usize {
+    match set.capacity() {
+        0 => 0,
+        cap if cap < 8 => (cap + 1).next_power_of_two() * BYTES_PER_BUCKET,
+        cap => (cap * 8 / 7).next_power_of_two() * BYTES_PER_BUCKET,
+    }
+}
+
+/// Estimated heap bytes of `set`'s table after its next growth: double
+/// the buckets, or 4 buckets for an empty set.
+fn grown_table_bytes(set: &HashSet<u64>) -> usize {
+    match table_bytes(set) {
+        0 => 4 * BYTES_PER_BUCKET,
+        bytes => bytes * 2,
+    }
 }
 
 impl PinSet {
-    pub fn contains(&self, hash: &ChunkHash) -> bool {
-        self.chunks.contains(hash)
+    fn covering(shards: &[u8], budget_bytes: usize) -> Self {
+        let mut by_shard: Vec<Option<HashSet<u64>>> = vec![None; SHARD_SPACE];
+        let mut covered = Vec::with_capacity(shards.len());
+        for &shard in shards {
+            let slot = &mut by_shard[shard as usize];
+            if slot.is_none() {
+                *slot = Some(HashSet::new());
+                covered.push(shard);
+            }
+        }
+        Self {
+            by_shard,
+            covered,
+            bytes: 0,
+            budget_bytes,
+            fetched: HashSet::new(),
+        }
     }
 
+    fn key(hash: &ChunkHash) -> u64 {
+        let b = hash.as_bytes();
+        u64::from_le_bytes([b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]])
+    }
+
+    fn shard_set(&self, hash: &ChunkHash) -> Option<&HashSet<u64>> {
+        self.by_shard
+            .get(hash.as_bytes()[0] as usize)
+            .and_then(Option::as_ref)
+    }
+
+    /// Whether `hash` may be pinned. `false` is exact: the hash is in a
+    /// covered shard and no pinned hash shares its key. See the type docs
+    /// for when `true` is not.
+    pub fn may_be_pinned(&self, hash: &ChunkHash) -> bool {
+        self.shard_set(hash)
+            .is_none_or(|set| set.contains(&Self::key(hash)))
+    }
+
+    /// Whether this set holds every pinned hash of `shard`.
+    pub fn covers(&self, shard: u8) -> bool {
+        self.by_shard
+            .get(shard as usize)
+            .is_some_and(Option::is_some)
+    }
+
+    /// The covered shards, in the order the [`CollectSpec`] gave them.
+    pub fn covered_shards(&self) -> &[u8] {
+        &self.covered
+    }
+
+    /// Distinct keys held, over every covered shard.
     pub fn len(&self) -> usize {
-        self.chunks.len()
+        self.by_shard.iter().flatten().map(HashSet::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.len() == 0
     }
 
-    /// Union over the four pin-set sources. See module docs.
+    /// Estimated heap bytes of the tables.
+    pub fn estimated_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Add `hash` if its shard is covered.
+    ///
+    /// The budget is checked BEFORE a table grows, against the resize
+    /// peak: every table plus the new one, while the old one is still
+    /// alive. Shards are dropped from the end until the growth fits. A
+    /// check after the fact is too late, because hashes spread evenly and
+    /// every shard's table fills and doubles at about the same time.
+    fn insert(&mut self, hash: &ChunkHash) {
+        let shard = hash.as_bytes()[0];
+        let key = Self::key(hash);
+        let Some(Some(set)) = self.by_shard.get(shard as usize) else {
+            return;
+        };
+        if set.contains(&key) {
+            return;
+        }
+        if set.len() == set.capacity() {
+            let grown = grown_table_bytes(set);
+            while self.covered.len() > 1 && self.bytes + grown > self.budget_bytes {
+                if self.drop_last_shard() == Some(shard) {
+                    return;
+                }
+            }
+        }
+        if let Some(Some(set)) = self.by_shard.get_mut(shard as usize) {
+            let before = table_bytes(set);
+            set.insert(key);
+            self.bytes = self.bytes - before + table_bytes(set);
+        }
+    }
+
+    /// Stop covering the last covered shard and free its table.
+    fn drop_last_shard(&mut self) -> Option<u8> {
+        let shard = self.covered.pop()?;
+        if let Some(set) = self.by_shard[shard as usize].take() {
+            self.bytes -= table_bytes(&set);
+        }
+        Some(shard)
+    }
+
+    /// Collect the pin set for `spec.shards`, within `spec.budget_bytes`.
+    ///
+    /// Memory is the budget, not the fleet: when the tables grow past
+    /// it, the collect drops the last covered shard and its table, and
+    /// goes on with the rest. A shard is only ever kept if it saw every
+    /// manifest, so each covered shard is complete.
     pub async fn collect(
         meta: &dyn MetadataStore,
         chunk_store: &ChunkStore,
-    ) -> Result<Self, GcError> {
-        Self::collect_with_concurrency(meta, chunk_store, DEFAULT_COLLECT_CONCURRENCY).await
+        spec: &CollectSpec,
+    ) -> Result<PinSetCollection, GcError> {
+        let mut pin_set = Self::covering(&spec.shards, spec.budget_bytes);
+        let convergence = pin_set
+            .refresh(meta, chunk_store, spec.concurrency, spec.max_rounds)
+            .await?;
+        Ok(PinSetCollection {
+            pin_set,
+            convergence,
+        })
     }
 
-    /// Collect a pin set that is provably complete as of a recent
-    /// instant, by CONVERGING ON THE REF SET rather than on
-    /// `chunk_generation`.
+    /// Fold in every ref in the current ref set that this set has not
+    /// folded in yet. On a fresh set that is the whole collect; after a
+    /// publish it is the new manifest versions only, so a refresh costs
+    /// the manifests that changed instead of every pinned manifest. A
+    /// ref that left the ref set stays folded in: the set is a superset.
     ///
-    /// `collect` is not atomic: it runs seven un-transacted list queries
-    /// and then fans out manifest fetches over a wall-clock window, so a
-    /// manifest published mid-collect can be missed. The previous guard
-    /// bracketed the collect between two `chunk_generation` reads and
-    /// retried when it moved.
-    ///
-    /// That used the wrong signal. `chunk_generation` ticks on EVERY
-    /// flush / enable_image / record_snapshot, most of which do not
-    /// change the ref set at all — so it fires constantly, and each false
-    /// positive costs a full re-fetch of every manifest (~4 GB in prod).
-    /// Measured 2026-09-01: 43% of sweeps exhausted the retry budget and
-    /// skipped their drain entirely.
-    ///
-    /// A `ManifestRef` is `(manifest_id, version)`, so a new manifest
-    /// VERSION is a new ref. Re-reading the ref set therefore detects
-    /// exactly the publishes that can affect the pin set, and nothing
-    /// else — and it costs seven cheap SQL queries instead of gigabytes
-    /// of blob reads. Each round fetches only refs not already fetched,
-    /// so convergence is cheap even when it takes several passes.
+    /// It CONVERGES ON THE REF SET rather than on `chunk_generation`. A
+    /// fetch is not atomic: it runs the pin-source list queries and then
+    /// fans out manifest fetches over a wall-clock window, so a manifest
+    /// published mid-fetch can be missed. `chunk_generation` ticks on
+    /// EVERY flush / enable_image / record_snapshot, most of which do not
+    /// change the ref set. A `ManifestRef` is `(manifest_id, version)`,
+    /// so a new manifest VERSION is a new ref: re-reading the ref set
+    /// detects exactly the publishes that can change the pin set.
     ///
     /// The result is a SUPERSET of the true pin set as of the final ref
-    /// read. A superset is the safe direction for both callers: the mark
-    /// pass marks fewer chunks and the promote pass deletes fewer, so an
-    /// extra entry costs a little efficiency and never a live chunk.
+    /// read. A superset is the safe direction for both sweep passes: the
+    /// mark pass marks fewer chunks and the promote pass deletes fewer.
     ///
     /// Hitting `max_rounds` is NOT a failure and never justifies skipping
     /// a drain: every ref seen up to that point has been fetched, so the
     /// set is still valid as of the last read. It only means the fleet is
-    /// publishing manifests faster than the walk converges, which is
-    /// worth a metric.
+    /// publishing manifests faster than the fetch converges.
     ///
     /// The residual race — a manifest published after the final ref read
     /// but before a delete — is inherent to any lock-free design and is
     /// what the promote pass's per-candidate re-check exists to narrow.
-    pub async fn collect_converging(
+    ///
+    /// On an error the set may hold part of a round; do not use it.
+    pub async fn refresh(
+        &mut self,
         meta: &dyn MetadataStore,
         chunk_store: &ChunkStore,
         concurrency: usize,
         max_rounds: usize,
-    ) -> Result<PinSetCollection, GcError> {
-        Self::collect_converging_for_shards(meta, chunk_store, concurrency, max_rounds, &ALL_SHARDS)
-            .await
-    }
-
-    /// As [`Self::collect_converging`], but keeping ONLY hashes whose
-    /// first byte is an enabled shard.
-    ///
-    /// This is what stops pin-set memory scaling with the fleet. The set
-    /// was a materialized `HashSet` of EVERY pinned chunk — ~14M hashes,
-    /// 500 MB to 1 GB of coordinator heap — and it grows forever, so any
-    /// memory limit only decides when the OOM lands. It landed on
-    /// 2026-09-03: the sweep was OOMKilled repeatedly, the cursor froze,
-    /// and reclamation stopped for four days after freeing 35 TB.
-    ///
-    /// The key space was already walked in hash-prefix shards; the pin
-    /// set simply was not. A chunk `ab...` can only ever be pinned-or-not
-    /// while walking shard `ab`, so every entry outside the shards this
-    /// tick will touch is dead weight for the entire walk. Filtering
-    /// during the fan-out costs NOTHING extra — same single pass over the
-    /// manifests — and makes memory `pin_set * shards_this_tick / 256`,
-    /// i.e. a tuning knob rather than a function of fleet size.
-    pub async fn collect_converging_for_shards(
-        meta: &dyn MetadataStore,
-        chunk_store: &ChunkStore,
-        concurrency: usize,
-        max_rounds: usize,
-        shards: &[bool; SHARD_SPACE],
-    ) -> Result<PinSetCollection, GcError> {
-        let concurrency = concurrency.max(1);
+    ) -> Result<Convergence, GcError> {
         let max_rounds = max_rounds.max(1);
-        let mut fetched: HashSet<ManifestRef> = HashSet::new();
-        let mut chunks: HashSet<ChunkHash> = HashSet::new();
         let mut rounds = 0usize;
-
         loop {
             let refs = collect_manifest_refs(meta).await?;
-            let new: Vec<ManifestRef> = refs.difference(&fetched).copied().collect();
+            let new: Vec<ManifestRef> = refs.difference(&self.fetched).copied().collect();
             if new.is_empty() {
-                // The ref set went quiet: nothing was published while we
-                // fetched, so the set is complete as of this read.
-                return Ok(PinSetCollection {
-                    pin_set: Self { chunks },
+                return Ok(Convergence {
                     rounds,
                     converged: true,
                 });
             }
-
-            Self::fetch_into(chunk_store, &new, concurrency, shards, &mut chunks).await?;
-            fetched.extend(new);
+            self.fetch_into(chunk_store, &new, concurrency).await?;
+            self.fetched.extend(new);
             rounds += 1;
-
             if rounds >= max_rounds {
-                // Everything seen so far HAS been fetched, so the set is
-                // still a valid superset as of the last read — just not
-                // proven quiet. Callers must not treat this as a failure.
-                return Ok(PinSetCollection {
-                    pin_set: Self { chunks },
+                return Ok(Convergence {
                     rounds,
                     converged: false,
                 });
@@ -279,75 +401,31 @@ impl PinSet {
         }
     }
 
-    /// Fetch `refs` with a bounded fan-out, folding their chunk hashes
-    /// into `chunks`.
+    /// Fetch `refs` with a bounded fan-out and fold their hashes in.
     async fn fetch_into(
+        &mut self,
         chunk_store: &ChunkStore,
         refs: &[ManifestRef],
         concurrency: usize,
-        shards: &[bool; SHARD_SPACE],
-        chunks: &mut HashSet<ChunkHash>,
     ) -> Result<(), GcError> {
-        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
         let mut fetches = FuturesUnordered::new();
         for r in refs.iter().copied() {
             let permit_sem = semaphore.clone();
-            let cs = chunk_store;
             fetches.push(async move {
                 let _permit = permit_sem
                     .acquire_owned()
                     .await
                     .expect("PinSet semaphore must not be closed");
-                cs.get_manifest(r).await
+                chunk_store.get_manifest(r).await
             });
         }
         while let Some(result) = fetches.next().await {
             for chunk_ref in result?.chunks {
-                // The filter that bounds memory: a hash outside this
-                // tick's shards can never be tested against.
-                if shards[chunk_ref.hash.as_bytes()[0] as usize] {
-                    chunks.insert(chunk_ref.hash);
-                }
+                self.insert(&chunk_ref.hash);
             }
         }
         Ok(())
-    }
-
-    /// Variant with an explicit concurrency cap for the manifest-
-    /// fetch fan-out. Defaults to [`DEFAULT_COLLECT_CONCURRENCY`].
-    pub async fn collect_with_concurrency(
-        meta: &dyn MetadataStore,
-        chunk_store: &ChunkStore,
-        concurrency: usize,
-    ) -> Result<Self, GcError> {
-        let concurrency = concurrency.max(1);
-        let refs = collect_manifest_refs(meta).await?;
-
-        let semaphore = Arc::new(Semaphore::new(concurrency));
-        let mut fetches = FuturesUnordered::new();
-        for r in refs {
-            let permit_sem = semaphore.clone();
-            let cs = chunk_store;
-            fetches.push(async move {
-                // Hold the permit for the duration of the fetch;
-                // dropped on task exit so the next manifest can
-                // start.
-                let _permit = permit_sem
-                    .acquire_owned()
-                    .await
-                    .expect("PinSet semaphore must not be closed");
-                cs.get_manifest(r).await
-            });
-        }
-
-        let mut chunks: HashSet<ChunkHash> = HashSet::new();
-        while let Some(result) = fetches.next().await {
-            let manifest = result?;
-            for chunk_ref in manifest.chunks {
-                chunks.insert(chunk_ref.hash);
-            }
-        }
-        Ok(Self { chunks })
     }
 }
 
@@ -359,9 +437,6 @@ async fn collect_manifest_refs(meta: &dyn MetadataStore) -> Result<HashSet<Manif
     for r in meta.list_enabled_image_disk_manifest_ids().await? {
         refs.insert(r);
     }
-    for r in meta.list_live_session_disk_manifest_ids().await? {
-        refs.insert(r);
-    }
     for (disk, swap) in meta.list_recoverable_snapshot_disk_manifests().await? {
         refs.extend(disk);
         refs.extend(swap);
@@ -369,7 +444,7 @@ async fn collect_manifest_refs(meta: &dyn MetadataStore) -> Result<HashSet<Manif
     for r in meta.list_recoverable_snapshot_memory_manifests().await? {
         refs.insert(r);
     }
-    // ADR 0022 Option A: sources #5 + #6 — the per-template base memfile
+    // ADR 0022 Option A: sources #4 + #5 — the per-template base memfile
     // (memory) and its rootfs (disk) companion, pinned for the enabled
     // lifetime independent of the base snapshot row's `recoverable` flag.
     for r in meta
@@ -384,7 +459,7 @@ async fn collect_manifest_refs(meta: &dyn MetadataStore) -> Result<HashSet<Manif
     {
         refs.insert(r);
     }
-    // ADR 0084 §B6: source #7 — cold bases have no root of their own
+    // ADR 0084 §B6: source #6 — cold bases have no root of their own
     // besides this (no `snapshots` row); never a second GC.
     for r in meta.cold_base_manifest_refs().await? {
         refs.insert(r);
@@ -412,23 +487,22 @@ mod tests {
     use super::*;
     use crate::manifest::ManifestKind;
 
-    /// Minimal MetadataStore mock that overrides only the four
-    /// pin-set source methods. Other methods fall through to the
+    /// Minimal MetadataStore mock that overrides only the pin-set
+    /// source methods. Other methods fall through to the
     /// trait defaults (Ok(...) / NotFound).
     #[derive(Default)]
     struct PinSetMockMeta {
         enabled: Vec<ManifestRef>,
-        live: Vec<ManifestRef>,
         snap_disk: Vec<ManifestRef>,
         snap_swap: Vec<ManifestRef>,
         snap_mem: Vec<ManifestRef>,
-        // ADR 0022 sources #5 + #6.
+        // ADR 0022 sources #4 + #5.
         enabled_base_mem: Vec<ManifestRef>,
         enabled_base_disk: Vec<ManifestRef>,
-        /// Refs revealed on LATER reads, modelling manifests published
-        /// while a collect is in flight. Read `k` (0-indexed) returns
-        /// `live` plus `staged[0..k]`, so read 0 sees none of them and
-        /// each subsequent read reveals one more.
+        /// Snapshot disk refs revealed on LATER reads, modelling snapshots
+        /// recorded while a collect is in flight. Read `k` (0-indexed)
+        /// returns `snap_disk` plus `staged[0..k]`, so read 0 sees none of
+        /// them and each subsequent read reveals one more.
         staged: Vec<ManifestRef>,
         reads: std::sync::atomic::AtomicUsize,
     }
@@ -457,7 +531,10 @@ mod tests {
         async fn get_session(&self, _id: SessionId) -> Result<Session, MetaError> {
             Err(MetaError::NotFound)
         }
-        async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+        async fn list_active_sessions_with_labels(
+            &self,
+            _: &engram_core::types::SessionLabels,
+        ) -> Result<Vec<Session>, MetaError> {
             Ok(Vec::new())
         }
         async fn transition_session(
@@ -634,27 +711,42 @@ mod tests {
         async fn delete_session_secrets(&self, _session_id: SessionId) -> Result<(), MetaError> {
             Ok(())
         }
+        async fn get_session_capabilities(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Vec<engram_core::types::capability::Capability>, engram_core::MetaError>
+        {
+            Ok(Vec::new())
+        }
+        async fn get_session_credential_values(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<engram_core::types::SessionSecrets>, engram_core::MetaError> {
+            unreachable!("chunk GC never resolves inject entries")
+        }
+        async fn get_session_integration_policy(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<String>, engram_core::MetaError> {
+            Ok(None)
+        }
 
-        // The four methods PinSet::collect actually drives.
+        // The methods PinSet::collect actually drives.
         async fn list_enabled_image_disk_manifest_ids(
             &self,
         ) -> Result<Vec<ManifestRef>, MetaError> {
             Ok(self.enabled.clone())
         }
-        async fn list_live_session_disk_manifest_ids(&self) -> Result<Vec<ManifestRef>, MetaError> {
-            let k = self
-                .reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut out = self.live.clone();
-            out.extend(self.staged.iter().take(k).copied());
-            Ok(out)
-        }
         async fn list_recoverable_snapshot_disk_manifests(
             &self,
         ) -> Result<Vec<(Option<ManifestRef>, Option<ManifestRef>)>, MetaError> {
+            let k = self
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self
                 .snap_disk
                 .iter()
+                .chain(self.staged.iter().take(k))
                 .map(|r| (Some(*r), None))
                 .chain(self.snap_swap.iter().map(|r| (None, Some(*r))))
                 .collect())
@@ -707,6 +799,22 @@ mod tests {
         r
     }
 
+    /// Every shard, no budget: the whole pin set.
+    fn spec(concurrency: usize, max_rounds: usize) -> CollectSpec {
+        CollectSpec {
+            shards: shard_order(0),
+            budget_bytes: usize::MAX,
+            concurrency,
+            max_rounds,
+        }
+    }
+
+    async fn collect_all(meta: &dyn MetadataStore, store: &ChunkStore) -> Result<PinSet, GcError> {
+        PinSet::collect(meta, store, &spec(16, 3))
+            .await
+            .map(|c| c.pin_set)
+    }
+
     fn fresh_store() -> (ChunkStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let blob: Arc<dyn BlobStorage> = Arc::new(LocalBlobStorage::new(dir.path().to_path_buf()));
@@ -723,21 +831,21 @@ mod tests {
             snap_swap: vec![swap],
             ..Default::default()
         };
-        let pins = PinSet::collect(&meta, &store).await.unwrap();
-        assert!(pins.contains(&crate::manifest::ChunkHash::of(b"swap-live")));
-        assert!(!pins.contains(&crate::manifest::ChunkHash::of(b"swap-orphan")));
+        let pins = collect_all(&meta, &store).await.unwrap();
+        assert!(pins.may_be_pinned(&crate::manifest::ChunkHash::of(b"swap-live")));
+        assert!(!pins.may_be_pinned(&crate::manifest::ChunkHash::of(b"swap-orphan")));
     }
 
     #[tokio::test]
     async fn empty_meta_yields_empty_pin_set() {
         let (store, _dir) = fresh_store();
         let meta = PinSetMockMeta::default();
-        let pin_set = PinSet::collect(&meta, &store).await.expect("collect");
+        let pin_set = collect_all(&meta, &store).await.expect("collect");
         assert!(pin_set.is_empty(), "empty meta must produce empty pin set");
     }
 
     #[tokio::test]
-    async fn four_sources_union_with_dedup() {
+    async fn sources_union_with_dedup() {
         let (store, _dir) = fresh_store();
 
         // Three manifests, three distinct chunk sets.
@@ -749,29 +857,28 @@ mod tests {
         // manifest level (single fetch, not double).
         let meta = PinSetMockMeta {
             enabled: vec![mref_a],
-            live: vec![mref_a, mref_b],
-            snap_disk: vec![mref_b],
+            snap_disk: vec![mref_a, mref_b],
             snap_mem: vec![mref_c],
             ..Default::default()
         };
 
-        let pin_set = PinSet::collect(&meta, &store).await.expect("collect");
+        let pin_set = collect_all(&meta, &store).await.expect("collect");
         // 3 manifests × 2 chunks each, all distinct = 6 chunks.
         assert_eq!(pin_set.len(), 6, "union must be 6 distinct chunks");
 
         // Spot-check membership.
         let hash_aaa = crate::manifest::ChunkHash::of(b"aaa");
         let hash_fff = crate::manifest::ChunkHash::of(b"fff");
-        assert!(pin_set.contains(&hash_aaa));
-        assert!(pin_set.contains(&hash_fff));
+        assert!(pin_set.may_be_pinned(&hash_aaa));
+        assert!(pin_set.may_be_pinned(&hash_fff));
 
         let hash_unknown = crate::manifest::ChunkHash::of(b"never-pinned");
-        assert!(!pin_set.contains(&hash_unknown));
+        assert!(!pin_set.may_be_pinned(&hash_unknown));
     }
 
     #[tokio::test]
     async fn base_snapshot_memfile_pinned_via_enabled_image_only() {
-        // ADR 0022 sources #5/#6: a base snapshot's memfile (memory) +
+        // ADR 0022 sources #4/#5: a base snapshot's memfile (memory) +
         // rootfs (disk) manifests must stay pinned via the enabled_images
         // row even when NO recoverable snapshot references them (i.e. the
         // base snapshot row's `recoverable` flag was cleared while the
@@ -788,7 +895,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pin_set = PinSet::collect(&meta, &store).await.expect("collect");
+        let pin_set = collect_all(&meta, &store).await.expect("collect");
         assert_eq!(
             pin_set.len(),
             4,
@@ -796,7 +903,7 @@ mod tests {
         );
         for c in [b"mem-1".as_slice(), b"mem-2", b"disk-1", b"disk-2"] {
             assert!(
-                pin_set.contains(&crate::manifest::ChunkHash::of(c)),
+                pin_set.may_be_pinned(&crate::manifest::ChunkHash::of(c)),
                 "base-snapshot chunk must be pinned via enabled_images source",
             );
         }
@@ -817,7 +924,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pin_set = PinSet::collect(&meta, &store).await.expect("collect");
+        let pin_set = collect_all(&meta, &store).await.expect("collect");
         // 2 manifests × 2 chunks = 4 slots, but `shared` collides
         // to 1 hash → 3 distinct chunks in the pin set.
         assert_eq!(pin_set.len(), 3, "shared chunk must dedup to 1 entry");
@@ -836,7 +943,7 @@ mod tests {
             enabled: vec![bogus],
             ..Default::default()
         };
-        let result = PinSet::collect(&meta, &store).await;
+        let result = collect_all(&meta, &store).await;
         match result {
             Err(GcError::ChunkStore(_)) => {}
             other => panic!("expected ChunkStore error, got {other:?}"),
@@ -854,8 +961,9 @@ mod tests {
         };
         // Sequential fan-out — proves the bounded path matches the
         // default-concurrency path.
-        let pin_set = PinSet::collect_with_concurrency(&meta, &store, 1)
+        let pin_set = PinSet::collect(&meta, &store, &spec(1, 3))
             .await
+            .map(|c| c.pin_set)
             .expect("collect with concurrency=1");
         assert_eq!(pin_set.len(), 2);
     }
@@ -866,14 +974,17 @@ mod tests {
         let (store, _dir) = fresh_store();
         let a = seed_manifest(&store, &[b"a", b"b"], ManifestKind::Disk).await;
         let meta = PinSetMockMeta {
-            live: vec![a],
+            snap_disk: vec![a],
             ..Default::default()
         };
-        let got = PinSet::collect_converging(&meta, &store, 4, 3)
+        let got = PinSet::collect(&meta, &store, &spec(4, 3))
             .await
             .expect("collect");
-        assert!(got.converged, "a quiet ref set must converge");
-        assert_eq!(got.rounds, 1, "one fetch round, then a quiet re-read");
+        assert!(got.convergence.converged, "a quiet ref set must converge");
+        assert_eq!(
+            got.convergence.rounds, 1,
+            "one fetch round, then a quiet re-read"
+        );
         assert_eq!(got.pin_set.len(), 2);
     }
 
@@ -887,15 +998,18 @@ mod tests {
         let a = seed_manifest(&store, &[b"a"], ManifestKind::Disk).await;
         let late = seed_manifest(&store, &[b"late"], ManifestKind::Disk).await;
         let meta = PinSetMockMeta {
-            live: vec![a],
+            snap_disk: vec![a],
             staged: vec![late],
             ..Default::default()
         };
-        let got = PinSet::collect_converging(&meta, &store, 4, 4)
+        let got = PinSet::collect(&meta, &store, &spec(4, 4))
             .await
             .expect("collect");
-        assert!(got.converged);
-        assert_eq!(got.rounds, 2, "a second round fetched the late ref");
+        assert!(got.convergence.converged);
+        assert_eq!(
+            got.convergence.rounds, 2,
+            "a second round fetched the late ref"
+        );
         assert_eq!(
             got.pin_set.len(),
             2,
@@ -916,18 +1030,175 @@ mod tests {
             staged.push(seed_manifest(&store, &[&[b'x', i]], ManifestKind::Disk).await);
         }
         let meta = PinSetMockMeta {
-            live: vec![a],
+            snap_disk: vec![a],
             staged,
             ..Default::default()
         };
-        let got = PinSet::collect_converging(&meta, &store, 4, 2)
+        let got = PinSet::collect(&meta, &store, &spec(4, 2))
             .await
             .expect("collect");
-        assert!(!got.converged, "a never-quiet ref set hits the cap");
-        assert_eq!(got.rounds, 2, "stopped at max_rounds");
+        assert!(
+            !got.convergence.converged,
+            "a never-quiet ref set hits the cap"
+        );
+        assert_eq!(got.convergence.rounds, 2, "stopped at max_rounds");
         assert!(
             got.pin_set.len() >= 2,
             "every ref fetched before the cap is present — not an empty or partial set"
         );
+    }
+
+    /// The budget drops shards from the END of the spec's order, so what
+    /// remains is a prefix, and every remaining shard is complete.
+    #[tokio::test]
+    async fn budget_drops_trailing_shards_and_keeps_the_rest_complete() {
+        let (store, _dir) = fresh_store();
+        let bodies: Vec<Vec<u8>> = (0..64u8).map(|i| vec![b'p', i]).collect();
+        let refs: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
+        let m = seed_manifest(&store, &refs, ManifestKind::Disk).await;
+        let meta = PinSetMockMeta {
+            snap_disk: vec![m],
+            ..Default::default()
+        };
+        let order = shard_order(200);
+        let budget = 256;
+        let got = PinSet::collect(
+            &meta,
+            &store,
+            &CollectSpec {
+                shards: order.clone(),
+                budget_bytes: budget,
+                concurrency: 4,
+                max_rounds: 3,
+            },
+        )
+        .await
+        .expect("collect")
+        .pin_set;
+
+        let covered = got.covered_shards();
+        assert!(!covered.is_empty());
+        assert!(covered.len() < SHARD_SPACE, "the budget dropped shards");
+        assert_eq!(covered, &order[..covered.len()], "a prefix of the order");
+        assert!(got.estimated_bytes() <= budget);
+        // A covered shard is complete; an uncovered shard reads as pinned,
+        // so nothing in it is ever deleted.
+        for body in &bodies {
+            assert!(got.may_be_pinned(&ChunkHash::of(body)));
+        }
+    }
+
+    /// A shard larger than the whole budget is still covered: a sweep
+    /// that covers nothing never advances.
+    #[tokio::test]
+    async fn zero_budget_keeps_the_first_shard() {
+        let (store, _dir) = fresh_store();
+        let m = seed_manifest(&store, &[b"a", b"b", b"c"], ManifestKind::Disk).await;
+        let meta = PinSetMockMeta {
+            snap_disk: vec![m],
+            ..Default::default()
+        };
+        let first = ChunkHash::of(b"a").as_bytes()[0];
+        let got = PinSet::collect(
+            &meta,
+            &store,
+            &CollectSpec {
+                shards: shard_order(first),
+                budget_bytes: 0,
+                concurrency: 4,
+                max_rounds: 3,
+            },
+        )
+        .await
+        .expect("collect")
+        .pin_set;
+        assert_eq!(got.covered_shards(), &[first]);
+        assert!(got.may_be_pinned(&ChunkHash::of(b"a")));
+    }
+
+    /// A refresh fetches only refs it has not folded in. The first
+    /// manifest is deleted from storage after the collect: a refresh that
+    /// re-fetched it would fail. The new manifest's chunks are folded in,
+    /// and a ref that left the ref set stays folded in (a superset).
+    #[tokio::test]
+    async fn refresh_fetches_only_new_refs() {
+        let (store, dir) = fresh_store();
+        let first = seed_manifest(&store, &[b"first"], ManifestKind::Disk).await;
+        let mut meta = PinSetMockMeta {
+            snap_disk: vec![first],
+            ..Default::default()
+        };
+        let mut pins = PinSet::collect(&meta, &store, &spec(4, 3))
+            .await
+            .expect("collect")
+            .pin_set;
+
+        std::fs::remove_file(dir.path().join(first.storage_key())).expect("delete first");
+        let second = seed_manifest(&store, &[b"second"], ManifestKind::Disk).await;
+        meta.snap_disk = vec![second];
+        // A new store over the same storage: its manifest cache is empty,
+        // so a re-fetch of `first` would fail instead of hitting memory.
+        let store = ChunkStore::new(Arc::new(LocalBlobStorage::new(dir.path().to_path_buf())));
+
+        let refreshed = pins.refresh(&meta, &store, 4, 3).await.expect("refresh");
+        assert_eq!(refreshed.rounds, 1, "one round, for the new ref only");
+        assert!(pins.may_be_pinned(&ChunkHash::of(b"second")));
+        assert!(pins.may_be_pinned(&ChunkHash::of(b"first")), "a superset");
+
+        let quiet = pins.refresh(&meta, &store, 4, 3).await.expect("refresh");
+        assert_eq!(quiet.rounds, 0, "no new ref, no fetch");
+    }
+
+    /// Every shard's table fills and doubles at about the same time,
+    /// because hashes spread evenly. The budget must hold through those
+    /// doublings, not only after a whole manifest is folded in.
+    #[test]
+    fn budget_holds_after_every_insert_while_shards_grow_together() {
+        let order: Vec<u8> = (0..16).collect();
+        let budget = 64 * 1024;
+        let mut set = PinSet::covering(&order, budget);
+        let mut inserted = Vec::new();
+        for i in 0u32..40_000 {
+            let hash = ChunkHash::of(&i.to_le_bytes());
+            let mut bytes = *hash.as_bytes();
+            bytes[0] = (i % 16) as u8;
+            let hash = ChunkHash::from_bytes(bytes);
+            set.insert(&hash);
+            inserted.push(hash);
+            assert!(
+                set.covered_shards().len() == 1 || set.estimated_bytes() <= budget,
+                "over budget after insert {i}: {} > {budget}",
+                set.estimated_bytes()
+            );
+        }
+        let covered = set.covered_shards().len();
+        assert!(covered < order.len(), "the budget dropped shards");
+        assert_eq!(set.covered_shards(), &order[..covered]);
+        for hash in &inserted {
+            if set.covers(hash.as_bytes()[0]) {
+                assert!(set.may_be_pinned(hash), "a covered shard is complete");
+            }
+        }
+    }
+
+    /// The set keys on 8 bytes of the hash, so a hash that shares the
+    /// shard byte and those 8 bytes with a pinned one reads as pinned —
+    /// the safe direction. A hash that differs in them reads as unpinned.
+    #[test]
+    fn key_match_reads_as_pinned_and_a_different_key_does_not() {
+        let mut pinned = [0u8; 32];
+        pinned[0] = 7;
+        pinned[1..9].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        pinned[31] = 0xAA;
+        let mut set = PinSet::covering(&[7], usize::MAX);
+        set.insert(&ChunkHash::from_bytes(pinned));
+
+        let mut same_key = pinned;
+        same_key[31] = 0xBB;
+        assert!(set.may_be_pinned(&ChunkHash::from_bytes(same_key)));
+
+        let mut other_key = pinned;
+        other_key[8] ^= 1;
+        assert!(!set.may_be_pinned(&ChunkHash::from_bytes(other_key)));
     }
 }

@@ -78,7 +78,7 @@ coord `ingress` without an auth proxy in front.
    - `DATABASE_URL` — the Postgres connection string.
    - (env-var KEK only) `ENGRAM_KEK_MASTER_KEY` — base64-encoded
      32-byte key.
-   - (auth-enabled) `ENGRAM_AUTH_TOKENS` — comma-separated bearer
+   - `ENGRAM_AUTH_TOKENS` — comma-separated bearer
      allow-list.
 5. (GCP / AWS) The bound ServiceAccount has the right roles on the
    blob bucket + KEK key + secret resources.
@@ -174,7 +174,7 @@ common knobs:
 | `secrets.backend` | `gcp` | `env` for dev. |
 | `secrets.gcpProjectId` | `""` | Required for `gcp`. |
 | `database.existingSecret` | `engram-coordinator-secrets` | |
-| `auth.existingSecret` | `""` | Empty disables bearer auth (dev). |
+| `auth.existingSecret` | `""` | Required for internal HTTP access. Without tokens, requests fail authentication. |
 | `serviceAccount.annotations` | `{}` | Per-cloud identity binding. |
 | `service.type` | `ClusterIP` | Keep as ClusterIP — in-cluster path only. Out-of-cluster reach is `serviceInternal`. |
 | `serviceInternal.loadBalancerIP` | `""` | VPC-internal IP for FC host dial-in. Pin to a `google_compute_address`/equivalent reservation. |

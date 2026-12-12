@@ -246,7 +246,10 @@ mod tests {
         async fn get_session(&self, _: SessionId) -> Result<Session, MetaError> {
             unreachable!()
         }
-        async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+        async fn list_active_sessions_with_labels(
+            &self,
+            _: &engram_core::types::SessionLabels,
+        ) -> Result<Vec<Session>, MetaError> {
             Ok(vec![])
         }
         async fn transition_session(
@@ -420,6 +423,25 @@ mod tests {
         }
         async fn delete_session_secrets(&self, _: SessionId) -> Result<(), MetaError> {
             Ok(())
+        }
+        async fn get_session_capabilities(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Vec<engram_core::types::capability::Capability>, engram_core::MetaError>
+        {
+            Ok(Vec::new())
+        }
+        async fn get_session_credential_values(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<engram_core::types::SessionSecrets>, engram_core::MetaError> {
+            unreachable!("OCI auth never resolves inject entries")
+        }
+        async fn get_session_integration_policy(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<String>, engram_core::MetaError> {
+            Ok(None)
         }
     }
 

@@ -14,13 +14,17 @@
 //! its encrypted Postgres registry-credential store; tests / the host
 //! agent's anonymous-only path use [`AnonymousResolver`].
 //!
-//! ## HTTP fallback for local registries
+//! ## Registry address policy
 //!
-//! Standard OCI clients reject plaintext HTTP for security. We allow
-//! it only when the registry host is `localhost`, `127.0.0.1`, or
-//! `::1` — same heuristic Docker uses for `--insecure-registry`.
+//! HTTPS and public registry addresses are the defaults. Local development
+//! must set `ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1` for loopback HTTP.
+//! Private HTTPS registries require `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1`.
+//! A registry's addresses are checked once per client, and the HEAD token
+//! endpoint on each mint. oci-client owns its redirects, token requests, and
+//! DNS, so network egress policy must also restrict those destinations and
+//! DNS rebinding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,12 +39,10 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub mod chunk_resolver;
 pub mod docker_config;
 pub mod docker_image;
 pub mod media_types;
 
-pub use chunk_resolver::{OciBlobLocator, OciChunkIndex, OciChunkResolver};
 pub use docker_config::DockerConfigResolver;
 pub use docker_image::{DockerBlobRef, DockerImageManifest};
 pub use media_types::*;
@@ -94,6 +96,12 @@ pub struct OciClient {
     /// [`OciClient::pull_docker_blob_to_file`]). Production default;
     /// tests dial the backoff down via [`OciClient::with_blob_retry`].
     blob_retry: BlobRetryConfig,
+    ranged_pull: RangedPullConfig,
+    allow_insecure_loopback: bool,
+    allow_private_registries: bool,
+    /// Registries that passed [`Self::validate_registry`] under this
+    /// client's policy, so each pull part does not repeat a DNS lookup.
+    validated_registries: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Transient-retry policy for streaming ONE (potentially multi-GB) blob
@@ -123,6 +131,29 @@ impl Default for BlobRetryConfig {
             max_attempts: 5,
             base_backoff: Duration::from_secs(1),
             rate_limit_backoff: Duration::from_secs(5),
+        }
+    }
+}
+
+/// How [`OciClient::pull_docker_blob_to_file`] splits a large blob into
+/// concurrent `Range` requests. One stream from a registry runs at tens
+/// of MB/s, so a multi-GB layer on one stream bounds the whole pull.
+#[derive(Clone, Copy, Debug)]
+pub struct RangedPullConfig {
+    /// Blobs smaller than this download on one stream.
+    pub min_blob_bytes: u64,
+    /// Bytes per range request.
+    pub part_bytes: u64,
+    /// Range requests in flight for one blob.
+    pub parts_in_flight: usize,
+}
+
+impl Default for RangedPullConfig {
+    fn default() -> Self {
+        Self {
+            min_blob_bytes: 256 << 20,
+            part_bytes: 64 << 20,
+            parts_in_flight: 8,
         }
     }
 }
@@ -167,11 +198,27 @@ impl OciClient {
         Self {
             inner,
             inner_http,
-            http: engram_tls::client(),
+            http: head_client(false),
             head_tokens: Arc::new(Mutex::new(HashMap::new())),
             auth,
             blob_retry: BlobRetryConfig::default(),
+            ranged_pull: RangedPullConfig::default(),
+            allow_insecure_loopback: std::env::var("ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK").as_deref()
+                == Ok("1"),
+            allow_private_registries: std::env::var("ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES")
+                .as_deref()
+                == Ok("1"),
+            validated_registries: Arc::default(),
         }
+        .with_policy_reset()
+    }
+
+    /// Rebuild the policy-dependent state after a policy change. A clone
+    /// with a different policy must not share the validation cache.
+    fn with_policy_reset(mut self) -> Self {
+        self.http = head_client(self.allow_private_registries);
+        self.validated_registries = Arc::default();
+        self
     }
 
     /// Override the per-blob transient-retry policy (default: 5 attempts,
@@ -188,15 +235,97 @@ impl OciClient {
         self.blob_retry
     }
 
-    /// The cached client whose protocol matches `reference`'s registry
-    /// host: `Http` for loopback, `Https` otherwise. Plaintext is the
-    /// wrong default everywhere except dev.
-    fn client_for(&self, reference: &Reference) -> &Client {
-        if is_loopback_host(reference.registry()) {
+    /// Override how large blobs split into range requests. Production
+    /// runs on the default; tests use small parts.
+    pub fn with_ranged_pull(mut self, cfg: RangedPullConfig) -> Self {
+        self.ranged_pull = cfg;
+        self
+    }
+
+    /// Permit plaintext HTTP to loopback registries for local development.
+    pub fn with_insecure_loopback(mut self, allow: bool) -> Self {
+        self.allow_insecure_loopback = allow;
+        self.with_policy_reset()
+    }
+
+    /// Permit private registry addresses. HTTPS remains required off loopback.
+    pub fn with_private_registries(mut self, allow: bool) -> Self {
+        self.allow_private_registries = allow;
+        self.with_policy_reset()
+    }
+
+    fn uses_http(&self, registry: &str) -> bool {
+        self.allow_insecure_loopback && is_loopback_host(registry)
+    }
+
+    async fn validate_registry(&self, registry: &str) -> Result<(), OciError> {
+        if self.validated_registries.lock().contains(registry) {
+            return Ok(());
+        }
+        let url = reqwest::Url::parse(&format!("https://{registry}"))
+            .map_err(|e| OciError::InvalidUri(format!("invalid registry: {e}")))?;
+        self.validate_destination(&url).await?;
+        self.validated_registries
+            .lock()
+            .insert(registry.to_string());
+        Ok(())
+    }
+
+    async fn validate_destination(&self, url: &reqwest::Url) -> Result<(), OciError> {
+        let host = url
+            .host_str()
+            .ok_or_else(|| OciError::InvalidUri("registry has no host".into()))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let loopback = is_loopback_host(host);
+        if url.scheme() != "https"
+            && !(url.scheme() == "http" && self.allow_insecure_loopback && loopback)
+        {
+            return Err(OciError::InvalidUri("registry requires HTTPS".into()));
+        }
+        if self.allow_private_registries || (self.allow_insecure_loopback && loopback) {
+            return Ok(());
+        }
+        let rejected =
+            || OciError::InvalidUri("private registry address requires explicit opt-in".into());
+        if loopback {
+            return Err(rejected());
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return if forbidden_ip(ip) {
+                Err(rejected())
+            } else {
+                Ok(())
+            };
+        }
+        let addresses = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host, url.port_or_known_default().unwrap_or(443))),
+        )
+        .await
+        .map_err(|_| OciError::InvalidUri("registry DNS lookup timed out".into()))?
+        .map_err(OciError::Io)?;
+        let mut found = false;
+        for address in addresses {
+            found = true;
+            if forbidden_ip(address.ip()) {
+                return Err(rejected());
+            }
+        }
+        if !found {
+            return Err(OciError::InvalidUri(
+                "registry DNS returned no addresses".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn client_for(&self, reference: &Reference) -> Result<&Client, OciError> {
+        self.validate_registry(reference.registry()).await?;
+        Ok(if self.uses_http(reference.registry()) {
             &self.inner_http
         } else {
             &self.inner
-        }
+        })
     }
 
     async fn auth_for(&self, reference: &Reference) -> Result<RegistryAuth, OciError> {
@@ -244,7 +373,7 @@ impl OciClient {
         let reference: Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         let auth = self.auth_for(&reference).await?;
 
         let mut layers = Vec::new();
@@ -288,17 +417,17 @@ impl OciClient {
     /// layers yields the same digest).
     ///
     /// ADR 0036: descriptor-driven. Chunk layers
-    /// ([`ENGRAM_CHUNK_MEDIA_TYPE`]) are **never** downloaded here —
-    /// a chunked image carries one OCI blob per 16 MiB chunk and the
-    /// runtime fetches individual chunks on fault via
-    /// [`Self::pull_chunk`]. The legacy `rootfs.ext4` layer (dev-only
+    /// ([`ENGRAM_CHUNK_MEDIA_TYPE`]) are **never** downloaded — a
+    /// chunked image carries one OCI blob per 16 MiB chunk, and the
+    /// runtime reads chunks from the chunk cache or the object store,
+    /// never from the registry. The legacy `rootfs.ext4` layer (dev-only
     /// non-chunked bakes) streams straight to disk rather than
     /// through memory.
     pub async fn pull_image(&self, uri: &str, dest: &Path) -> Result<PulledImage, OciError> {
         let reference: Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         let auth = self.auth_for(&reference).await?;
 
         // Manifest only — layer descriptors, no bodies. Also primes
@@ -333,9 +462,8 @@ impl OciClient {
                     disk_bootstrap_path = Some(p);
                 }
                 ENGRAM_CHUNK_MEDIA_TYPE => {
-                    // Chunks are fetched individually on fault
-                    // (tiered resolver) or at enable-time materialize
-                    // — never as part of a metadata pull.
+                    // The runtime reads chunks from the chunk cache
+                    // or the object store, never from the registry.
                 }
                 other => {
                     tracing::debug!(media_type = %other, "skipping unrecognized layer");
@@ -374,7 +502,7 @@ impl OciClient {
         let reference: Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         let auth = self.auth_for(&reference).await?;
 
         let tar_gz = tar_gz_dir(pack_dir).await?;
@@ -399,7 +527,7 @@ impl OciClient {
         let reference: Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         let auth = self.auth_for(&reference).await?;
 
         let accepted = vec![ENGRAM_HARNESS_TAR_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE];
@@ -437,7 +565,7 @@ impl OciClient {
         let reference: Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         let auth = self.auth_for(&reference).await?;
         client
             .auth(&reference, &auth, RegistryOperation::Push)
@@ -462,7 +590,8 @@ impl OciClient {
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
         let registry = reference.registry().to_string();
         let repo = reference.repository().to_string();
-        let scheme = if is_loopback_host(&registry) {
+        self.validate_registry(&registry).await?;
+        let scheme = if self.uses_http(&registry) {
             "http"
         } else {
             "https"
@@ -524,7 +653,10 @@ impl OciClient {
                 "unparseable WWW-Authenticate challenge from {registry}: {challenge}"
             ))
         })?;
-        let mut req = self.http.get(&params.realm);
+        let realm = reqwest::Url::parse(&params.realm)
+            .map_err(|e| OciError::InvalidUri(format!("invalid token endpoint: {e}")))?;
+        self.validate_destination(&realm).await?;
+        let mut req = self.http.get(realm);
         let mut query: Vec<(&str, &str)> = Vec::new();
         if let Some(service) = &params.service {
             query.push(("service", service));
@@ -579,7 +711,7 @@ impl OciClient {
         let reference: Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
         self.push_blob_reauth(client, &reference, bytes.into(), digest)
             .await
     }
@@ -637,7 +769,7 @@ impl OciClient {
         let reference: Reference = uri
             .parse()
             .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
+        let client = self.client_for(&reference).await?;
 
         // Push the small layers + config as blobs, collecting
         // descriptors as we go.
@@ -711,56 +843,6 @@ impl OciClient {
             Err(e) => return Err(OciError::Distribution(format!("push manifest: {e}"))),
         };
         Ok(Digest256(url))
-    }
-
-    /// Pull one chunk blob by digest (ADR 0036). `oci-client`
-    /// verifies the response body hashes to `digest` before this
-    /// returns, so the bytes are trustworthy as-is; callers that
-    /// address chunks by `ChunkHash` get verify-on-fetch for free
-    /// because the OCI digest *is* the chunk hash.
-    ///
-    /// Auth is lazy: the first pull (or one whose bearer token
-    /// expired mid-run) hits a 401, re-auths once, and retries.
-    /// Crucially the token then lives in the **cached** client's
-    /// token cache, so subsequent pulls are a single GET — not the
-    /// fresh-client-per-chunk token-mint storm that tripped GitHub's
-    /// rate limiting (ADR 0036).
-    ///
-    /// `size` pre-sizes the buffer (the bootstrap entry's `length`).
-    pub async fn pull_chunk(&self, uri: &str, digest: &str, size: u64) -> Result<Bytes, OciError> {
-        let reference: Reference = uri
-            .parse()
-            .map_err(|e: oci_client::ParseError| OciError::InvalidUri(format!("{uri}: {e}")))?;
-        let client = self.client_for(&reference);
-
-        let desc = OciDescriptor {
-            media_type: ENGRAM_CHUNK_MEDIA_TYPE.to_string(),
-            digest: digest.to_string(),
-            size: size as i64,
-            ..Default::default()
-        };
-        let mut buf = Vec::with_capacity(size as usize);
-        match client.pull_blob(&reference, &desc, &mut buf).await {
-            Ok(()) => {}
-            Err(oci_client::errors::OciDistributionError::UnauthorizedError { .. }) => {
-                let auth = self.auth_for(&reference).await?;
-                client
-                    .auth(&reference, &auth, RegistryOperation::Pull)
-                    .await
-                    .map_err(|e| OciError::Distribution(format!("re-auth (pull): {e}")))?;
-                buf.clear();
-                client
-                    .pull_blob(&reference, &desc, &mut buf)
-                    .await
-                    .map_err(|e| {
-                        OciError::Distribution(format!("pull chunk {digest} (re-authed): {e}"))
-                    })?;
-            }
-            Err(e) => {
-                return Err(OciError::Distribution(format!("pull chunk {digest}: {e}")));
-            }
-        }
-        Ok(Bytes::from(buf))
     }
 }
 
@@ -869,11 +951,10 @@ pub struct PulledImage {
     /// storage rollout, absent for older artifacts (we still
     /// accept those during the transition window).
     pub bundle_path: Option<PathBuf>,
-    /// ADR 0008 Phase 3 / ADR 0036: bootstrap layer for the disk
-    /// side. When `Some`, the artifact carries one OCI blob per
-    /// chunk and the host's tiered fault path can pull individual
-    /// chunks from the registry directly (the bootstrap entries
-    /// carry each chunk's blob digest).
+    /// ADR 0036: bootstrap layer for the disk side. When `Some`, the
+    /// artifact carries one OCI blob per chunk; the host rebuilds the
+    /// disk manifest from the bootstrap when its object store does not
+    /// hold it.
     pub disk_bootstrap_path: Option<PathBuf>,
     pub manifest_digest: Digest256,
 }
@@ -955,7 +1036,76 @@ fn is_loopback_host(host: &str) -> bool {
         // bare IPv6 address with no port (e.g. "::1")
         host
     };
-    matches!(stripped, "localhost" | "127.0.0.1" | "::1")
+    stripped
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("localhost")
+        || stripped
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(ip) => ip.is_loopback(),
+                std::net::IpAddr::V6(ip) => {
+                    ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+                }
+            })
+}
+
+/// The client for blob HEAD probes. A registry may redirect a HEAD to its
+/// storage backend; a redirect to plaintext, loopback, or a private address
+/// literal stops unless private registries are allowed.
+fn head_client(allow_private: bool) -> reqwest::Client {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        let host = url
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let host_allowed = !host.is_empty()
+            && !is_loopback_host(host)
+            && host
+                .parse::<std::net::IpAddr>()
+                .map_or(true, |ip| !forbidden_ip(ip));
+        if url.scheme() == "https" && (allow_private || host_allowed) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    engram_tls::client_builder()
+        .redirect(policy)
+        .build()
+        .expect("OCI HTTP client")
+}
+
+fn forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
+            || {
+                let first = ip.segments()[0];
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || first & 0xfe00 == 0xfc00
+                    || first & 0xffc0 == 0xfe80
+            },
+            |v4| forbidden_ip(v4.into()),
+        ),
+    }
 }
 
 async fn read_file_bytes(path: &Path) -> Result<Vec<u8>, OciError> {
@@ -986,8 +1136,7 @@ async fn tar_gz_dir(dir: &Path) -> Result<Vec<u8>, OciError> {
 }
 
 /// Pull one (small) OCI layer fully into a Vec. Used only for the
-/// metadata layers in `pull_template_metadata` — never chunk layers,
-/// which are pulled individually on demand via `pull_chunk`.
+/// metadata layers, never for chunk layers.
 async fn pull_layer_to_vec(
     client: &Client,
     reference: &Reference,
@@ -1059,6 +1208,46 @@ pub fn sha256_digest(bytes: &[u8]) -> Digest256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn registry_policy_rejects_private_addresses_and_gates_http() {
+        let safe = OciClient::new(Arc::new(AnonymousResolver))
+            .with_private_registries(false)
+            .with_insecure_loopback(false);
+        for host in [
+            "localhost",
+            "127.1.2.3",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "[::1]",
+            "[::]",
+            "[fe80::1]",
+            "[fc00::1]",
+            "[ff02::1]",
+            "[::ffff:127.0.0.1]",
+            "2130706433",
+        ] {
+            assert!(safe.validate_registry(host).await.is_err(), "{host}");
+            assert!(!safe.uses_http(host));
+        }
+        for host in ["8.8.8.8", "[2606:4700:4700::1111]"] {
+            safe.validate_registry(host).await.unwrap();
+        }
+        let local = safe.clone().with_insecure_loopback(true);
+        local.validate_registry("localhost:5000").await.unwrap();
+        assert!(local.uses_http("localhost:5000"));
+        assert!(local.validate_registry("169.254.169.254").await.is_err());
+        let private = safe.with_private_registries(true);
+        private.validate_registry("10.0.0.1").await.unwrap();
+        assert!(!private.uses_http("localhost"));
+        let strict = private.with_private_registries(false);
+        assert!(strict.validate_registry("10.0.0.1").await.is_err());
+    }
 
     #[test]
     fn loopback_host_recognized() {

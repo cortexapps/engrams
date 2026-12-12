@@ -20,16 +20,19 @@ use objc2::AnyThread;
 use objc2_foundation::NSFileHandle;
 use objc2_foundation::{NSArray, NSError, NSString, NSURL};
 use objc2_virtualization::{
-    VZBootLoader, VZDiskImageStorageDeviceAttachment, VZFileHandleSerialPortAttachment,
-    VZLinuxBootLoader, VZNATNetworkDeviceAttachment, VZSerialPortAttachment,
-    VZSerialPortConfiguration, VZSocketDeviceConfiguration, VZStorageDeviceConfiguration,
-    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+    VZBootLoader, VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
+    VZFileHandleSerialPortAttachment, VZLinuxBootLoader, VZNATNetworkDeviceAttachment,
+    VZSerialPortAttachment, VZSerialPortConfiguration, VZSocketDeviceConfiguration,
+    VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
+    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
     VZVirtioNetworkDeviceConfiguration, VZVirtioSocketDeviceConfiguration, VZVirtualMachine,
     VZVirtualMachineConfiguration, VZVirtualMachineState,
 };
 
 use engram_core::types::sandbox::AuxRoDrive;
 use tokio::sync::oneshot;
+
+use crate::queue_bound::Sendable;
 
 /// Per-VM declarative inputs. Built once at create time.
 #[derive(Clone, Debug)]
@@ -232,38 +235,6 @@ impl From<VzError> for engram_core::SandboxError {
     }
 }
 
-/// Send-wrapper to ferry an ObjC reference (Retained<T>, RcBlock,
-/// etc.) into a closure dispatched onto the queue. ObjC objects
-/// are `!Send` in objc2 0.6, but ARC retain/release is thread-safe
-/// and our access pattern serializes through the queue, so the
-/// move itself is sound.
-///
-/// SAFETY: the inner value is dereferenced only inside a closure
-/// dispatched onto the per-VM serial `DispatchQueue`. The queue
-/// runs that closure on one of its worker threads, never two
-/// simultaneously, so there's no concurrent access. Non-mutating
-/// retain/release across threads is safe because Apple's ARC
-/// counters are atomic.
-pub(crate) struct Sendable<T>(pub(crate) T);
-unsafe impl<T> Send for Sendable<T> {}
-unsafe impl<T> Sync for Sendable<T> {}
-
-impl<T> std::ops::Deref for Sendable<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T: Clone> Clone for Sendable<T> {
-    /// Cloning a `Sendable<Retained<_>>` bumps the ObjC refcount, which
-    /// is atomic — sound to do off the dispatch queue. Consumers still
-    /// dereference the clone only on the queue.
-    fn clone(&self) -> Self {
-        Sendable(self.0.clone())
-    }
-}
-
 // ---- VZVirtualMachineDelegate (crash detection, ADR 0096) ------------
 
 use vm_delegate::VmStopDelegate;
@@ -340,10 +311,8 @@ pub(crate) struct VzVm {
     _delegate: Retained<VmStopDelegate>,
 }
 
-// SAFETY: see `SendableVm` for the full argument. The `VzVm` itself
-// is treated the same way — the `vm` field is only ever cloned into
-// `SendableVm` for dispatch onto the queue; nothing reads or mutates
-// it directly across threads.
+// SAFETY: VM access runs on its serial queue. Retain and release are
+// thread-safe; the delegate only shares an atomic flag.
 unsafe impl Send for VzVm {}
 unsafe impl Sync for VzVm {}
 
@@ -354,7 +323,8 @@ impl VzVm {
     /// long as every consumer dereferences only on the dispatch queue
     /// (the bridge does).
     pub(crate) fn raw_clone(&self) -> Sendable<Retained<VZVirtualMachine>> {
-        Sendable(self.vm.clone())
+        // SAFETY: only queue-bound access is exposed; ARC retain/release is thread-safe.
+        unsafe { Sendable::new(self.vm.clone()) }
     }
 
     /// Clone the queue handle. The vsock bridge / connector hold onto
@@ -420,16 +390,17 @@ impl VzVm {
         let dead = Arc::new(AtomicBool::new(false));
         let delegate = VmStopDelegate::new(dead.clone());
         {
-            let vm = Sendable(vm.clone());
-            let delegate = Sendable(delegate.clone());
+            // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+            let vm = unsafe { Sendable::new(vm.clone()) };
+            // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+            let delegate = unsafe { Sendable::new(delegate.clone()) };
             queue.exec_async(move || {
-                // Move the WHOLE wrappers in (edition-2021 disjoint
-                // capture would otherwise grab the bare Retained fields).
-                let (vm, delegate) = (vm, delegate);
                 // SAFETY: on the VM's queue; delegate outlives the VM
                 // (kept retained in `_delegate` — the property is weak).
                 unsafe {
-                    vm.0.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*delegate.0)));
+                    vm.as_ref_on_queue().setDelegate(Some(
+                        objc2::runtime::ProtocolObject::from_ref(&**delegate.as_ref_on_queue()),
+                    ));
                 }
             });
         }
@@ -447,6 +418,18 @@ impl VzVm {
     /// `list()`/`probe_sandbox` key off this.
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::SeqCst)
+    }
+
+    /// Liveness from the framework, not from the sandbox map: the stop
+    /// delegate has not fired and the machine is in a running-family
+    /// state. `Stopped` and `Error` are dead.
+    pub async fn is_alive(&self) -> bool {
+        use VZVirtualMachineState as S;
+        !self.is_dead()
+            && matches!(
+                self.state().await,
+                S::Running | S::Paused | S::Starting | S::Pausing | S::Resuming
+            )
     }
 
     /// Start the VM. Resolves once VZ's `startWithCompletionHandler`
@@ -477,16 +460,13 @@ impl VzVm {
     /// liveness check both key off this.
     pub async fn state(&self) -> VZVirtualMachineState {
         let (tx, rx) = oneshot::channel();
-        let vm = Sendable(self.vm.clone());
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let vm = unsafe { Sendable::new(self.vm.clone()) };
         let tx = std::sync::Mutex::new(Some(tx));
         self.queue.exec_async(move || {
-            // Move the WHOLE `Sendable` in — edition-2021 disjoint
-            // capture would otherwise capture only the `.0` field (a
-            // bare non-Send `Retained`), defeating the wrapper.
-            let vm = vm;
             // SAFETY: vm is retained for the closure's lifetime and we
             // are on the VM's dispatch queue.
-            let st = unsafe { vm.0.state() };
+            let st = unsafe { vm.as_ref_on_queue().state() };
             if let Some(tx) = tx.lock().expect("state oneshot mutex").take() {
                 let _ = tx.send(st);
             }
@@ -531,12 +511,13 @@ impl VzVm {
     /// Save the paused VM's full state (memory + device state) to
     /// `dest`. VM must be in `.paused`. Used by snapshot in task 29.
     pub async fn save(&self, dest: &Path) -> Result<(), VzError> {
-        let url = Sendable(nsurl_for_path(dest));
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let url = unsafe { Sendable::new(nsurl_for_path(dest)) };
         self.dispatch_op_save_restore("save", move |vm, completion| {
             // SAFETY: see `start`. url lives until the handler fires
             // because it's captured by the FnOnce that we passed to
             // dispatch_op_save_restore.
-            unsafe { vm.saveMachineStateToURL_completionHandler(&url, completion) }
+            unsafe { vm.saveMachineStateToURL_completionHandler(url.as_ref_on_queue(), completion) }
         })
         .await
     }
@@ -545,10 +526,13 @@ impl VzVm {
     /// VM with a configuration that matches the source. Used by
     /// snapshot in task 29.
     pub async fn restore(&self, src: &Path) -> Result<(), VzError> {
-        let url = Sendable(nsurl_for_path(src));
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let url = unsafe { Sendable::new(nsurl_for_path(src)) };
         self.dispatch_op_save_restore("restore", move |vm, completion| {
             // SAFETY: see `start`.
-            unsafe { vm.restoreMachineStateFromURL_completionHandler(&url, completion) }
+            unsafe {
+                vm.restoreMachineStateFromURL_completionHandler(url.as_ref_on_queue(), completion)
+            }
         })
         .await
     }
@@ -594,7 +578,8 @@ impl VzVm {
         F: FnOnce(&VZVirtualMachine, &block2::DynBlock<dyn Fn(*mut NSError)>) + Send + 'static,
     {
         let (tx, rx) = oneshot::channel::<Result<(), VzError>>();
-        let vm = Sendable(self.vm.clone());
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let vm = unsafe { Sendable::new(self.vm.clone()) };
         let tx = Mutex::new(Some(tx));
         let block = RcBlock::new(move |err: *mut NSError| {
             let result: Result<(), VzError> = if err.is_null() {
@@ -616,9 +601,13 @@ impl VzVm {
                 let _ = tx.send(result);
             }
         });
-        let block = Sendable(block);
+        // SAFETY: access stays on the VM queue; moving and dropping the retained value is safe.
+        let block = unsafe { Sendable::new(block) };
         self.queue.exec_async(move || {
-            schedule(&vm, &block);
+            // SAFETY: both values are retained and this closure runs on the VM queue.
+            unsafe {
+                schedule(vm.as_ref_on_queue(), block.as_ref_on_queue());
+            }
         });
         rx.await
             .map_err(|_| VzError::Internal(format!("{op}: completion channel dropped")))?
@@ -826,10 +815,8 @@ fn build_configuration(cfg: &VmConfig) -> Result<Retained<VZVirtualMachineConfig
         let nat_super: Retained<objc2_virtualization::VZNetworkDeviceAttachment> =
             Retained::cast_unchecked(nat);
         net_dev.setAttachment(Some(&nat_super));
-        // ADR 0096 spike round 2: pin the MAC when asked — the default
-        // is a fresh random VZMACAddress per configuration, and a
-        // machine-state restore requires the restoring config's MAC to
-        // MATCH the saved VM's (mismatch = generic VZErrorRestore=12).
+        // A machine-state restore requires the restoring config's MAC to
+        // equal the saved VM's; the default is a fresh random one.
         if let Some(mac) = &cfg.mac_address {
             let mac_ns = NSString::from_str(mac);
             let mac_addr = objc2_virtualization::VZMACAddress::initWithString(
@@ -845,20 +832,21 @@ fn build_configuration(cfg: &VmConfig) -> Result<Retained<VZVirtualMachineConfig
             NSArray::from_retained_slice(&[net_dev_super]);
         vz_cfg.setNetworkDevices(&network_array);
 
-        // virtio-fs is no longer used — the harness substrate is now
-        // attached as a read-only virtio-blk image (task 2 of the FC
-        // parity work), and `WorkspaceSpec::LocalMount` is gone.
-        // The directory-sharing device path stays unset.
+        // virtio-rng: the guest's CRNG must initialise at boot. arm64 has
+        // no CPU random instruction the kernel trusts, so without this
+        // device the pool fills from interrupt jitter alone and an early
+        // `getrandom()` (ttyd's TLS seed, sshd, anything in agentd) blocks
+        // for seconds or forever.
+        let rng_dev = VZVirtioEntropyDeviceConfiguration::new();
+        let rng_dev_super: Retained<VZEntropyDeviceConfiguration> =
+            Retained::cast_unchecked(rng_dev);
+        let entropy_array: Retained<NSArray<VZEntropyDeviceConfiguration>> =
+            NSArray::from_retained_slice(&[rng_dev_super]);
+        vz_cfg.setEntropyDevices(&entropy_array);
 
-        // Real virtio-vsock — a single device, shared across all ports.
-        // The `vsock_bridge` (vsock_bridge.rs) attaches per-port
-        // listeners (harness 1026 / ready 1027 / upload 1029) and dials
-        // host→guest ports (agentd 1024 / relay 1030) after
-        // `VZVirtualMachine::initWithConfiguration_queue`. Unlike the
-        // retired multi-port virtio-console, vsock muxes any number of
-        // concurrent streams per port, so a persistent forwarded
-        // connection (an HMR WebSocket, a noVNC stream) can't head-of-line
-        // block other forwarded connections (ADR 0066 Phase 2).
+        // One virtio-vsock device muxes every port; `vsock_bridge`
+        // attaches the per-port listeners and dials after
+        // `initWithConfiguration_queue`.
         let vsock_dev = VZVirtioSocketDeviceConfiguration::new();
         let vsock_dev_super: Retained<VZSocketDeviceConfiguration> =
             Retained::cast_unchecked(vsock_dev);
@@ -1135,7 +1123,7 @@ mod tests {
 
         let scratch = tempfile::tempdir().expect("scratch");
         let rootfs_copy = scratch.path().join("rootfs.ext4");
-        crate::disk::clone_or_copy(&rootfs, &rootfs_copy)
+        tokio::fs::copy(&rootfs, &rootfs_copy)
             .await
             .expect("clone rootfs");
         let state = scratch.path().join("machine.vzs");
@@ -1268,7 +1256,7 @@ mod tests {
         };
         let scratch = tempfile::tempdir().expect("scratch");
         let rootfs_a = scratch.path().join("a.rootfs.ext4");
-        crate::disk::clone_or_copy(&rootfs, &rootfs_a)
+        tokio::fs::copy(&rootfs, &rootfs_a)
             .await
             .expect("clone rootfs");
         let state = scratch.path().join("machine.vzs");
@@ -1301,7 +1289,7 @@ mod tests {
 
         // (a) restore with the rootfs at a DIFFERENT path.
         let rootfs_b = scratch.path().join("b.rootfs.ext4");
-        crate::disk::clone_or_copy(&rootfs_a, &rootfs_b)
+        tokio::fs::copy(&rootfs_a, &rootfs_b)
             .await
             .expect("clone to different path");
         let vm2 = VzVm::new(spike_cfg(&kernel, &rootfs_b, mid.clone(), MAC, 1024))
@@ -1385,7 +1373,7 @@ mod tests {
         match phase.as_str() {
             "save" => {
                 std::fs::create_dir_all(&dir).expect("spike dir");
-                crate::disk::clone_or_copy(&rootfs, &rootfs_copy)
+                tokio::fs::copy(&rootfs, &rootfs_copy)
                     .await
                     .expect("clone rootfs");
                 let mid = fresh_machine_identifier();
