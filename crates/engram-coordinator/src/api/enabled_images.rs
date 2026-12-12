@@ -1525,6 +1525,19 @@ mod tests {
             ) -> Result<(), MetaError> {
                 unreachable!()
             }
+            async fn get_session_capabilities(
+                &self,
+                _: engram_core::SessionId,
+            ) -> Result<Vec<engram_core::types::capability::Capability>, engram_core::MetaError>
+            {
+                Ok(Vec::new())
+            }
+            async fn get_session_integration_policy(
+                &self,
+                _: engram_core::SessionId,
+            ) -> Result<Option<String>, engram_core::MetaError> {
+                Ok(None)
+            }
         }
 
         /// The materialize host wins even when the 2D pick would have

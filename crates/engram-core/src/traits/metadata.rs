@@ -3296,12 +3296,11 @@ pub trait MetadataStore: Send + Sync {
     //
     // The `(provider, action, resource)` grants a profile declared, bound
     // to the session at create (`session_capabilities`). The broker reads
-    // them to clamp every guest credential/action request. Default impls so
-    // stores that don't model capabilities (test doubles) compile unchanged;
-    // `PostgresStore` is the authority. `bind` is idempotent and a no-op on
-    // an empty set — both create paths (boot + enqueue) call it, and the
-    // queued-then-booted re-prepare carries an empty set (the rows were
-    // bound at enqueue), so the no-op preserves them.
+    // them to clamp every guest credential/action request. `PostgresStore`
+    // is the authority, and every store states what `get` returns. `bind`
+    // is idempotent and a no-op on an empty set: both create paths (boot +
+    // enqueue) call it, and the queued-then-booted re-prepare carries an
+    // empty set (the rows were bound at enqueue), so the no-op keeps them.
     async fn bind_session_capabilities(
         &self,
         session_id: SessionId,
@@ -3313,10 +3312,7 @@ pub trait MetadataStore: Send + Sync {
     async fn get_session_capabilities(
         &self,
         session_id: SessionId,
-    ) -> Result<Vec<Capability>, MetaError> {
-        let _ = session_id;
-        Ok(Vec::new())
-    }
+    ) -> Result<Vec<Capability>, MetaError>;
 
     // ---- session integration policy (ADR 0056 B′) ----
     //
@@ -3327,10 +3323,7 @@ pub trait MetadataStore: Send + Sync {
     async fn get_session_integration_policy(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<String>, MetaError> {
-        let _ = session_id;
-        Ok(None)
-    }
+    ) -> Result<Option<String>, MetaError>;
 
     /// ADR 0062: the session's persisted harness selection, or `None`. The
     /// write happens inside `reserve_and_persist_create`'s transaction
