@@ -1736,14 +1736,19 @@ test("cleanup retains a failure receipt and refuses to delete a substituted netw
   }
 });
 
-test("FC launch uses the declared configuration, private namespace and original image entrypoint", async () => {
+test.each(["firecracker", "vz"] as const)(
+  "%s launch permits only the coordinator and host to pull from the loopback registry",
+  checkLaunch,
+);
+
+async function checkLaunch(backend: Inputs["backend"]) {
   const { generateIdentity } = await import("./identity.ts");
   const { generateConfiguration } = await import("./configuration.ts");
   const { parseInputs, BINARIES, IMAGES } = await import("./preflight.ts");
   const { Stack } = await import("./launch.ts");
   const { put } = await import("./owned.ts");
   const root = await mkdtemp(
-    join(process.cwd(), "var/mcp-platform-composition/fc-plan-"),
+    join(process.cwd(), "var/mcp-platform-composition/plan-"),
   );
   try {
     const pin = await put(join(root, "binary"), "controlled test artifact");
@@ -1760,8 +1765,8 @@ test("FC launch uses the declared configuration, private namespace and original 
     const inputs = parseInputs(
       {
         version: 1,
-        backend: "firecracker",
-        architecture: "arm64",
+        backend,
+        architecture: backend === "vz" ? "arm64" : "amd64",
         sourceCommit: "b".repeat(40),
         engineSocket: "/owned/engine.sock",
         engineConfig: "/owned/config",
@@ -1770,18 +1775,19 @@ test("FC launch uses the declared configuration, private namespace and original 
         subnet: "10.42.3.0/24",
         nativeHostIp: "10.42.4.1",
         proxy: pin,
-        firecracker: pin,
-        thinPool: { name: "suite", directory: root },
+        ...(backend === "vz"
+          ? { nativeProbe: pin }
+          : { firecracker: pin, thinPool: { name: "suite", directory: root } }),
         binaries: {
           ...Object.fromEntries(BINARIES.map((key) => [key, pin])),
           openssl: { path: openssl, sha256: hash(await readFile(openssl)) },
         },
         images: {
           ...Object.fromEntries(IMAGES.map((key) => [key, image])),
-          hostAgent: image,
+          ...(backend === "firecracker" ? { hostAgent: image } : {}),
         },
       },
-      "firecracker",
+      backend,
     );
     const identity = await generateIdentity(inputs, root),
       configuration = await generateConfiguration(inputs, root, identity);
@@ -1803,8 +1809,8 @@ test("FC launch uses the declared configuration, private namespace and original 
     const assets = {
       binaries: inputs.binaries,
       proxy: pin,
-      nativeProbe: undefined,
-      firecracker: pin,
+      nativeProbe: inputs.nativeProbe,
+      firecracker: inputs.firecracker,
       artifacts,
       bundles: join(root, "bundles"),
       stamp: {},
@@ -1849,12 +1855,19 @@ test("FC launch uses the declared configuration, private namespace and original 
         return "a".repeat(64);
       }
     }
-    const engine = new LaunchEngine(inputs, root, identity.runId, {
-      bootId: "11111111-1111-4111-8111-111111111111",
-      release: "test-kernel",
-      pidNamespace: "pid:[1]",
-      pool: poolFixture(),
-    });
+    const engine = new LaunchEngine(
+      inputs,
+      root,
+      identity.runId,
+      backend === "firecracker"
+        ? {
+            bootId: "11111111-1111-4111-8111-111111111111",
+            release: "test-kernel",
+            pidNamespace: "pid:[1]",
+            pool: poolFixture(),
+          }
+        : undefined,
+    );
     engine.guardIds.set("coordinator", "e".repeat(64));
     const stack = new Stack(
       inputs,
@@ -1869,6 +1882,18 @@ test("FC launch uses the declared configuration, private namespace and original 
       join(root, "host", "egress-proxyd.log"),
     );
     expect((await stat(ctx.observer.hostLogFile)).mode & 0o777).toBe(0o600);
+    for (const [role, variants] of Object.entries(
+      ctx.supervisor.configurations,
+    )) {
+      for (const pin of Object.values(variants)) {
+        const { env } = JSON.parse(await readFile(pin.path, "utf8"));
+        expect(env.ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK).toBe(
+          role === "coordinator" || role === "host-agent" ? "1" : undefined,
+        );
+        expect(env.ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES).toBeUndefined();
+      }
+    }
+    if (backend === "vz") return;
     await stack.startRole(ctx, "host-agent", "normal");
     const launch = launches[0]!;
     expect(launch.role).toBe("host-agent");
@@ -2039,7 +2064,7 @@ test("FC launch uses the declared configuration, private namespace and original 
   } finally {
     await rm(root, { recursive: true });
   }
-});
+}
 
 for (const failInspect of [false, true]) {
   test(`guest publication uses writable scratch and cleans up after ${failInspect ? "inspect failure" : "success"}`, async () => {
