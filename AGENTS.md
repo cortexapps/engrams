@@ -256,7 +256,8 @@ and the site's CLI reference describe the user side.
   - **Expand, then contract.** A schema change that removes or reshapes data lands in two
     steps. First add and backfill, so the old build still runs on the new schema during the
     roll and after a rollback. Drop the old shape in a later change, after no deployed build
-    reads it.
+    reads it. An older coordinator boots on a newer schema: its migrator accepts applied
+    versions that it does not embed.
   - **Formats stay readable across one release.** A new build reads what the previous build
     wrote: durable records on a node, chunk-store manifests, and the coordinator↔host wire.
     Both builds run at once during a roll.
@@ -337,7 +338,9 @@ and the site's CLI reference describe the user side.
 
 - **Applied migrations are checksum-immutable.** Never edit a migration that's already been
   applied (even a comment) — `sqlx` embeds checksums and the coordinator crashes on boot with
-  a version mismatch. Add a new migration instead.
+  a version mismatch. Add a new migration instead. Never delete or renumber one either: the
+  migrator skips applied versions it does not embed, so only the
+  `embedded_versions_have_no_new_gap` test in `engram-postgres` catches the gap that leaves.
 - The coordinator runs migrations at boot; the orchestrator applies its own via the
   `drizzle-orm` migrator (not the `drizzle-kit` CLI — that's a devDependency stripped from the
   runtime image).

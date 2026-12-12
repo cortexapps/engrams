@@ -1,11 +1,8 @@
 //! Postgres-backed [`MetadataStore`] implementation.
 //!
-//! Queries are written against the schema in `deploy/migrations/0001_initial.sql`.
-//! sqlx's compile-time checking is intentionally disabled here — runtime
-//! queries let the crate build without a live database, which keeps the
-//! workspace usable for early-stage development. We can flip to
-//! `query!`/`query_as!` once CI provisions a Postgres service and we
-//! ship a `.sqlx/` cache.
+//! The schema is `deploy/migrations` (see [`migrator`]). Queries are
+//! checked at runtime, not by the `query!` macros, so the crate builds
+//! without a live database.
 
 use engram_core::types::host::{
     CordonOwner, HeartbeatAck, HostHeadroom, ReservedBudget, RetirementBlocker, RetirementGrant,
@@ -35,7 +32,10 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::Row;
 use uuid::Uuid;
 
+mod migrate;
 mod row;
+
+pub use migrate::migrator;
 
 #[derive(Clone)]
 pub struct PostgresStore {
@@ -124,9 +124,9 @@ impl PostgresStore {
         &self.pool
     }
 
-    /// Run sqlx migrations from `deploy/migrations`.
+    /// Apply the [`migrator`] to this database.
     pub async fn migrate(&self) -> Result<(), MetaError> {
-        sqlx::migrate!("../../deploy/migrations")
+        migrator()
             .run(&self.pool)
             .await
             .map_err(|e| MetaError::Migration(e.to_string()))

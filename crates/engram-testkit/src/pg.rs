@@ -25,13 +25,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use sqlx::migrate::Migrator;
 use sqlx::{Connection, PgConnection};
-
-/// The same embedded migrator `PostgresStore::migrate` runs
-/// (`deploy/migrations`), so a template is byte-for-byte what a
-/// freshly-migrated database would be.
-static MIGRATOR: Migrator = sqlx::migrate!("../../deploy/migrations");
 
 /// Session-scoped advisory-lock key serializing template bootstrap and
 /// template clones across processes. Arbitrary but stable.
@@ -147,7 +141,9 @@ async fn bootstrap_template(admin: &mut PgConnection, admin_url: &str, tmpl: &st
     let mut conn = PgConnection::connect(&with_db(admin_url, &wip))
         .await
         .expect("testkit: connect wip template");
-    MIGRATOR
+    // The migrator `PostgresStore::migrate` runs, so a template is what a
+    // freshly-migrated database would be.
+    engram_postgres::migrator()
         .run(&mut conn)
         .await
         .expect("testkit: migrate template");
@@ -167,7 +163,7 @@ async fn bootstrap_template(admin: &mut PgConnection, admin_url: &str, tmpl: &st
 /// migration mints a new template automatically.
 fn template_name() -> String {
     let mut h = Sha256::new();
-    for m in MIGRATOR.iter() {
+    for m in engram_postgres::migrator().iter() {
         h.update(m.version.to_be_bytes());
         h.update(&m.checksum);
     }

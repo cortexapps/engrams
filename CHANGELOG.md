@@ -82,6 +82,11 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Fixed
 
+- An older coordinator did not start on a database that a newer coordinator had migrated,
+  so a pod of the old build that restarted during a rolling upgrade, and every coordinator
+  after a rollback across a migration, stopped at startup. The coordinator now accepts
+  applied migrations that it does not know. Only a build that has this change starts on a
+  newer schema, so a rollback to a release before this one still stops at startup. ([#PR])
 - The chunk sweep walked no shards when reading the pinned manifests took its whole mark
   budget, and its delete pass read every pinned manifest again before almost every batch. The
   mark budget now starts after that read and every sweep walks at least one group of shards,

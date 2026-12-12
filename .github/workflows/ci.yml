@@ -572,6 +572,7 @@ jobs:
             --test outbox_live_pg \
             --test session_ops_live_pg \
             --test mount_catalog_live_pg \
+            --test migrate_live_pg \
             --run-ignored ignored-only \
             --no-fail-fast \
             --test-threads=16
