@@ -7,10 +7,9 @@
 -- that map is replayed into the guest env, and these must never reach it.
 --
 -- Invariant: a session in a terminal state (completed, failed, dead) has
--- no row here. The trigger below deletes the row in the same transaction
--- as every status write into a terminal state, whichever statement makes
--- it. ON DELETE CASCADE covers a deleted session row (a pending create
--- that is rolled back).
+-- no row here. The store deletes the row in the transaction of every status
+-- write into a terminal state. ON DELETE CASCADE covers a deleted session
+-- row (a pending create that is rolled back).
 --
 -- Expand only: the previous build does not read or write this table.
 CREATE TABLE IF NOT EXISTS session_credential_values (
@@ -21,17 +20,3 @@ CREATE TABLE IF NOT EXISTS session_credential_values (
     key_id       TEXT        NOT NULL,
     created_at   TIMESTAMPTZ NOT NULL
 );
-
-CREATE OR REPLACE FUNCTION delete_terminal_session_credential_values() RETURNS trigger AS $$
-BEGIN
-    DELETE FROM session_credential_values WHERE session_id = NEW.id;
-    RETURN NULL;
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS sessions_terminal_drops_credential_values ON sessions;
-CREATE TRIGGER sessions_terminal_drops_credential_values
-    AFTER UPDATE OF status ON sessions
-    FOR EACH ROW
-    WHEN (NEW.status IN ('completed', 'failed', 'dead'))
-    EXECUTE FUNCTION delete_terminal_session_credential_values();

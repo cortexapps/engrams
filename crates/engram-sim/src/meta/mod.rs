@@ -292,8 +292,7 @@ impl SimDb {
 
     /// Record a session status write. A terminal status drops the session's
     /// sealed credential values under the same lock, as PG's
-    /// `sessions_terminal_drops_credential_values` trigger does in the same
-    /// transaction.
+    /// `session_status_written` does in the same transaction.
     pub(crate) fn log_transition(&mut self, entry: TransitionLogEntry) {
         self.status_written(entry.session, entry.to);
         self.transition_log.push(entry);

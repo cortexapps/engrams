@@ -919,9 +919,9 @@ async fn session_labels(ctx: &Ctx) {
 /// The sealed credential values ride the create transaction, read back
 /// byte for byte, are absent for a create that gave none, and survive
 /// non-terminal transitions. Every write of a terminal status deletes them
-/// in the same transaction, whichever store method makes it (PG: the
-/// `sessions_terminal_drops_credential_values` trigger), and a deleted session
-/// row takes them along (PG: ON DELETE CASCADE).
+/// in the same transaction, whichever store method makes it (`session_status_written` in
+/// PG, `SimDb::status_written` in the sim), and a deleted session row takes
+/// them along (PG: ON DELETE CASCADE).
 async fn session_credential_values(ctx: &Ctx) {
     use engram_core::types::teleport::*;
     let meta = &ctx.meta;

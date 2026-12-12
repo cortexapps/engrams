@@ -1149,6 +1149,24 @@ impl PostgresStore {
     }
 }
 
+/// The rule for a session status write, run in its transaction. A terminal
+/// session (completed, failed, dead) keeps no sealed credential value.
+/// Every store method that can write a terminal status calls this.
+async fn session_status_written(
+    tx: &mut sqlx::PgConnection,
+    session_id: SessionId,
+    to: SessionState,
+) -> Result<(), MetaError> {
+    if to.is_terminal() {
+        sqlx::query("DELETE FROM session_credential_values WHERE session_id = $1")
+            .bind(session_id.as_uuid())
+            .execute(tx)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl MetadataStore for PostgresStore {
     async fn session_binding_generations(&self, id: SessionId) -> Result<(u64, u64), MetaError> {
@@ -1349,6 +1367,7 @@ impl MetadataStore for PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            session_status_written(&mut tx, session_id, target).await?;
             append_event_idempotent_tx(
                 &mut tx,
                 session_id,
@@ -2949,6 +2968,7 @@ impl MetadataStore for PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        session_status_written(&mut tx, id, target).await?;
         tx.commit().await.map_err(db_err)?;
         // ADR 0048 (queue fairness): a session leaving a memory-reserving
         // state (e.g. Active → Idle) frees its budget — wake the queue
@@ -8284,6 +8304,9 @@ impl MetadataStore for PostgresStore {
         .await
         .map_err(db_err)?
         .rows_affected();
+        if n > 0 {
+            session_status_written(&mut tx, session_id, to).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         if n == 0 {
             return Ok(None);
@@ -8386,6 +8409,7 @@ impl MetadataStore for PostgresStore {
         if n == 0 {
             return Ok(None);
         }
+        session_status_written(&mut tx, session_id, to).await?;
         let mut indices = Vec::with_capacity(events.len());
         for (kind, payload) in events {
             let row = sqlx::query(
