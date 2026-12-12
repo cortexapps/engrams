@@ -367,17 +367,19 @@ export const CreateSessionRequestSchema: GenMessage<CreateSessionRequest> = /*@_
 /**
  * One session's network allowlist and header credentials.
  *
- * A host pattern is an exact host name (`git.example.test`) or one leading
- * wildcard label (`*.example.test`, which matches `a.example.test` but not
- * `example.test` or `a.b.example.test`). Matching ignores case. No other
- * wildcard form is accepted.
+ * A host name is a DNS name such as `git.example.test`: ASCII letters,
+ * digits, hyphens, and dots, with no port, path, IP address, or trailing
+ * dot. Matching ignores case.
  *
  * @generated from message engram.app.v1.SessionEgress
  */
 export type SessionEgress = Message<"engram.app.v1.SessionEgress"> & {
   /**
-   * Hosts the session can reach over TLS. The selected harness's own hosts
-   * are added to this list. At most 64 entries.
+   * Hosts the session can reach over TLS. An entry is a host name or a
+   * host name with one leading wildcard label (`*.example.test`, which
+   * matches `a.example.test` but not `example.test` or `a.b.example.test`).
+   * The selected harness's own hosts are added to this list. At most 64
+   * entries.
    *
    * @generated from field: repeated string allow_hosts = 1;
    */
@@ -418,9 +420,11 @@ export type HeaderCredential = Message<"engram.app.v1.HeaderCredential"> & {
   hosts: string[];
 
   /**
-   * An HTTP field name, for example `Authorization`. Connection-level and
-   * framing headers (`Host`, `Connection`, `Content-Length`,
-   * `Transfer-Encoding`, and similar) are not accepted.
+   * An HTTP field name, for example `Authorization`, of at most 128 bytes.
+   * Pseudo-headers, connection-level and framing headers (`Host`,
+   * `Connection`, `Content-Length`, `Transfer-Encoding`, and similar),
+   * `Expect`, `HTTP2-Settings`, `Accept-Encoding`, and the method-override
+   * headers are not accepted.
    *
    * @generated from field: string header_name = 2;
    */
@@ -428,8 +432,8 @@ export type HeaderCredential = Message<"engram.app.v1.HeaderCredential"> & {
 
   /**
    * The full header value, for example `Basic dXNlcjp0b2tlbg==` or
-   * `Bearer t1`. Not empty, at most 8192 bytes, no control characters
-   * other than tab.
+   * `Bearer t1-0123`. From 8 to 8192 bytes of visible ASCII characters,
+   * space, and tab, with no space or tab at the start or the end.
    *
    * @generated from field: string header_value = 3;
    */

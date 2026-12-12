@@ -24,24 +24,6 @@ use crate::state::SharedState;
 const MAX_ALLOW_HOSTS: usize = 64;
 const MAX_CREDENTIALS: usize = 16;
 const MAX_CREDENTIAL_HOSTS: usize = 16;
-const MAX_HEADER_NAME_BYTES: usize = 128;
-const MAX_HEADER_VALUE_BYTES: usize = 8192;
-
-/// Headers the proxy must not set: connection-level and framing headers,
-/// and `Host`, which the proxy binds to the TLS server name.
-const FORBIDDEN_HEADERS: &[&str] = &[
-    "connection",
-    "content-length",
-    "host",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
 
 /// The create request's typed egress field.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -150,10 +132,12 @@ fn compile(
 
     let mut network = NetworkPolicy::default();
     for raw in &egress.allow_hosts {
-        let (spec, normalized) = parse_host(raw, "egress.allow_hosts")?;
-        let list = match spec {
-            HostSpec::Exact(_) => &mut network.allow_hosts,
-            HostSpec::Wildcard { .. } => &mut network.allow_host_patterns,
+        let spec = parse_host(raw, "egress.allow_hosts")?;
+        let (list, normalized) = match &spec {
+            HostSpec::Exact(host) => (&mut network.allow_hosts, host.clone()),
+            HostSpec::Wildcard { suffix } => {
+                (&mut network.allow_host_patterns, format!("*{suffix}"))
+            }
         };
         if !list.contains(&normalized) {
             list.push(normalized);
@@ -162,26 +146,22 @@ fn compile(
     let allowed = HostList::from_manifest(&network.allow_hosts, &network.allow_host_patterns)
         .map_err(|e| bad(format!("egress.allow_hosts: {e}")))?;
 
-    let mut injects = Vec::with_capacity(egress.credentials.len());
+    let mut injects: Vec<IntegrationInject> = Vec::with_capacity(egress.credentials.len());
     let mut values = BTreeMap::new();
-    let mut earlier_specs: Vec<Vec<HostSpec>> = Vec::with_capacity(egress.credentials.len());
     for (index, credential) in egress.credentials.iter().enumerate() {
         let field = format!("egress.credentials[{index}]");
-        let (specs, hosts) = credential_hosts(credential, &allowed, &field)?;
-        validate_header_name(&credential.header_name, &field)?;
-        validate_header_value(&credential.header_value, &field)?;
+        let hosts = credential_hosts(credential, &allowed, &field)?;
+        check_header(credential, &field)?;
         if let Some(expires_at) = credential.expires_at {
             if expires_at <= now {
                 return Err(bad(format!("{field}.expires_at is not in the future")));
             }
         }
-        if let Some(other) = earlier_specs.iter().enumerate().position(|(i, earlier)| {
-            egress.credentials[i]
+        if let Some(other) = injects.iter().position(|earlier| {
+            earlier
                 .header_name
                 .eq_ignore_ascii_case(&credential.header_name)
-                && earlier
-                    .iter()
-                    .any(|a| specs.iter().any(|b| hosts_overlap(a, b)))
+                && earlier.hosts.iter().any(|h| hosts.contains(h))
         }) {
             return Err(bad(format!(
                 "{field} sets header `{}` for a host that egress.credentials[{other}] \
@@ -189,7 +169,6 @@ fn compile(
                 credential.header_name
             )));
         }
-        earlier_specs.push(specs);
         let key = index.to_string();
         values.insert(key.clone(), credential.header_value.clone());
         injects.push(IntegrationInject {
@@ -216,97 +195,76 @@ fn compile(
     Ok((policy, values))
 }
 
-/// The credential's parsed and normalized hosts. Each is an exact host name
-/// covered by the session's allowlist. A wildcard is refused: the guest
-/// picks the TLS server name, so a value sent to `*.example.test` would also
-/// go to any name under it that someone else controls.
+/// The credential's normalized hosts. Each is an exact host name covered by
+/// the session's allowlist. A wildcard is refused: the guest picks the TLS
+/// server name, so a value sent to `*.example.test` would also go to any
+/// name under it that someone else controls.
 fn credential_hosts(
     credential: &HeaderCredential,
     allowed: &HostList,
     field: &str,
-) -> Result<(Vec<HostSpec>, Vec<String>), ApiError> {
+) -> Result<Vec<String>, ApiError> {
     if credential.hosts.is_empty() || credential.hosts.len() > MAX_CREDENTIAL_HOSTS {
         return Err(bad(format!(
             "{field}.hosts must have 1 to {MAX_CREDENTIAL_HOSTS} entries"
         )));
     }
-    let mut specs = Vec::with_capacity(credential.hosts.len());
     let mut hosts = Vec::with_capacity(credential.hosts.len());
     for raw in &credential.hosts {
-        let (spec, normalized) = parse_host(raw, &format!("{field}.hosts"))?;
-        let HostSpec::Exact(host) = &spec else {
-            return Err(bad(format!(
-                "{field}.hosts: `{raw}` is a wildcard; a credential goes only to exact \
-                 host names"
-            )));
+        let host = match parse_host(raw, &format!("{field}.hosts"))? {
+            HostSpec::Exact(host) => host,
+            HostSpec::Wildcard { .. } => {
+                return Err(bad(format!(
+                    "{field}.hosts: `{raw}` is a wildcard; a credential goes only to exact \
+                     host names"
+                )))
+            }
         };
-        if !allowed.matches(host) {
+        if !allowed.matches(&host) {
             return Err(bad(format!(
-                "{field}.hosts: `{normalized}` is not covered by egress.allow_hosts"
+                "{field}.hosts: `{host}` is not covered by egress.allow_hosts"
             )));
         }
-        if !hosts.contains(&normalized) {
-            hosts.push(normalized);
-            specs.push(spec);
+        if !hosts.contains(&host) {
+            hosts.push(host);
         }
     }
-    Ok((specs, hosts))
+    Ok(hosts)
 }
 
-/// Some host name matches both specs. A one-label wildcard overlaps only
-/// itself and the exact hosts it matches.
-fn hosts_overlap(a: &HostSpec, b: &HostSpec) -> bool {
-    match (a, b) {
-        (HostSpec::Exact(host), other) | (other, HostSpec::Exact(host)) => other.matches(host),
-        (HostSpec::Wildcard { .. }, HostSpec::Wildcard { .. }) => a == b,
-    }
+fn parse_host(raw: &str, field: &str) -> Result<HostSpec, ApiError> {
+    HostSpec::parse_host_name(raw).map_err(|e| bad(format!("{field}: {e}")))
 }
 
-fn parse_host(raw: &str, field: &str) -> Result<(HostSpec, String), ApiError> {
-    let spec = HostSpec::parse(raw).map_err(|e| bad(format!("{field}: {e}")))?;
-    let normalized = match &spec {
-        HostSpec::Exact(host) => host.clone(),
-        HostSpec::Wildcard { suffix } => format!("*{suffix}"),
+/// The proxy's rule for a static header. The message never shows the value.
+fn check_header(credential: &HeaderCredential, field: &str) -> Result<(), ApiError> {
+    use engram_egress_proxy::inject::{
+        check_static_header, StaticHeaderError as E, MAX_STATIC_HEADER_NAME_BYTES,
+        MAX_STATIC_HEADER_VALUE_BYTES, MIN_STATIC_HEADER_VALUE_BYTES,
     };
-    Ok((spec, normalized))
-}
-
-/// An RFC 9110 field name (a `token`) that is not on [`FORBIDDEN_HEADERS`].
-fn validate_header_name(name: &str, field: &str) -> Result<(), ApiError> {
-    let is_tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
-    if name.is_empty() || name.len() > MAX_HEADER_NAME_BYTES || !name.bytes().all(is_tchar) {
-        return Err(bad(format!(
-            "{field}.header_name must be an HTTP field name of 1 to \
-             {MAX_HEADER_NAME_BYTES} bytes"
-        )));
-    }
-    if FORBIDDEN_HEADERS
-        .iter()
-        .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
-    {
-        return Err(bad(format!(
-            "{field}.header_name `{name}` is a connection or framing header and cannot be set"
-        )));
-    }
-    Ok(())
-}
-
-/// Not empty, bounded, and no control byte other than tab, so the value
-/// cannot end the header line or add a header. The message never shows the
-/// value.
-fn validate_header_value(value: &str, field: &str) -> Result<(), ApiError> {
-    if value.is_empty() || value.len() > MAX_HEADER_VALUE_BYTES {
-        return Err(bad(format!(
-            "{field}.header_value must have 1 to {MAX_HEADER_VALUE_BYTES} bytes"
-        )));
-    }
-    if value
-        .bytes()
-        .any(|b| (b.is_ascii_control() && b != b'\t') || b == 0x7f)
-    {
-        return Err(bad(format!("{field}.header_value has a control character")));
-    }
-    Ok(())
+    let name = &credential.header_name;
+    check_static_header(name, &credential.header_value).map_err(|e| {
+        bad(match e {
+            E::Name => format!(
+                "{field}.header_name must be an HTTP field name of 1 to \
+                 {MAX_STATIC_HEADER_NAME_BYTES} bytes"
+            ),
+            E::RefusedName => format!(
+                "{field}.header_name `{name}` is a pseudo-header, a connection or framing \
+                 header, or a header that changes how the request is read, and cannot be set"
+            ),
+            E::ValueLength => format!(
+                "{field}.header_value must have {MIN_STATIC_HEADER_VALUE_BYTES} to \
+                 {MAX_STATIC_HEADER_VALUE_BYTES} bytes"
+            ),
+            E::ValueBytes => format!(
+                "{field}.header_value may contain only visible ASCII characters, space, and tab"
+            ),
+            E::ValueWhitespace => {
+                format!("{field}.header_value has leading or trailing whitespace")
+            }
+        })
+    })
 }
 
 fn bad(message: String) -> ApiError {
@@ -514,7 +472,19 @@ mod tests {
 
     #[test]
     fn rejects_bad_host_patterns() {
-        for bad_host in ["", "*", "git.*", "*git.example.test", "*.*.example.test"] {
+        for bad_host in [
+            "",
+            "*",
+            "git.*",
+            "*git.example.test",
+            "*.*.example.test",
+            "git.example.test.",
+            "git.example.test:443",
+            "git.example.test/path",
+            "10.0.0.1",
+            "[::1]",
+            "bücher.example.test",
+        ] {
             let message = compile_err(&egress(&[bad_host], vec![]));
             assert!(
                 message.contains("egress.allow_hosts"),
@@ -535,6 +505,11 @@ mod tests {
             "Content-Length",
             "Proxy-Authorization",
             "Upgrade",
+            "Expect",
+            "HTTP2-Settings",
+            "Accept-Encoding",
+            "X-HTTP-Method-Override",
+            ":authority",
         ] {
             compile_err(&egress(
                 &["git.example.test"],
@@ -545,7 +520,7 @@ mod tests {
             &["git.example.test"],
             vec![credential(
                 &["git.example.test"],
-                &"x".repeat(MAX_HEADER_NAME_BYTES + 1),
+                &"x".repeat(engram_egress_proxy::inject::MAX_STATIC_HEADER_NAME_BYTES + 1),
                 "Bearer t1",
             )],
         ));
@@ -555,11 +530,15 @@ mod tests {
     fn rejects_bad_header_values_without_echoing_them() {
         for value in [
             String::new(),
+            "t1-short".get(..7).unwrap().into(),
             "Bearer t1\r\nX-Injected: 1".into(),
             "Bearer t1\nX".into(),
             "Bearer \0t1".into(),
             "Bearer \x7ft1".into(),
-            "x".repeat(MAX_HEADER_VALUE_BYTES + 1),
+            "Bearer t1-lönger".into(),
+            " Bearer t1".into(),
+            "Bearer t1 ".into(),
+            "x".repeat(engram_egress_proxy::inject::MAX_STATIC_HEADER_VALUE_BYTES + 1),
         ] {
             let message = compile_err(&egress(
                 &["git.example.test"],
@@ -624,7 +603,7 @@ mod tests {
                 &["git.example.test"],
                 vec![
                     credential(&["git.example.test"], "Authorization", "Bearer t1"),
-                    credential(&["git.example.test"], "X-Api-Key", "k1"),
+                    credential(&["git.example.test"], "X-Api-Key", "key-0001"),
                 ],
             )),
             now(),
@@ -641,7 +620,7 @@ mod tests {
         compile_err(&egress(&refs, vec![]));
 
         let credentials = (0..=MAX_CREDENTIALS)
-            .map(|i| credential(&["git.example.test"], &format!("X-H{i}"), "v"))
+            .map(|i| credential(&["git.example.test"], &format!("X-H{i}"), "value-01"))
             .collect();
         compile_err(&egress(&["git.example.test"], credentials));
 

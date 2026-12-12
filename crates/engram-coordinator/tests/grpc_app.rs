@@ -824,7 +824,7 @@ X-Injected: 1",
                 None,
             ),
             "",
-            "control character",
+            "visible ASCII",
         ),
         (
             app::SessionEgress {
