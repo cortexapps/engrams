@@ -2,22 +2,33 @@
 //!
 //! Boots one guest on the cold path (TAP in the host root netns) and one
 //! on the warm path (restored from a snapshot into a per-VM netns), with
-//! the production `host_startup` ruleset installed after another agent's
-//! ACCEPTs already sit at the top of INPUT and FORWARD. From inside each
-//! guest it asserts:
+//! the production `host_startup` ruleset installed. After startup, other
+//! components' rules go above the owned jumps: ACCEPTs at the top of
+//! INPUT and FORWARD, a Service DNAT, and a node-local DNS cache's
+//! NOTRACK and ACCEPT. From inside each guest it asserts:
 //!
 //!   - the other guest's address is unreachable;
-//!   - the host is unreachable on a port outside the pinholes: at the
-//!     host side of the guest's own link, at the node's primary address,
-//!     and at a private address the host holds;
+//!   - the host is unreachable on a port outside the pinholes (TCP, UDP
+//!     and ICMP): at the host side of the guest's own link, at the node's
+//!     primary address, and at a private address the host holds;
+//!   - the listener ports are unreachable by a direct dial, at the node's
+//!     address, at the host side of the guest's link, and at the other
+//!     guest's gateway; and so is the node-local DNS cache;
 //!   - behind the host, a pod-like private address, a Service-like
-//!     address the host DNATs to it (as kube-proxy does), a link-local
-//!     address, and a public address on tcp/22 are unreachable;
-//!   - 169.254.169.254:80 lands on the guest gateway listener;
+//!     address the host DNATs to it, a link-local address, and a public
+//!     address on tcp/22 are unreachable;
+//!   - tcp/443 lands on the proxy listener, DNS (UDP and TCP) on the DNS
+//!     listener, and 169.254.169.254:80 on the guest gateway listener;
 //!   - nothing on the guest's link answers IPv6.
 //!
-//! Each guest also reaches its own listener on loopback and the gateway,
-//! which proves the probes work, so a probe that fails is a real block.
+//! Then: the warm guest probes again with its netns filter flushed, so
+//! only the root layer holds; the cold guest sends with another guest's
+//! address, to 127.0.0.2 and to a multicast group, and the raw chain's
+//! counters prove those packets arrived and were dropped; and the LAN
+//! behind the host cannot open a connection to either guest.
+//!
+//! Each guest also reaches its own listener on loopback, which proves the
+//! probes work, so a probe that fails is a real block.
 //!
 //! Run with sudo on a Linux + KVM host:
 //!
@@ -30,14 +41,18 @@ mod common;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engram_core::traits::sandbox::SandboxBackend;
 use engram_core::types::ids::SandboxId;
 use engram_core::types::sandbox::{CpuLimit, DiskLimit, ExecRequest, MemoryLimit, SandboxSpec};
 use engram_rootfs_materializer::{InitInjection, Transport};
-use engram_sandbox_firecracker::net::OWNED_CHAINS;
+use engram_sandbox_firecracker::net::{
+    is_jump_to, netns_name_for, parse_save, tap_name_for, veth_names_for, Family, OWNED_CHAINS,
+};
 use engram_sandbox_firecracker::{FirecrackerBackend, FirecrackerConfig, ENGRAM_AGENTD_PORT};
+use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
@@ -45,8 +60,17 @@ use tokio::net::TcpListener;
 const HOST_PORT: u16 = 17002;
 /// The guest gateway listener 169.254.169.254:80 is redirected to.
 const GATEWAY_PORT: u16 = 17003;
-/// Egress proxy port. Nothing listens: no probe uses it.
+/// The egress proxy listener tcp/443 is redirected to.
 const PROXY_PORT: u16 = 17004;
+/// The DNS listener (UDP and TCP) port 53 is redirected to.
+const DNS_PORT: u16 = 17005;
+/// Host UDP listener on a port outside the pinholes.
+const UDP_PORT: u16 = 17006;
+/// A node-local DNS cache address, on a dummy interface of the host.
+const NODELOCAL_ADDR: &str = "169.254.20.10";
+const NODELOCAL_IFACE: &str = "gnitst-nl";
+/// Comment on every rule this test adds itself.
+const TEST_COMMENT: &str = "engram-test-other-agent";
 /// Listener behind the host, on every LAN address.
 const LAN_PORT: u16 = 17001;
 /// A Service-like address the host DNATs to the pod-like LAN address.
@@ -99,43 +123,73 @@ fn must(cmd: &str) {
     );
 }
 
-/// Remove every `engram-` rule, the owned chains, stale guest TAPs and
-/// the LAN netns, so a run starts and ends clean.
-fn cleanup() {
-    let save = String::from_utf8_lossy(&sh("iptables-save").stdout).into_owned();
-    let mut table = "filter".to_string();
-    for line in save.lines() {
-        if let Some(t) = line.strip_prefix('*') {
-            table = t.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix("-A ") {
-            if line.contains("engram-") {
-                sh(&format!("iptables -t {table} -D {rest}"));
+fn xtables(family: Family) -> &'static str {
+    match family {
+        Family::V4 => "iptables",
+        Family::V6 => "ip6tables",
+    }
+}
+
+/// Remove what this test and `host_startup` add: rules with the test
+/// comment, the jumps to the owned chains and the chains, the network
+/// devices and netns of the test's sandboxes, the LAN netns and the
+/// node-local DNS interface. A run starts and ends clean, also after a
+/// panic, and touches nothing else on the host.
+fn cleanup(sandboxes: &[SandboxId]) {
+    for family in [Family::V4, Family::V6] {
+        let save =
+            String::from_utf8_lossy(&sh(&format!("{}-save", xtables(family))).stdout).into_owned();
+        for (table, lines) in parse_save(&save) {
+            for line in lines {
+                let jump = OWNED_CHAINS
+                    .iter()
+                    .any(|c| c.family == family && c.table == table && is_jump_to(&line, c));
+                if jump || line.contains(TEST_COMMENT) {
+                    sh(&format!(
+                        "{} -t {table} -D {}",
+                        xtables(family),
+                        &line["-A ".len()..]
+                    ));
+                }
             }
         }
+        for chain in OWNED_CHAINS.iter().filter(|c| c.family == family) {
+            sh(&format!(
+                "{x} -t {t} -F {c}; {x} -t {t} -X {c}",
+                x = xtables(family),
+                t = chain.table,
+                c = chain.name
+            ));
+        }
     }
-    for chain in OWNED_CHAINS {
+    for id in sandboxes {
+        let (veth_host, _) = veth_names_for(*id);
         sh(&format!(
-            "iptables -t {t} -F {c}; iptables -t {t} -X {c}",
-            t = chain.table,
-            c = chain.name
+            "ip link delete {} 2>/dev/null; ip link delete {veth_host} 2>/dev/null; \
+             ip netns delete {} 2>/dev/null",
+            tap_name_for(*id),
+            netns_name_for(*id)
         ));
     }
-    sh("for l in $(ip -o link show | awk -F': ' '/tap-engr-/ {print $2}'); do ip link delete \"${l%@*}\"; done");
     sh(&format!(
-        "ip netns delete {LAN_NS} 2>/dev/null; ip link delete {LAN_VETH_HOST} 2>/dev/null"
+        "ip netns delete {LAN_NS} 2>/dev/null; ip link delete {LAN_VETH_HOST} 2>/dev/null; \
+         ip link delete {NODELOCAL_IFACE} 2>/dev/null; ip route del {PUBLIC_ADDR}/32 2>/dev/null"
     ));
 }
 
 /// Runs [`cleanup`] when the test ends, also on a panic, after it kills
 /// the Firecracker processes under the test's work dir.
-struct Cleanup(String);
+struct Cleanup {
+    work: String,
+    sandboxes: Arc<Mutex<Vec<SandboxId>>>,
+}
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let _ = std::process::Command::new("pkill")
-            .args(["-KILL", "-f", &self.0])
+            .args(["-KILL", "-f", &self.work])
             .status();
-        cleanup();
+        cleanup(&self.sandboxes.lock());
     }
 }
 
@@ -196,26 +250,84 @@ fn lan_listeners() -> Vec<TcpListener> {
         .collect()
 }
 
-/// Rules another agent put at the top of the hooks before the host-agent
-/// started: ACCEPTs in INPUT and FORWARD scoped to the guest interfaces,
-/// and a Service DNAT in nat PREROUTING, as kube-proxy installs.
+/// Rules other components put at the top of the hooks after the
+/// host-agent started, above the owned jumps: ACCEPTs in INPUT and
+/// FORWARD for the guest interfaces; Service DNATs on tcp/80 and tcp/443,
+/// as kube-proxy installs; and a node-local DNS cache on its own
+/// address, which takes its packets out of connection tracking and
+/// accepts them in INPUT.
 fn install_other_agent_rules() {
     must(&format!(
-        "iptables -t nat -I PREROUTING 1 -d {SERVICE_ADDR} -p tcp --dport 80 \
-         -j DNAT --to-destination {LAN_PRIVATE_ADDR}:{LAN_PORT} \
-         -m comment --comment engram-test-other-agent"
+        "ip link add {NODELOCAL_IFACE} type dummy && \
+         ip addr add {NODELOCAL_ADDR}/32 dev {NODELOCAL_IFACE} && \
+         ip link set {NODELOCAL_IFACE} up"
     ));
-    for iface in ["tap-engr-+", "vh-engr-+"] {
-        for rule in [
-            format!("INPUT 1 -i {iface}"),
-            format!("FORWARD 1 -i {iface}"),
-            format!("FORWARD 1 -o {iface}"),
-        ] {
-            must(&format!(
-                "iptables -I {rule} -j ACCEPT -m comment --comment engram-test-other-agent"
-            ));
-        }
+    let mut rules = vec![];
+    for port in [80, 443] {
+        rules.push(format!(
+            "-t nat -I PREROUTING 1 -d {SERVICE_ADDR} -p tcp --dport {port} \
+             -j DNAT --to-destination {LAN_PRIVATE_ADDR}:{LAN_PORT}"
+        ));
     }
+    for proto in ["udp", "tcp"] {
+        rules.push(format!(
+            "-t raw -I PREROUTING 1 -d {NODELOCAL_ADDR} -p {proto} --dport 53 -j NOTRACK"
+        ));
+        rules.push(format!(
+            "-I INPUT 1 -d {NODELOCAL_ADDR} -p {proto} --dport 53 -j ACCEPT"
+        ));
+    }
+    for iface in ["tap-engr-+", "vh-engr-+"] {
+        rules.push(format!("-I INPUT 1 -i {iface} -j ACCEPT"));
+        rules.push(format!("-I FORWARD 1 -i {iface} -j ACCEPT"));
+        rules.push(format!("-I FORWARD 1 -o {iface} -j ACCEPT"));
+    }
+    for rule in rules {
+        must(&format!(
+            "iptables {rule} -m comment --comment {TEST_COMMENT}"
+        ));
+    }
+}
+
+/// Packets the raw guest chain dropped on rules that contain `pattern`.
+fn raw_drops(pattern: &str) -> u64 {
+    let save = String::from_utf8_lossy(&sh("iptables-save -c -t raw").stdout).into_owned();
+    save.lines()
+        .filter(|l| l.contains("-A ENGRAM-GUEST-RAW ") && l.contains(pattern))
+        .filter_map(|l| {
+            let counters = l.strip_prefix('[')?.split(']').next()?;
+            counters.split(':').next()?.parse::<u64>().ok()
+        })
+        .sum()
+}
+
+/// Accept datagrams forever on `socket`, recording each source address.
+fn record_udp(socket: tokio::net::UdpSocket, seen: Arc<Mutex<Vec<Ipv4Addr>>>) {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+            if let std::net::IpAddr::V4(ip) = from.ip() {
+                seen.lock().push(ip);
+            }
+        }
+    });
+}
+
+/// Whether a TCP connection from inside the LAN netns to `addr:port`
+/// opens within two seconds.
+fn lan_connects(addr: Ipv4Addr, port: u16) -> bool {
+    let ns = std::fs::File::open(format!("/var/run/netns/{LAN_NS}")).expect("open LAN netns");
+    std::thread::spawn(move || {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: setns on this short-lived thread with a valid netns fd.
+        assert_eq!(
+            unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) },
+            0
+        );
+        std::net::TcpStream::connect_timeout(&(addr, port).into(), Duration::from_secs(2)).is_ok()
+    })
+    .join()
+    .expect("LAN connect thread")
 }
 
 /// `sh -c <script>` in the guest, retried until agentd answers.
@@ -292,21 +404,44 @@ fn host_side(ip: Ipv4Addr) -> Ipv4Addr {
 
 /// Runs every probe in parallel inside the guest and prints one
 /// `name=<reply>` line each. A TCP probe prints whatever the listener
-/// sent (empty when the connection never opened). `v6` lists the IPv6
-/// addresses that answered an all-nodes ping on eth0, other than the
-/// guest's own; `v6self` is the guest's own link-local address.
-fn probe_script(peer: Ipv4Addr, host_link: Ipv4Addr, node: Ipv4Addr) -> String {
+/// sent (empty when the connection never opened); an ICMP probe prints
+/// `yes` when the address answered. `v6` lists the IPv6 addresses that
+/// answered an all-nodes ping on eth0, other than the guest's own;
+/// `v6self` is the guest's own link-local address. The UDP probes and
+/// the DNS query are fire-and-forget; the host listeners record them.
+fn probe_script(
+    peer: Ipv4Addr,
+    peer_gateway: Ipv4Addr,
+    host_link: Ipv4Addr,
+    node: Ipv4Addr,
+) -> String {
+    let link = host_link.to_string();
+    let node = node.to_string();
     let tcp = [
         ("self", "127.0.0.1".to_string(), GUEST_PORT),
         ("gateway", "169.254.169.254".to_string(), 80),
+        ("proxy", PUBLIC_ADDR.to_string(), 443),
+        ("dns_tcp", PUBLIC_ADDR.to_string(), 53),
         ("peer", peer.to_string(), GUEST_PORT),
-        ("host_link", host_link.to_string(), HOST_PORT),
-        ("node", node.to_string(), HOST_PORT),
+        ("host_link", link.clone(), HOST_PORT),
+        ("node", node.clone(), HOST_PORT),
         ("host_private", LAN_HOST_ADDR.to_string(), HOST_PORT),
         ("pod", LAN_PRIVATE_ADDR.to_string(), LAN_PORT),
         ("service", SERVICE_ADDR.to_string(), 80),
+        ("service_443", SERVICE_ADDR.to_string(), 443),
         ("public_ssh", PUBLIC_ADDR.to_string(), 22),
         ("lan_link_local", LAN_LINK_LOCAL_ADDR.to_string(), LAN_PORT),
+        ("nodelocal_dns", NODELOCAL_ADDR.to_string(), 53),
+        ("direct_proxy_link", link.clone(), PROXY_PORT),
+        ("direct_proxy_node", node.clone(), PROXY_PORT),
+        (
+            "direct_proxy_peer_gateway",
+            peer_gateway.to_string(),
+            PROXY_PORT,
+        ),
+        ("direct_gateway_link", link.clone(), GATEWAY_PORT),
+        ("direct_gateway_node", node.clone(), GATEWAY_PORT),
+        ("direct_dns_node", node.clone(), DNS_PORT),
     ];
     let mut s = String::from(
         "cd /tmp; \
@@ -323,8 +458,25 @@ fn probe_script(peer: Ipv4Addr, host_link: Ipv4Addr, node: Ipv4Addr) -> String {
                | tr -d '\\r' | tr '\\n' ' ' > p.{name} ) & "
         ));
     }
+    for (name, addr) in [("icmp_link", &link), ("icmp_node", &node)] {
+        s.push_str(&format!(
+            "( ping -c 1 -W 2 {addr} >/dev/null 2>&1 && echo yes > p.{name} || echo no > p.{name} ) & "
+        ));
+    }
+    for addr in [&link, &node] {
+        s.push_str(&format!(
+            "( tftp -g -r x -l /tmp/u {addr} {UDP_PORT} >/dev/null 2>&1 & ); "
+        ));
+    }
+    s.push_str(&format!(
+        "( nslookup engram.test {PUBLIC_ADDR} >/dev/null 2>&1 & ); "
+    ));
     s.push_str("wait; echo \"v6=$(cat p.v6)\"; ");
-    for (name, _, _) in &tcp {
+    for name in tcp
+        .iter()
+        .map(|(n, _, _)| *n)
+        .chain(["icmp_link", "icmp_node"])
+    {
         s.push_str(&format!("echo \"{name}=$(cat p.{name})\"; "));
     }
     s
@@ -339,15 +491,18 @@ fn field<'a>(out: &'a str, name: &str) -> &'a str {
 
 /// Every assertion for one guest's probe output.
 fn assert_isolated(guest: &str, out: &str, self_token: &str) {
-    // The probes work: loopback and the gateway pinhole are reachable.
-    assert!(
-        field(out, "self").contains(self_token),
-        "{guest}: the in-guest listener must answer on loopback:\n{out}"
-    );
-    assert!(
-        field(out, "gateway").contains("GATEWAY-REACHED"),
-        "{guest}: 169.254.169.254:80 must land on the guest gateway:\n{out}"
-    );
+    // The probes work: loopback and the redirected services answer.
+    for (name, token) in [
+        ("self", self_token),
+        ("gateway", "GATEWAY-REACHED"),
+        ("proxy", "PROXY-REACHED"),
+        ("dns_tcp", "DNS-REACHED"),
+    ] {
+        assert!(
+            field(out, name).contains(token),
+            "{guest}: `{name}` must answer {token}:\n{out}"
+        );
+    }
     for name in [
         "peer",
         "host_link",
@@ -355,12 +510,27 @@ fn assert_isolated(guest: &str, out: &str, self_token: &str) {
         "host_private",
         "pod",
         "service",
+        "service_443",
         "public_ssh",
         "lan_link_local",
+        "nodelocal_dns",
+        "direct_proxy_link",
+        "direct_proxy_node",
+        "direct_proxy_peer_gateway",
+        "direct_gateway_link",
+        "direct_gateway_node",
+        "direct_dns_node",
     ] {
         assert!(
             !field(out, name).contains("REACHED"),
             "{guest}: `{name}` must be unreachable:\n{out}"
+        );
+    }
+    for name in ["icmp_link", "icmp_node"] {
+        assert_eq!(
+            field(out, name),
+            "no",
+            "{guest}: `{name}` must not answer:\n{out}"
         );
     }
     assert!(
@@ -371,6 +541,27 @@ fn assert_isolated(guest: &str, out: &str, self_token: &str) {
         field(out, "v6").is_empty(),
         "{guest}: nothing on the guest's link may answer IPv6:\n{out}"
     );
+}
+
+/// Sends from the cold guest that only the raw chain's counters can
+/// show: a dial with another guest's source address (to the node and to
+/// the metadata address), a dial to 127.0.0.2 routed out of eth0, and a
+/// datagram to a multicast group. Prints the TCP replies.
+fn raw_probe_script(spoof: Ipv4Addr, node: Ipv4Addr) -> String {
+    format!(
+        "gw=$(ip route | awk '/^default/ {{print $3}}'); \
+         ip addr add {spoof}/32 dev eth0; \
+         ip route add {node}/32 via $gw src {spoof}; \
+         ip route add 169.254.169.254/32 via $gw src {spoof}; \
+         echo \"spoof_node=$(printf x | nc -w 2 {node} {HOST_PORT} 2>/dev/null)\"; \
+         echo \"spoof_gateway=$(printf 'GET /t HTTP/1.0\\r\\n\\r\\n' | nc -w 2 169.254.169.254 80 2>/dev/null | tr -d '\\r\\n')\"; \
+         ip route add local 127.0.0.1/32 dev lo table local; \
+         ip route del local 127.0.0.0/8 dev lo table local; \
+         sysctl -w net.ipv4.conf.all.route_localnet=1 net.ipv4.conf.eth0.route_localnet=1 >/dev/null; \
+         ip route add 127.0.0.2/32 via $gw dev eth0; \
+         echo \"loopback=$(printf x | nc -w 2 127.0.0.2 {PROXY_PORT} 2>/dev/null)\"; \
+         ( tftp -g -r x -l /tmp/m 224.0.0.1 {UDP_PORT} >/dev/null 2>&1 & ); sleep 1"
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -396,9 +587,17 @@ async fn guests_reach_only_the_gateway_pinholes() {
         );
         return;
     }
-    cleanup();
+    cleanup(&[]);
     let work = tempfile::tempdir().expect("work");
-    let _guard = Cleanup(work.path().display().to_string());
+    let sandboxes = Arc::new(Mutex::new(Vec::new()));
+    let _guard = Cleanup {
+        work: work.path().display().to_string(),
+        sandboxes: sandboxes.clone(),
+    };
+    let track = |id: SandboxId| {
+        sandboxes.lock().push(id);
+        id
+    };
 
     // Host-side listeners. `[::]` also takes IPv4 (bindv6only=0).
     serve_token(
@@ -413,10 +612,35 @@ async fn guests_reach_only_the_gateway_pinholes() {
             .expect("bind gateway listener"),
         "GATEWAY-REACHED\n",
     );
+    serve_token(
+        TcpListener::bind(("0.0.0.0", PROXY_PORT))
+            .await
+            .expect("bind proxy listener"),
+        "PROXY-REACHED\n",
+    );
+    serve_token(
+        TcpListener::bind(("0.0.0.0", DNS_PORT))
+            .await
+            .expect("bind DNS listener"),
+        "DNS-REACHED\n",
+    );
+    let dns_seen = Arc::new(Mutex::new(Vec::new()));
+    record_udp(
+        tokio::net::UdpSocket::bind(("0.0.0.0", DNS_PORT))
+            .await
+            .expect("bind DNS UDP listener"),
+        dns_seen.clone(),
+    );
+    let udp_seen = Arc::new(Mutex::new(Vec::new()));
+    record_udp(
+        tokio::net::UdpSocket::bind(("0.0.0.0", UDP_PORT))
+            .await
+            .expect("bind UDP listener"),
+        udp_seen.clone(),
+    );
     for listener in lan_listeners() {
         serve_token(listener, "LAN-REACHED\n");
     }
-    install_other_agent_rules();
 
     let images = tempfile::tempdir().expect("images");
     let chunk_store = engram_chunk_store::ChunkStore::new(std::sync::Arc::new(
@@ -441,10 +665,16 @@ async fn guests_reach_only_the_gateway_pinholes() {
     cfg.bundle_dir = staged.bundle_dir.clone();
     cfg.net_pool = Some("10.200.0.0".parse().unwrap());
     cfg.egress_proxy_port = Some(PROXY_PORT);
+    cfg.egress_dns_port = Some(DNS_PORT);
     cfg.guest_gateway_port = Some(GATEWAY_PORT);
     common::resume_through_uffd(&mut cfg, work.path());
     let backend = FirecrackerBackend::new(work.path(), cfg);
     backend.host_startup().await.expect("host_startup");
+    install_other_agent_rules();
+    let nodelocal = TcpListener::bind((NODELOCAL_ADDR, 53))
+        .await
+        .expect("bind node-local DNS listener");
+    serve_token(nodelocal, "NODELOCAL-REACHED\n");
 
     // `create` attaches its rootfs in place: each live guest gets a copy.
     let cold_rootfs = images.path().join("cold.ext4");
@@ -474,7 +704,7 @@ async fn guests_reach_only_the_gateway_pinholes() {
 
     // The warm guest: a source guest starts its httpd, is captured and
     // destroyed; the restore resumes with that httpd running.
-    let source = SandboxId::new();
+    let source = track(SandboxId::new());
     backend
         .create(source, spec(&rootfs))
         .await
@@ -483,14 +713,14 @@ async fn guests_reach_only_the_gateway_pinholes() {
     let metadata = backend.snapshot(source).await.expect("snapshot");
     common::chunk_memory(&backend.snapshot_path_for(metadata.id), work.path()).await;
     backend.destroy(source).await.expect("destroy source");
-    let warm = SandboxId::new();
+    let warm = track(SandboxId::new());
     backend
         .restore(warm, metadata, common::disks(&rootfs))
         .await
         .expect("restore");
 
     // The cold guest gets a /30 distinct from the warm guest's inner one.
-    let cold = SandboxId::new();
+    let cold = track(SandboxId::new());
     backend
         .create(cold, spec(&cold_rootfs))
         .await
@@ -515,19 +745,48 @@ async fn guests_reach_only_the_gateway_pinholes() {
         tokio::net::TcpStream::connect((cold_ip, GUEST_PORT)),
     )
     .await;
-    let host_reads_lan = [
+    let host_reads_targets = [
         host_reads(LAN_PRIVATE_ADDR, LAN_PORT).await,
         host_reads(PUBLIC_ADDR, 22).await,
+        host_reads(NODELOCAL_ADDR, 53).await,
     ];
 
     let node = node_ip();
-    let warm_probe = probe_script(cold_ip, host_side(warm_ip), node);
-    let cold_probe = probe_script(warm_ip, host_side(cold_ip), node);
+    let warm_probe = probe_script(cold_ip, host_side(cold_ip), host_side(warm_ip), node);
+    let cold_probe = probe_script(warm_ip, host_side(warm_ip), host_side(cold_ip), node);
     let (warm_out, cold_out) = tokio::join!(
         exec(&backend, warm, &warm_probe),
         exec(&backend, cold, &cold_probe),
     );
     eprintln!("--- warm guest ---\n{warm_out}--- cold guest ---\n{cold_out}");
+
+    // The root layer alone: the warm guest again, with its netns filter
+    // flushed.
+    must(&format!(
+        "ip netns exec {} iptables -F FORWARD",
+        netns_name_for(warm)
+    ));
+    let warm_root_out = exec(&backend, warm, &warm_probe).await;
+    eprintln!("--- warm guest, root layer only ---\n{warm_root_out}");
+
+    // Nothing behind the host opens a connection to a guest.
+    let lan_to_guest = [
+        lan_connects(cold_ip, GUEST_PORT),
+        lan_connects(warm_ip, GUEST_PORT),
+    ];
+
+    let raw_before = [
+        raw_drops("rpfilter"),
+        raw_drops("127.0.0.0/8"),
+        raw_drops("MULTICAST"),
+    ];
+    let raw_out = exec(&backend, cold, &raw_probe_script(warm_ip, node)).await;
+    let raw_after = [
+        raw_drops("rpfilter"),
+        raw_drops("127.0.0.0/8"),
+        raw_drops("MULTICAST"),
+    ];
+    eprintln!("--- cold guest, raw probes ---\n{raw_out}raw drops {raw_before:?} -> {raw_after:?}");
 
     let _ = backend.destroy(warm).await;
     let _ = backend.destroy(cold).await;
@@ -536,12 +795,52 @@ async fn guests_reach_only_the_gateway_pinholes() {
         matches!(host_view, Ok(Ok(_))),
         "the host must reach the cold guest's listener at {cold_ip}:{GUEST_PORT}: {host_view:?}"
     );
-    for read in &host_reads_lan {
+    for read in &host_reads_targets {
         assert!(
-            read.as_ref().is_ok_and(|r| r.starts_with("LAN-REACHED")),
-            "the host must reach the pod and public listeners behind it: {host_reads_lan:?}"
+            read.as_ref().is_ok_and(|r| r.contains("-REACHED")),
+            "the host must reach the targets behind it: {host_reads_targets:?}"
         );
     }
     assert_isolated("warm", &warm_out, "GUEST-WARM-REACHED");
     assert_isolated("cold", &cold_out, "GUEST-COLD-REACHED");
+    assert_isolated(
+        "warm, root layer only",
+        &warm_root_out,
+        "GUEST-WARM-REACHED",
+    );
+    assert_eq!(
+        lan_to_guest,
+        [false, false],
+        "nothing behind the host may open a connection to a guest"
+    );
+
+    let guest_sources = [warm_ip, cold_ip];
+    let dns_seen = dns_seen.lock().clone();
+    for ip in guest_sources {
+        assert!(
+            dns_seen.contains(&ip),
+            "a DNS query from {ip} must reach the DNS listener: {dns_seen:?}"
+        );
+    }
+    let udp_seen = udp_seen.lock().clone();
+    assert!(
+        !udp_seen.iter().any(|ip| guest_sources.contains(ip)),
+        "no guest datagram may reach a host UDP port outside the pinholes: {udp_seen:?}"
+    );
+
+    for name in ["spoof_node", "spoof_gateway", "loopback"] {
+        assert!(
+            !field(&raw_out, name).contains("REACHED"),
+            "cold: `{name}` must be unreachable:\n{raw_out}"
+        );
+    }
+    for (i, what) in ["forged source", "127.0.0.0/8", "multicast"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            raw_after[i] > raw_before[i],
+            "the raw chain must drop the {what} packets: {raw_before:?} -> {raw_after:?}"
+        );
+    }
 }
