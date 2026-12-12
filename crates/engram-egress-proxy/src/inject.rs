@@ -45,8 +45,8 @@ pub fn request_line(prefix: &[u8]) -> Option<(String, String)> {
     Some((method.to_string(), path.to_string()))
 }
 
-/// Add each entry's `header_name: <template with {} → secret>` line after
-/// the request line. HTTP/1.1: headers follow the request line, so
+/// Add each entry's `header_name: <rendered template>` line after the request
+/// line. HTTP/1.1: headers follow the request line, so
 /// inserting right after the first CRLF is always valid and leaves
 /// `Content-Length` / the body untouched. Entries are assumed already
 /// gated by the caller (their `RequestPolicy` allowed this request).
@@ -90,13 +90,14 @@ pub fn inject_headers(
 
 /// Render and coalesce the host-side headers for one authorized request. Both
 /// HTTP adapters use this function so conflict handling cannot drift by
-/// protocol.
+/// protocol. An entry that injects no header adds nothing.
 pub fn rendered_headers(
     entries: &[&InjectEntry],
 ) -> Result<Vec<(String, String)>, InjectHeaderError> {
     let mut rendered: Vec<(&InjectEntry, String)> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let value = entry.header_template.replace("{}", &entry.secret());
+    for entry in entries.iter().filter(|entry| entry.injects_header()) {
+        let value =
+            engram_core::types::header_template::render(&entry.header_template, &entry.secret());
         if let Some((existing_entry, existing_value)) = rendered.iter().find(|(existing, _)| {
             existing
                 .header_name
@@ -150,7 +151,7 @@ fn strip_named_headers(prefix: &[u8], insert_at: usize, entries: &[&InjectEntry]
         };
         let drop = entries
             .iter()
-            .any(|e| e.header_name.as_bytes().eq_ignore_ascii_case(name));
+            .any(|e| e.injects_header() && e.header_name.as_bytes().eq_ignore_ascii_case(name));
         if !drop {
             out.extend_from_slice(&prefix[i..line_end + 2]); // keep, incl. CRLF
         }
@@ -172,6 +173,7 @@ mod tests {
             allow: HostList::from_manifest(&["api.datadoghq.com".into()], &[]).unwrap(),
             policy: RequestPolicy::default(),
             mint_source: None,
+            purpose: Default::default(),
             cred: crate::registry::RefreshableCred::new(secret.into(), None),
         }
     }
@@ -231,6 +233,35 @@ mod tests {
             .contains("Authorization: Bearer tok123\r\n"));
     }
 
+    /// git smart-HTTP accepts only the Basic form of an installation token.
+    #[test]
+    fn renders_basic_from_the_raw_secret_and_replaces_the_guest_header() {
+        let req = b"GET /octo/repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+                    Host: github.com\r\nAuthorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\n\r\n"
+            .to_vec();
+        let e = entry(
+            "Authorization",
+            "Basic {basic:x-access-token}",
+            "ghs_example",
+        );
+        let out = inject_headers(req, &[&e]).unwrap();
+        let s = std::str::from_utf8(&out).unwrap();
+        assert_eq!(s.to_ascii_lowercase().matches("authorization:").count(), 1);
+        assert!(s.contains("Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hzX2V4YW1wbGU=\r\n"));
+        assert!(!s.contains("Z3Vlc3Q6Z3Vlc3Q="));
+    }
+
+    /// An entry with no header permits the request and leaves the guest's own
+    /// headers alone.
+    #[test]
+    fn an_entry_without_a_header_adds_and_strips_nothing() {
+        let req = b"GET /o/r/archive/v1.tar.gz HTTP/1.1\r\nHost: github.com\r\n\
+                    Authorization: Bearer guest\r\n\r\n"
+            .to_vec();
+        let e = entry("", "", "");
+        assert_eq!(inject_headers(req.clone(), &[&e]).unwrap(), req);
+    }
+
     #[test]
     fn coalesces_identical_case_insensitive_headers() {
         let req = b"POST /graphql HTTP/1.1\r\nHost: api.github.com\r\n\r\n".to_vec();
@@ -262,6 +293,7 @@ mod tests {
             engram_core::types::integration::CredentialMintSource::Connection {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
+                owner: None,
             },
         );
         let mut second = entry("authorization", "Bearer {}", "second-mint");

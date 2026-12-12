@@ -115,6 +115,11 @@ pub enum InterceptError {
         method: String,
         path: String,
     },
+    /// A minted credential that covers the request could not be minted. The
+    /// request is refused, not sent without the header.
+    CredentialUnavailable {
+        header_name: String,
+    },
 }
 
 impl std::fmt::Display for InterceptError {
@@ -158,6 +163,13 @@ impl std::fmt::Display for InterceptError {
                 write!(
                     f,
                     "credential-producing Google API request rejected: {method} {path}"
+                )
+            }
+            Self::CredentialUnavailable { header_name } => {
+                write!(
+                    f,
+                    "the `{header_name}` credential for this host is unavailable; \
+                     the request was not sent"
                 )
             }
         }
@@ -938,6 +950,11 @@ async fn evaluate_stream<'a>(
             entry.refresh_if_stale(context.session_id, refresher).await;
         }
     }
+    if let Some(entry) = matched.iter().find(|entry| entry.credential_unavailable()) {
+        return Err(InterceptError::CredentialUnavailable {
+            header_name: entry.header_name.clone(),
+        });
+    }
 
     // ADR 0056 (Phase 4) / 0059: observe the response for any observe spec whose
     // request shape matches — REST by (method, path); GraphQL by a top-level
@@ -1001,13 +1018,14 @@ async fn evaluate_stream<'a>(
 
 /// The status a policy denial answers with, or `None` for an error that only
 /// closes the connection (a malformed or smuggling-shaped request). A denial is
-/// always a 4xx REFUSAL, never a synthesized success, so a client cannot read
-/// it as a 2xx.
+/// a 4xx refusal, or a 503 when the host-side credential is unavailable, never
+/// a synthesized success, so a client cannot read it as a 2xx.
 fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
     match error {
         InterceptError::RequestRejected { .. }
         | InterceptError::CredentialRequestRejected { .. } => Some(http::StatusCode::FORBIDDEN),
         InterceptError::GraphqlRejected { .. } => Some(http::StatusCode::BAD_REQUEST),
+        InterceptError::CredentialUnavailable { .. } => Some(http::StatusCode::SERVICE_UNAVAILABLE),
         _ => None,
     }
 }
@@ -1015,19 +1033,21 @@ fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
 /// What the guest reads when the policy refuses a request. Only a request the
 /// grants do not cover can be fixed by granting a power.
 fn denial_message(error: &InterceptError) -> String {
-    let grantable = match error {
-        InterceptError::RequestRejected { .. } => true,
-        InterceptError::GraphqlRejected { reason } => *reason == GRAPHQL_NOT_PERMITTED,
-        _ => false,
-    };
-    if grantable {
-        format!(
-            "{error}. This session's integration grants do not permit this request; \
-             an administrator can grant the matching power on the session's profile."
-        )
-    } else {
-        format!("{error}. No integration grant permits this request.")
+    match error {
+        InterceptError::RequestRejected { .. } => grantable_denial(error),
+        InterceptError::GraphqlRejected { reason } if *reason == GRAPHQL_NOT_PERMITTED => {
+            grantable_denial(error)
+        }
+        InterceptError::CredentialUnavailable { .. } => format!("{error}. Try again later."),
+        _ => format!("{error}. No integration grant permits this request."),
     }
+}
+
+fn grantable_denial(error: &InterceptError) -> String {
+    format!(
+        "{error}. This session's integration grants do not permit this request; \
+         an administrator can grant the matching power on the session's profile."
+    )
 }
 
 /// The denial body. Its shape suits the common API clients: Slack clients read
@@ -1238,7 +1258,12 @@ fn response_redactions(
         .iter()
         .filter(|entry| entry.allow.matches(sni))
         .map(|entry| entry.real_value.as_bytes().to_vec())
-        .chain(injects.iter().map(|entry| entry.secret().into_bytes()))
+        .chain(
+            injects
+                .iter()
+                .flat_map(|entry| entry.secret_forms())
+                .map(String::into_bytes),
+        )
         .filter(|value| !value.is_empty())
         .collect();
     values.sort_unstable();
@@ -2711,6 +2736,7 @@ mod hardening_tests {
                 ..RequestPolicy::default()
             },
             mint_source: None,
+            purpose: Default::default(),
             cred: RefreshableCred::new("test-token".into(), None),
         };
         let gated = StreamContext {
@@ -2905,6 +2931,7 @@ mod hardening_tests {
                     graphql: None,
                 },
                 mint_source: None,
+                purpose: Default::default(),
                 cred: RefreshableCred::new("host-token".into(), None),
             };
             run_h2(

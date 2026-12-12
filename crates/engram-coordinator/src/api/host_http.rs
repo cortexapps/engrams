@@ -1647,8 +1647,9 @@ pub struct RefreshInjectResponse {
     /// The header the credential renders into (unchanged across a refresh, but
     /// returned so the proxy needn't assume the scheme).
     pub header_name: String,
-    /// The freshly rendered header value (e.g. `Bearer ghs_…`) — the proxy
-    /// substitutes it verbatim. Host-side only; never reaches the guest.
+    /// The fresh secret the proxy's entry renders: a rendered header value
+    /// (e.g. `Bearer ghs_…`) for an API-purpose `Connection` mint, else the raw
+    /// token. Host-side only; never reaches the guest.
     pub secret: String,
     /// When the new credential expires (drives the proxy's next refresh).
     pub expires_at: DateTime<Utc>,
@@ -1682,22 +1683,31 @@ pub async fn refresh_inject(
             Source::Connection {
                 connection_id,
                 provider,
+                ..
             } if !state.integrations.has_local_provider(provider) => Some(connection_id),
             Source::Connection { .. }
             | Source::OauthConnector { .. }
             | Source::OauthUser { .. } => None,
         }
     };
-    let (header_name, secret, expires_at) = if req.purpose.as_str() == "api" {
-        let (header, expires_at) =
-            crate::session_boot::refresh_inject_header(&state, session_id, &req.mint_source)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::Internal(format!(
-                        "inject refresh for {:?} on session {session_id} could not be minted",
-                        req.mint_source
-                    ))
-                })?;
+    let inject_purpose = {
+        use engram_core::types::integration::CredentialPurpose as Purpose;
+        req.purpose == Purpose::api() || req.purpose == Purpose::git()
+    };
+    let (header_name, secret, expires_at) = if inject_purpose {
+        let (header, expires_at) = crate::session_boot::refresh_inject_header(
+            &state,
+            session_id,
+            &req.mint_source,
+            &req.purpose,
+        )
+        .await?
+        .ok_or_else(|| {
+            ApiError::Internal(format!(
+                "inject refresh for {:?} on session {session_id} could not be minted",
+                req.mint_source
+            ))
+        })?;
         (header.name, header.value, expires_at)
     } else if let Some(connection_id) = remote_connection {
         let (token, expires_at) = crate::session_boot::mint_remote_connection_credential(
@@ -1905,6 +1915,7 @@ mod tests {
                 mint_source: CredentialMintSource::Connection {
                     connection_id: "test-connection".into(),
                     provider: "github".into(),
+                    owner: None,
                 },
                 purpose: CredentialPurpose::default(),
             })
@@ -1944,6 +1955,7 @@ mod tests {
                 mint_source: CredentialMintSource::Connection {
                     connection_id: "test-connection".into(),
                     provider: "gcp".into(),
+                    owner: None,
                 },
                 purpose: CredentialPurpose::new("tunnel"),
             })
@@ -2034,6 +2046,7 @@ mod tests {
             CredentialMintSource::Connection {
                 connection_id: "conn-old".into(),
                 provider: "gcp".into(),
+                owner: None,
             },
         ]
         .into_iter()
@@ -2070,6 +2083,7 @@ mod tests {
             CredentialMintSource::Connection {
                 connection_id: "conn-github".into(),
                 provider: "github".into(),
+                owner: None,
             },
         ] {
             assert!(matches!(call(local).await, Err(ApiError::BadRequest(_))));

@@ -755,6 +755,7 @@ mod tests {
                 mint_source: Some(CredentialMintSource::Connection {
                     connection_id: "secret-connection-id".into(),
                     provider: "gcp".into(),
+                    owner: None,
                 }),
             }],
         });
@@ -958,6 +959,7 @@ mod tests {
                 mint_source: Some(CredentialMintSource::Connection {
                     connection_id: "gcp-prod".into(),
                     provider: "gcp".into(),
+                    owner: None,
                 }),
             }],
         };

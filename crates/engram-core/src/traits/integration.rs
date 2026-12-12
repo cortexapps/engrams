@@ -118,12 +118,10 @@ pub trait Integration: Send + Sync {
     }
 
     /// ADR 0056 P2: if this provider is a **git forge**, the host its remotes
-    /// live at (e.g. `github.com`). git clone/push speaks a credential-*helper*
-    /// protocol, not a header-injectable HTTP API — the one delivery the egress
-    /// interceptor can't do — so a git-forge provider keeps the askpass seam. This
-    /// declaration is what makes that seam GENERIC: the guest's askpass helper and
-    /// the coordinator's forge-env injection key off this host, not a literal
-    /// `"github"`. `None` for non-git providers (the default).
+    /// live at (e.g. `github.com`). The guest's askpass helper and the
+    /// coordinator's forge-env injection key off this host, not a literal
+    /// `"github"`, and a git-purpose mint checks it as the served host.
+    /// `None` for non-git providers (the default).
     fn git_forge_host(&self) -> Option<String> {
         None
     }
@@ -163,7 +161,7 @@ pub fn default_inject_header(cred: &ScopedCredential) -> Option<InjectHeader> {
 
 /// Minimal standard base64 (RFC 4648, `+/`, `=` padding) — avoids a crate dep for
 /// the one place engram-core needs it (the Basic `inject_header` default).
-fn base64_std(input: &[u8]) -> String {
+pub(crate) fn base64_std(input: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -235,7 +233,15 @@ pub struct MintKindDescriptor {
     /// Build the engine from resolved field values. Pure (no I/O) — the
     /// coordinator resolves the values first.
     pub build: fn(&ResolvedFields) -> Result<Arc<dyn Integration>, IntegrationError>,
+    /// For a git forge: the git host inject entries a session's capabilities
+    /// of this provider give. The coordinator adds them to every egress policy
+    /// it builds; they are never stored. Pure, and needs no configured engine,
+    /// so a forge without credentials still gates its git host.
+    pub git_injects: Option<GitInjects>,
 }
+
+/// Derives a git forge's git host inject entries from a session's capabilities.
+pub type GitInjects = fn(&[Capability]) -> Vec<crate::types::IntegrationInject>;
 
 #[cfg(test)]
 mod inject_header_tests {

@@ -157,6 +157,7 @@ fn inject_entry(secret: &str, methods: &[&str], paths: &[&str]) -> InjectEntry {
             graphql: None,
         },
         mint_source: None,
+        purpose: Default::default(),
         cred: engram_egress_proxy::RefreshableCred::new(secret.into(), None),
     }
 }
@@ -900,6 +901,7 @@ impl InjectRefresher for FreshRefresher {
         &self,
         _s: SessionId,
         _source: &engram_core::types::integration::CredentialMintSource,
+        _purpose: engram_core::types::integration::CredentialPurpose,
     ) -> Option<RefreshedInject> {
         Some(RefreshedInject {
             secret: "fresh-token".into(),
@@ -934,8 +936,10 @@ async fn near_expiry_inject_is_reminted_before_forwarding() {
             engram_core::types::integration::CredentialMintSource::Connection {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
+                owner: None,
             },
         ),
+        purpose: Default::default(),
         cred: RefreshableCred::new(
             "stale-token".into(),
             Some(chrono::Utc::now() + chrono::Duration::minutes(2)),
@@ -1276,6 +1280,7 @@ fn graphql_inject_entry(secret: &str, op: GraphqlOperation, field: &str) -> Inje
             }),
         },
         mint_source: None,
+        purpose: Default::default(),
         cred: engram_egress_proxy::RefreshableCred::new(secret.into(), None),
     }
 }
@@ -1742,7 +1747,10 @@ async fn graphql_observe_suppressed_on_errors() {
 /// A TLS upstream that negotiates h2 and answers one gRPC-shaped stream. It
 /// echoes the credential it received in a header, a DATA frame and a trailer,
 /// so the test can prove all three are redacted on the way back.
-async fn h2_upstream(seen_authorization: Arc<Mutex<Option<String>>>) -> SocketAddr {
+async fn h2_upstream(
+    seen_authorization: Arc<Mutex<Option<String>>>,
+    reflected: &'static str,
+) -> SocketAddr {
     let mut params = CertificateParams::new(vec!["fake-upstream".to_string()]).unwrap();
     params.distinguished_name = {
         let mut dn = DistinguishedName::new();
@@ -1790,18 +1798,15 @@ async fn h2_upstream(seen_authorization: Arc<Mutex<Option<String>>>) -> SocketAd
                 let response = http::Response::builder()
                     .status(200)
                     .header("content-type", "application/grpc")
-                    .header("x-reflected-token", "dd-secret-xyz")
+                    .header("x-reflected-token", reflected)
                     .body(())
                     .unwrap();
                 let mut out = respond.send_response(response, false).unwrap();
-                out.send_data(bytes::Bytes::from_static(b"token=dd-secret-xyz"), false)
+                out.send_data(bytes::Bytes::from(format!("token={reflected}")), false)
                     .unwrap();
                 let mut trailers = http::HeaderMap::new();
                 trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                trailers.insert(
-                    "x-trailer-token",
-                    http::HeaderValue::from_static("dd-secret-xyz"),
-                );
+                trailers.insert("x-trailer-token", http::HeaderValue::from_static(reflected));
                 out.send_trailers(trailers).unwrap();
             });
         }
@@ -1817,7 +1822,7 @@ async fn h2_intercept_injects_and_redacts_across_headers_body_and_trailers() {
     let client_cfg = build_client_config();
 
     let seen_authorization: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let upstream_addr = h2_upstream(seen_authorization.clone()).await;
+    let upstream_addr = h2_upstream(seen_authorization.clone(), "dd-secret-xyz").await;
     let (client_to_proxy, proxy_from_client) = tokio::io::duplex(64 * 1024);
 
     let inject = InjectEntry {
@@ -1830,6 +1835,7 @@ async fn h2_intercept_injects_and_redacts_across_headers_body_and_trailers() {
             graphql: None,
         },
         mint_source: None,
+        purpose: Default::default(),
         cred: RefreshableCred::new("dd-secret-xyz".into(), None),
     };
     let resolver = Arc::new(StaticResolver::new().with("fake-upstream", upstream_addr));
@@ -1934,7 +1940,7 @@ async fn h2_intercept_denies_a_grpc_credential_method() {
     let client_cfg = build_client_config();
 
     let seen_authorization: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let upstream_addr = h2_upstream(seen_authorization.clone()).await;
+    let upstream_addr = h2_upstream(seen_authorization.clone(), "dd-secret-xyz").await;
     let (client_to_proxy, proxy_from_client) = tokio::io::duplex(64 * 1024);
 
     let inject = InjectEntry {
@@ -1943,6 +1949,7 @@ async fn h2_intercept_denies_a_grpc_credential_method() {
         allow: HostList::from_manifest(&["iam.googleapis.com".into()], &[]).unwrap(),
         policy: RequestPolicy::default(), // deliberately broad
         mint_source: None,
+        purpose: Default::default(),
         cred: RefreshableCred::new("google-access-token".into(), None),
     };
     let resolver = Arc::new(StaticResolver::new().with("iam.googleapis.com", upstream_addr));
@@ -2013,4 +2020,329 @@ async fn h2_intercept_denies_a_grpc_credential_method() {
     drop(guest);
     driver.abort();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+// ---- git host credentials: the Basic form, fail closed, credential-free entries ----
+
+const GIT_TOKEN: &str = "ghs_example";
+/// `base64("x-access-token:ghs_example")`.
+const GIT_BASIC: &str = "eC1hY2Nlc3MtdG9rZW46Z2hzX2V4YW1wbGU=";
+
+fn github_connection() -> engram_core::types::integration::CredentialMintSource {
+    engram_core::types::integration::CredentialMintSource::Connection {
+        connection_id: "github-default".into(),
+        provider: "github".into(),
+        owner: None,
+    }
+}
+
+/// A git host entry for the ref advertisement of `octo`'s repositories.
+fn git_entry(secret: &str) -> InjectEntry {
+    InjectEntry {
+        header_name: "Authorization".into(),
+        header_template: "Basic {basic:x-access-token}".into(),
+        allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
+        policy: RequestPolicy {
+            methods: vec!["GET".into()],
+            path_globs: vec!["segment:/octo/*/info/refs?service=git-upload-pack".into()],
+            graphql: None,
+        },
+        mint_source: Some(github_connection()),
+        purpose: engram_core::types::integration::CredentialPurpose::git(),
+        cred: RefreshableCred::new(
+            secret.into(),
+            Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        ),
+    }
+}
+
+/// Permits archive downloads and adds no header.
+fn credential_free_entry() -> InjectEntry {
+    InjectEntry {
+        header_name: String::new(),
+        header_template: String::new(),
+        allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
+        policy: RequestPolicy {
+            methods: vec!["GET".into()],
+            path_globs: vec!["/*/*/archive/*".into()],
+            graphql: None,
+        },
+        mint_source: None,
+        purpose: Default::default(),
+        cred: RefreshableCred::new(String::new(), None),
+    }
+}
+
+/// Run one HTTP/1.1 exchange through `intercept::run`; return the outcome and
+/// everything the guest read.
+async fn run_h1(
+    injects: Vec<InjectEntry>,
+    upstream_addr: SocketAddr,
+    request: &'static [u8],
+) -> (Result<(), InterceptError>, Vec<u8>) {
+    let ca = ca();
+    let server_cfg = build_server_config(Arc::new(CertMint::new(ca.clone())));
+    let client_cfg = build_client_config();
+    let (client_to_proxy, proxy_from_client) = tokio::io::duplex(64 * 1024);
+    let resolver = Arc::new(StaticResolver::new().with("fake-upstream", upstream_addr));
+    let proxy_task = tokio::spawn(async move {
+        let injects: Vec<&InjectEntry> = injects.iter().collect();
+        intercept::run(
+            proxy_from_client,
+            Vec::new(),
+            resolver,
+            intercept::StreamContext {
+                sni: "fake-upstream",
+                port: upstream_addr.port(),
+                secrets: &[],
+                injects: &injects,
+                observes: &[],
+                foreign_placeholders: &[],
+                session_id: SessionId::new(),
+                sink: None,
+                refresher: None,
+            },
+            server_cfg,
+            client_cfg,
+        )
+        .await
+    });
+    let mut tls_client = tls_client_to(&ca, client_to_proxy).await;
+    tls_client.write_all(request).await.unwrap();
+    tls_client.flush().await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tls_client.read_to_end(&mut response),
+    )
+    .await;
+    drop(tls_client);
+    (proxy_task.await.unwrap(), response)
+}
+
+fn authorization_lines(request: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(request)
+        .split("\r\n")
+        .filter(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn h1_git_entry_sends_one_basic_header_and_redacts_both_forms() {
+    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let body = format!("raw={GIT_TOKEN} basic={GIT_BASIC}");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nX-Echo: Basic {GIT_BASIC} {GIT_TOKEN}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let upstream_addr = fake_upstream_resp(captured.clone(), response.into_bytes()).await;
+    let (outcome, received) = run_h1(
+        vec![git_entry(GIT_TOKEN)],
+        upstream_addr,
+        b"GET /octo/repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+          Host: fake-upstream\r\nAuthorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\n\r\n",
+    )
+    .await;
+    outcome.unwrap();
+
+    assert_eq!(
+        authorization_lines(&captured.lock()),
+        vec![format!("Authorization: Basic {GIT_BASIC}")],
+        "exactly one Authorization, the brokered Basic form",
+    );
+    let received = String::from_utf8_lossy(&received);
+    assert!(received.starts_with("HTTP/1.1 200 OK\r\n"), "{received}");
+    assert!(!received.contains(GIT_TOKEN), "{received}");
+    assert!(!received.contains(GIT_BASIC), "{received}");
+    assert!(received.contains(&format!("raw={}", "*".repeat(GIT_TOKEN.len()))));
+    assert!(received.contains(&format!("basic={}", "*".repeat(GIT_BASIC.len()))));
+}
+
+#[tokio::test]
+async fn h1_unavailable_minted_credential_answers_503_and_sends_nothing() {
+    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_addr = fake_upstream(captured.clone()).await;
+    let (outcome, received) = run_h1(
+        vec![git_entry("")],
+        upstream_addr,
+        b"GET /octo/repo/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: fake-upstream\r\n\r\n",
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(InterceptError::CredentialUnavailable { .. })),
+        "{outcome:?}"
+    );
+    let received = String::from_utf8_lossy(&received);
+    assert!(
+        received.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "{received}"
+    );
+    assert!(received.contains("\"error\":\"egress_policy_denied\""));
+    assert!(captured.lock().is_empty(), "upstream must see nothing");
+}
+
+#[tokio::test]
+async fn h1_credential_free_entry_forwards_the_request_unchanged() {
+    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_addr = fake_upstream(captured.clone()).await;
+    let (outcome, received) = run_h1(
+        vec![git_entry(GIT_TOKEN), credential_free_entry()],
+        upstream_addr,
+        b"GET /cli/cli/archive/v1.tar.gz HTTP/1.1\r\nHost: fake-upstream\r\n\
+          Accept-Encoding: gzip\r\n\r\n",
+    )
+    .await;
+    outcome.unwrap();
+    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 200 OK\r\n"));
+    let captured = String::from_utf8_lossy(&captured.lock()).to_string();
+    assert!(authorization_lines(captured.as_bytes()).is_empty());
+    // Nothing to redact, so the response may stay compressed.
+    assert!(captured.contains("Accept-Encoding: gzip\r\n"), "{captured}");
+}
+
+#[tokio::test]
+async fn h1_credential_free_entry_does_not_widen_the_gate() {
+    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_addr = fake_upstream(captured.clone()).await;
+    let (outcome, received) = run_h1(
+        vec![git_entry(GIT_TOKEN), credential_free_entry()],
+        upstream_addr,
+        b"GET /other/repo/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: fake-upstream\r\n\r\n",
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(InterceptError::RequestRejected { .. })),
+        "{outcome:?}"
+    );
+    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(captured.lock().is_empty());
+}
+
+/// Open an h2 guest connection through `intercept::run` and send one GET.
+async fn run_h2_get(
+    injects: Vec<InjectEntry>,
+    upstream_addr: SocketAddr,
+    path: &str,
+) -> http::Response<h2::RecvStream> {
+    let ca = ca();
+    let server_cfg = build_server_config(Arc::new(CertMint::new(ca.clone())));
+    let client_cfg = build_client_config();
+    let (client_to_proxy, proxy_from_client) = tokio::io::duplex(64 * 1024);
+    let resolver = Arc::new(StaticResolver::new().with("fake-upstream", upstream_addr));
+    tokio::spawn(async move {
+        let injects: Vec<&InjectEntry> = injects.iter().collect();
+        intercept::run(
+            proxy_from_client,
+            Vec::new(),
+            resolver,
+            intercept::StreamContext {
+                sni: "fake-upstream",
+                port: upstream_addr.port(),
+                secrets: &[],
+                injects: &injects,
+                observes: &[],
+                foreign_placeholders: &[],
+                session_id: SessionId::new(),
+                sink: None,
+                refresher: None,
+            },
+            server_cfg,
+            client_cfg,
+        )
+        .await
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(
+            rustls_pemfile::certs(&mut ca.cert_pem.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+    let mut cli_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cli_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = TlsConnector::from(Arc::new(cli_cfg))
+        .connect("fake-upstream".try_into().unwrap(), client_to_proxy)
+        .await
+        .unwrap();
+    let (guest, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let mut guest = guest.ready().await.unwrap();
+    let request = http::Request::builder()
+        .method("GET")
+        .uri(format!("https://fake-upstream{path}"))
+        .header("authorization", "Basic Z3Vlc3Q6Z3Vlc3Q=")
+        .body(())
+        .unwrap();
+    let (response, _) = guest.send_request(request, true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), response)
+        .await
+        .expect("the h2 exchange must complete")
+        .unwrap()
+}
+
+async fn h2_body(response: http::Response<h2::RecvStream>) -> (Vec<u8>, Option<http::HeaderMap>) {
+    let mut body = response.into_body();
+    let mut received = Vec::new();
+    while let Some(Ok(data)) = body.data().await {
+        body.flow_control().release_capacity(data.len()).unwrap();
+        received.extend_from_slice(&data);
+    }
+    (received, body.trailers().await.ok().flatten())
+}
+
+#[tokio::test]
+async fn h2_git_entry_sends_one_basic_header_and_redacts_both_forms() {
+    const REFLECTED: &str = "ghs_example eC1hY2Nlc3MtdG9rZW46Z2hzX2V4YW1wbGU=";
+    let seen_authorization: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let upstream_addr = h2_upstream(seen_authorization.clone(), REFLECTED).await;
+    let response = run_h2_get(
+        vec![git_entry(GIT_TOKEN)],
+        upstream_addr,
+        "/octo/repo/info/refs?service=git-upload-pack",
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        seen_authorization.lock().clone(),
+        Some(format!("Basic {GIT_BASIC}")),
+        "the guest's header is replaced by the brokered Basic form",
+    );
+    let echoed = response.headers().get("x-reflected-token").unwrap().clone();
+    let (body, trailers) = h2_body(response).await;
+    let masked = format!(
+        "{} {}",
+        "*".repeat(GIT_TOKEN.len()),
+        "*".repeat(GIT_BASIC.len())
+    );
+    assert_eq!(echoed, masked.as_str());
+    assert_eq!(body, format!("token={masked}").into_bytes());
+    assert_eq!(
+        trailers.unwrap().get("x-trailer-token").unwrap(),
+        masked.as_str()
+    );
+}
+
+#[tokio::test]
+async fn h2_unavailable_minted_credential_answers_503_and_sends_nothing() {
+    let seen_authorization: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let upstream_addr = h2_upstream(seen_authorization.clone(), "unused").await;
+    let response = run_h2_get(
+        vec![git_entry("")],
+        upstream_addr,
+        "/octo/repo.git/info/refs?service=git-upload-pack",
+    )
+    .await;
+    assert_eq!(response.status(), 503);
+    let (body, _) = h2_body(response).await;
+    assert!(String::from_utf8_lossy(&body).contains("unavailable"));
+    assert!(
+        seen_authorization.lock().is_none(),
+        "upstream must see nothing"
+    );
 }

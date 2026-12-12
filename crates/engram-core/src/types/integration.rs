@@ -92,6 +92,12 @@ impl CredentialPurpose {
         Self::new("api")
     }
 
+    /// Git smart-HTTP on the provider's git host. The minted credential goes
+    /// to the egress proxy raw, and the inject template renders it.
+    pub fn git() -> Self {
+        Self::new("git")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -136,6 +142,11 @@ pub enum CredentialMintSource {
     Connection {
         connection_id: String,
         provider: String,
+        /// The installation owner a local engine mints for. The session must
+        /// hold a capability for it. `None`: the owner of the first capability
+        /// that names one, else the engine's default installation.
+        #[serde(default)]
+        owner: Option<String>,
     },
     /// ADR 0106 addendum: the inject value is a connector OAuth access token
     /// resolved from the coordinator's sealed credential store (subject =
@@ -195,13 +206,16 @@ pub struct IntegrationSecret {
 
 /// One Plane-B injection: on an outbound request to `hosts` matching the
 /// request policy (`methods` + `path_globs`), the proxy injects
-/// `header_name: <header_template with "{}" → the resolved secret>`. The
-/// `secret_ref` is resolved by the coordinator's `SecretStore` host-side.
+/// `header_name: <header_template rendered around the resolved secret>`. The
+/// `secret_ref` is resolved by the coordinator's `SecretStore` host-side. An
+/// entry with no `header_name`, `secret_ref`, or `mint_source` permits its
+/// requests and adds no header.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationInject {
     pub hosts: Vec<String>,
     pub header_name: String,
-    /// `{}` is replaced by the resolved secret (e.g. `"Bearer {}"`, `"{}"`).
+    /// Rendered by [`crate::types::header_template::render`] (e.g.
+    /// `"Bearer {}"`, `"{}"`, `"Basic {basic:x-access-token}"`).
     pub header_template: String,
     /// A `SecretStore` reference (e.g. `"datadog-api-key"`) the coordinator
     /// resolves to a value host-side. NEVER a secret value itself. Empty when
@@ -395,6 +409,7 @@ mod tests {
                 mint_source: Some(CredentialMintSource::Connection {
                     connection_id: "github-default".into(),
                     provider: "github".into(),
+                    owner: None,
                 }),
                 methods: vec!["POST".into()],
                 path_globs: vec!["/graphql".into()],
@@ -593,6 +608,7 @@ mod tests {
             CredentialMintSource::Connection {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
+                owner: None,
             }
         );
 

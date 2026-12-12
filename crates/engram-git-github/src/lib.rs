@@ -22,13 +22,17 @@ use engram_core::traits::{
     CredentialHint, Integration, MintFieldKind, MintFieldSchema, MintKindDescriptor,
     ResolvedFields, ScopedCredential,
 };
+use engram_core::types::integration::{CredentialMintSource, IntegrationInject};
 use engram_core::types::Capability;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 const GITHUB_API: &str = "https://api.github.com";
-const GITHUB_HOST: &str = "github.com";
+const GITHUB_GIT_HOST: &str = "github.com";
+/// The Basic user GitHub expects with an App installation token on git
+/// smart-HTTP.
+const GITHUB_GIT_USER: &str = "x-access-token";
 const API_VERSION: &str = "2022-11-28";
 
 /// ADR 0056 (Plane A): compute the GitHub App `permissions` object from the
@@ -478,7 +482,7 @@ impl GitHubApp {
             .await
             .map_err(|e| IntegrationError::Protocol(format!("token json: {e}")))?;
         let scoped = ScopedCredential::Basic {
-            username: "x-access-token".to_string(),
+            username: GITHUB_GIT_USER.to_string(),
             password: tr.token,
             expires_at: tr.expires_at,
         };
@@ -501,7 +505,7 @@ impl Integration for GitHubApp {
         // served_host is our git host (github.com), NOT the API endpoint
         // (api.github.com); a caller that hands us the API host is mismatched.
         if let Some(h) = hint.served_host.as_deref().filter(|s| !s.is_empty()) {
-            if !h.eq_ignore_ascii_case(GITHUB_HOST) {
+            if !h.eq_ignore_ascii_case(GITHUB_GIT_HOST) {
                 return Err(IntegrationError::InvalidSpec(format!(
                     "github integration does not serve host `{h}`"
                 )));
@@ -512,8 +516,9 @@ impl Integration for GitHubApp {
     }
 
     /// The github installation token is canonically a **bearer** for the REST API
-    /// (the `Basic{username:"x-access-token", …}` shape exists for the git askpass
-    /// helper). Inject it as `Authorization: Bearer <token>` so the same minted
+    /// (git smart-HTTP takes the `Basic{username:"x-access-token", …}` shape,
+    /// which a git-purpose inject renders from the raw token). Inject it as
+    /// `Authorization: Bearer <token>` so the same minted
     /// credential authenticates API calls on the egress inject plane (ADR 0056
     /// amendment) — and as a worked example of a per-provider header override.
     fn inject_header(
@@ -529,10 +534,10 @@ impl Integration for GitHubApp {
         engram_core::traits::default_inject_header(cred)
     }
 
-    /// github is a git forge served at `github.com`; its clone/push needs the
-    /// askpass credential-helper seam (ADR 0056 P2). De-hardcodes the forge wiring.
+    /// github is a git forge served at `github.com` (ADR 0056 P2). De-hardcodes
+    /// the forge wiring.
     fn git_forge_host(&self) -> Option<String> {
-        Some(GITHUB_HOST.to_string())
+        Some(GITHUB_GIT_HOST.to_string())
     }
 }
 
@@ -582,6 +587,7 @@ pub fn github_app_descriptor() -> MintKindDescriptor {
                 required: true,
             },
         ],
+        git_injects: Some(git_injects),
         build: |fields: &ResolvedFields| {
             let app_id = fields.get("app_id").ok_or_else(|| {
                 IntegrationError::InvalidSpec("github_app mint: missing app_id".into())
@@ -592,6 +598,142 @@ pub fn github_app_descriptor() -> MintKindDescriptor {
             Ok(Arc::new(GitHubApp::new(app_id.clone(), pem)?) as Arc<dyn Integration>)
         },
     }
+}
+
+/// Request paths, under a repository, of git smart-HTTP and the Git LFS API.
+const GIT_FETCH: &[(&str, &str)] = &[
+    ("GET", "info/refs?service=git-upload-pack"),
+    ("POST", "git-upload-pack"),
+    ("POST", "info/lfs/objects/batch"),
+];
+const GIT_PUSH: &[(&str, &str)] = &[
+    ("GET", "info/refs?service=git-receive-pack"),
+    ("POST", "git-receive-pack"),
+    ("POST", "info/lfs/locks/verify"),
+];
+
+/// The `github.com` inject entries for a session's `github` capabilities.
+///
+/// - For each owner a capability names, the installation token in git's Basic
+///   form on fetch, push and Git LFS requests to that owner's repositories
+///   (the named repositories, or all of the owner's when a capability names
+///   only the owner). The mint source fixes the owner. A capability that names
+///   no resource makes this one entry set for any owner, minted for the
+///   default installation, as on the API host.
+/// - With no credential: fetch from any repository (public repositories of
+///   other owners), and release assets, archives and raw files.
+///
+/// Any other request to `github.com`, a push to another owner included, is
+/// refused. Each repository matches with and without `.git`. LFS object
+/// transfers go to other hosts with their own signed URLs and get no entry.
+pub fn git_injects(caps: &[Capability]) -> Vec<IntegrationInject> {
+    let github: Vec<&Capability> = caps.iter().filter(|c| c.provider == "github").collect();
+    if github.is_empty() {
+        return Vec::new();
+    }
+    // owner -> the repositories, or `None` for all of the owner's.
+    let mut owners: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+    let installation_wide = github.iter().any(|c| c.resource.is_none());
+    for resource in github.iter().filter_map(|c| c.resource.as_deref()) {
+        let (owner, repo) = match resource.split_once('/') {
+            Some((owner, repo)) if !repo.is_empty() && repo != "*" => (owner, Some(repo)),
+            Some((owner, _)) => (owner, None),
+            None => (resource, None),
+        };
+        let repos = owners.entry(owner.to_string()).or_insert(Some(Vec::new()));
+        match (repos.as_mut(), repo) {
+            (Some(list), Some(repo)) => list.push(repo.trim_end_matches(".git").to_string()),
+            (Some(_), None) => *repos = None,
+            (None, _) => {}
+        }
+    }
+    let scopes: Vec<(Option<String>, Vec<String>)> = if installation_wide {
+        vec![(None, vec!["segment:/*/*".to_string()])]
+    } else {
+        owners
+            .into_iter()
+            .map(|(owner, repos)| {
+                let prefixes = match repos {
+                    None => vec![format!("segment:/{owner}/*")],
+                    Some(repos) => repos
+                        .iter()
+                        .flat_map(|repo| {
+                            [
+                                format!("segment:/{owner}/{repo}"),
+                                format!("segment:/{owner}/{repo}.git"),
+                            ]
+                        })
+                        .collect(),
+                };
+                (Some(owner), prefixes)
+            })
+            .collect()
+    };
+    let entry = |methods: &[&str],
+                 path_globs: Vec<String>,
+                 mint_source: Option<CredentialMintSource>| IntegrationInject {
+        hosts: vec![GITHUB_GIT_HOST.into()],
+        header_name: if mint_source.is_some() {
+            "Authorization".into()
+        } else {
+            String::new()
+        },
+        header_template: if mint_source.is_some() {
+            engram_core::types::header_template::basic_template(GITHUB_GIT_USER)
+        } else {
+            String::new()
+        },
+        secret_ref: String::new(),
+        mint_source,
+        methods: methods.iter().map(|m| (*m).to_string()).collect(),
+        path_globs,
+        graphql_operation: String::new(),
+        graphql_field: String::new(),
+    };
+    let paths = |prefixes: &[String], method: &str| -> Vec<String> {
+        prefixes
+            .iter()
+            .flat_map(|prefix| {
+                GIT_FETCH
+                    .iter()
+                    .chain(GIT_PUSH)
+                    .filter(|(m, _)| *m == method)
+                    .map(move |(_, path)| format!("{prefix}/{path}"))
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (owner, prefixes) in scopes {
+        let source = || {
+            Some(CredentialMintSource::Connection {
+                // A local engine mints without a connection id.
+                connection_id: String::new(),
+                provider: "github".into(),
+                owner: owner.clone(),
+            })
+        };
+        out.push(entry(&["GET"], paths(&prefixes, "GET"), source()));
+        out.push(entry(&["POST"], paths(&prefixes, "POST"), source()));
+    }
+    out.push(entry(
+        &["GET", "POST"],
+        GIT_FETCH
+            .iter()
+            .map(|(_, path)| format!("segment:/*/*/{path}"))
+            .collect(),
+        None,
+    ));
+    out.push(entry(
+        &["GET", "HEAD"],
+        vec![
+            "/*/*/releases/download/*".into(),
+            "/*/*/releases/latest/download/*".into(),
+            "/*/*/archive/*".into(),
+            "/*/*/raw/*".into(),
+        ],
+        None,
+    ));
+    out
 }
 
 #[cfg(test)]
@@ -718,5 +860,138 @@ mod tests {
             "github:pulls:write",
         ]));
         assert!(mixed.is_empty());
+    }
+
+    fn source(owner: Option<&str>) -> Option<CredentialMintSource> {
+        Some(CredentialMintSource::Connection {
+            connection_id: String::new(),
+            provider: "github".into(),
+            owner: owner.map(str::to_string),
+        })
+    }
+
+    /// The exact entries for one repository: the owner's credential on fetch,
+    /// push and LFS, and the two credential-free classes.
+    #[test]
+    fn git_injects_for_one_repository_are_pinned() {
+        let entries = git_injects(&caps(&["github:contents:write@octo/repo"]));
+        let json = serde_json::to_value(&entries).unwrap();
+        let credential = |methods: &[&str], paths: Vec<String>| {
+            serde_json::json!({
+                "hosts": ["github.com"],
+                "header_name": "Authorization",
+                "header_template": "Basic {basic:x-access-token}",
+                "secret_ref": "",
+                "mint_source": {"connection": {"connection_id": "", "provider": "github", "owner": "octo"}},
+                "methods": methods,
+                "path_globs": paths,
+                "graphql_operation": "",
+                "graphql_field": "",
+            })
+        };
+        let under = |paths: &[&str]| -> Vec<String> {
+            ["segment:/octo/repo", "segment:/octo/repo.git"]
+                .iter()
+                .flat_map(|prefix| paths.iter().map(move |p| format!("{prefix}/{p}")))
+                .collect()
+        };
+        let free = |methods: &[&str], paths: &[&str]| {
+            serde_json::json!({
+                "hosts": ["github.com"],
+                "header_name": "",
+                "header_template": "",
+                "secret_ref": "",
+                "mint_source": null,
+                "methods": methods,
+                "path_globs": paths,
+                "graphql_operation": "",
+                "graphql_field": "",
+            })
+        };
+        assert_eq!(
+            json,
+            serde_json::json!([
+                credential(
+                    &["GET"],
+                    under(&[
+                        "info/refs?service=git-upload-pack",
+                        "info/refs?service=git-receive-pack",
+                    ])
+                ),
+                credential(
+                    &["POST"],
+                    under(&[
+                        "git-upload-pack",
+                        "info/lfs/objects/batch",
+                        "git-receive-pack",
+                        "info/lfs/locks/verify",
+                    ])
+                ),
+                free(
+                    &["GET", "POST"],
+                    &[
+                        "segment:/*/*/info/refs?service=git-upload-pack",
+                        "segment:/*/*/git-upload-pack",
+                        "segment:/*/*/info/lfs/objects/batch",
+                    ]
+                ),
+                free(
+                    &["GET", "HEAD"],
+                    &[
+                        "/*/*/releases/download/*",
+                        "/*/*/releases/latest/download/*",
+                        "/*/*/archive/*",
+                        "/*/*/raw/*",
+                    ]
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn git_injects_scope_each_owner() {
+        let entries = git_injects(&caps(&[
+            "github:contents:read@octo/a",
+            "github:pulls:write@octo/b",
+            "github:contents:write@acme",
+            "linear:issues:read",
+        ]));
+        // Two credential entries per owner, then the two credential-free ones.
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].mint_source, source(Some("acme")));
+        assert!(entries[0]
+            .path_globs
+            .iter()
+            .all(|g| g.starts_with("segment:/acme/*/")));
+        assert_eq!(entries[2].mint_source, source(Some("octo")));
+        assert!(entries[2].path_globs.iter().all(|g| [
+            "segment:/octo/a/",
+            "segment:/octo/a.git/",
+            "segment:/octo/b/",
+            "segment:/octo/b.git/"
+        ]
+        .iter()
+        .any(|prefix| g.starts_with(prefix))));
+    }
+
+    /// A capability that names no resource is installation-wide, as on the API
+    /// host: one entry set for any owner, minted for the default installation.
+    #[test]
+    fn an_unscoped_capability_gives_installation_wide_entries() {
+        let entries = git_injects(&caps(&[
+            "github:contents:read@octo/a",
+            "github:contents:read",
+        ]));
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].mint_source, source(None));
+        assert!(entries[0]
+            .path_globs
+            .iter()
+            .all(|g| g.starts_with("segment:/*/*/")));
+    }
+
+    #[test]
+    fn no_github_capability_gives_no_entries() {
+        assert!(git_injects(&caps(&["linear:issues:read"])).is_empty());
     }
 }

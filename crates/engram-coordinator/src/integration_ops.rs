@@ -205,7 +205,10 @@ async fn apply_credential(
         } else {
             template
         };
-        return Ok(builder.header(header_name, template.replace("{}", &token.secret)));
+        return Ok(builder.header(
+            header_name,
+            engram_core::types::header_template::render(template, &token.secret),
+        ));
     }
     if spec.source == "mint" {
         // Draft fields (the connect sheet's pre-save "Test") build a one-shot
@@ -257,7 +260,10 @@ async fn apply_credential(
         } else {
             inj.template.as_str()
         };
-        b = b.header(header_name, template.replace("{}", &value));
+        b = b.header(
+            header_name,
+            engram_core::types::header_template::render(template, &value),
+        );
     }
     Ok(b)
 }

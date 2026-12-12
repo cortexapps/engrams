@@ -28,8 +28,8 @@
 use std::collections::HashMap;
 
 use engram_core::traits::SessionFence;
-use engram_core::types::integration::CredentialMintSource;
 use engram_core::types::integration::GuestService;
+use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
 use engram_core::types::sandbox::AgentSpec;
 use engram_core::types::session::{SessionSpec, SessionState};
 use engram_core::types::BindingDisposition;
@@ -819,19 +819,20 @@ pub(crate) fn build_observe_entries(
         .collect()
 }
 
-/// Resolve the host-side inject entries. Capability read errors stop the boot.
-/// Invalid entries and unavailable credentials are logged and omitted.
+/// Resolve the host-side inject entries: the stored policy's entries, then the
+/// git host entries the session's capabilities give (derived on every build,
+/// never stored). Capability read errors stop the boot. Invalid entries and
+/// unavailable credentials are logged and omitted, except a git host entry,
+/// which stays without a credential so that the proxy refuses its requests.
 pub(crate) async fn resolve_inject_entries(
     state: &SharedState,
     session_id: SessionId,
     integration_policy: Option<&engram_core::types::IntegrationPolicy>,
     image: &str,
 ) -> Result<Vec<engram_core::types::egress::EgressInjectEntry>, ApiError> {
-    let Some(policy) = integration_policy else {
-        return Ok(Vec::new());
-    };
-    let structurally_invalid = policy
-        .injects
+    let stored: &[engram_core::types::IntegrationInject] =
+        integration_policy.map_or(&[], |p| p.injects.as_slice());
+    let structurally_invalid = stored
         .iter()
         .filter(|i| i.mint_source.is_none() && i.secret_ref.trim().is_empty())
         .count();
@@ -852,68 +853,86 @@ pub(crate) async fn resolve_inject_entries(
         image_tag: &image_tag,
     };
     // ADR 0056 amendment: mint entries scope their token to the session's bound
-    // capabilities. Fetch them once, only when a mint entry is actually present.
-    let caps = if policy.injects.iter().any(|i| i.mint_source.is_some()) {
-        state
-            .services
-            .meta
-            .get_session_capabilities(session_id)
-            .await?
-    } else {
-        Vec::new()
-    };
-    let mut out = Vec::with_capacity(policy.injects.len());
-    for inj in &policy.injects {
-        if inj.mint_source.is_none() && inj.secret_ref.trim().is_empty() {
-            // Structurally invalid — aggregated warn above; never a
-            // store call (an empty ref can resolve to nothing).
-            continue;
-        }
-        let entry = if let Some(mint_source) = &inj.mint_source {
-            // Minted: the GATING is policy-owned (this entry's hosts/methods/paths),
-            // but the HEADER (name + rendered value) is the integration's — so the
-            // auth scheme is the provider's, not hardcoded by the policy compiler.
-            // The scoped credential never enters the guest.
-            match mint_inject_header(state, session_id, mint_source, &caps).await {
-                Some((h, expires_at)) => {
-                    // Connection mints return a pre-rendered header (name +
-                    // full value; template collapses to "{}"). The other
-                    // sources return the RAW token: the policy's own header
-                    // name and template render around it, and a refresh only
-                    // has to supply a new raw token.
-                    let (header_name, header_template) = match mint_source {
-                        CredentialMintSource::Connection { .. } => (h.name, "{}".to_string()),
-                        CredentialMintSource::OauthConnector { .. }
-                        | CredentialMintSource::OauthUser { .. }
-                        | CredentialMintSource::Federated { .. } => {
-                            (inj.header_name.clone(), inj.header_template.clone())
-                        }
-                    };
-                    engram_core::types::egress::EgressInjectEntry {
-                        secret: h.value,
-                        header_name,
-                        header_template,
-                        allow_hosts: inj.hosts.clone(),
-                        allow_host_patterns: Vec::new(),
-                        methods: inj.methods.clone(),
-                        path_globs: inj.path_globs.clone(),
-                        // ADR 0059: the same minted token authorizes REST + GraphQL on
-                        // the provider's host; the GraphQL matcher rides through.
-                        graphql_operation: inj.graphql_operation.clone(),
-                        graphql_field: inj.graphql_field.clone(),
-                        // WS4: a minted entry is refreshable — the proxy re-mints via
-                        // its InjectRefresher near `expires_at` (this provider is the
-                        // one the refresh route re-runs the mint for).
-                        mint_source: Some(mint_source.clone()),
-                        expires_at: Some(expires_at),
-                    }
-                }
-                None => {
-                    // Logged inside `mint_inject_header`.
-                    continue;
-                }
+    // capabilities, which also give the git host entries.
+    let caps = state
+        .services
+        .meta
+        .get_session_capabilities(session_id)
+        .await?;
+    let derived = state.integrations.git_injects(&caps);
+    let entries = stored
+        .iter()
+        .map(|inj| (inj, CredentialPurpose::api()))
+        .chain(derived.iter().map(|inj| (inj, CredentialPurpose::git())));
+    let mut out = Vec::with_capacity(stored.len() + derived.len());
+    for (inj, purpose) in entries {
+        let entry = |secret: String,
+                     header_name: String,
+                     header_template: String,
+                     mint_source: Option<CredentialMintSource>,
+                     expires_at: Option<chrono::DateTime<chrono::Utc>>| {
+            engram_core::types::egress::EgressInjectEntry {
+                secret,
+                header_name,
+                header_template,
+                allow_hosts: inj.hosts.clone(),
+                allow_host_patterns: Vec::new(),
+                methods: inj.methods.clone(),
+                path_globs: inj.path_globs.clone(),
+                // ADR 0059: GraphQL gating rides through for every source.
+                graphql_operation: inj.graphql_operation.clone(),
+                graphql_field: inj.graphql_field.clone(),
+                // WS4: a minted entry is refreshable — the proxy re-mints via
+                // its InjectRefresher near `expires_at`, for `purpose`.
+                mint_source,
+                expires_at,
+                purpose: purpose.clone(),
             }
-        } else {
+        };
+        if let Some(mint_source) = &inj.mint_source {
+            // Minted: the GATING is policy-owned (this entry's hosts/methods/paths).
+            // The scoped credential never enters the guest.
+            let (header, expires_at) =
+                match mint_inject_header(state, session_id, mint_source, &purpose, &caps).await {
+                    Some(minted) => minted,
+                    // The git host is reachable without its entries, so an
+                    // omitted entry would let its requests through
+                    // unauthenticated. The kept entry has no credential and is
+                    // already stale: the proxy refuses its requests and mints
+                    // again on the next one.
+                    None if purpose == CredentialPurpose::git() => (
+                        engram_core::traits::InjectHeader {
+                            name: String::new(),
+                            value: String::new(),
+                        },
+                        state.services.clock.now_utc(),
+                    ),
+                    // Logged inside `mint_inject_header`.
+                    None => continue,
+                };
+            // An API-purpose `Connection` mint returns the provider's rendered
+            // header (the template collapses to "{}"). Every other mint returns
+            // the RAW token: the entry's own header name and template render
+            // around it, and a refresh only has to supply a new raw token.
+            let (header_name, header_template) = match mint_source {
+                CredentialMintSource::Connection { .. } if purpose == CredentialPurpose::api() => {
+                    (header.name, "{}".to_string())
+                }
+                CredentialMintSource::Connection { .. }
+                | CredentialMintSource::OauthConnector { .. }
+                | CredentialMintSource::OauthUser { .. }
+                | CredentialMintSource::Federated { .. } => {
+                    (inj.header_name.clone(), inj.header_template.clone())
+                }
+            };
+            out.push(entry(
+                header.value,
+                header_name,
+                header_template,
+                Some(mint_source.clone()),
+                Some(expires_at),
+            ));
+        } else if !inj.secret_ref.trim().is_empty() {
             // Static secret: value from the SecretStore, header from the config.
             let secret = match crate::api::sessions::resolve_explicit_secret_ref(
                 state.services.secrets.as_ref(),
@@ -939,49 +958,61 @@ pub(crate) async fn resolve_inject_entries(
                     continue;
                 }
             };
-            engram_core::types::egress::EgressInjectEntry {
+            out.push(entry(
                 secret,
-                header_name: inj.header_name.clone(),
-                header_template: inj.header_template.clone(),
-                allow_hosts: inj.hosts.clone(),
-                allow_host_patterns: Vec::new(),
-                methods: inj.methods.clone(),
-                path_globs: inj.path_globs.clone(),
-                // ADR 0059: a static-token connector can also gate GraphQL ops.
-                graphql_operation: inj.graphql_operation.clone(),
-                graphql_field: inj.graphql_field.clone(),
-                // WS4: a static secret is not refreshable (empty provider, no TTL).
-                mint_source: None,
-                expires_at: None,
-            }
-        };
-        out.push(entry);
+                inj.header_name.clone(),
+                inj.header_template.clone(),
+                None,
+                None,
+            ));
+        } else if purpose == CredentialPurpose::git() {
+            // A derived entry that needs no credential: its requests pass with
+            // no header added.
+            out.push(entry(
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+            ));
+        }
+        // Otherwise structurally invalid: aggregated warn above; never a store
+        // call (an empty ref can resolve to nothing).
     }
     Ok(out)
 }
 
 /// Mint the credential of one inject entry. A local engine mints a credential
-/// scoped to the session's caps and renders it into a header
-/// (`Integration::inject_header`, e.g. github → `Bearer`). The orchestrator
-/// mints every other source; the OAuth and `Federated` sources give the raw
-/// token with an empty header name. The credential never enters the guest.
-/// The `expires_at` lets the egress proxy mint again before the token goes
-/// stale. `None` (logged) when the provider isn't resolvable, minting fails, or
-/// the credential isn't header-injectable (e.g. AWS SigV4).
+/// scoped to the session's caps. For the API purpose it renders the credential
+/// into a header (`Integration::inject_header`, e.g. github → `Bearer`); for
+/// the git purpose it gives the raw Basic password, which the entry's template
+/// renders. The orchestrator mints every other source; the OAuth and
+/// `Federated` sources give the raw token with an empty header name. The
+/// credential never enters the guest. The `expires_at` lets the egress proxy
+/// mint again before the token goes stale. `None` (logged) when the provider
+/// isn't resolvable, minting fails, the credential isn't header-injectable
+/// (e.g. AWS SigV4), or the purpose does not apply to the source.
 async fn mint_inject_header(
     state: &SharedState,
     session_id: SessionId,
     source: &CredentialMintSource,
+    purpose: &CredentialPurpose,
     caps: &[engram_core::types::Capability],
 ) -> Option<(
     engram_core::traits::InjectHeader,
     chrono::DateTime<chrono::Utc>,
 )> {
-    let (connection_id, provider) = match source {
+    let git = *purpose == CredentialPurpose::git();
+    if git && !matches!(source, CredentialMintSource::Connection { .. }) {
+        tracing::warn!(%session_id, ?source, "the git purpose needs a connection mint");
+        return None;
+    }
+    let (connection_id, provider, owner) = match source {
         CredentialMintSource::Connection {
             connection_id,
             provider,
-        } => (connection_id, provider),
+            owner,
+        } => (connection_id, provider, owner),
         // ADR 0106 addendum: connector OAuth — resolve the sealed, refreshed
         // access token. The raw token is the inject value; the entry's own
         // header template renders around it.
@@ -1076,26 +1107,30 @@ async fn mint_inject_header(
     // engine. The entry holds no header template, so the header is rendered
     // here.
     if !state.integrations.has_local_provider(provider) {
+        if git {
+            tracing::warn!(%session_id, provider, "the git purpose needs a local mint engine");
+            return None;
+        }
         return mint_remote_connection_inject_header(state, session_id, connection_id).await;
     }
     let engine = state
         .integrations
         .resolve(provider, &state.services.secrets)
         .await?;
-    // Scope the mint to this provider's caps; owner from a cap's `@owner/repo`.
-    let scoped: Vec<engram_core::types::Capability> = caps
-        .iter()
-        .filter(|c| c.provider == *provider)
-        .cloned()
-        .collect();
-    let owner = scoped
-        .iter()
-        .find_map(|c| c.resource.as_deref())
-        .map(|r| r.split('/').next().unwrap_or(r).to_string());
+    let Some((scoped, owner)) = mint_scope(caps, provider, owner.as_deref()) else {
+        tracing::warn!(
+            %session_id,
+            provider,
+            ?owner,
+            "mint inject: the session holds no capability for the owner; skipping"
+        );
+        return None;
+    };
     let hint = engram_core::traits::CredentialHint {
-        // API injection: the integration's served-host check (e.g. github.com, NOT
-        // api.github.com) skips on None — see the ADR 0056 amendment + #404.
-        served_host: None,
+        // The integration's served-host check (e.g. github.com, NOT
+        // api.github.com) applies to a git credential and skips on None — see
+        // the ADR 0056 amendment + #404.
+        served_host: if git { engine.git_forge_host() } else { None },
         owner,
     };
     let cred = match engine.mint_credential(&scoped, &hint).await {
@@ -1106,6 +1141,24 @@ async fn mint_inject_header(
         }
     };
     let expires_at = cred.expires_at();
+    if git {
+        return match cred {
+            engram_core::traits::ScopedCredential::Basic { password, .. } => Some((
+                engram_core::traits::InjectHeader {
+                    name: String::new(),
+                    value: password,
+                },
+                expires_at,
+            )),
+            _ => {
+                tracing::warn!(
+                    provider,
+                    "mint inject: git credential is not a Basic credential; skipping"
+                );
+                None
+            }
+        };
+    }
     match engine.inject_header(&cred) {
         Some(h) => Some((h, expires_at)),
         None => {
@@ -1114,6 +1167,40 @@ async fn mint_inject_header(
                 "mint inject: credential is not header-injectable (e.g. SigV4); skipping"
             );
             None
+        }
+    }
+}
+
+/// The capabilities and the installation owner of a local mint. A source that
+/// names an owner mints with that owner's capabilities (and those that name no
+/// resource), and `None` when the session holds no capability for it. A source
+/// that names none takes the owner of the first capability that names one.
+fn mint_scope(
+    caps: &[engram_core::types::Capability],
+    provider: &str,
+    owner: Option<&str>,
+) -> Option<(Vec<engram_core::types::Capability>, Option<String>)> {
+    let cap_owner = |c: &engram_core::types::Capability| {
+        c.resource
+            .as_deref()
+            .map(|r| r.split('/').next().unwrap_or(r).to_string())
+    };
+    let provider_caps = caps.iter().filter(|c| c.provider == provider);
+    match owner {
+        Some(owner) => {
+            let scoped: Vec<_> = provider_caps
+                .filter(|c| cap_owner(c).is_none_or(|o| o == owner))
+                .cloned()
+                .collect();
+            scoped
+                .iter()
+                .any(|c| cap_owner(c).as_deref() == Some(owner))
+                .then(|| (scoped, Some(owner.to_string())))
+        }
+        None => {
+            let scoped: Vec<_> = provider_caps.cloned().collect();
+            let owner = scoped.iter().find_map(cap_owner);
+            Some((scoped, owner))
         }
     }
 }
@@ -1258,6 +1345,7 @@ pub(crate) async fn refresh_inject_header(
     state: &SharedState,
     session_id: SessionId,
     source: &CredentialMintSource,
+    purpose: &CredentialPurpose,
 ) -> Result<
     Option<(
         engram_core::traits::InjectHeader,
@@ -1270,7 +1358,7 @@ pub(crate) async fn refresh_inject_header(
         .meta
         .get_session_capabilities(session_id)
         .await?;
-    Ok(mint_inject_header(state, session_id, source, &caps).await)
+    Ok(mint_inject_header(state, session_id, source, purpose, &caps).await)
 }
 
 // Issue #535 (b): `persist_integration_policy` (ADR 0056 B′) retired — the
@@ -1399,6 +1487,7 @@ mod credential_tests {
         let source = CredentialMintSource::Connection {
             connection_id: "test-connection".into(),
             provider: "github".into(),
+            owner: None,
         };
         let policy = IntegrationPolicy {
             injects: vec![IntegrationInject {
@@ -1421,7 +1510,7 @@ mod credential_tests {
             Err(ApiError::Internal(_))
         ));
         assert!(matches!(
-            refresh_inject_header(&state, session, &source).await,
+            refresh_inject_header(&state, session, &source, &CredentialPurpose::api()).await,
             Err(ApiError::Internal(_))
         ));
         assert!(forge.recorded_mint_caps().is_empty());
@@ -1429,7 +1518,7 @@ mod credential_tests {
         resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
             .await
             .unwrap();
-        refresh_inject_header(&state, session, &source)
+        refresh_inject_header(&state, session, &source, &CredentialPurpose::api())
             .await
             .unwrap();
         assert_eq!(forge.recorded_mint_caps(), vec![vec![], vec![]]);
@@ -1511,10 +1600,11 @@ mod credential_tests {
         );
 
         // A refresh supplies a new raw token; the proxy keeps the template.
-        let (header, expires_at) = refresh_inject_header(&state, session, &source)
-            .await
-            .unwrap()
-            .unwrap();
+        let (header, expires_at) =
+            refresh_inject_header(&state, session, &source, &CredentialPurpose::api())
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(header.name, "");
         assert_eq!(header.value, "tok-2");
         assert_eq!(
@@ -1543,6 +1633,7 @@ mod credential_tests {
         let source = CredentialMintSource::Connection {
             connection_id: "conn-gcp".into(),
             provider: "gcp".into(),
+            owner: None,
         };
         let policy = policy_with(&source, "", "");
 
@@ -1554,10 +1645,11 @@ mod credential_tests {
         assert_eq!(entries[0].header_name, "Authorization");
         assert_eq!(entries[0].header_template, "{}");
 
-        let (header, _) = refresh_inject_header(&state, session, &source)
-            .await
-            .unwrap()
-            .unwrap();
+        let (header, _) =
+            refresh_inject_header(&state, session, &source, &CredentialPurpose::api())
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(header.name, "Authorization");
         assert_eq!(header.value, "Bearer tok-2");
 
@@ -1576,6 +1668,7 @@ mod credential_tests {
         let source = CredentialMintSource::Connection {
             connection_id: "conn-github".into(),
             provider: "github".into(),
+            owner: None,
         };
         let policy = policy_with(&source, "", "");
 
@@ -1583,10 +1676,12 @@ mod credential_tests {
             .await
             .unwrap();
         assert!(entries.is_empty());
-        assert!(refresh_inject_header(&state, session, &source)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            refresh_inject_header(&state, session, &source, &CredentialPurpose::api())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(broker.requests().is_empty());
     }
 
@@ -1602,6 +1697,7 @@ mod credential_tests {
             CredentialMintSource::Connection {
                 connection_id: "conn-gcp".into(),
                 provider: "gcp".into(),
+                owner: None,
             },
         ] {
             let policy = policy_with(&source, "Authorization", "Bearer {}");
@@ -1612,10 +1708,173 @@ mod credential_tests {
                     .unwrap()
                     .is_empty()
             );
-            assert!(refresh_inject_header(&state, session, &source)
+            assert!(
+                refresh_inject_header(&state, session, &source, &CredentialPurpose::api())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    fn github_source(owner: Option<&str>) -> CredentialMintSource {
+        CredentialMintSource::Connection {
+            connection_id: String::new(),
+            provider: "github".into(),
+            owner: owner.map(str::to_string),
+        }
+    }
+
+    /// A state whose broker knows the GitHub mint kind (so it derives the git
+    /// host entries) and mints through `forge`.
+    async fn git_state(
+        forge: Option<Arc<engram_git_dev::StaticGitHubIntegration>>,
+        caps: &[&str],
+    ) -> (SharedState, SessionId) {
+        let mut broker = crate::integrations::IntegrationBroker::new();
+        if let Some(forge) = forge {
+            broker.register(forge);
+        }
+        let state = state_with(broker);
+        let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
+        let caps: Vec<_> = caps
+            .iter()
+            .map(|c| engram_core::types::Capability::parse(c).unwrap())
+            .collect();
+        state
+            .services
+            .meta
+            .bind_session_capabilities(session, &caps)
+            .await
+            .unwrap();
+        (state, session)
+    }
+
+    /// Every egress policy build derives the git host entries from the
+    /// capabilities: the owner's entries carry the raw token, its Basic
+    /// template, the git purpose and a mint source fixed to that owner.
+    #[tokio::test]
+    async fn a_git_capability_derives_git_host_entries() {
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github("ghs_test"));
+        let (state, session) =
+            git_state(Some(forge.clone()), &["github:contents:write@octo/repo"]).await;
+
+        // No stored policy: the entries come from the capabilities alone.
+        let entries = resolve_inject_entries(&state, session, None, "test/image:v1")
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 4);
+        for entry in &entries[..2] {
+            assert_eq!(entry.allow_hosts, vec!["github.com"]);
+            assert_eq!(entry.secret, "ghs_test");
+            assert_eq!(entry.header_name, "Authorization");
+            assert_eq!(entry.header_template, "Basic {basic:x-access-token}");
+            assert_eq!(entry.mint_source, Some(github_source(Some("octo"))));
+            assert_eq!(entry.purpose, CredentialPurpose::git());
+            assert!(entry
+                .path_globs
+                .iter()
+                .all(|glob| glob.starts_with("segment:/octo/repo/")
+                    || glob.starts_with("segment:/octo/repo.git/")));
+        }
+        for entry in &entries[2..] {
+            assert!(entry.secret.is_empty() && entry.header_name.is_empty());
+            assert_eq!(entry.mint_source, None);
+        }
+
+        let (header, _) = refresh_inject_header(
+            &state,
+            session,
+            &github_source(Some("octo")),
+            &CredentialPurpose::git(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(header.value, "ghs_test");
+        assert_eq!(forge.recorded_mint_caps().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_git_capability_gets_no_git_host_entries() {
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github("ghs_test"));
+        let (state, session) = git_state(Some(forge), &["linear:issues:read"]).await;
+        assert!(
+            resolve_inject_entries(&state, session, None, "test/image:v1")
                 .await
                 .unwrap()
-                .is_none());
+                .is_empty()
+        );
+    }
+
+    /// A mint names its owner, and the session must hold a capability for it.
+    #[tokio::test]
+    async fn a_mint_for_an_owner_without_a_capability_is_refused() {
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github("ghs_test"));
+        let (state, session) =
+            git_state(Some(forge.clone()), &["github:contents:read@octo/repo"]).await;
+        for purpose in [CredentialPurpose::git(), CredentialPurpose::api()] {
+            assert!(refresh_inject_header(
+                &state,
+                session,
+                &github_source(Some("other")),
+                &purpose
+            )
+            .await
+            .unwrap()
+            .is_none());
         }
+        assert!(forge.recorded_mint_caps().is_empty());
+    }
+
+    /// The git host is reachable without its entries, so a failed mint keeps
+    /// the entry without a credential instead of opening the host. An API
+    /// entry is still omitted.
+    #[tokio::test]
+    async fn a_failed_git_mint_keeps_the_entry_without_a_credential() {
+        // `github` has a mint kind and no configured secret.
+        let (state, session) = git_state(None, &["github:contents:write@octo/repo"]).await;
+        let policy = policy_with(&github_source(None), "", "");
+
+        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 4, "the API entry is omitted");
+        for entry in &entries[..2] {
+            assert!(entry.secret.is_empty());
+            assert_eq!(entry.header_template, "Basic {basic:x-access-token}");
+            assert_eq!(
+                entry.expires_at,
+                Some(state.services.clock.now_utc()),
+                "stale, so the proxy mints again on the next request"
+            );
+        }
+    }
+
+    /// The git purpose applies to a connection mint with a local engine only.
+    #[tokio::test]
+    async fn the_git_purpose_refuses_other_sources() {
+        let broker = FakeConnectionBroker::start().await;
+        let state = state_with(broker.integrations());
+        let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
+        for source in [
+            CredentialMintSource::Federated {
+                connection_id: "conn-entra".into(),
+                provider: "entra_graph".into(),
+            },
+            CredentialMintSource::Connection {
+                connection_id: "conn-gcp".into(),
+                provider: "gcp".into(),
+                owner: None,
+            },
+        ] {
+            assert!(
+                refresh_inject_header(&state, session, &source, &CredentialPurpose::git())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(broker.requests().is_empty());
     }
 }
