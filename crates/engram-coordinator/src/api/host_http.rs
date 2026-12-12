@@ -1902,7 +1902,6 @@ mod tests {
         session: SessionId,
         sources: &[engram_core::types::integration::CredentialMintSource],
     ) {
-        use engram_core::traits::MetadataStore;
         let policy = engram_core::types::IntegrationPolicy {
             injects: sources
                 .iter()
@@ -1912,6 +1911,7 @@ mod tests {
                     header_template: "Bearer {}".into(),
                     secret_ref: String::new(),
                     mint_source: Some(source.clone()),
+                    session_value: None,
                     methods: vec![],
                     path_globs: vec![],
                     graphql_operation: String::new(),
@@ -1920,9 +1920,8 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        meta.bind_session_integration_policy(session, &serde_json::to_string(&policy).unwrap())
-            .await
-            .unwrap();
+        let json = serde_json::to_string(&policy).unwrap();
+        meta.with_db_mut(|db| db.session_integration_policy.insert(session, json));
     }
 
     #[tokio::test]

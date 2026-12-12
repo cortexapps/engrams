@@ -454,6 +454,25 @@ mod tests {
         async fn delete_session_secrets(&self, _: engram_core::SessionId) -> Result<(), MetaError> {
             unimplemented!()
         }
+        async fn get_session_capabilities(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Vec<engram_core::types::capability::Capability>, engram_core::MetaError>
+        {
+            Ok(Vec::new())
+        }
+        async fn get_session_credential_values(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<engram_core::types::SessionSecrets>, engram_core::MetaError> {
+            unreachable!("the bundle cache never resolves inject entries")
+        }
+        async fn get_session_integration_policy(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<String>, engram_core::MetaError> {
+            Ok(None)
+        }
         async fn get_enabled_image_any(
             &self,
             image_uri: &str,

@@ -218,9 +218,16 @@ pub struct IntegrationInject {
     /// When present, the inject value is minted through the shared credential
     /// broker instead of read from `secret_ref`. The source always names the
     /// selected connection, including existing singleton providers.
-    /// Mutually exclusive with `secret_ref`. NEVER a value.
+    /// Mutually exclusive with `secret_ref` and `session_value`. NEVER a value.
     #[serde(default)]
     pub mint_source: Option<CredentialMintSource>,
+    /// A key of the create request's `secrets` map whose value is this
+    /// entry's whole header value. At create the coordinator takes the value
+    /// out of `secrets` (so it never enters the guest env) and seals it per
+    /// session; it resolves the key host-side. Mutually exclusive with
+    /// `secret_ref` and `mint_source`. NEVER a value.
+    #[serde(default)]
+    pub session_value: Option<String>,
     /// Request shapes this injection gates + applies to. Empty = any.
     #[serde(default)]
     pub methods: Vec<String>,
@@ -363,6 +370,69 @@ pub fn merge_harness_egress(
 mod tests {
     use super::*;
 
+    /// The previous build reads a policy that this build writes: its
+    /// `IntegrationInject` had no `session_value`, and serde ignores the
+    /// unknown field. `PreviousInject` copies the previous
+    /// fields and serde attributes one for one.
+    #[test]
+    fn the_previous_inject_shape_reads_a_new_policy() {
+        #[derive(Deserialize)]
+        struct PreviousInject {
+            hosts: Vec<String>,
+            header_name: String,
+            header_template: String,
+            #[serde(default)]
+            secret_ref: String,
+            #[serde(default)]
+            mint_source: Option<CredentialMintSource>,
+            #[serde(default)]
+            methods: Vec<String>,
+            #[serde(default)]
+            path_globs: Vec<String>,
+            #[serde(default)]
+            graphql_operation: String,
+            #[serde(default)]
+            graphql_field: String,
+        }
+        #[derive(Deserialize)]
+        struct PreviousPolicy {
+            #[serde(default)]
+            injects: Vec<PreviousInject>,
+            #[serde(default)]
+            network: crate::types::image::NetworkPolicy,
+        }
+        let policy = IntegrationPolicy {
+            injects: vec![IntegrationInject {
+                hosts: vec!["git.example.test".into()],
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                secret_ref: String::new(),
+                mint_source: None,
+                session_value: Some("0".into()),
+                methods: Vec::new(),
+                path_globs: Vec::new(),
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+            }],
+            network: crate::types::image::NetworkPolicy {
+                allow_hosts: vec!["git.example.test".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&policy).unwrap();
+        let previous: PreviousPolicy = serde_json::from_str(&json).unwrap();
+        let inject = &previous.injects[0];
+        assert_eq!(inject.hosts, ["git.example.test"]);
+        assert_eq!(inject.header_name, "Authorization");
+        assert_eq!(inject.header_template, "{}");
+        // With no source it knows, the previous build skips the entry.
+        assert!(inject.secret_ref.is_empty() && inject.mint_source.is_none());
+        assert!(inject.methods.is_empty() && inject.path_globs.is_empty());
+        assert!(inject.graphql_operation.is_empty() && inject.graphql_field.is_empty());
+        assert_eq!(previous.network.allow_hosts, ["git.example.test"]);
+    }
+
     #[test]
     fn empty_parses_to_none() {
         assert_eq!(IntegrationPolicy::parse("").unwrap(), None);
@@ -378,6 +448,7 @@ mod tests {
                 header_template: "{}".into(),
                 secret_ref: "datadog-api-key".into(),
                 mint_source: None,
+                session_value: None,
                 methods: vec!["GET".into()],
                 path_globs: vec!["/api/v2/logs*".into()],
                 graphql_operation: String::new(),
@@ -403,6 +474,7 @@ mod tests {
                     connection_id: "github-default".into(),
                     provider: "github".into(),
                 }),
+                session_value: None,
                 methods: vec!["POST".into()],
                 path_globs: vec!["/graphql".into()],
                 graphql_operation: "mutation".into(),

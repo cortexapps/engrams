@@ -74,7 +74,7 @@ pub struct SessionState {
     pub apps: Vec<AppEndpoint>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SecretEntry {
     /// `engram_ph_<sess>_<hash>`. Embedded by `apply_secrets_to_env`
     /// in the guest's environment; substituted on outbound traffic
@@ -85,6 +85,17 @@ pub struct SecretEntry {
     /// Hosts the real value may be substituted on. SNI matched against
     /// this list at MITM time.
     pub allow: HostList,
+}
+
+/// `Debug` never shows `real_value`.
+impl std::fmt::Debug for SecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretEntry")
+            .field("placeholder", &self.placeholder)
+            .field("real_value", &"<redacted>")
+            .field("allow", &self.allow)
+            .finish()
+    }
 }
 
 /// ADR 0056 (Plane B): a credential the proxy injects host-side. The
@@ -208,6 +219,7 @@ const REFRESH_FAILURE_BACKOFF: Duration = Duration::seconds(45);
 /// WS4: the mutable, single-flighted credential behind an [`InjectEntry`]. Reads
 /// (`secret`) take a short `parking_lot` read lock; a refresh holds the async
 /// `refreshing` mutex so a burst of concurrent connections re-mints at most once.
+#[derive(Debug)]
 pub struct RefreshableCred {
     current: RwLock<CredState>,
     refreshing: tokio::sync::Mutex<()>,
@@ -222,12 +234,13 @@ struct CredState {
     expires_at: Option<DateTime<Utc>>,
 }
 
-impl std::fmt::Debug for RefreshableCred {
+/// `Debug` never shows `secret`, so every type that holds a credential
+/// (`RefreshableCred`, `InjectEntry`, `Decision`) prints without it.
+impl std::fmt::Debug for CredState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = self.current.read();
-        f.debug_struct("RefreshableCred")
-            .field("secret", &"[redacted]")
-            .field("expires_at", &state.expires_at)
+        f.debug_struct("CredState")
+            .field("secret", &"<redacted>")
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
@@ -295,10 +308,20 @@ pub trait InjectRefresher: Send + Sync {
 /// entry's template renders (a pre-rendered header value for an API-purpose
 /// `Connection` mint, else the raw token) and its new expiry. `header_name` is
 /// unchanged across a refresh, so it isn't carried here.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RefreshedInject {
     pub secret: String,
     pub expires_at: DateTime<Utc>,
+}
+
+/// `Debug` never shows `secret`.
+impl std::fmt::Debug for RefreshedInject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshedInject")
+            .field("secret", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// ADR 0059: a GraphQL operation type. The body-parsed operation must equal this
@@ -999,6 +1022,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn debug_output_never_shows_a_secret() {
+        let s = state();
+        let entry = mint_entry("minted-secret", Some(Utc::now()));
+        let refreshed = RefreshedInject {
+            secret: "refreshed-secret".into(),
+            expires_at: Utc::now(),
+        };
+        let decision = s.decide("api.datadoghq.com");
+        assert!(matches!(decision, Decision::Intercept { .. }));
+        let shown = format!(
+            "{s:?} {entry:?} {:?} {refreshed:?} {decision:?} {:?}",
+            entry.cred, s.secrets[0]
+        );
+        for secret in ["sk-real", "dd-secret", "minted-secret", "refreshed-secret"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("<redacted>"));
+    }
+
     fn mint_entry(secret: &str, expires_at: Option<DateTime<Utc>>) -> InjectEntry {
         InjectEntry {
             header_name: "Authorization".into(),
@@ -1032,6 +1075,47 @@ mod tests {
         e.refresh_if_stale(SessionId::new(), &r).await;
         assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(e.secret(), "static");
+    }
+
+    /// Two sessions inject different values for the same host name. Each
+    /// guest IP resolves to its own session, so each gets its own value.
+    #[test]
+    fn two_sessions_get_their_own_value_for_the_same_host() {
+        let session = |ip: &str, value: &str| SessionState {
+            session_id: SessionId::new(),
+            guest_ip: Ipv4Addr::from_str(ip).unwrap(),
+            network_allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+            secrets: Vec::new(),
+            injects: vec![InjectEntry {
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+                policy: RequestPolicy::default(),
+                mint_source: None,
+                cred: RefreshableCred::new(value.into(), None),
+                purpose: Default::default(),
+            }],
+            observes: Vec::new(),
+            ..state()
+        };
+        let registry = Registry::new();
+        registry.register(session("10.200.0.2", "Bearer t1"));
+        registry.register(session("10.200.0.6", "Bearer t2"));
+        let value_for = |ip: &str| {
+            let state = registry.lookup(Ipv4Addr::from_str(ip).unwrap()).unwrap();
+            let Decision::Intercept { injects, .. } = state.decide("git.example.test") else {
+                panic!("an inject host is intercepted");
+            };
+            crate::inject::rendered_headers(&injects).unwrap()
+        };
+        assert_eq!(
+            value_for("10.200.0.2"),
+            vec![("Authorization".to_string(), "Bearer t1".to_string())]
+        );
+        assert_eq!(
+            value_for("10.200.0.6"),
+            vec![("Authorization".to_string(), "Bearer t2".to_string())]
+        );
     }
 
     #[tokio::test]

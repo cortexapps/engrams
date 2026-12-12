@@ -585,7 +585,11 @@ credential source, rendered by the template `Basic {basic:x-access-token}`
 kind (`MintKindDescriptor::git_hosts`). The entry matches every request to the git
 host; GitHub decides what the credential may read or push. Nothing is stored, and a
 session whose policy has no credential for the API host, or whose network policy does
-not reach the git host, gets no git host entry. A minted git host credential is minted
+not reach the git host, gets no git host entry. Only one entry may set `Authorization`
+on the git host, or the proxy refuses every request there: a stored entry that sets it
+(for example a per-session value) wins over the twin, and of two API credentials the
+first gets the twin. A per-session value on the API host is a whole header value, so
+it gets no twin. A minted git host credential is minted
 on the first request, not at boot or resume; until a mint succeeds, or after the token
 expires, the proxy answers the git host's requests with 503.
 

@@ -217,6 +217,9 @@ pub struct SimDb {
     pub enable_jobs: std::collections::BTreeMap<uuid::Uuid, EnableJobRow>,
     pub capture_jobs: std::collections::BTreeMap<engram_core::CaptureJobId, CaptureJobRow>,
     pub session_secrets: std::collections::BTreeMap<SessionId, SessionSecrets>,
+    /// PG: `session_credential_values`, PK `session_id`, ON DELETE CASCADE. No
+    /// entry for a terminal session (see [`SimDb::log_transition`]).
+    pub session_credential_values: std::collections::BTreeMap<SessionId, SessionSecrets>,
     /// ADR 0023 in-guest forge broker tokens, keyed by session (PG:
     /// `session_broker_tokens`, PK `session_id`).
     pub broker_tokens:
@@ -285,5 +288,24 @@ impl SimDb {
     pub(crate) fn next_serial(&mut self) -> u64 {
         self.serial += 1;
         self.serial
+    }
+
+    /// Record a session status write. A terminal status drops the session's
+    /// sealed credential values under the same lock, as PG's
+    /// `session_status_written` does in the same transaction.
+    pub(crate) fn log_transition(&mut self, entry: TransitionLogEntry) {
+        self.status_written(entry.session, entry.to);
+        self.transition_log.push(entry);
+    }
+
+    /// The status-write rule for a path that writes no transition log entry.
+    pub(crate) fn status_written(
+        &mut self,
+        session: SessionId,
+        to: engram_core::types::session::SessionState,
+    ) {
+        if to.is_terminal() {
+            self.session_credential_values.remove(&session);
+        }
     }
 }

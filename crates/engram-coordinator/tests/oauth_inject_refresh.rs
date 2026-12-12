@@ -87,9 +87,10 @@ async fn fixture() -> Fixture {
              "header_template": "Bearer {}", "mint_source": oauth_user_body()["mint_source"]},
         ]
     });
-    meta.bind_session_integration_policy(session_id, &policy.to_string())
-        .await
-        .unwrap();
+    meta.with_db_mut(|db| {
+        db.session_integration_policy
+            .insert(session_id, policy.to_string())
+    });
     let cfg = CoordinatorConfig {
         allow_insecure_internal_auth: true,
         ..Default::default()
