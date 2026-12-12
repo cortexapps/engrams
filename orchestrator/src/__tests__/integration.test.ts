@@ -1290,6 +1290,30 @@ describe("TestConnector", () => {
     }
   });
 
+  test.each(["", "<html>Sign in</html>", '{"ok":true}', '{"identity":[]}', '{"identity":{}}'])(
+    "incident.io rejects an unexpected successful probe body %s",
+    async (body) => {
+      const s = await spawn({
+        getSession: makeGetSession("a", "admin"),
+        connectors: fakeStore().store,
+        mint: fakeMint(),
+        integrationOp: {
+          async runIntegrationOp() {
+            return { status: 200, body: new TextEncoder().encode(body) };
+          },
+        },
+      });
+      try {
+        const result = await s.client.testConnector({ provider: "incident_io", draftValues: {} });
+        expect(result.ok).toBe(false);
+        expect(result.message).toContain("unexpected response");
+        expect(result.message).not.toContain("Sign in");
+      } finally {
+        await s.close();
+      }
+    },
+  );
+
   test.each([307, 404, 429, 503])("incident.io cannot verify a key after HTTP %i", async (status) => {
     const op = fakeIntegrationOp(status, { error: "upstream details" });
     const s = await spawn({

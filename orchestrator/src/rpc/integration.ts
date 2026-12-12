@@ -249,17 +249,26 @@ function probeVerdict(
   if (connector.test && (status < 200 || status >= 300)) {
     return { ok: false, message: `Could not verify the credential with ${host} (HTTP ${status})` };
   }
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(body);
-    if (typeof parsed === "object" && parsed !== null && (parsed as Record<string, unknown>).ok === false) {
-      const err = (parsed as Record<string, unknown>).error;
-      return {
-        ok: false,
-        message: `${host} rejected the credential (${typeof err === "string" ? err : "ok:false"})`,
-      };
-    }
+    parsed = JSON.parse(body);
   } catch {
-    // Not JSON — the status verdict stands.
+    // Some probes return an empty response or plain text.
+  }
+  const result = typeof parsed === "object" && parsed !== null ? parsed : undefined;
+  if (result && "ok" in result && result.ok === false) {
+    const err = "error" in result ? result.error : undefined;
+    return {
+      ok: false,
+      message: `${host} rejected the credential (${typeof err === "string" ? err : "ok:false"})`,
+    };
+  }
+  const field = connector.test?.responseObject;
+  if (field) {
+    const value: unknown = result && Object.hasOwn(result, field) ? Reflect.get(result, field) : undefined;
+    if (typeof value !== "object" || !value || Array.isArray(value) || !Object.keys(value).length) {
+      return { ok: false, message: `Could not verify the credential with ${host} (unexpected response)` };
+    }
   }
   // A custom API can have no route at the default path. A response
   // from that path proves only that the host is reachable.

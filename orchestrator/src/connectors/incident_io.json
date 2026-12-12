@@ -14,7 +14,7 @@
     ]
   },
   "hosts": ["api.incident.io"],
-  "test": { "method": "GET", "path": "/v1/identity" },
+  "test": { "method": "GET", "path": "/v1/identity", "responseObject": "identity" },
   "operations": [
     {
       "grants": ["incidents:read"],
