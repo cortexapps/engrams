@@ -728,7 +728,12 @@ async fn process_h2_stream(
     }
     inject_h2_headers(&mut parts.headers, &matched)?;
     if !response_redactions.is_empty() || !firing.is_empty() {
-        parts.headers.remove(http::header::ACCEPT_ENCODING);
+        // The proxy reads the response, so it asks for it unencoded; with no
+        // `accept-encoding` an upstream may choose any encoding.
+        parts.headers.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("identity"),
+        );
         parts.headers.remove("grpc-accept-encoding");
     }
     if context

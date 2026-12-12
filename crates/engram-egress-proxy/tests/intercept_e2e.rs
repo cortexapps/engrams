@@ -1268,9 +1268,12 @@ async fn observes_response_and_emits_asset() {
         "client should see the forwarded response; got: {}",
         String::from_utf8_lossy(&resp),
     );
-    // Upstream saw the request with Accept-Encoding stripped + Connection: close.
+    // Upstream saw the request asking for an identity body, with Connection: close.
     let req_seen = String::from_utf8_lossy(&captured.lock().clone()).to_string();
-    assert!(!req_seen.to_ascii_lowercase().contains("accept-encoding"));
+    assert_eq!(
+        header_lines(req_seen.as_bytes(), "accept-encoding"),
+        ["Accept-Encoding: identity"]
+    );
     assert!(req_seen.contains("Connection: close\r\n"));
 
     // The asset was emitted from the real response bytes.
@@ -2203,12 +2206,17 @@ async fn run_h1(
     (proxy_task.await.unwrap(), response)
 }
 
-fn authorization_lines(request: &[u8]) -> Vec<String> {
+fn header_lines(request: &[u8], name: &str) -> Vec<String> {
+    let prefix = format!("{name}:");
     String::from_utf8_lossy(request)
         .split("\r\n")
-        .filter(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+        .filter(|line| line.to_ascii_lowercase().starts_with(&prefix))
         .map(str::to_string)
         .collect()
+}
+
+fn authorization_lines(request: &[u8]) -> Vec<String> {
+    header_lines(request, "authorization")
 }
 
 #[tokio::test]
@@ -2225,7 +2233,8 @@ async fn h1_git_entry_sends_one_basic_header_and_redacts_both_forms() {
         vec![git_entry(GIT_TOKEN)],
         upstream_addr,
         b"GET /octo/repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
-          Host: fake-upstream\r\nAuthorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\n\r\n",
+          Host: fake-upstream\r\nAuthorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\n\
+          Accept-Encoding: gzip, br\r\n\r\n",
     )
     .await;
     outcome.unwrap();
@@ -2234,6 +2243,11 @@ async fn h1_git_entry_sends_one_basic_header_and_redacts_both_forms() {
         authorization_lines(&captured.lock()),
         vec![format!("Authorization: Basic {GIT_BASIC}")],
         "exactly one Authorization, the brokered Basic form",
+    );
+    assert_eq!(
+        header_lines(&captured.lock(), "accept-encoding"),
+        ["Accept-Encoding: identity"],
+        "the proxy reads the response, so it asks for it unencoded",
     );
     let received = String::from_utf8_lossy(&received);
     assert!(received.starts_with("HTTP/1.1 200 OK\r\n"), "{received}");
@@ -2391,6 +2405,105 @@ async fn h2_unavailable_minted_credential_answers_503_and_sends_nothing() {
         seen_authorization.lock().is_none(),
         "upstream must see nothing"
     );
+}
+
+/// An h2 upstream for `fake-upstream` that records each request's headers and
+/// answers `ok`, with `content-encoding` when one is given.
+async fn h2_recording_upstream(
+    seen: Arc<Mutex<Option<http::HeaderMap>>>,
+    content_encoding: Option<&'static str>,
+) -> SocketAddr {
+    let mut params = CertificateParams::new(vec!["fake-upstream".to_string()]).unwrap();
+    params.subject_alt_names = vec![SanType::DnsName("fake-upstream".try_into().unwrap())];
+    let kp = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&kp).unwrap();
+    let mut cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der())),
+        )
+        .unwrap();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(stream).await.unwrap();
+        let mut server = h2::server::handshake(tls).await.unwrap();
+        while let Some(Ok((request, mut respond))) = server.accept().await {
+            *seen.lock() = Some(request.headers().clone());
+            let mut response = http::Response::builder().status(200);
+            if let Some(encoding) = content_encoding {
+                response = response.header("content-encoding", encoding);
+            }
+            let mut out = respond
+                .send_response(response.body(()).unwrap(), false)
+                .unwrap();
+            out.send_data(bytes::Bytes::from_static(b"ok"), true)
+                .unwrap();
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn h2_git_entry_asks_the_upstream_for_an_identity_body() {
+    let seen: Arc<Mutex<Option<http::HeaderMap>>> = Arc::new(Mutex::new(None));
+    let upstream_addr = h2_recording_upstream(seen.clone(), None).await;
+    let response = run_h2_get(
+        vec![git_entry(GIT_TOKEN)],
+        upstream_addr,
+        "/o/r.git/info/refs",
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let headers = seen.lock().clone().unwrap();
+    let encodings: Vec<_> = headers.get_all("accept-encoding").iter().collect();
+    assert_eq!(encodings, ["identity"]);
+}
+
+/// An upstream that answers a compressed body to a request that asked for
+/// `identity` cannot be redacted, so the guest gets no body: HTTP/1.1 closes
+/// the connection before the response, h2 answers 502.
+#[tokio::test]
+async fn a_compressed_answer_to_an_identity_request_fails_closed() {
+    let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_addr = fake_upstream_resp(
+        captured.clone(),
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\
+          Connection: close\r\n\r\nok"
+            .to_vec(),
+    )
+    .await;
+    let (outcome, received) = run_h1(
+        vec![git_entry(GIT_TOKEN)],
+        upstream_addr,
+        b"GET /o/r.git/info/refs HTTP/1.1\r\nHost: fake-upstream\r\n\r\n",
+    )
+    .await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert!(
+        received.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&received)
+    );
+    assert_eq!(
+        header_lines(&captured.lock(), "accept-encoding"),
+        ["Accept-Encoding: identity"]
+    );
+
+    let seen: Arc<Mutex<Option<http::HeaderMap>>> = Arc::new(Mutex::new(None));
+    let upstream_addr = h2_recording_upstream(seen.clone(), Some("gzip")).await;
+    let response = run_h2_get(
+        vec![git_entry(GIT_TOKEN)],
+        upstream_addr,
+        "/o/r.git/info/refs",
+    )
+    .await;
+    assert_eq!(response.status(), 502);
+    assert!(String::from_utf8_lossy(&h2_body(response).await.0).contains("cannot be inspected"));
 }
 
 // ---- stock git through the proxy ----
