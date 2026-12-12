@@ -96,7 +96,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  SQLX_OFFLINE: "true"
 
   # Single source of truth for the built-in claude harness artifact's
   # tag (ADR 0062 — the artifact rides the host bundle stamp, not the

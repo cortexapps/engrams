@@ -94,8 +94,7 @@ Firecracker path; VZ exists to exercise that path on macOS, not to fork it.
   replacement landing in the same change.
 - **macOS/VZ** (`engram-sandbox-vz`), **web** (`pnpm lint/build/test`), **orchestrator**
   (`bun run typecheck` / `bun test`).
-- Gotchas: `SQLX_OFFLINE=true` in CI — keep the `.sqlx/` query cache in sync. **Doc-tests
-  are intentionally out of scope** — don't add `cargo test --doc`.
+- **Doc-tests are intentionally out of scope** — don't add `cargo test --doc`.
 - **Dead-public audit** (occasional, not in CI): `hawk.toml` configures
   [astral-sh/hawk](https://github.com/astral-sh/hawk), which finds unused / over-public
   `pub` items. Run it with hawk's own pinned toolchain (`cargo +<pin> hawk check`), once
