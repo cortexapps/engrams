@@ -781,6 +781,7 @@ async fn session_labels(ctx: &Ctx) {
             mem_budget_mib: 1024,
             cpu_budget_vcpus: 1,
             sealed_secrets: None,
+            sealed_credential_values: None,
             capabilities: Vec::new(),
             integration_policy_json: None,
             runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -913,6 +914,166 @@ async fn session_labels(ctx: &Ctx) {
         labels_of(meta.list_parked_sessions().await.unwrap(), parked),
         j3
     );
+}
+
+/// The sealed credential values ride the create transaction, read back
+/// byte for byte, are absent for a create that gave none, and survive
+/// non-terminal transitions. Every write of a terminal status deletes them
+/// in the same transaction, whichever store method makes it (`session_status_written` in
+/// PG, `SimDb::status_written` in the sim), and a deleted session row takes
+/// them along (PG: ON DELETE CASCADE).
+async fn session_credential_values(ctx: &Ctx) {
+    use engram_core::types::teleport::*;
+    let meta = &ctx.meta;
+    let host = HostId::new();
+    meta.upsert_host(host_record(host, "conf-egress-values", ctx.clock.now_utc()))
+        .await
+        .unwrap();
+    let mut hb = heartbeat_fixture();
+    hb.utilization =
+        serde_json::from_value(serde_json::json!({"allocatable_mib": 65536})).expect("utilization");
+    meta.touch_host_heartbeat(host, hb).await.unwrap();
+
+    let sealed = |sid: SessionId, byte: u8| engram_core::types::SessionSecrets {
+        session_id: sid,
+        wrapped_dek: vec![byte; 4],
+        nonce: vec![byte; 12],
+        ciphertext: vec![byte; 9],
+        key_id: format!("kek-{byte}"),
+        created_at: ctx.clock.now_utc(),
+    };
+    let held = |sid: SessionId| async move {
+        meta.get_session_credential_values(sid)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    // A placed create with values, optionally driven to Active.
+    let create = |byte: u8, active: bool| async move {
+        let sid = SessionId::new();
+        let d = meta
+            .reserve_and_persist_create(
+                credential_values_write_set(sid, Some(sealed(sid, byte))),
+                &[host],
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            d,
+            engram_core::traits::metadata::CreateDisposition::Placed(_)
+        ));
+        if active {
+            meta.transition_session_created(sid, engram_core::SandboxId::new())
+                .await
+                .unwrap();
+            meta.transition_session(sid, SessionState::Active, BindingDisposition::Retain)
+                .await
+                .unwrap();
+            assert!(
+                held(sid).await,
+                "a non-terminal transition keeps the values"
+            );
+        }
+        sid
+    };
+
+    let with = create(1, false).await;
+    let got = meta
+        .get_session_credential_values(with)
+        .await
+        .unwrap()
+        .expect("sealed values persisted");
+    let want = sealed(with, 1);
+    assert_eq!(got.session_id, with);
+    assert_eq!(got.wrapped_dek, want.wrapped_dek);
+    assert_eq!(got.nonce, want.nonce);
+    assert_eq!(got.ciphertext, want.ciphertext);
+    assert_eq!(got.key_id, want.key_id);
+
+    let without = SessionId::new();
+    meta.reserve_and_persist_create(credential_values_write_set(without, None), &[host], 0)
+        .await
+        .unwrap();
+    assert!(!held(without).await);
+
+    // `transition_session`: a boot that fails before the session runs.
+    meta.transition_session(with, SessionState::Failed, BindingDisposition::Detach)
+        .await
+        .unwrap();
+    assert!(!held(with).await, "failed");
+
+    // `fenced_transition_session`: host loss ends in dead.
+    let dead = create(2, true).await;
+    meta.fenced_transition_session(dead, 0, SessionState::Dead, BindingDisposition::Detach)
+        .await
+        .unwrap()
+        .expect("fence holds");
+    assert!(!held(dead).await, "dead");
+
+    // `fenced_transition_session_with_events`: the destroy op's completed.
+    let completed = create(3, true).await;
+    meta.fenced_transition_session_with_events(
+        completed,
+        0,
+        SessionState::Completed,
+        BindingDisposition::Detach,
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    assert!(!held(completed).await, "completed");
+
+    // `teleport_settle`: a failed teleport that leaves the session dead.
+    let req = teleport_admission_fixture_with(ctx, |sid| Some(sealed(sid, 4))).await;
+    let row = admit_teleport(ctx, req).await;
+    assert!(held(row.session_id).await);
+    assert!(meta
+        .teleport_settle(
+            row.id,
+            0,
+            TeleportSettle {
+                error: "lost".into(),
+                session: Some(SessionState::Dead),
+                entomb_source: false,
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        meta.get_session(row.session_id).await.unwrap().status,
+        SessionState::Dead
+    );
+    assert!(!held(row.session_id).await, "teleport settled dead");
+
+    let cascaded = create(5, false).await;
+    meta.delete_pending_session(cascaded).await.unwrap();
+    assert!(!held(cascaded).await, "deleted row");
+}
+
+fn credential_values_write_set(
+    sid: SessionId,
+    values: Option<engram_core::types::SessionSecrets>,
+) -> engram_core::traits::metadata::SessionCreateWriteSet {
+    engram_core::traits::metadata::SessionCreateWriteSet {
+        session_id: sid,
+        spec: spec("conf:egress-values"),
+        mem_budget_mib: 1024,
+        cpu_budget_vcpus: 1,
+        sealed_secrets: None,
+        sealed_credential_values: values,
+        capabilities: Vec::new(),
+        integration_policy_json: None,
+        runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+        oauth_binding: None,
+        labels: Default::default(),
+    }
 }
 
 /// Transition legality: illegal edges are Conflict, transitions return
@@ -1200,6 +1361,7 @@ async fn queue_fifo(ctx: &Ctx) {
         mem_budget_mib: 1024,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -3234,6 +3396,7 @@ async fn a_host_without_reported_cores_has_no_cpu_gate(ctx: &Ctx) {
                 mem_budget_mib: 4096,
                 cpu_budget_vcpus: 2,
                 sealed_secrets: None,
+                sealed_credential_values: None,
                 capabilities: Vec::new(),
                 integration_policy_json: None,
                 runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -3274,6 +3437,7 @@ async fn session_budget_is_the_create_time_reservation(ctx: &Ctx) {
                 mem_budget_mib: 4096,
                 cpu_budget_vcpus: 2,
                 sealed_secrets: None,
+                sealed_credential_values: None,
                 capabilities: Vec::new(),
                 integration_policy_json: None,
                 runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -4420,6 +4584,10 @@ conformance!(
     super::resident_sandbox_assignments_state_matrix
 );
 conformance!(t_session_labels, super::session_labels);
+conformance!(
+    t_session_credential_values,
+    super::session_credential_values
+);
 conformance!(t_session_lifecycle, super::session_lifecycle);
 conformance!(
     t_binding_disposition_contract,
@@ -4523,6 +4691,7 @@ async fn stale_pending_reservation(ctx: &Ctx) {
         mem_budget_mib: 2048,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -6272,6 +6441,7 @@ async fn teleport_reservation_arm_counts_open_rows(ctx: &Ctx) {
         mem_budget_mib: 1,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -6733,6 +6903,12 @@ conformance!(
 async fn teleport_admission_fixture(
     ctx: &Ctx,
 ) -> engram_core::types::teleport::TeleportAdmitRequest {
+    teleport_admission_fixture_with(ctx, |_| None).await
+}
+async fn teleport_admission_fixture_with(
+    ctx: &Ctx,
+    credential_values: impl FnOnce(SessionId) -> Option<engram_core::types::SessionSecrets>,
+) -> engram_core::types::teleport::TeleportAdmitRequest {
     use engram_core::types::teleport::*;
     let source = HostId::new();
     let dest = HostId::new();
@@ -6751,6 +6927,7 @@ async fn teleport_admission_fixture(
         mem_budget_mib: 4096,
         cpu_budget_vcpus: 2,
         sealed_secrets: None,
+        sealed_credential_values: credential_values(sid),
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(

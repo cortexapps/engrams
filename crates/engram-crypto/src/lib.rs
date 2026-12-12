@@ -28,7 +28,7 @@
 //! Postgres schema stores them as four columns rather than one packed
 //! BYTEA so they're individually queryable / auditable.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key};
 use async_trait::async_trait;
 use rand::rngs::SysRng;
@@ -89,6 +89,18 @@ impl<'a> CredCipher<'a> {
     /// AES-256-GCM, wrap the DEK with the KEK, and tag the result
     /// with the active KEK's `key_id`.
     pub async fn seal(&self, plaintext: &[u8]) -> Result<SealedCred, CryptoError> {
+        self.seal_with_aad(plaintext, &[]).await
+    }
+
+    /// [`Self::seal`] with associated data: the GCM tag also covers `aad`,
+    /// which is not stored. [`Self::open_with_aad`] succeeds only with the
+    /// same `aad`, so a row that binds an owner's id cannot be opened as
+    /// another owner's. An empty `aad` is the same as [`Self::seal`].
+    pub async fn seal_with_aad(
+        &self,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<SealedCred, CryptoError> {
         // `SysRng` is `Send`; `rand::rng()` is not, and a `!Send` handle held
         // here would make the future `!Send` for callers that await across it.
         // The OS RNG is fallible: a DEK or nonce never comes from a degraded
@@ -104,7 +116,13 @@ impl<'a> CredCipher<'a> {
 
         let cipher = Aes256Gcm::new((&*dek).into());
         let ciphertext = cipher
-            .encrypt((&nonce).into(), plaintext)
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
             .map_err(|_| CryptoError::Aead("encrypt"))?;
 
         let wrapped_dek = self.kek.wrap(&*dek).await?;
@@ -121,13 +139,28 @@ impl<'a> CredCipher<'a> {
     /// can't be unwrapped (wrong KEK, corrupted bytes) or the GCM tag
     /// doesn't authenticate (tampered ciphertext / nonce).
     pub async fn open(&self, sealed: &SealedCred) -> Result<Vec<u8>, CryptoError> {
+        self.open_with_aad(sealed, &[]).await
+    }
+
+    /// Reverse of [`Self::seal_with_aad`]; fails unless `aad` is the same.
+    pub async fn open_with_aad(
+        &self,
+        sealed: &SealedCred,
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
         let dek = Zeroizing::new(self.kek.unwrap(&sealed.wrapped_dek).await?);
         // A DEK that is not 32 bytes means the wrong KEK or a wrap format mismatch.
         let key =
             <&Key<Aes256Gcm>>::try_from(&dek[..]).map_err(|_| CryptoError::DekLength(dek.len()))?;
         let cipher = Aes256Gcm::new(key);
         cipher
-            .decrypt((&sealed.nonce).into(), sealed.ciphertext.as_slice())
+            .decrypt(
+                (&sealed.nonce).into(),
+                Payload {
+                    msg: sealed.ciphertext.as_slice(),
+                    aad,
+                },
+            )
             .map_err(|_| CryptoError::Aead("decrypt"))
     }
 }
@@ -220,6 +253,27 @@ mod tests {
 
         let opened = cipher.open(&sealed).await.unwrap();
         assert_eq!(opened, b"hunter2");
+    }
+
+    #[tokio::test]
+    async fn associated_data_must_match_to_open() {
+        let kek = EnvVarKeyProvider::from_bytes([2u8; 32], "test:v1");
+        let cipher = CredCipher::new(&kek);
+        let sealed = cipher.seal_with_aad(b"bound", b"owner-a").await.unwrap();
+        assert_eq!(
+            cipher.open_with_aad(&sealed, b"owner-a").await.unwrap(),
+            b"bound"
+        );
+        for other in [&b"owner-b"[..], &b""[..]] {
+            assert!(matches!(
+                cipher.open_with_aad(&sealed, other).await,
+                Err(CryptoError::Aead("decrypt"))
+            ));
+        }
+        assert!(cipher.open(&sealed).await.is_err());
+        // Empty associated data is the plain `seal`, so existing rows open.
+        let plain = cipher.seal(b"plain").await.unwrap();
+        assert_eq!(cipher.open_with_aad(&plain, b"").await.unwrap(), b"plain");
     }
 
     #[tokio::test]

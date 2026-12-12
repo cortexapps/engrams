@@ -125,6 +125,10 @@ pub(crate) struct BootInputs {
     /// inner`'s shared shape; nothing downstream of `boot_prepared` reads it
     /// any more.
     pub deferred_session_secrets: Option<HashMap<String, String>>,
+    /// The PLAINTEXT values named by the policy's `session_value` entries, carried like
+    /// `deferred_session_secrets`: `boot_prepared` takes and seals them into
+    /// the write set. The boot reads the sealed row, never this field.
+    pub credential_values: Option<crate::session_credentials::CredentialValues>,
     /// The create-time initial prompt. Read ONCE by `create_session_core`
     /// (right after the session row commits) to enqueue it onto the durable
     /// outbox via `send_prompt_core` — the same path every follow-up uses
@@ -216,6 +220,7 @@ pub(crate) async fn boot_on_reserved_host(
         integration_policy,
         selected_harness: _,
         deferred_session_secrets: _,
+        credential_values: _,
         // The create-time prompt was enqueued to the outbox by
         // `create_session_core`; the boot pipeline no longer delivers it.
         prompt: _,
@@ -661,13 +666,11 @@ fn map_restore_error(e: engram_core::SandboxError) -> ApiError {
     }
 }
 
-/// Issue #535 (c): the SANDBOX-INDEPENDENT half of what `build_egress_
-/// policy` used to compute inline — `injects` (`resolve_inject_entries`,
-/// which can round-trip an external mint provider) and `observes` are both
-/// resolved by the overlapped env/egress leg in `boot_on_reserved_host`,
-/// concurrently with the restore RPC, since neither needs a `sandbox_id`.
-/// This function is the remaining sandbox-DEPENDENT half: fetch `guest_ip`
-/// and assemble the final policy. `None` when the backend exposes no guest
+/// The sandbox-dependent half of the session egress policy: fetch `guest_ip`
+/// and assemble the final policy. The sandbox-independent half (`injects`,
+/// which can call an external mint provider, and `observes`) is resolved by
+/// the overlapped env/egress leg in `boot_on_reserved_host`, at the same time
+/// as the restore RPC. `None` when the backend exposes no guest
 /// IP (process backend / some VZ configs) — the caller synthesizes an
 /// unspecified-IP fallback.
 struct ResolvedEgressPolicy {
@@ -821,8 +824,9 @@ pub(crate) fn build_observe_entries(
 
 /// Resolve the host-side inject entries: the stored policy's entries, then a
 /// git host twin of each forge API credential (derived on every build, never
-/// stored). Capability read errors stop the boot. Invalid entries and
-/// unavailable credentials are logged and omitted.
+/// stored). Capability read errors and a session value the session does not
+/// hold stop the boot. Other invalid entries and unavailable credentials are
+/// logged and omitted.
 pub(crate) async fn resolve_inject_entries(
     state: &SharedState,
     session_id: SessionId,
@@ -831,18 +835,32 @@ pub(crate) async fn resolve_inject_entries(
 ) -> Result<Vec<engram_core::types::egress::EgressInjectEntry>, ApiError> {
     let stored: &[engram_core::types::IntegrationInject] =
         integration_policy.map_or(&[], |p| p.injects.as_slice());
-    let structurally_invalid = stored
-        .iter()
-        .filter(|i| i.mint_source.is_none() && i.secret_ref.trim().is_empty())
-        .count();
+    let has_no_source = |i: &engram_core::types::IntegrationInject| {
+        i.mint_source.is_none() && i.session_value.is_none() && i.secret_ref.trim().is_empty()
+    };
+    let structurally_invalid = stored.iter().filter(|i| has_no_source(i)).count();
     if structurally_invalid > 0 {
         tracing::warn!(
             %session_id,
             entries = structurally_invalid,
-            "integration policy carries inject entries with neither a \
-             mint_source nor a secret_ref; skipping them (policy-shape defect)",
+            "integration policy carries inject entries with no mint_source, \
+             session_value, or secret_ref; skipping them (policy-shape defect)",
         );
     }
+    // Opened only when an entry names one, so other sessions pay no KEK call.
+    let session_values = if stored.iter().any(|i| i.session_value.is_some()) {
+        Some(
+            crate::session_credentials::load(state, session_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::Internal(
+                        "session policy names header values the session does not hold".into(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let (repo, image_tag) = {
         let (r, t) = engram_core::types::session::split_image_ref(image);
         (r.to_string(), t.to_string())
@@ -936,6 +954,24 @@ pub(crate) async fn resolve_inject_entries(
                 Some(mint_source.clone()),
                 Some(expires_at),
             ));
+        } else if let Some(key) = &inj.session_value {
+            // A value the API caller gave at create, from the sealed row.
+            let secret = session_values
+                .as_ref()
+                .and_then(|values| values.get(key))
+                .ok_or_else(|| {
+                    ApiError::Internal(format!(
+                        "session policy names header value `{key}`, which the session \
+                         does not hold"
+                    ))
+                })?;
+            out.push(entry(
+                secret.to_string(),
+                inj.header_name.clone(),
+                inj.header_template.clone(),
+                None,
+                None,
+            ));
         } else if !inj.secret_ref.trim().is_empty() {
             // Static secret: value from the SecretStore, header from the config.
             let secret = match crate::api::sessions::resolve_explicit_secret_ref(
@@ -1001,28 +1037,31 @@ fn git_twins(
     };
     let mut twins: Vec<engram_core::types::IntegrationInject> = Vec::new();
     for inj in &policy.injects {
+        // A session value is a whole header value, with no token to render.
+        if inj.mint_source.is_none() && inj.secret_ref.trim().is_empty() {
+            continue;
+        }
         let Some(git) = inj.hosts.iter().find_map(|h| integrations.git_host(h)) else {
             continue;
         };
-        let same_credential = |t: &engram_core::types::IntegrationInject| {
-            t.hosts.first().map(String::as_str) == Some(git.host)
-                && t.mint_source == inj.mint_source
-                && t.secret_ref == inj.secret_ref
-        };
-        if !reaches(git.host) || twins.iter().any(same_credential) {
-            continue;
-        }
-        twins.push(engram_core::types::IntegrationInject {
+        let twin = engram_core::types::IntegrationInject {
             hosts: vec![git.host.to_string()],
             header_name: "Authorization".into(),
             header_template: engram_core::types::header_template::basic_template(git.basic_user),
             secret_ref: inj.secret_ref.clone(),
             mint_source: inj.mint_source.clone(),
+            session_value: None,
             methods: Vec::new(),
             path_globs: Vec::new(),
             graphql_operation: String::new(),
             graphql_field: String::new(),
-        });
+        };
+        let same_credential = |t: &engram_core::types::IntegrationInject| {
+            t.mint_source == twin.mint_source && t.secret_ref == twin.secret_ref
+        };
+        if reaches(git.host) && !twins.iter().any(same_credential) {
+            twins.push(twin);
+        }
     }
     twins
 }
@@ -1407,16 +1446,6 @@ pub(crate) async fn refresh_inject_header(
     Ok(mint_inject_header(state, session_id, source, purpose, &caps).await)
 }
 
-// Issue #535 (b): `persist_integration_policy` (ADR 0056 B′) retired — the
-// compiled policy is now serialized once in `boot_prepared` and persisted by
-// `reserve_and_persist_create`'s transaction, alongside the row and every
-// other satellite. `MetadataStore::bind_session_integration_policy` stays on
-// the trait (still directly exercised by the checkpoint/reconcile PG tests).
-
-// ADR 0057: `egress_secret_entries` (manifest-secret → egress pairing) is
-// retired — the per-secret broker entries are built in
-// `crate::api::sessions::resolve_policy_secrets` from the session policy.
-
 #[cfg(test)]
 mod capture_egress_tests {
     use engram_core::types::image::{NetworkDefault, NetworkPolicy, SecretMode};
@@ -1515,6 +1544,7 @@ mod capture_egress_tests {
 mod credential_tests {
     use super::*;
     use engram_core::types::integration::{IntegrationInject, IntegrationPolicy};
+    use engram_core::MetadataStore;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -1541,6 +1571,7 @@ mod credential_tests {
                 header_template: "Bearer {}".into(),
                 secret_ref: String::new(),
                 mint_source: Some(source.clone()),
+                session_value: None,
                 methods: vec![],
                 path_globs: vec![],
                 graphql_operation: String::new(),
@@ -1567,6 +1598,152 @@ mod credential_tests {
             .await
             .unwrap();
         assert_eq!(forge.recorded_mint_caps(), vec![vec![], vec![]]);
+    }
+
+    /// A session's `session_value` entries resolve from its sealed row, and every
+    /// resolve (the first boot, a resume, or a teleport, on this coordinator
+    /// or another one with the same KEK) gives the same entries.
+    #[tokio::test]
+    async fn session_values_resolve_from_the_sealed_row() {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let state = crate::test_support::sim_state(meta.clone(), clock.clone());
+        let policy = IntegrationPolicy {
+            injects: vec![IntegrationInject {
+                hosts: vec!["git.example.test".into()],
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                secret_ref: String::new(),
+                mint_source: None,
+                session_value: Some("GIT_AUTH".into()),
+                methods: Vec::new(),
+                path_globs: Vec::new(),
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+            }],
+            network: engram_core::types::image::NetworkPolicy {
+                allow_hosts: vec!["git.example.test".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut secrets = Some(HashMap::from([(
+            "GIT_AUTH".to_string(),
+            "Basic dXNlcjp0MQ==".to_string(),
+        )]));
+        let values = crate::session_credentials::take(Some(&policy), &mut secrets).unwrap();
+        let session = SessionId::from(uuid::Uuid::from_u128(11));
+
+        // Before the row exists, a policy that names a value stops the boot.
+        assert!(matches!(
+            resolve_inject_entries(&state, session, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
+
+        let sealed = crate::session_credentials::seal(&state, session, &values.unwrap())
+            .await
+            .unwrap();
+        assert!(!sealed
+            .ciphertext
+            .windows(b"dXNlcjp0MQ==".len())
+            .any(|w| w == b"dXNlcjp0MQ=="));
+        let write_set =
+            |session_id: SessionId, sealed: engram_core::types::registry::SessionSecrets| {
+                engram_core::traits::SessionCreateWriteSet {
+                    session_id,
+                    spec: engram_core::types::SessionSpec {
+                        image: "test/image:v1".into(),
+                        mode: Default::default(),
+                    },
+                    mem_budget_mib: 1024,
+                    cpu_budget_vcpus: 1,
+                    sealed_secrets: None,
+                    sealed_credential_values: Some(sealed),
+                    capabilities: Vec::new(),
+                    integration_policy_json: Some(serde_json::to_string(&policy).unwrap()),
+                    runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                    ),
+                    oauth_binding: None,
+                    labels: Default::default(),
+                }
+            };
+        meta.reserve_and_persist_create(write_set(session, sealed.clone()), &[], 0)
+            .await
+            .unwrap();
+
+        // The row is bound to its session: the same bytes stored under
+        // another session's id do not open.
+        let other = SessionId::from(uuid::Uuid::from_u128(12));
+        let copied = engram_core::types::registry::SessionSecrets {
+            session_id: other,
+            ..sealed
+        };
+        meta.reserve_and_persist_create(write_set(other, copied), &[], 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            crate::session_credentials::load(&state, other).await,
+            Err(ApiError::Internal(_))
+        ));
+        assert!(matches!(
+            resolve_inject_entries(&state, other, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
+
+        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+            .await
+            .unwrap();
+        assert_eq!(
+            entries,
+            vec![engram_core::types::egress::EgressInjectEntry {
+                secret: "Basic dXNlcjp0MQ==".into(),
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                allow_hosts: vec!["git.example.test".into()],
+                allow_host_patterns: Vec::new(),
+                methods: Vec::new(),
+                path_globs: Vec::new(),
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+                mint_source: None,
+                expires_at: None,
+                purpose: CredentialPurpose::api(),
+            }]
+        );
+
+        // A second coordinator (fresh state, same store and KEK) rebuilds
+        // the same entries from the persisted policy.
+        let restarted = crate::test_support::sim_state(meta.clone(), clock.clone());
+        let persisted = crate::api::sessions::load_session_policy(&restarted, session)
+            .await
+            .unwrap();
+        assert_eq!(persisted.as_ref(), Some(&policy));
+        assert_eq!(
+            resolve_inject_entries(&restarted, session, persisted.as_ref(), "test/image:v1")
+                .await
+                .unwrap(),
+            entries
+        );
+
+        // Once the session ends, its values are gone.
+        meta.transition_session(
+            session,
+            engram_core::types::session::SessionState::Failed,
+            engram_core::types::session::BindingDisposition::Detach,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_inject_entries(&state, session, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
     }
 
     use crate::test_support::{FakeConnectionBroker, FAKE_BROKER_BEARER, FAKE_BROKER_EXPIRY};
@@ -1596,6 +1773,7 @@ mod credential_tests {
                 header_template: header_template.into(),
                 secret_ref: String::new(),
                 mint_source: Some(source.clone()),
+                session_value: None,
                 methods: vec![],
                 path_globs: vec![],
                 graphql_operation: String::new(),
@@ -1773,6 +1951,7 @@ mod credential_tests {
             header_template: "Bearer {}".into(),
             secret_ref: secret_ref.into(),
             mint_source,
+            session_value: None,
             methods: vec!["GET".into()],
             path_globs: vec!["/repos/*".into()],
             graphql_operation: String::new(),
@@ -1824,6 +2003,7 @@ mod credential_tests {
                     header_template: "Basic {basic:x-access-token}".into(),
                     secret_ref: secret_ref.into(),
                     mint_source: source,
+                    session_value: None,
                     methods: vec![],
                     path_globs: vec![],
                     graphql_operation: String::new(),

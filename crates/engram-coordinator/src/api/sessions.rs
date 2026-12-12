@@ -24,9 +24,8 @@ pub(crate) const DEFAULT_DISK_GIB: u32 = 20;
 // design; the disk-only recovery flavor now overlays the session's persisted
 // slot selections (`materialize_cold_boot`).
 
-/// ADR 0057: resolve the session policy's secrets into (env additions, broker
-/// egress entries). The image manifest no longer declares secrets — the
-/// profile-compiled policy is the sole source.
+/// Resolve the session policy's secrets into (env additions, broker egress
+/// entries). The session policy is the only source of secrets.
 ///
 /// Each secret's `secret_ref` is resolved via the composed `SecretStore` (the
 /// org-secret backend layered ahead of the deployment one). A `literal` secret
@@ -104,8 +103,7 @@ pub(crate) async fn resolve_explicit_secret_ref(
 /// Pure: install one resolved secret value into the env (`literal`) or as a
 /// broker placeholder + egress entry. The placeholder written to the env is the
 /// SAME string put on the entry (built once here), so broker substitution
-/// authenticates by construction — what used to be a cross-module coupling
-/// (`apply_secrets_to_env` ⇄ `egress_secret_entries`) is now one function.
+/// authenticates by construction.
 fn install_policy_secret(
     env: &mut HashMap<String, String>,
     entries: &mut Vec<engram_core::types::egress::EgressSecretEntry>,
@@ -155,13 +153,27 @@ pub(crate) async fn seal_session_secrets(
     session_id: SessionId,
     overrides: &HashMap<String, String>,
 ) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
-    let plaintext = serde_json::to_vec(overrides)
-        .map_err(|e| ApiError::Internal(format!("serialize session secrets: {e}")))?;
+    seal_session_json(state, session_id, overrides, &[], "session secrets").await
+}
+
+/// Seal `value`, JSON-encoded, under the deployment KEK into the
+/// per-session envelope. `aad` is authenticated but not stored (see
+/// `CredCipher::seal_with_aad`); [`open_session_json`] needs the same bytes.
+/// `what` names the value in errors; the value itself never appears in one.
+pub(crate) async fn seal_session_json<T: Serialize>(
+    state: &SharedState,
+    session_id: SessionId,
+    value: &T,
+    aad: &[u8],
+    what: &str,
+) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
+    let plaintext = serde_json::to_vec(value)
+        .map_err(|e| ApiError::Internal(format!("serialize {what}: {e}")))?;
     let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
     let sealed = cipher
-        .seal(&plaintext)
+        .seal_with_aad(&plaintext, aad)
         .await
-        .map_err(|e| ApiError::Internal(format!("seal session secrets: {e}")))?;
+        .map_err(|e| ApiError::Internal(format!("seal {what}: {e}")))?;
     Ok(engram_core::types::registry::SessionSecrets {
         session_id,
         wrapped_dek: sealed.wrapped_dek,
@@ -170,6 +182,33 @@ pub(crate) async fn seal_session_secrets(
         key_id: sealed.key_id,
         created_at: state.services.clock.now_utc(),
     })
+}
+
+/// Reverse of [`seal_session_json`].
+pub(crate) async fn open_session_json<T: serde::de::DeserializeOwned>(
+    state: &SharedState,
+    row: engram_core::types::registry::SessionSecrets,
+    aad: &[u8],
+    what: &str,
+) -> Result<T, ApiError> {
+    let nonce: [u8; 12] = row
+        .nonce
+        .as_slice()
+        .try_into()
+        .map_err(|_| ApiError::Internal(format!("{what}: nonce wrong length")))?;
+    let sealed = engram_crypto::SealedCred {
+        wrapped_dek: row.wrapped_dek,
+        nonce,
+        ciphertext: row.ciphertext,
+        key_id: row.key_id,
+    };
+    let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
+    let plaintext = cipher
+        .open_with_aad(&sealed, aad)
+        .await
+        .map_err(|e| ApiError::Internal(format!("open {what}: {e}")))?;
+    serde_json::from_slice(&plaintext)
+        .map_err(|e| ApiError::Internal(format!("deserialize {what}: {e}")))
 }
 
 /// Material returned by [`resume_manifest_bundle`] — everything the
@@ -417,7 +456,7 @@ pub(crate) fn assemble_resume_egress_policy(
     }
 }
 
-/// Reverse of [`persist_session_secrets`]: fetch the sealed row,
+/// Reverse of [`seal_session_secrets`]: fetch the sealed row,
 /// open it under the deployment KEK, and return the original
 /// `(name, value)` map. `Ok(None)` when no row exists (the session
 /// either had no overrides at create or was created before this
@@ -426,29 +465,12 @@ pub(crate) async fn load_session_secrets(
     state: &SharedState,
     session_id: SessionId,
 ) -> Result<Option<HashMap<String, String>>, ApiError> {
-    let row = state.services.meta.get_session_secrets(session_id).await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let nonce: [u8; 12] = row
-        .nonce
-        .as_slice()
-        .try_into()
-        .map_err(|_| ApiError::Internal("session_secrets.nonce wrong length".into()))?;
-    let sealed = engram_crypto::SealedCred {
-        wrapped_dek: row.wrapped_dek,
-        nonce,
-        ciphertext: row.ciphertext,
-        key_id: row.key_id,
-    };
-    let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
-    let plaintext = cipher
-        .open(&sealed)
-        .await
-        .map_err(|e| ApiError::Internal(format!("open session secrets: {e}")))?;
-    let map: HashMap<String, String> = serde_json::from_slice(&plaintext)
-        .map_err(|e| ApiError::Internal(format!("deserialize session secrets: {e}")))?;
-    Ok(Some(map))
+    match state.services.meta.get_session_secrets(session_id).await? {
+        Some(row) => Ok(Some(
+            open_session_json(state, row, &[], "session secrets").await?,
+        )),
+        None => Ok(None),
+    }
 }
 
 #[derive(Deserialize)]
@@ -480,9 +502,10 @@ pub struct CreateSessionRequest {
     /// selected harness's descriptor modes.
     #[serde(default)]
     pub harness_mode: Option<String>,
-    /// Per-request secret values keyed by env-var name. Only
-    /// honored under `SecretMode::Literal`; broker-mode images
-    /// reject overrides.
+    /// Per-request secret values keyed by name. A key that an inject entry
+    /// of `integration_policy` names in `session_value` is that header's
+    /// value: it is sealed apart and never set in the session env (see
+    /// `session_credentials::take`). Every other key is an env var.
     #[serde(default)]
     pub secrets: Option<HashMap<String, String>>,
     /// ADR 0055: profile-selected skill bundle names; resolved to reserved-slot
@@ -660,7 +683,7 @@ async fn boot_prepared(
     labels: engram_core::types::labels::SessionLabels,
 ) -> Result<CreateSessionResponse, ApiError> {
     let crate::session_boot::PreparedBoot {
-        inputs,
+        mut inputs,
         memory_mib,
         cpu_budget_vcpus,
         image_repo,
@@ -755,6 +778,10 @@ async fn boot_prepared(
         Some(overrides) => Some(seal_session_secrets(state, session_id, overrides).await?),
         None => None,
     };
+    let sealed_credential_values = match inputs.credential_values.take() {
+        Some(values) => Some(crate::session_credentials::seal(state, session_id, &values).await?),
+        None => None,
+    };
     let integration_policy_json = match inputs.integration_policy.as_ref() {
         Some(policy) => Some(
             serde_json::to_string(policy)
@@ -769,6 +796,7 @@ async fn boot_prepared(
         mem_budget_mib: memory_mib as i64,
         cpu_budget_vcpus: cpu_budget_vcpus as i32,
         sealed_secrets,
+        sealed_credential_values,
         capabilities: inputs.capabilities.clone(),
         integration_policy_json,
         // ADR 0077 phase 3: the session's boot inputs as ONE persisted
@@ -987,6 +1015,11 @@ pub(crate) async fn prepare_from_grpc(
     identity_env: HashMap<String, String>,
     req: &CreateSessionRequest,
 ) -> Result<crate::session_boot::PreparedBoot, ApiError> {
+    // The values that inject entries name leave `secrets` here, so they are
+    // never set in the session env or sealed with its env overrides.
+    let mut secrets = req.secrets.clone();
+    let credential_values =
+        crate::session_credentials::take(req.integration_policy.as_ref(), &mut secrets)?;
     // Issue #535 (a): the cache always resolves the soft-delete-TOLERANT
     // (`_any`) view — this, the strict live-create path, rejects a
     // soft-deleted row itself instead of forking the cache's fill logic
@@ -1009,7 +1042,7 @@ pub(crate) async fn prepare_from_grpc(
         req.mode,
         req.prompt.clone(),
         req.harness_mode.clone(),
-        req.secrets.clone(),
+        secrets,
         // ADR 0109: the trusted orchestrator reserves the ID before boot so it
         // can persist the immutable authorization snapshot first. Other create
         // paths keep using injected entropy for deterministic replay.
@@ -1020,6 +1053,7 @@ pub(crate) async fn prepare_from_grpc(
         req.apps.clone(),
         req.capabilities.clone(),
         req.integration_policy.clone(),
+        credential_values,
         req.selected_harness.clone(),
     )
     .await
@@ -1128,6 +1162,8 @@ pub(crate) async fn prepare_from_row(
         // ADR 0056 (B′): the integration policy persisted at create/enqueue,
         // re-read above so the queued boot re-injects on the new host.
         integration_policy,
+        // Sealed at create; `resolve_inject_entries` opens them from PG.
+        None,
         // ADR 0062: the harness persisted at create/enqueue, re-read so the
         // queued boot mounts + execs the same harness.
         state
@@ -1341,6 +1377,8 @@ async fn prepare_inner(
     capabilities: Vec<String>,
     // ADR 0056 (B′): the orchestrator-compiled integration policy, if any.
     integration_policy: Option<engram_core::types::IntegrationPolicy>,
+    // The values named by `session_value` entries, still to be sealed (create only).
+    credential_values: Option<crate::session_credentials::CredentialValues>,
     // ADR 0062: the selected harness name (catalog key) — resolved to the dyn_0
     // catalog mount + argv, and persisted so queue/resume can reconstruct it.
     selected_harness: Option<String>,
@@ -1373,10 +1411,9 @@ async fn prepare_inner(
     // per session and resolved from the catalog below (`resolve_harness`). The
     // image's `[harness]` block, if any legacy one survives, is ignored here.
 
-    // -------- ADR 0057: resolve the session policy's secrets --------
-    // The image manifest no longer declares secrets; the profile-compiled
-    // policy is the sole source. Literal secrets fold into the guest env;
-    // broker secrets become egress substitution entries (placeholder in env).
+    // -------- Resolve the session policy's secrets --------
+    // Literal secrets fold into the guest env; broker secrets become egress
+    // substitution entries (placeholder in env).
     let secret_ctx = SecretContext {
         repo: &image_repo,
         image_tag: &image_tag,
@@ -1404,9 +1441,9 @@ async fn prepare_inner(
     // the queue path (empty identity_env, no Literal overrides) keeps exactly
     // today's behavior.
     let mut deferred_map: HashMap<String, String> = HashMap::new();
-    // Per-request `secrets` overrides are literal env injected verbatim (and
-    // sealed for resume). ADR 0057: no manifest `secret_mode` gate any more —
-    // an override is inherently a literal value the caller supplied.
+    // Per-request `secrets` overrides are literal env, injected verbatim and
+    // sealed for resume. The values that inject entries name are already
+    // gone from this map (`session_credentials::take`).
     if let Some(overrides) = secret_overrides.as_ref() {
         for (name, value) in overrides {
             spec_env.insert(name.clone(), value.clone());
@@ -1446,11 +1483,8 @@ async fn prepare_inner(
     // runs, the row has existed since `reserve_and_persist_create` committed
     // the whole write-set transactionally (issue #535 (b)), so the FK it
     // mints against (`session_broker_tokens` → `sessions.id`) is always
-    // satisfiable. This used to be a hazard here (the pre-#535 shape minted
-    // straight off `prepare_inner`, before any row existed at all — the
-    // git-credential-injection regression on the gRPC create path); it's
-    // dead by construction now, not by convention. The git config rides
-    // `BootInputs` so the deferred injection can stamp the forge owner.
+    // satisfiable. The git config rides `BootInputs` so the deferred
+    // injection can stamp the forge owner.
     // ADR 0062: resolve the per-session harness from the catalog → the AgentSpec
     // the backend execs + the `dyn_0` mount carrying the current catalog
     // generation. `None` for a dev VM (no harness, dyn_0 stays sentinel).
@@ -1537,6 +1571,7 @@ async fn prepare_inner(
             integration_policy,
             selected_harness,
             deferred_session_secrets,
+            credential_values,
             prompt: prompt.filter(|s| !s.is_empty()),
             harness_mode,
         },

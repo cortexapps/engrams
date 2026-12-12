@@ -614,13 +614,27 @@ where
                 }
             }
             completed = active.next(), if !active.is_empty() => {
-                if let Some(Err(error)) = completed {
-                    tracing::warn!(
-                        %error,
-                        %context.session_id,
-                        target = context.sni,
-                        "HTTP/2 stream forwarding failed",
-                    );
+                match completed {
+                    // The stream already got its denial response, so this is
+                    // the policy working, as on the HTTP/1 path.
+                    Some(Err(error)) if policy_denial_status(&error).is_some() => {
+                        tracing::info!(
+                            %error,
+                            %context.session_id,
+                            target = context.sni,
+                            outcome = "denied",
+                            "egress rejected an HTTP/2 stream by policy",
+                        );
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(
+                            %error,
+                            %context.session_id,
+                            target = context.sni,
+                            "HTTP/2 stream forwarding failed",
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1243,7 +1257,7 @@ fn inject_h2_headers(
             .map_err(|_| InterceptError::InvalidInjectedHeader(name.clone()))?;
         let mut value = http::HeaderValue::from_str(&value)
             .map_err(|_| InterceptError::InvalidInjectedHeader(name.to_string()))?;
-        // Keeps the credential out of the HPACK dynamic table.
+        // HPACK then never adds the credential to the dynamic table.
         value.set_sensitive(true);
         headers.remove(&name);
         headers.insert(name, value);
@@ -1452,10 +1466,17 @@ where
 ///   body ends.
 fn validate_header_block(head: &[u8]) -> Result<(), InterceptError> {
     let mut previous = 0_u8;
-    for byte in head {
+    for (index, byte) in head.iter().enumerate() {
         if *byte == b'\n' && previous != b'\r' {
             return Err(InterceptError::MalformedHeaderBlock {
                 reason: "bare line feed",
+            });
+        }
+        // RFC 9112 section 2.2: a CR not followed by LF is not a line end,
+        // and an upstream may still read it as one.
+        if *byte == b'\r' && head.get(index + 1) != Some(&b'\n') {
+            return Err(InterceptError::MalformedHeaderBlock {
+                reason: "bare carriage return",
             });
         }
         previous = *byte;
@@ -2588,6 +2609,10 @@ mod hardening_tests {
                 "bare line feed",
             ),
             (
+                &b"GET /v1 HTTP/1.1\r\nHost: api.example\rHost: attacker.example\r\n\r\n"[..],
+                "bare carriage return",
+            ),
+            (
                 &b"GET /v1 HTTP/1.1\r\nHost: api.example\r\n Host: attacker.example\r\n\r\n"[..],
                 "obsolete line fold",
             ),
@@ -3066,6 +3091,88 @@ mod hardening_tests {
 
         release_slow.notify_waiters();
         assert_eq!(slow_response.await.unwrap().status(), 200);
+        drop(guest);
+        guest_connection.abort();
+        upstream.abort();
+        proxy.abort();
+    }
+
+    /// A static session credential on HTTP/2: the upstream gets the host's
+    /// value in place of the header of the same name from the guest.
+    #[tokio::test]
+    async fn h2_static_credential_replaces_the_guest_header() {
+        const VALUE: &str = "Basic c2Vzc2lvbi12YWx1ZQ==";
+        let (guest_io, proxy_guest_io) = tokio::io::duplex(64 * 1024);
+        let (proxy_upstream_io, upstream_io) = tokio::io::duplex(64 * 1024);
+
+        let proxy = tokio::spawn(async move {
+            let inject = InjectEntry {
+                header_name: "X-Session-Credential".into(),
+                header_template: "{}".into(),
+                allow: HostList::from_manifest(&["git.example.test".into()], &[]).unwrap(),
+                policy: RequestPolicy::default(),
+                mint_source: None,
+                cred: RefreshableCred::new(VALUE.into(), None),
+                purpose: Default::default(),
+            };
+            run_h2(
+                proxy_guest_io,
+                proxy_upstream_io,
+                StreamContext {
+                    sni: "git.example.test",
+                    port: 443,
+                    secrets: &[],
+                    injects: &[&inject],
+                    observes: &[],
+                    foreign_placeholders: &[],
+                    session_id: SessionId::new(),
+                    sink: None,
+                    refresher: None,
+                },
+            )
+            .await
+        });
+
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        let upstream = tokio::spawn(async move {
+            let mut server = h2::server::handshake(upstream_io).await.unwrap();
+            while let Some(Ok((request, mut respond))) = server.accept().await {
+                let values: Vec<String> = request
+                    .headers()
+                    .get_all("x-session-credential")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect();
+                seen_tx
+                    .send((request.uri().path().to_string(), values))
+                    .unwrap();
+                respond
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+            }
+        });
+
+        let (mut guest, guest_connection) = h2::client::handshake(guest_io).await.unwrap();
+        let guest_connection = tokio::spawn(guest_connection);
+        let request = |path: &str| {
+            http::Request::builder()
+                .method("GET")
+                .uri(format!("https://git.example.test{path}"))
+                .header("x-session-credential", "guest-chosen-value")
+                .body(())
+                .unwrap()
+        };
+
+        guest = guest.ready().await.unwrap();
+        let (response, _) = guest
+            .send_request(request("/o/r.git/info/refs"), true)
+            .unwrap();
+        assert_eq!(response.await.unwrap().status(), 200);
+        assert_eq!(
+            seen_rx.recv().await.unwrap(),
+            ("/o/r.git/info/refs".to_string(), vec![VALUE.to_string()])
+        );
+
         drop(guest);
         guest_connection.abort();
         upstream.abort();

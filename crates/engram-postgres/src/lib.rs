@@ -1149,6 +1149,24 @@ impl PostgresStore {
     }
 }
 
+/// The rule for a session status write, run in its transaction. A terminal
+/// session (completed, failed, dead) keeps no sealed credential value.
+/// Every store method that can write a terminal status calls this.
+async fn session_status_written(
+    tx: &mut sqlx::PgConnection,
+    session_id: SessionId,
+    to: SessionState,
+) -> Result<(), MetaError> {
+    if to.is_terminal() {
+        sqlx::query("DELETE FROM session_credential_values WHERE session_id = $1")
+            .bind(session_id.as_uuid())
+            .execute(tx)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl MetadataStore for PostgresStore {
     async fn session_binding_generations(&self, id: SessionId) -> Result<(u64, u64), MetaError> {
@@ -1349,6 +1367,7 @@ impl MetadataStore for PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            session_status_written(&mut tx, session_id, target).await?;
             append_event_idempotent_tx(
                 &mut tx,
                 session_id,
@@ -1611,6 +1630,30 @@ impl MetadataStore for PostgresStore {
             .bind(&secrets.ciphertext)
             .bind(&secrets.key_id)
             .bind(secrets.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        if let Some(values) = ws.sealed_credential_values {
+            sqlx::query(
+                r#"
+                INSERT INTO session_credential_values
+                    (session_id, wrapped_dek, nonce, ciphertext, key_id, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (session_id) DO UPDATE SET
+                    wrapped_dek = EXCLUDED.wrapped_dek,
+                    nonce       = EXCLUDED.nonce,
+                    ciphertext  = EXCLUDED.ciphertext,
+                    key_id      = EXCLUDED.key_id,
+                    created_at  = EXCLUDED.created_at
+                "#,
+            )
+            .bind(values.session_id.as_uuid())
+            .bind(&values.wrapped_dek)
+            .bind(&values.nonce)
+            .bind(&values.ciphertext)
+            .bind(&values.key_id)
+            .bind(values.created_at)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -2925,6 +2968,7 @@ impl MetadataStore for PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        session_status_written(&mut tx, id, target).await?;
         tx.commit().await.map_err(db_err)?;
         // ADR 0048 (queue fairness): a session leaving a memory-reserving
         // state (e.g. Active → Idle) frees its budget — wake the queue
@@ -7457,6 +7501,24 @@ impl MetadataStore for PostgresStore {
         Ok(())
     }
 
+    async fn get_session_credential_values(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError> {
+        let row = sqlx::query(
+            r#"
+            SELECT session_id, wrapped_dek, nonce, ciphertext, key_id, created_at
+            FROM session_credential_values
+            WHERE session_id = $1
+            "#,
+        )
+        .bind(session_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|r| row::session_secrets_from_row(&r)).transpose()
+    }
+
     // ---- session capabilities (ADR 0056) ----
 
     async fn bind_session_capabilities(
@@ -7522,26 +7584,6 @@ impl MetadataStore for PostgresStore {
     }
 
     // ---- session integration policy (ADR 0056 B′) ----
-
-    async fn bind_session_integration_policy(
-        &self,
-        session_id: SessionId,
-        policy_json: &str,
-    ) -> Result<(), MetaError> {
-        sqlx::query(
-            r#"
-            INSERT INTO session_integration_policy (session_id, policy_json)
-            VALUES ($1, $2)
-            ON CONFLICT (session_id) DO UPDATE SET policy_json = EXCLUDED.policy_json
-            "#,
-        )
-        .bind(session_id.as_uuid())
-        .bind(policy_json)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(())
-    }
 
     async fn get_session_integration_policy(
         &self,
@@ -8242,6 +8284,9 @@ impl MetadataStore for PostgresStore {
         .await
         .map_err(db_err)?
         .rows_affected();
+        if n > 0 {
+            session_status_written(&mut tx, session_id, to).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         if n == 0 {
             return Ok(None);
@@ -8344,6 +8389,7 @@ impl MetadataStore for PostgresStore {
         if n == 0 {
             return Ok(None);
         }
+        session_status_written(&mut tx, session_id, to).await?;
         let mut indices = Vec::with_capacity(events.len());
         for (kind, payload) in events {
             let row = sqlx::query(
