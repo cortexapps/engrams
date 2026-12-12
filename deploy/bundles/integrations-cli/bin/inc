@@ -63,8 +63,18 @@ case "$method" in
     *) invalid ;;
 esac
 
-# Disable curl config so a local default cannot enable retries or redirects.
-exec curl -q --silent --show-error --fail-with-body --globoff \
+# Stream the body to the original stdout. Capture only curl's status and
+# diagnostic. A redirect can have the same empty body as a successful write.
+exec 3>&1
+result=$(curl -q --silent --globoff --write-out '%{stderr}%{response_code} %{errormsg}' \
     --header "Accept: application/json" \
     --header "Authorization: Bearer ${INCIDENT_API_KEY:-x-engrams-managed}" \
-    "$@" "$url"
+    "$@" "$url" 2>&1 >&3) || {
+    rc=$?
+    printf 'inc: %s\n' "$result" >&2
+    exit "$rc"
+}
+case "${result%% *}" in
+    2??) exit 0 ;;
+    *) printf 'inc: HTTP %s\n' "${result%% *}" >&2; exit 22 ;;
+esac

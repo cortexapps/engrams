@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 
-from incident_io_mock import IncidentServer
+from incident_io_mock import Handler, IncidentServer
 
 SOURCE_BIN = pathlib.Path(__file__).resolve().parents[1] / "bin" / "inc"
 
@@ -138,6 +138,38 @@ exit 97
                      "/v2/incidents/I1/extra", "/v2/incidents_other"):
             with self.subTest(path=path):
                 self.assert_error(self.run_inc("GET", path), 404)
+
+    def test_non_success_http_status_keeps_body_without_redirects_or_retries(self) -> None:
+        self.env["FIXTURE_KEY"] = "mock-write"
+        calls = []
+
+        class Upstream(Handler):
+            def do_GET(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                calls.append((self.command, self.path))
+                self.send_response(status)
+                if status in (302, 307):
+                    self.send_header("Location", "/unexpected")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_POST = do_GET
+
+        self.server.RequestHandlerClass = Upstream
+        for status, payload in [(302, b"Moved"), (307, b""), (429, b'{"error":"slow down"}'), (503, b"Busy")]:
+            with self.subTest(status=status):
+                calls.clear()
+                if status == 302:
+                    method, path = "GET", "/v2/incidents"
+                    result = self.run_inc(method, path)
+                else:
+                    method, path = "POST", "/v3/escalations/E1/actions/respond"
+                    result = self.run_inc(method, path, "--input", "-", body={"response": "ack"})
+                self.assertEqual(calls, [(method, path)])
+                self.assertEqual(result.returncode, 22)
+                self.assertEqual(result.stdout, payload.decode())
+                self.assertIn(str(status), result.stderr)
 
     def test_provider_error_returns_body_and_failure(self) -> None:
         for field in ("page_size=0", "page_size=x", "page_size=501", "after=unknown"):

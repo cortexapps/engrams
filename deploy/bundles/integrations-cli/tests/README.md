@@ -1,7 +1,7 @@
 # Test the incident.io connector
 
 Run these commands from the repository root. The tests use Python 3.9 or
-later, a POSIX shell, and curl with `--fail-with-body` support.
+later, a POSIX shell, and curl with the `%{errormsg}` write-out variable.
 
 ```sh
 python3 -m unittest discover -s deploy/bundles/integrations-cli/tests -p 'test_incident_io.py' -v
