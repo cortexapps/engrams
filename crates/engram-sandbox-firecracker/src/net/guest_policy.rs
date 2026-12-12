@@ -120,9 +120,10 @@ pub struct OwnedChain {
     pub name: &'static str,
 }
 
-/// Drops a guest packet whose source address does not route back out
-/// the interface it came in on: a guest cannot use another guest's
-/// address, or any address it does not own.
+/// Drops, before connection tracking and NAT, a guest packet to a
+/// loopback, broadcast or multicast address, and a packet whose source
+/// address does not route back out the interface it came in on: a guest
+/// cannot use another guest's address, or any address it does not own.
 pub const GUEST_RAW_CHAIN: OwnedChain = OwnedChain {
     table: "raw",
     hook: "PREROUTING",
@@ -136,16 +137,38 @@ pub const GUEST_NAT_CHAIN: OwnedChain = OwnedChain {
     name: "ENGRAM-GUEST-NAT",
 };
 
-/// What a guest may send to the host itself: replies to host-opened
-/// flows and the listener pinholes. Everything else is dropped.
+/// The verdict on a guest packet to the host itself, in mangle INPUT.
+/// Every packet passes mangle before filter, so an ACCEPT that another
+/// component puts in filter INPUT (a node firewall, a DNS cache) never
+/// sees a packet this chain drops. It lets through replies to flows
+/// the host opened, connections the guest NAT chain REDIRECTed to a
+/// listener, and the OTLP export to the guest's own gateway address.
+pub const GUEST_LOCAL_CHAIN: OwnedChain = OwnedChain {
+    table: "mangle",
+    hook: "INPUT",
+    name: "ENGRAM-GUEST-LOCAL",
+};
+
+/// The verdict on a forwarded packet from or to a guest, in mangle
+/// FORWARD: drop. Guest traffic reaches the host listeners by REDIRECT,
+/// which delivers it locally, and nothing legitimate is forwarded to a
+/// guest. A FORWARD ACCEPT that kube-proxy or a CNI puts in filter
+/// never sees these packets.
+pub const GUEST_TRANSIT_CHAIN: OwnedChain = OwnedChain {
+    table: "mangle",
+    hook: "FORWARD",
+    name: "ENGRAM-GUEST-TRANSIT",
+};
+
+/// The same admits as [`GUEST_LOCAL_CHAIN`], as ACCEPTs in filter INPUT,
+/// so that a node whose INPUT policy is DROP still delivers them.
 pub const GUEST_INPUT_CHAIN: OwnedChain = OwnedChain {
     table: "filter",
     hook: "INPUT",
     name: "ENGRAM-GUEST-INPUT",
 };
 
-/// Nothing from a guest is forwarded. Guest traffic reaches the host
-/// listeners by REDIRECT, which delivers it locally (INPUT).
+/// The same drops as [`GUEST_TRANSIT_CHAIN`], in filter FORWARD.
 pub const GUEST_FORWARD_CHAIN: OwnedChain = OwnedChain {
     table: "filter",
     hook: "FORWARD",
@@ -154,9 +177,11 @@ pub const GUEST_FORWARD_CHAIN: OwnedChain = OwnedChain {
 
 /// The owned chains, grouped by table in the order the restore applies
 /// the tables.
-pub const OWNED_CHAINS: [&OwnedChain; 4] = [
+pub const OWNED_CHAINS: [&OwnedChain; 6] = [
     &GUEST_RAW_CHAIN,
     &GUEST_NAT_CHAIN,
+    &GUEST_LOCAL_CHAIN,
+    &GUEST_TRANSIT_CHAIN,
     &GUEST_INPUT_CHAIN,
     &GUEST_FORWARD_CHAIN,
 ];
@@ -164,12 +189,38 @@ pub const OWNED_CHAINS: [&OwnedChain; 4] = [
 /// Comment on each hook-to-chain jump.
 const GUEST_JUMP_COMMENT: &str = "engram-guest-isolation";
 
+/// What a guest may deliver to the host, as matches for one interface
+/// pattern: replies to flows the host opened (the shell tunnel to the
+/// in-guest ttyd), a connection the NAT chain REDIRECTed to a listener
+/// from the guest service it was sent to, and the OTLP export to the
+/// guest's own gateway address. A dial straight to a listener port, at
+/// any host address, matches none of these.
+fn admits(ports: &GuestPorts) -> Vec<String> {
+    let mut out = vec!["-m conntrack --ctstate RELATED,ESTABLISHED".to_string()];
+    for (r, port) in ports.redirects() {
+        let orig_dst = r
+            .dst
+            .map(|d| format!(" --ctorigdst {d}"))
+            .unwrap_or_default();
+        out.push(format!(
+            "-p {} --dport {port} -m conntrack --ctstate DNAT{orig_dst} --ctorigdstport {}",
+            r.proto, r.dport
+        ));
+    }
+    if let Some(port) = ports.otel {
+        out.push(format!(
+            "-p tcp --dport {port} -m addrtype --dst-type LOCAL --limit-iface-in"
+        ));
+    }
+    out
+}
+
 /// The rules of the owned guest chains, as `(chain, rule)` pairs in
 /// order. The chains hold the whole guest policy; the hooks hold only a
-/// jump. Every rule matches the interface a guest packet arrives on,
-/// never a source address, which the guest chooses.
+/// jump. Every rule matches the interface a guest packet arrives on or
+/// leaves by, never a source address, which the guest chooses.
 ///
-/// The OTLP pinhole: the guest dials its gateway on `ports.otel`, and the
+/// The OTLP admit: the guest dials its gateway on `ports.otel`, and the
 /// otelcol sidecar binds 0.0.0.0 under hostNetwork. Forged spans from a
 /// guest are an accepted risk, handled collector-side.
 pub fn guest_chain_rules(ports: &GuestPorts) -> Vec<(&'static OwnedChain, String)> {
@@ -177,27 +228,20 @@ pub fn guest_chain_rules(ports: &GuestPorts) -> Vec<(&'static OwnedChain, String
         .iter()
         .map(|p| iface_pattern(p))
         .collect();
-    let redirects = ports.redirects();
-    let mut pinholes: Vec<String> = Vec::new();
-    for (r, port) in &redirects {
-        let pinhole = format!("-p {} --dport {port}", r.proto);
-        if !pinholes.contains(&pinhole) {
-            pinholes.push(pinhole);
-        }
-    }
-    if let Some(port) = ports.otel {
-        pinholes.push(format!("-p tcp --dport {port}"));
-    }
-
+    let admits = admits(ports);
     let mut out = Vec::new();
     for iface in &ifaces {
-        out.push((
-            &GUEST_RAW_CHAIN,
-            format!("-i {iface} -m rpfilter --invert -j DROP"),
-        ));
+        for drop in [
+            "-d 127.0.0.0/8",
+            "-m addrtype --dst-type BROADCAST",
+            "-m addrtype --dst-type MULTICAST",
+            "-m rpfilter --invert",
+        ] {
+            out.push((&GUEST_RAW_CHAIN, format!("-i {iface} {drop} -j DROP")));
+        }
     }
     for iface in &ifaces {
-        for (r, port) in &redirects {
+        for (r, port) in ports.redirects() {
             out.push((
                 &GUEST_NAT_CHAIN,
                 format!(
@@ -207,23 +251,23 @@ pub fn guest_chain_rules(ports: &GuestPorts) -> Vec<(&'static OwnedChain, String
             ));
         }
     }
-    for iface in &ifaces {
-        // Replies to flows the host opened (the shell tunnel to the
-        // in-guest ttyd). A guest cannot open a new flow with this.
-        out.push((
-            &GUEST_INPUT_CHAIN,
-            format!("-i {iface} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"),
-        ));
-        for pinhole in &pinholes {
-            out.push((
-                &GUEST_INPUT_CHAIN,
-                format!("-i {iface} {pinhole} -j ACCEPT"),
-            ));
+    for (chain, verdict) in [
+        (&GUEST_LOCAL_CHAIN, "RETURN"),
+        (&GUEST_INPUT_CHAIN, "ACCEPT"),
+    ] {
+        for iface in &ifaces {
+            for admit in &admits {
+                out.push((chain, format!("-i {iface} {admit} -j {verdict}")));
+            }
+            out.push((chain, format!("-i {iface} -j DROP")));
         }
-        out.push((&GUEST_INPUT_CHAIN, format!("-i {iface} -j DROP")));
     }
-    for iface in &ifaces {
-        out.push((&GUEST_FORWARD_CHAIN, format!("-i {iface} -j DROP")));
+    for chain in [&GUEST_TRANSIT_CHAIN, &GUEST_FORWARD_CHAIN] {
+        for dir in ["-i", "-o"] {
+            for iface in &ifaces {
+                out.push((chain, format!("{dir} {iface} -j DROP")));
+            }
+        }
     }
     out
 }
@@ -369,9 +413,11 @@ mod tests {
     fn every_guest_rule_matches_on_a_guest_interface_not_a_source() {
         for (chain, rule) in guest_chain_rules(&ports()) {
             assert!(
-                GUEST_IFACE_PREFIXES
-                    .iter()
-                    .any(|p| rule.starts_with(&format!("-i {} ", iface_pattern(p)))),
+                GUEST_IFACE_PREFIXES.iter().any(|p| {
+                    let pattern = iface_pattern(p);
+                    rule.starts_with(&format!("-i {pattern} "))
+                        || rule.starts_with(&format!("-o {pattern} "))
+                }),
                 "{}: rule does not match a guest interface: {rule}",
                 chain.name,
             );
@@ -383,25 +429,43 @@ mod tests {
         }
     }
 
+    /// Nothing is forwarded from or to a guest, in either layer.
     #[test]
-    fn nothing_from_a_guest_is_forwarded() {
+    fn nothing_from_or_to_a_guest_is_forwarded() {
         let rules = guest_chain_rules(&GuestPorts::new(Some(8443), None, None, None));
-        assert_eq!(
-            rules_of(&rules, &GUEST_FORWARD_CHAIN),
-            vec!["-i tap-engr-+ -j DROP", "-i vh-engr-+ -j DROP"],
-        );
+        for chain in [&GUEST_TRANSIT_CHAIN, &GUEST_FORWARD_CHAIN] {
+            assert_eq!(
+                rules_of(&rules, chain),
+                vec![
+                    "-i tap-engr-+ -j DROP",
+                    "-i vh-engr-+ -j DROP",
+                    "-o tap-engr-+ -j DROP",
+                    "-o vh-engr-+ -j DROP",
+                ],
+                "{}",
+                chain.name
+            );
+        }
     }
 
     #[test]
-    fn a_forged_source_is_dropped_on_both_paths() {
+    fn raw_drops_loopback_broadcast_multicast_and_forged_sources() {
         let rules = guest_chain_rules(&GuestPorts::new(None, None, None, None));
-        assert_eq!(
-            rules_of(&rules, &GUEST_RAW_CHAIN),
-            vec![
-                "-i tap-engr-+ -m rpfilter --invert -j DROP",
-                "-i vh-engr-+ -m rpfilter --invert -j DROP",
-            ],
-        );
+        let raw = rules_of(&rules, &GUEST_RAW_CHAIN);
+        for iface in ["tap-engr-+", "vh-engr-+"] {
+            for drop in [
+                "-d 127.0.0.0/8 -j DROP",
+                "-m addrtype --dst-type BROADCAST -j DROP",
+                "-m addrtype --dst-type MULTICAST -j DROP",
+                "-m rpfilter --invert -j DROP",
+            ] {
+                assert!(
+                    raw.contains(&format!("-i {iface} {drop}")),
+                    "{iface} {drop}"
+                );
+            }
+        }
+        assert_eq!(raw.len(), 8);
     }
 
     #[test]
@@ -423,50 +487,57 @@ mod tests {
         assert_eq!(nat.len(), 8);
     }
 
+    /// Per interface, in both layers: replies to host-opened flows, then
+    /// each listener only for a connection REDIRECTed from its guest
+    /// service, then OTLP to the guest's own gateway address, then DROP.
     #[test]
-    fn without_a_proxy_nothing_is_redirected() {
+    fn a_listener_is_reachable_only_through_its_redirect() {
+        let rules = guest_chain_rules(&ports());
+        for (chain, verdict) in [
+            (&GUEST_LOCAL_CHAIN, "RETURN"),
+            (&GUEST_INPUT_CHAIN, "ACCEPT"),
+        ] {
+            let all = rules_of(&rules, chain);
+            for iface in ["tap-engr-+", "vh-engr-+"] {
+                let prefix = format!("-i {iface} ");
+                let tail: Vec<&str> = all.iter().filter_map(|r| r.strip_prefix(&prefix)).collect();
+                let want: Vec<String> = [
+                    "-m conntrack --ctstate RELATED,ESTABLISHED",
+                    "-p tcp --dport 8443 -m conntrack --ctstate DNAT --ctorigdstport 443",
+                    "-p udp --dport 5353 -m conntrack --ctstate DNAT --ctorigdstport 53",
+                    "-p tcp --dport 5353 -m conntrack --ctstate DNAT --ctorigdstport 53",
+                    "-p tcp --dport 13338 -m conntrack --ctstate DNAT \
+                     --ctorigdst 169.254.169.254 --ctorigdstport 80",
+                    "-p tcp --dport 4317 -m addrtype --dst-type LOCAL --limit-iface-in",
+                ]
+                .iter()
+                .map(|m| format!("{m} -j {verdict}"))
+                .chain(std::iter::once("-j DROP".to_string()))
+                .collect();
+                assert_eq!(tail, want, "{} {iface}", chain.name);
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_proxy_no_listener_is_reachable() {
         let rules = guest_chain_rules(&GuestPorts::new(None, Some(5353), Some(13338), None));
         assert!(rules_of(&rules, &GUEST_NAT_CHAIN).is_empty());
         assert_eq!(
-            rules_of(&rules, &GUEST_INPUT_CHAIN),
+            rules_of(&rules, &GUEST_LOCAL_CHAIN),
             vec![
-                "-i tap-engr-+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+                "-i tap-engr-+ -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
                 "-i tap-engr-+ -j DROP",
-                "-i vh-engr-+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+                "-i vh-engr-+ -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
                 "-i vh-engr-+ -j DROP",
             ],
         );
-        // The OTLP pinhole does not depend on the proxy.
+        // The OTLP admit does not depend on the proxy.
         let with_otel = guest_chain_rules(&GuestPorts::new(None, None, None, Some(4317)));
-        assert!(rules_of(&with_otel, &GUEST_INPUT_CHAIN)
-            .contains(&"-i tap-engr-+ -p tcp --dport 4317 -j ACCEPT".to_string()));
-    }
-
-    /// Per interface: replies to host-opened flows, then the listener
-    /// pinholes, then a DROP.
-    #[test]
-    fn guest_input_opens_only_the_pinholes_then_drops() {
-        let input = rules_of(&guest_chain_rules(&ports()), &GUEST_INPUT_CHAIN);
-        for iface in ["tap-engr-+", "vh-engr-+"] {
-            let prefix = format!("-i {iface} ");
-            let tail: Vec<&str> = input
-                .iter()
-                .filter_map(|r| r.strip_prefix(&prefix))
-                .collect();
-            assert_eq!(
-                tail,
-                vec![
-                    "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-                    "-p tcp --dport 8443 -j ACCEPT",
-                    "-p udp --dport 5353 -j ACCEPT",
-                    "-p tcp --dport 5353 -j ACCEPT",
-                    "-p tcp --dport 13338 -j ACCEPT",
-                    "-p tcp --dport 4317 -j ACCEPT",
-                    "-j DROP",
-                ],
-                "{iface}",
-            );
-        }
+        assert!(rules_of(&with_otel, &GUEST_LOCAL_CHAIN).contains(
+            &"-i tap-engr-+ -p tcp --dport 4317 -m addrtype --dst-type LOCAL --limit-iface-in -j RETURN"
+                .to_string()
+        ));
     }
 
     const SAVE: &str = "\
@@ -503,15 +574,15 @@ COMMIT
     fn restore_script_rebuilds_chains_and_moves_each_jump_to_the_top() {
         let script = restore_script(&guest_chain_rules(&ports()), SAVE);
         let lines: Vec<&str> = script.lines().collect();
-        assert_eq!(lines.iter().filter(|l| **l == "COMMIT").count(), 3);
+        assert_eq!(lines.iter().filter(|l| **l == "COMMIT").count(), 4);
         let at = |want: &str| {
             lines
                 .iter()
                 .position(|l| *l == want)
                 .unwrap_or_else(|| panic!("no line `{want}` in:\n{script}"))
         };
-        let (raw, nat, filter) = (at("*raw"), at("*nat"), at("*filter"));
-        assert!(raw < nat && nat < filter);
+        let (raw, nat, mangle, filter) = (at("*raw"), at("*nat"), at("*mangle"), at("*filter"));
+        assert!(raw < nat && nat < mangle && mangle < filter);
         for chain in OWNED_CHAINS {
             at(&format!(":{} - [0:0]", chain.name));
             at(&format!(
@@ -553,7 +624,7 @@ COMMIT
             .iter()
             .position(|l| l.contains("-j REDIRECT --to-ports 8443"))
             .unwrap();
-        assert!(nat < redirect && redirect < filter);
+        assert!(nat < redirect && redirect < mangle);
     }
 
     #[test]

@@ -283,7 +283,8 @@ mod guest_policy;
 use guest_policy::REDIRECTED;
 pub use guest_policy::{
     guest_chain_rules, is_jump_to, parse_save, restore_script, GuestPorts, OwnedChain,
-    GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW_CHAIN, OWNED_CHAINS,
+    GUEST_FORWARD_CHAIN, GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW_CHAIN,
+    GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 
 /// Name prefix of a guest TAP: a cold-path TAP in the host root netns,
@@ -542,22 +543,14 @@ pub async fn host_startup(
 ) -> Result<(), NetError> {
     // The warm path's per-VM netns forwards guest packets to its veth,
     // and a new netns copies `ip_forward` from the root netns. The root
-    // FORWARD chain still drops every guest packet (`GUEST_FORWARD_CHAIN`).
+    // FORWARD chains still drop every guest packet. REDIRECT delivers to
+    // the primary address of the guest interface, so no guest packet
+    // needs a 127.0.0.0/8 destination (`route_localnet`).
     if let Err(e) = tokio::fs::write("/proc/sys/net/ipv4/ip_forward", b"1").await {
         return Err(NetError::Io(
             "write /proc/sys/net/ipv4/ip_forward".into(),
             e,
         ));
-    }
-    // A packet whose destination is in 127.0.0.0/8 arriving on a
-    // non-loopback interface is a martian unless `route_localnet` is set.
-    if proxy_port.is_some() {
-        if let Err(e) = tokio::fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1").await {
-            return Err(NetError::Io(
-                "write /proc/sys/net/ipv4/conf/all/route_localnet".into(),
-                e,
-            ));
-        }
     }
     // Guests that outlive a host-agent restart keep the interfaces an
     // earlier build made; new ones get IPv6 disabled at provision.

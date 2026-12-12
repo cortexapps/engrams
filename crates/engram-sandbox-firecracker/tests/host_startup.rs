@@ -16,7 +16,7 @@ use engram_core::SandboxId;
 use engram_sandbox_firecracker::net::{
     harden_reattached_netns, host_startup, netns_filter_script, netns_name_for, provision_netns,
     tap_name_for, teardown_netns, veth_names_for, NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN,
-    GUEST_INPUT_CHAIN, GUEST_NAT_CHAIN, OWNED_CHAINS,
+    GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
 };
 use parking_lot::Mutex;
 
@@ -167,15 +167,21 @@ async fn guest_chains_jump_from_the_top_of_each_hook_and_reapply_cleanly() {
             mine.last().is_some_and(|l| l.ends_with("-j DROP")),
             "{iface}: the DROP comes last: {mine:?}"
         );
-        assert!(mine.iter().any(|l| l.contains("--dport 9443 -j ACCEPT")));
-        assert!(mine.iter().any(|l| l.contains("--dport 4317 -j ACCEPT")));
+        assert!(mine.iter().any(|l| l.contains("--dport 9443 ") && l.ends_with("-j ACCEPT")));
+        assert!(mine.iter().any(|l| l.contains("--dport 4317 ") && l.ends_with("-j ACCEPT")));
     }
     assert_eq!(
         input.len(),
         2 * 6,
         "re-applying must not double the chain: {input:?}"
     );
-    assert_eq!(rules("filter", GUEST_FORWARD_CHAIN.name).len(), 2);
+    assert_eq!(rules("filter", GUEST_FORWARD_CHAIN.name).len(), 4);
+    assert_eq!(rules("mangle", GUEST_TRANSIT_CHAIN.name).len(), 4);
+    assert_eq!(
+        rules("mangle", GUEST_LOCAL_CHAIN.name).len(),
+        2 * 6,
+        "re-applying must not double the chain"
+    );
 
     let nat = rules("nat", GUEST_NAT_CHAIN.name);
     for iface in ["tap-engr-+", "vh-engr-+"] {
