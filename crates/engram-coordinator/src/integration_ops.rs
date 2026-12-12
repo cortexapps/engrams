@@ -227,7 +227,11 @@ async fn apply_credential(
         };
         return Ok(builder.header(
             header_name,
-            engram_core::types::header_template::render(template, &token.secret),
+            engram_core::types::header_template::render(
+                template,
+                &token.secret,
+                &engram_core::types::integration::CredentialPurpose::api(),
+            ),
         ));
     }
     if spec.source == "mint" {
@@ -280,7 +284,11 @@ async fn apply_credential(
         };
         b = b.header(
             header_name,
-            engram_core::types::header_template::render(template, &value),
+            engram_core::types::header_template::render(
+                template,
+                &value,
+                &engram_core::types::integration::CredentialPurpose::api(),
+            ),
         );
     }
     Ok(b)

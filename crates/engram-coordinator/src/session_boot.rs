@@ -1018,7 +1018,7 @@ pub(crate) async fn resolve_inject_entries(
 /// matches every request to the git host; the forge decides what the
 /// credential may do. A twin is derived only when the stored network policy
 /// already reaches the git host, because the entry makes its host reachable,
-/// and only when no other entry sets `Authorization` there.
+/// and only when no other entry sets `Authorization` on every request there.
 fn git_twins(
     integrations: &crate::integrations::IntegrationBroker,
     policy: Option<&engram_core::types::IntegrationPolicy>,
@@ -1057,18 +1057,30 @@ fn git_twins(
             graphql_operation: String::new(),
             graphql_field: String::new(),
         };
-        // An entry that already sets the header on the git host (a stored
-        // one, or an earlier twin) wins: two would refuse every request.
+        // An entry that sets the header on every request to the git host (a
+        // stored one, or an earlier twin) leaves the twin nothing to do. Where
+        // a stored entry covers only some requests, the proxy lets it win on
+        // those and sends the twin on the rest.
         let taken = policy
             .injects
             .iter()
             .chain(&twins)
+            .filter(|other| covers_every_request(other))
             .any(|other| crate::session_credentials::sets_same_header(&twin, other));
         if reaches(git.host) && !taken {
             twins.push(twin);
         }
     }
     twins
+}
+
+/// An entry with no method, path or GraphQL rule matches every request to its
+/// hosts.
+fn covers_every_request(entry: &engram_core::types::IntegrationInject) -> bool {
+    entry.methods.is_empty()
+        && entry.path_globs.is_empty()
+        && entry.graphql_operation.is_empty()
+        && entry.graphql_field.is_empty()
 }
 
 /// Whether the session's stored policy holds `source` for `purpose`: a git
@@ -1985,9 +1997,19 @@ mod credential_tests {
             connection_id: "github-default".into(),
             provider: "github".into(),
         };
+        let connector = CredentialMintSource::OauthConnector {
+            connection_id: "github-default".into(),
+            provider: "github".into(),
+        };
+        let federated = CredentialMintSource::Federated {
+            connection_id: "github-default".into(),
+            provider: "github".into(),
+        };
         for (source, secret_ref) in [
             (Some(github_connection()), ""),
             (Some(user), ""),
+            (Some(connector), ""),
+            (Some(federated), ""),
             (None, "github-pat"),
         ] {
             let mut graphql = api_entry(source.clone(), secret_ref);
@@ -2032,11 +2054,11 @@ mod credential_tests {
         assert_eq!(git_twins(&broker(), Some(&no_reach)).len(), 1);
     }
 
-    /// Only one entry may set `Authorization` on the git host, or the proxy
-    /// refuses every request there. A stored entry for the git host wins
-    /// over the twin, and the first of two API credentials gets the twin. A
-    /// session value on the API host is a whole header value, so it gets no
-    /// twin.
+    /// A stored entry that sets `Authorization` on every request to the git
+    /// host leaves no twin; one that covers only some requests keeps the twin
+    /// (the proxy lets the stored entry win where it matches). The first of
+    /// two API credentials gets the twin. A session value on the API host is
+    /// a whole header value, so it gets no twin.
     #[test]
     fn the_twin_is_the_only_authorization_on_the_git_host() {
         let session_value = |hosts: &[&str]| IntegrationInject {
@@ -2051,6 +2073,15 @@ mod credential_tests {
 
         let own_git_value = reaching_github(vec![api.clone(), session_value(&["github.com"])]);
         assert!(git_twins(&broker(), Some(&own_git_value)).is_empty());
+        let push_only = reaching_github(vec![
+            api.clone(),
+            IntegrationInject {
+                methods: vec!["POST".into()],
+                path_globs: vec!["/*/git-receive-pack".into()],
+                ..session_value(&["github.com"])
+            },
+        ]);
+        assert_eq!(git_twins(&broker(), Some(&push_only)).len(), 1);
         let other_header = reaching_github(vec![
             api.clone(),
             IntegrationInject {
