@@ -94,10 +94,6 @@ fn save(family: Family) -> String {
     String::from_utf8(out.stdout).expect("utf8")
 }
 
-fn iptables_save() -> String {
-    save(Family::V4)
-}
-
 /// Comment on the rules these tests add themselves.
 const TEST_COMMENT: &str = "engram-test-other-agent";
 
