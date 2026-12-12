@@ -29,7 +29,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // integration.proto is deliberately absent: orchestrator-native connector
         // catalog CRUD (ADR 0057 C3) — the coordinator never sees connectors.
     ];
-    let includes = ["proto"];
+    // `proto-wkt` holds the protobuf well-known types the app protos import
+    // (`google/protobuf/timestamp.proto`). A `protoc` from a distribution
+    // package often ships without them; buf has them built in.
+    let includes = ["proto", "proto-wkt"];
     // Emit a serialized FileDescriptorSet covering the compiled protos so
     // the coordinator can stand up tonic-reflection on its app-gRPC server
     // (grpcurl `list`/`describe`/proto-less calls against the

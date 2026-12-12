@@ -30,6 +30,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // non-deterministic between runs.
     prost_build::Config::new()
         .btree_map(["."])
-        .compile_protos(&protos, &[root])?;
+        // `proto-wkt`: the well-known types the app protos import, for a
+        // `protoc` that ships without them.
+        .compile_protos(&protos, &[root, "../engram-protocol/proto-wkt"])?;
     Ok(())
 }
