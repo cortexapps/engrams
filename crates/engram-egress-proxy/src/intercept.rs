@@ -3136,11 +3136,13 @@ mod hardening_tests {
         };
 
         guest = guest.ready().await.unwrap();
-        let (before, _) = guest.send_request(request("/before"), true).unwrap();
-        assert_eq!(before.await.unwrap().status(), 200);
+        let (response, _) = guest
+            .send_request(request("/o/r.git/info/refs"), true)
+            .unwrap();
+        assert_eq!(response.await.unwrap().status(), 200);
         assert_eq!(
             seen_rx.recv().await.unwrap(),
-            ("/before".to_string(), vec![VALUE.to_string()])
+            ("/o/r.git/info/refs".to_string(), vec![VALUE.to_string()])
         );
 
         drop(guest);
