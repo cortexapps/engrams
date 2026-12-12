@@ -509,45 +509,101 @@ async fn install_guest_policy(ports: &GuestPorts) -> Result<(), NetError> {
         if family == Family::V6 && !std::path::Path::new("/proc/sys/net/ipv6").exists() {
             continue;
         }
-        let save = iptables_save(family).await?;
-        restore_iptables(
-            family,
-            &["--noflush", "-w", XTABLES_WAIT_SECS],
-            &restore_script(family, &rules, &save),
-            None,
-        )
-        .await
-        .map_err(name_missing_rpfilter)?;
+        let mut attempt = 1;
+        loop {
+            let result = async {
+                let save = iptables_save(family).await?;
+                restore_iptables(
+                    family,
+                    &["--noflush", "-w", XTABLES_WAIT_SECS],
+                    &restore_script(family, &rules, &save),
+                    None,
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(()) => break,
+                Err(e) if attempt < RESTORE_ATTEMPTS => {
+                    tracing::warn!(attempt, error = %e, "guest network policy restore failed; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1)))
+                        .await;
+                    attempt += 1;
+                }
+                Err(e) => return Err(name_missing_rpfilter(e)),
+            }
+        }
     }
     Ok(())
 }
 
-/// Name the kernel module when `iptables-restore` fails because it
-/// cannot load the rpfilter match, which the raw chain needs.
+/// The restore input line `iptables-restore` names in its error: "Error
+/// occurred at line: N" (iptables-nft and recent legacy) or "line N
+/// failed" (older legacy).
+#[cfg(any(target_os = "linux", test))]
+fn failed_line(error: &str) -> Option<usize> {
+    let after = |marker: &str| {
+        let i = error.find(marker)? + marker.len();
+        let digits: String = error[i..]
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    };
+    after("Error occurred at line:").or_else(|| {
+        let i = error.find(" failed")?;
+        let words: Vec<&str> = error[..i].split_whitespace().collect();
+        match words.as_slice() {
+            [.., "line", n] => n.parse().ok(),
+            _ => None,
+        }
+    })
+}
+
+/// Name the kernel module when `iptables-restore` fails on the rpfilter
+/// match, which the raw chain needs. The error text may not name the
+/// match, so the line it failed at is looked up in the echoed input.
 #[cfg(any(target_os = "linux", test))]
 fn name_missing_rpfilter(e: NetError) -> NetError {
-    match e {
-        NetError::Failed {
+    let NetError::Failed {
+        cmd,
+        status,
+        stderr,
+    } = e
+    else {
+        return e;
+    };
+    let (error, input) = stderr
+        .split_once("\n--- input ---\n")
+        .unwrap_or((&stderr, ""));
+    let failed_on_rpfilter = error.contains("rpfilter")
+        || failed_line(error)
+            .and_then(|n| input.lines().nth(n.checked_sub(1)?))
+            .is_some_and(|line| line.contains("-m rpfilter"));
+    if !failed_on_rpfilter {
+        return NetError::Failed {
             cmd,
             status,
             stderr,
-        } if stderr
-            .split("--- input ---")
-            .next()
-            .is_some_and(|s| s.contains("rpfilter")) =>
-        {
-            NetError::Failed {
-                cmd,
-                status,
-                stderr: format!(
-                    "the kernel has no rpfilter match: load the xt_rpfilter module \
-                     (CONFIG_IP_NF_MATCH_RPFILTER; nft_fib_ipv4 under iptables-nft). {stderr}"
-                ),
-            }
-        }
-        other => other,
+        };
+    }
+    NetError::Failed {
+        cmd,
+        status,
+        stderr: format!(
+            "the kernel cannot load the rpfilter match: load ipt_rpfilter or \
+             xt_rpfilter (CONFIG_IP_NF_MATCH_RPFILTER); under iptables-nft the \
+             match also needs nft_compat. {stderr}"
+        ),
     }
 }
+
+/// Attempts at one policy restore before startup fails. The xtables
+/// lock wait (`-w`) covers a held lock; a retry covers a restore that
+/// another agent's concurrent change makes fail.
+#[cfg(target_os = "linux")]
+const RESTORE_ATTEMPTS: u32 = 4;
 
 /// Apply the host-wide guest network policy. Idempotent, and declarative
 /// across restarts: the owned chains are rebuilt from the current
@@ -582,7 +638,11 @@ pub async fn host_startup(
     {
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_guest_iface(&name) {
-            disable_ipv6(&name)?;
+            match disable_ipv6(&name) {
+                // The interface went away after the listing.
+                Err(NetError::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
         }
     }
 
@@ -1845,8 +1905,10 @@ mod tests {
         );
     }
 
-    /// A restore that fails on the rpfilter match names the module; the
-    /// rule text echoed after the error does not trigger it.
+    /// A restore that fails on the rpfilter match names the modules, for
+    /// the error text of both backends with the module blocked, and for
+    /// an error that names only the line. A failure on another line of
+    /// the echoed input does not.
     #[test]
     fn missing_rpfilter_names_the_module() {
         let failed = |stderr: &str| NetError::Failed {
@@ -1854,13 +1916,42 @@ mod tests {
             status: 2,
             stderr: stderr.into(),
         };
-        let named = name_missing_rpfilter(failed(
-            "Couldn't load match `rpfilter':No such file or directory\n--- input ---\n-m rpfilter",
-        ));
-        assert!(named.to_string().contains("xt_rpfilter"), "{named}");
-        let other =
-            name_missing_rpfilter(failed("line 3 failed\n--- input ---\n-m rpfilter --invert"));
-        assert!(!other.to_string().contains("xt_rpfilter"), "{other}");
+        let input = "\n--- input ---\n*raw\n:ENGRAM-GUEST-RAW - [0:0]\n\
+                     -A ENGRAM-GUEST-RAW -i tap-engr-+ -d 127.0.0.0/8 -j DROP\n\
+                     -A ENGRAM-GUEST-RAW -i tap-engr-+ -m rpfilter --invert -j DROP\nCOMMIT\n";
+        for error in [
+            "iptables-nft-restore v1.8.7 (nf_tables): Couldn't load match \
+             `rpfilter':No such file or directory\n\nError occurred at line: 4",
+            "iptables-restore v1.8.7 (legacy): Couldn't load match \
+             `rpfilter':No such file or directory\n\nError occurred at line: 4",
+            "iptables-restore: line 4 failed",
+            "Error occurred at line: 4",
+        ] {
+            let named = name_missing_rpfilter(failed(&format!("{error}{input}")));
+            let text = named.to_string();
+            assert!(
+                text.contains("ipt_rpfilter") && text.contains("nft_compat"),
+                "{error}: {text}"
+            );
+        }
+        for error in [
+            "iptables-restore: line 3 failed",
+            "Error occurred at line: 5",
+            "Bad rule",
+        ] {
+            let other = name_missing_rpfilter(failed(&format!("{error}{input}")));
+            assert!(
+                !other.to_string().contains("ipt_rpfilter"),
+                "{error}: {other}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_line_reads_both_error_shapes() {
+        assert_eq!(failed_line("x\n\nError occurred at line: 12\n"), Some(12));
+        assert_eq!(failed_line("iptables-restore: line 7 failed"), Some(7));
+        assert_eq!(failed_line("Couldn't load target"), None);
     }
 
     /// Inside the per-VM netns, the guest may send only what the root
