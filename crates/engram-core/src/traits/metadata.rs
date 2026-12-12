@@ -78,10 +78,15 @@ pub struct SessionCreateWriteSet {
     pub oauth_binding: Option<crate::types::oauth::SessionOAuthBinding>,
     /// Operator labels, stored on the session row.
     pub labels: crate::types::labels::SessionLabels,
+    /// Whether the session may be captured to object storage. Stored on the
+    /// session row; see [`crate::types::session::SessionDurability`] for the
+    /// release order a new value needs.
     pub durability: crate::types::session::SessionDurability,
-    /// Seconds; must be positive. `None` is no limit.
+    /// [`Session::max_lifetime_secs`]: seconds, must be positive; `None` is
+    /// no limit.
     pub max_lifetime_secs: Option<i64>,
-    /// Seconds; must be positive. `None` is no limit.
+    /// [`Session::idle_ttl_secs`]: seconds, must be positive; `None` is no
+    /// limit.
     pub idle_ttl_secs: Option<i64>,
 }
 

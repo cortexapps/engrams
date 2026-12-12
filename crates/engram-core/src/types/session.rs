@@ -576,16 +576,18 @@ impl SessionMode {
 }
 
 /// Whether a session's memory and disk may be captured to object storage.
-/// Set at create and never changed. Independent of [`SessionState`].
+/// Set at create; no store method writes it after create. Independent of
+/// [`SessionState`].
+///
+/// A new value needs a release that reads it before any release writes it:
+/// an older build ignores the column and would capture such a session.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionDurability {
     /// Snapshots and evictions capture the session to object storage.
     #[default]
     Durable,
-    /// Nothing of the session is captured to object storage. Stored as
-    /// `none`.
-    #[serde(rename = "none")]
+    /// Nothing of the session is captured to object storage.
     Ephemeral,
 }
 
@@ -594,7 +596,7 @@ impl SessionDurability {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Durable => "durable",
-            Self::Ephemeral => "none",
+            Self::Ephemeral => "ephemeral",
         }
     }
 
@@ -603,7 +605,7 @@ impl SessionDurability {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "durable" => Some(Self::Durable),
-            "none" => Some(Self::Ephemeral),
+            "ephemeral" => Some(Self::Ephemeral),
             _ => None,
         }
     }
@@ -681,21 +683,25 @@ pub struct Session {
     /// map and does not validate it again.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    /// Set at create; immutable.
-    #[serde(default)]
+    /// See [`SessionDurability`]. Set at create; no store method writes it
+    /// after create.
     pub durability: SessionDurability,
-    /// Lifetime limit in seconds, set at create; `None` is no limit.
-    #[serde(default)]
+    /// Lifetime limit in seconds, set at create; `None` is no limit. Only a
+    /// build that stamps `first_active_at` and `ended_at` can set it, so a
+    /// limit applies only when this is `Some`, and then the stamps exist.
     pub max_lifetime_secs: Option<i64>,
-    /// Idle limit in seconds, set at create; `None` is no limit.
-    #[serde(default)]
+    /// Seconds without activity after which the session ends in a terminal
+    /// state; it is not evicted to a snapshot. `None` is no limit. Set at
+    /// create; nothing enforces it yet.
     pub idle_ttl_secs: Option<i64>,
     /// Set by the first transition into `Active`; never changed after.
-    #[serde(default)]
+    /// `None` also for a session that became active before the column
+    /// existed or under an older build during a roll.
     pub first_active_at: Option<DateTime<Utc>>,
     /// Set by the first transition into a terminal state; never changed
-    /// after.
-    #[serde(default)]
+    /// after. `None` also for a session that ended before the column existed
+    /// or under an older build during a roll, so retention must read the
+    /// status, not treat `None` as "not ended".
     pub ended_at: Option<DateTime<Utc>>,
 }
 
@@ -891,10 +897,14 @@ mod tests {
             );
         }
         assert_eq!(SessionDurability::default(), SessionDurability::Durable);
-        for unknown in ["", "Durable", "ephemeral", "none "] {
+        for unknown in ["", "Durable", "none", "ephemeral "] {
             assert_eq!(SessionDurability::parse(unknown), None, "{unknown:?}");
         }
-        assert!(serde_json::from_str::<SessionDurability>(r#""ephemeral""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<SessionDurability>(r#""ephemeral""#).unwrap(),
+            SessionDurability::Ephemeral
+        );
+        assert!(serde_json::from_str::<SessionDurability>(r#""none""#).is_err());
     }
 
     #[test]
