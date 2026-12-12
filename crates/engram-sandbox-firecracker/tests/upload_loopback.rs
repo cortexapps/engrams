@@ -162,17 +162,17 @@ async fn share_file_round_trips_over_vsock() {
     });
     backend.set_upload_sink(sink);
 
-    // The credential-control listener (vsock 1028): the sink records each
-    // request it is handed and answers it.
-    let forge_seen: Arc<Mutex<Vec<ForgeOp>>> = Arc::new(Mutex::new(Vec::new()));
+    // The credential-control listener (vsock 1028): the sink records the
+    // calling sandbox and each request it is handed, and answers it.
+    let forge_seen: Arc<Mutex<Vec<(SandboxId, ForgeOp)>>> = Arc::new(Mutex::new(Vec::new()));
     let forge_seen_sink = forge_seen.clone();
-    let forge_sink: engram_core::traits::ForgeSink = Arc::new(move |mut stream| {
+    let forge_sink: engram_core::traits::ForgeSink = Arc::new(move |caller, mut stream| {
         let seen = forge_seen_sink.clone();
         tokio::spawn(async move {
             let Ok(req) = read_msg::<_, ForgeRequest>(&mut stream).await else {
                 return;
             };
-            seen.lock().push(req.op);
+            seen.lock().push((caller, req.op));
             let _ = write_msg(
                 &mut stream,
                 &ForgeResponse::Error {
@@ -289,7 +289,11 @@ async fn share_file_round_trips_over_vsock() {
     .expect("send the request");
     let reply: ForgeResponse = read_msg(&mut conn).await.expect("read the reply");
     assert!(matches!(reply, ForgeResponse::Error { .. }), "{reply:?}");
-    assert_eq!(*forge_seen.lock(), vec![ForgeOp::FetchOAuthCredential]);
+    assert_eq!(
+        *forge_seen.lock(),
+        vec![(sandbox_id, ForgeOp::FetchOAuthCredential)],
+        "the sink gets the VM the connection came from"
+    );
 
     backend.destroy(sandbox_id).await.expect("destroy sandbox");
 }
