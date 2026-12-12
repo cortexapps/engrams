@@ -728,7 +728,12 @@ async fn process_h2_stream(
     }
     inject_h2_headers(&mut parts.headers, &matched)?;
     if !response_redactions.is_empty() || !firing.is_empty() {
-        parts.headers.remove(http::header::ACCEPT_ENCODING);
+        // The proxy reads the response, so it asks for it unencoded; with no
+        // `accept-encoding` an upstream may choose any encoding.
+        parts.headers.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("identity"),
+        );
         parts.headers.remove("grpc-accept-encoding");
     }
     if context
@@ -953,12 +958,14 @@ async fn evaluate_stream<'a>(
         }
         matched
     };
+    let matched = crate::inject::without_yielding_git_entries(matched);
 
     // WS4: re-mint any near-expiry minted credential BEFORE injecting it, so a
     // long-lived session never sends a stale (expired ~1h post-boot)
     // installation token — the campaign's reads-401/writes-succeed asymmetry.
-    // Single-flighted per entry; on refresh failure the stale secret is kept
-    // (see `InjectEntry::refresh_if_stale`). Static entries are a no-op.
+    // Single-flighted per entry; see `InjectEntry::refresh_if_stale` and
+    // `InjectEntry::credential_unavailable` for a failed refresh. Static
+    // entries are a no-op.
     if let Some(refresher) = context.refresher {
         for entry in &matched {
             entry.refresh_if_stale(context.session_id, refresher).await;

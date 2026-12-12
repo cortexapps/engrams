@@ -580,18 +580,35 @@ git endpoints; the API host takes `Bearer`.
 The git host uses the session's GitHub credential. On every egress policy build (boot,
 resume, teleport) the coordinator adds, for each credential the session's policy
 injects on a forge's API host, one entry for the forge's git host with the same
-credential source, rendered by the template `Basic {basic:x-access-token}`
-(`engram_core::types::header_template`). The pair of hosts comes from the forge's mint
-kind (`MintKindDescriptor::git_hosts`). The entry matches every request to the git
-host; GitHub decides what the credential may read or push. Nothing is stored, and a
-session whose policy has no credential for the API host, or whose network policy does
-not reach the git host, gets no git host entry. Only one entry may set `Authorization`
-on the git host, or the proxy refuses every request there: a stored entry that sets it
-(for example a per-session value) wins over the twin, and of two API credentials the
-first gets the twin. A per-session value on the API host is a whole header value, so
-it gets no twin. A minted git host credential is minted
-on the first request, not at boot or resume; until a mint succeeds, or after the token
-expires, the proxy answers the git host's requests with 503.
+credential source and the git purpose, rendered by the template
+`Basic {basic:x-access-token}` (`engram_core::types::header_template`; only a
+git-purpose entry renders `{basic:USER}`, so a connector's own template keeps that text
+literal). The pair of hosts comes from the forge's mint kind
+(`MintKindDescriptor::git_hosts`). Nothing is stored.
+
+- **Every credential kind.** The entry is derived for every kind of API-host
+  credential: a GitHub App installation mint, a user's OAuth or personal token, a
+  connector OAuth token, a federated token and a static secret. git on the git host can
+  do what that credential allows, also when the profile's grant is narrower than the
+  token; with a user-scoped credential git acts as that user. There is no path rule and
+  no write gate on the git host.
+- **When there is no entry.** A session whose policy has no credential for the API
+  host, or whose network policy does not reach the git host, gets no git host entry. A
+  per-session value on the API host is a whole header value, so it gets no entry.
+- **One value per request.** The proxy refuses a request on which two entries set one
+  header to different values. A stored entry that sets `Authorization` on every request
+  to the git host suppresses the derived entry; a stored entry with method or path rules
+  wins on the requests it matches (the proxy drops the derived entry there,
+  `inject::without_yielding_git_entries`) and the derived entry serves the rest. Of two
+  API credentials, the first gets the entry.
+- **Minting.** A minted git host credential is minted on the first request, not at boot
+  or resume. Until a mint succeeds, the proxy answers the git host's requests with 503.
+  A connection mint (an installation token) and a federated token are also unavailable
+  past their expiry; for an OAuth source the expiry can be only the time to resolve the
+  token again, so after a failed re-check the proxy keeps the token it has
+  (`CredentialMintSource::expiry_is_hard`).
+- **Responses.** Where the proxy reads a response (to redact the credential), it asks
+  for `Accept-Encoding: identity`, so responses from the git host are not compressed.
 
 The guest holds no git credential and no git credential configuration. The askpass
 helper, `forge-credential`, the `git-credential` route and `Integration::git_forge_host`

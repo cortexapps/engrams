@@ -121,16 +121,14 @@ upgradeDrain:
   # upgrade before any change.
   timeoutSeconds: 3600
 
-# GitHub App (ADR 0023), from boot env. The host egress proxy injects
-# short-lived, capability-scoped installation tokens into a session's
-# GitHub API and git requests — no token ever lives in the sandbox. Off by
-# default; the App can also be configured in the integrations UI.
-#
-# This block is the coordinator-side authority (the App credential).
-# WHICH repos a session may act on is set by the session's `github`
-# capabilities. One App serves every org it is installed on.
+# GitHub App (ADR 0023), from boot env. The host egress proxy adds a
+# short-lived installation token to a session's GitHub API requests and to
+# every request to the git host; no token is in the sandbox. The session's
+# `github` capabilities set the token's permissions. One App serves every
+# org it is installed on.
 forge:
-  # `none` (off) or `github`.
+  # `none`: no App from these values (an admin can still configure one in
+  # the integrations UI). `github`: the App below.
   provider: none
   github:
     # Numeric GitHub App ID, as a string (an identifier, not a secret).

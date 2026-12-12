@@ -155,7 +155,7 @@ Four layers of state, with explicit durability guarantees (ADR 0005 supersedes t
 
 **Design rule**: snapshots come in two tiers, with the cold tier as the cross-host durability primitive. Sessions live ↔ snapshot residency in *either* tier. Hot is the fast path; cold survives host loss, disk-pressure flushing, and operator-initiated drains. The conversation log in Postgres survives independently — historical events are queryable forever — but the agent's in-memory state lives or dies with the snapshot pair.
 
-Git is **not** in this table. Agents that want their work to land in a remote do `git push` themselves inside the sandbox. For a session with a GitHub capability, the host's egress proxy injects a short-lived, capability-scoped GitHub App installation token on the `github.com` git requests; the guest holds no git credential.
+Git is **not** in this table. Agents that want their work to land in a remote do `git push` themselves inside the sandbox. For a session with GitHub access, the host's egress proxy sends the session's GitHub API credential on every request to the `github.com` git host; the guest holds no git credential. The credential is whatever the session uses on the API host: a short-lived GitHub App installation token, a user's OAuth or personal token, a connector OAuth token, a federated token or a static secret. git can do what that credential allows; with a user-scoped credential it acts as that user.
 
 ---
 

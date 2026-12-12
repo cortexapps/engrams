@@ -178,6 +178,20 @@ pub enum CredentialMintSource {
     },
 }
 
+impl CredentialMintSource {
+    /// Does the credential's `expires_at` mark a real expiry? A connection
+    /// mint (a GitHub App installation token) and a federated token stop
+    /// working at it. An OAuth source may hold a token that never expires
+    /// (a personal access token); its `expires_at` can be only the time to
+    /// resolve it again, so the last token stays in use after that.
+    pub fn expiry_is_hard(&self) -> bool {
+        match self {
+            Self::Connection { .. } | Self::Federated { .. } => true,
+            Self::OauthConnector { .. } | Self::OauthUser { .. } => false,
+        }
+    }
+}
+
 /// ADR 0057: one profile-defined secret the session injects. The value lives in
 /// the org secret store (resolved by the coordinator from `secret_ref`); this
 /// carries only the ref + how to inject it. NEVER a secret value.
@@ -208,7 +222,8 @@ pub struct IntegrationInject {
     pub hosts: Vec<String>,
     pub header_name: String,
     /// Rendered by [`crate::types::header_template::render`] (e.g.
-    /// `"Bearer {}"`, `"{}"`, `"Basic {basic:x-access-token}"`).
+    /// `"Bearer {}"`, `"{}"`; `"Basic {basic:x-access-token}"` only on the
+    /// coordinator's git host entry).
     pub header_template: String,
     /// A `SecretStore` reference (e.g. `"datadog-api-key"`) the coordinator
     /// resolves to a value host-side. NEVER a secret value itself. Empty when

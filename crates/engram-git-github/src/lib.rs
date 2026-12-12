@@ -37,7 +37,7 @@ const API_VERSION: &str = "2022-11-28";
 /// permission key is the resource, except `pulls` → `pull_requests` and
 /// `variables` → `actions_variables`, and the level is the highest granted
 /// (read < write < admin). Returns an empty map when no `github:` cap is
-/// bound; the caller then requests only `metadata: read`.
+/// bound, and the mint is then refused.
 fn permissions_for_caps(caps: &[Capability]) -> BTreeMap<String, String> {
     let rank = |l: &str| match l {
         "admin" => 3,
@@ -337,8 +337,15 @@ impl GitHubApp {
         caps: &[Capability],
         owner: Option<&str>,
     ) -> Result<ScopedCredential, IntegrationError> {
-        // ADR 0056 (Plane A): scope the token to the session's bound caps.
+        // ADR 0056 (Plane A): scope the token to the caller's caps. A mint
+        // with no GitHub permission is refused: every caller states what the
+        // token may do.
         let permissions = permissions_for_caps(caps);
+        if permissions.is_empty() {
+            return Err(IntegrationError::InvalidSpec(
+                "a GitHub token needs at least one github: capability".into(),
+            ));
+        }
         let repositories = repositories_for_caps(caps);
         // The cache key MUST include the scope: two sessions with the same
         // owner but different capabilities get DIFFERENT tokens — otherwise a
@@ -376,36 +383,26 @@ impl GitHubApp {
         // change) leaves the request as-is and the 422 fallback still covers it —
         // preserving the historical "surface the original 422" behaviour when the
         // App grants nothing requested.
-        let permissions = if permissions.is_empty() {
-            permissions
-        } else {
-            match self.installation_permissions(owner, id).await {
-                Ok(granted) if !granted.is_empty() => {
-                    let (clamped, dropped) = clamp_permissions(&permissions, &granted);
-                    if clamped.is_empty() || clamped == permissions {
-                        permissions // nothing safely clampable — let the request/422 fallback decide
-                    } else {
-                        tracing::debug!(
-                            owner = owner.unwrap_or("<default>"),
-                            dropped = ?dropped,
-                            "github mint: clamped requested permissions to the App's grant up front",
-                        );
-                        clamped
-                    }
+        let permissions = match self.installation_permissions(owner, id).await {
+            Ok(granted) if !granted.is_empty() => {
+                let (clamped, dropped) = clamp_permissions(&permissions, &granted);
+                if clamped.is_empty() || clamped == permissions {
+                    permissions // nothing safely clampable — let the request/422 fallback decide
+                } else {
+                    tracing::debug!(
+                        owner = owner.unwrap_or("<default>"),
+                        dropped = ?dropped,
+                        "github mint: clamped requested permissions to the App's grant up front",
+                    );
+                    clamped
                 }
-                _ => permissions, // unknown grant — request as-is; 422 fallback covers it
             }
+            _ => permissions, // unknown grant — request as-is; 422 fallback covers it
         };
-        // Permissions are computed from the bound caps. A mint with no
-        // capability (the connector test) gets only `metadata: read`, enough to
-        // prove the credentials work. `repositories` is added only when every
-        // cap names one (else installation-wide).
-        let permissions_json = if permissions.is_empty() {
-            serde_json::json!({ "metadata": "read" })
-        } else {
-            serde_json::to_value(&permissions)
-                .map_err(|e| IntegrationError::Protocol(format!("permissions json: {e}")))?
-        };
+        // `repositories` is added only when every cap names one (else
+        // installation-wide).
+        let permissions_json = serde_json::to_value(&permissions)
+            .map_err(|e| IntegrationError::Protocol(format!("permissions json: {e}")))?;
         let mut body = serde_json::json!({ "permissions": permissions_json });
         if !repositories.is_empty() {
             body["repositories"] = serde_json::json!(repositories);
@@ -426,9 +423,8 @@ impl GitHubApp {
         // without `secrets`) poisons the WHOLE request, breaking git push + the API
         // alike. Clamp to the installation's actual grant and retry once, so the
         // capabilities the App can satisfy still work and only the over-broad ones
-        // drop out. (`permissions.is_empty()` requests only `metadata: read` — nothing
-        // to clamp.)
-        let resp = if resp.status().as_u16() == 422 && !permissions.is_empty() {
+        // drop out.
+        let resp = if resp.status().as_u16() == 422 {
             let granted = self
                 .installation_permissions(owner, id)
                 .await
@@ -628,7 +624,6 @@ mod tests {
 
     #[test]
     fn empty_caps_yield_empty_permissions() {
-        // The caller requests only `metadata: read` for an empty set.
         assert!(permissions_for_caps(&[]).is_empty());
     }
 
