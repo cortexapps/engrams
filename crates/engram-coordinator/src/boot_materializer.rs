@@ -378,7 +378,6 @@ pub(crate) async fn materialize_snapshot_resume(
         return Ok(HarnessPlan::None);
     };
     let mut agent = resolved.agent;
-    crate::api::sessions::inject_harness_env(state, id, &mut agent.env).await?;
     agent.binding_epoch = binding_epoch;
     let policy =
         crate::api::sessions::build_resume_egress_policy(state, id, sandbox_id, &session.image)

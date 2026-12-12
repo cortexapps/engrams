@@ -217,10 +217,6 @@ pub struct SimDb {
     pub enable_jobs: std::collections::BTreeMap<uuid::Uuid, EnableJobRow>,
     pub capture_jobs: std::collections::BTreeMap<engram_core::CaptureJobId, CaptureJobRow>,
     pub session_secrets: std::collections::BTreeMap<SessionId, SessionSecrets>,
-    /// ADR 0023 in-guest forge broker tokens, keyed by session (PG:
-    /// `session_broker_tokens`, PK `session_id`).
-    pub broker_tokens:
-        std::collections::BTreeMap<SessionId, engram_core::types::registry::SessionBrokerToken>,
     /// ADR 0106: sealed payloads keyed by opaque subject + provider.
     pub oauth_credentials: std::collections::BTreeMap<
         engram_core::types::oauth::OAuthCredentialKey,

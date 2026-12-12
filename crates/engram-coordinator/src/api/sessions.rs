@@ -1440,16 +1440,6 @@ async fn prepare_inner(
         Some(deferred_map)
     };
 
-    // The upload broker-token injection is NOT done here: minting is a
-    // per-spawn, not a durable, write, so it's deferred to `boot_on_reserved_
-    // host`'s overlapped env/egress leg (issue #535 (c)) — by the time that
-    // runs, the row has existed since `reserve_and_persist_create` committed
-    // the whole write-set transactionally (issue #535 (b)), so the FK it
-    // mints against (`session_broker_tokens` → `sessions.id`) is always
-    // satisfiable. This used to be a hazard here (the pre-#535 shape minted
-    // straight off `prepare_inner`, before any row existed at all — the
-    // git-credential-injection regression on the gRPC create path); it's
-    // dead by construction now, not by convention.
     // ADR 0062: resolve the per-session harness from the catalog → the AgentSpec
     // the backend execs + the `dyn_0` mount carrying the current catalog
     // generation. `None` for a dev VM (no harness, dyn_0 stays sentinel).
@@ -1684,163 +1674,6 @@ pub(crate) async fn delete_session_core(
     .await
 }
 
-/// Mint-or-reuse the session's broker token (stored in
-/// `state.git_broker_tokens`). Idempotent: a later call from the
-/// `/exec` path returns the SAME token rather than orphaning a fresh
-/// one. ADR 0023 minted it for the forge seam; ADR 0026 reuses it for
-/// the artifact-upload seam (the name is historical). The
-/// `loopback_endpoint` (`http://127.0.0.1:<port>`) is returned for the
-/// HostTcp/ProcessBackend path so the in-guest helper can reach the
-/// coord on loopback; `None` on the vsock (Firecracker) path.
-pub(crate) async fn get_or_mint_broker_token(
-    state: &SharedState,
-    session_id: SessionId,
-) -> Option<String> {
-    // Fast path: this pod already unsealed it.
-    if let Some(existing) = state.git_broker_tokens.get(&session_id) {
-        return Some(existing.value().clone());
-    }
-    // Read-through: another replica (or a prior life of this pod)
-    // minted it — the PG row is the authority.
-    match load_broker_token(state, session_id).await {
-        Ok(Some(token)) => {
-            state.git_broker_tokens.insert(session_id, token.clone());
-            return Some(token);
-        }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!(%session_id, error = %e, "broker token read-through failed");
-            return None;
-        }
-    }
-    // Mint, seal, insert first-writer-wins; on a lost race read the
-    // winner's token so every replica injects the SAME value.
-    let minted = format!(
-        "{}{}",
-        state.services.entropy.uuid().simple(),
-        state.services.entropy.uuid().simple()
-    );
-    let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
-    let sealed = match cipher.seal(minted.as_bytes()).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(%session_id, error = %e, "broker token seal failed");
-            return None;
-        }
-    };
-    let row = engram_core::types::registry::SessionBrokerToken {
-        session_id,
-        wrapped_dek: sealed.wrapped_dek,
-        nonce: sealed.nonce.to_vec(),
-        ciphertext: sealed.ciphertext,
-        key_id: sealed.key_id,
-    };
-    match state.services.meta.insert_broker_token(row).await {
-        Ok(true) => {
-            state.git_broker_tokens.insert(session_id, minted.clone());
-            Some(minted)
-        }
-        Ok(false) => match load_broker_token(state, session_id).await {
-            Ok(Some(token)) => {
-                state.git_broker_tokens.insert(session_id, token.clone());
-                Some(token)
-            }
-            Ok(None) | Err(_) => {
-                tracing::warn!(%session_id, "lost the mint race but the winner's row is unreadable");
-                None
-            }
-        },
-        Err(e) => {
-            tracing::warn!(%session_id, error = %e, "insert_broker_token failed");
-            None
-        }
-    }
-}
-
-/// Load + unseal the session's broker token from PG, if a row exists.
-pub(crate) async fn load_broker_token(
-    state: &SharedState,
-    session_id: SessionId,
-) -> Result<Option<String>, String> {
-    let Some(row) = state
-        .services
-        .meta
-        .get_broker_token(session_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let nonce: [u8; 12] = row
-        .nonce
-        .as_slice()
-        .try_into()
-        .map_err(|_| "broker token nonce is not 12 bytes".to_string())?;
-    let sealed = engram_crypto::SealedCred {
-        wrapped_dek: row.wrapped_dek,
-        nonce,
-        ciphertext: row.ciphertext,
-        key_id: row.key_id,
-    };
-    let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
-    let plain = cipher.open(&sealed).await.map_err(|e| e.to_string())?;
-    String::from_utf8(plain)
-        .map(Some)
-        .map_err(|_| "broker token is not utf-8".to_string())
-}
-
-fn loopback_endpoint(state: &SharedState) -> Option<String> {
-    if matches!(
-        state.services.host.harness_dial(),
-        engram_core::traits::HarnessDial::HostTcp
-    ) {
-        state
-            .cfg
-            .bind_addr
-            .rsplit_once(':')
-            .map(|(_host, port)| format!("http://127.0.0.1:{port}"))
-    } else {
-        None
-    }
-}
-
-/// Every env a freshly-spawned harness needs beyond `session_env`: the
-/// artifact-upload and credential-broker token (the `engram-share` skill is
-/// baked into every image).
-///
-/// This is THE injector for both harness-spawn paths — session
-/// create and resume's harness rebuild. One shared entry point keeps
-/// the two from drifting apart (a resume that misses the upload env
-/// breaks `engram-share` until the next cold create). If you add an env here, both paths get it.
-pub(crate) async fn inject_harness_env(
-    state: &SharedState,
-    session_id: SessionId,
-    env: &mut HashMap<String, String>,
-) -> Result<(), ApiError> {
-    inject_upload_env(state, session_id, env).await
-}
-
-/// ADR 0026: inject the artifact-upload env so the in-guest
-/// `engram-share` helper can stream files out. Every image gets it (the
-/// skill is baked unconditionally). The same per-session broker token
-/// also authorizes the credential-control channel.
-pub(crate) async fn inject_upload_env(
-    state: &SharedState,
-    session_id: SessionId,
-    env: &mut HashMap<String, String>,
-) -> Result<(), ApiError> {
-    let token = get_or_mint_broker_token(state, session_id)
-        .await
-        .ok_or_else(|| ApiError::Internal("session broker token resolution failed".into()))?;
-    env.insert("ENGRAM_UPLOAD_TOKEN".into(), token.clone());
-    env.insert("ENGRAM_CREDENTIAL_BROKER_TOKEN".into(), token);
-    if let Some(ep) = loopback_endpoint(state) {
-        env.insert("ENGRAM_UPLOAD_ENDPOINT".into(), ep.clone());
-        env.insert("ENGRAM_CREDENTIAL_ENDPOINT".into(), ep);
-    }
-    Ok(())
-}
-
 /// ADR 0062: resolve the session's **selected** harness into the [`AgentSpec`]
 /// the backend spawns at `start_agent` + the `dyn_0` catalog mount it execs
 /// from. Returns `None` for a dev VM (the catalog isn't mounted; any resident
@@ -1940,8 +1773,7 @@ pub(crate) async fn resolve_harness(
 
     // Harness-only extras, layered on top of `session_env` for the harness
     // child. `session_env` already carries ENGRAM_SESSION_ID + the image env +
-    // secrets, so they aren't repeated here; the forge broker token is added by
-    // the caller (per-spawn, kept out of the cached env).
+    // secrets, so they aren't repeated here.
     //
     // ADR 0073 (completion): the create-time initial prompt is NOT stamped into
     // the spawn env — it rides the durable outbox exactly like every follow-up

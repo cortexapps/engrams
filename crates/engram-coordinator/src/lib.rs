@@ -148,6 +148,7 @@ pub async fn run_with_registry_and_local(
     let state = Arc::new(app);
     crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
     crate::oauth_refresh::spawn_connector_refresh(state.oauth.clone(), state.subscribe_shutdown());
+    let local_host_id = in_proc_local.as_ref().map(|(host_id, _)| *host_id);
     if let Some((host_id, backend)) = in_proc_local {
         state.register_local_host(host_id, backend);
     }
@@ -346,34 +347,29 @@ pub async fn run_with_registry_and_local(
         state.services.host.set_harness_sink(sink);
     }
 
-    // ADR 0023: register a ForgeSink so per-VM credential-control vsock
-    // dials are served by the coord (Firecracker path). ProcessBackend's
-    // default no-op is fine — its in-guest client hits the HTTP
-    // credential-control route on loopback.
-    {
+    // ADR 0023 / 0026: the in-process host's guest channels (credential
+    // control, artifact upload) are served by the coord. Each dial carries
+    // the calling sandbox, and the request acts for that VM's session.
+    // Remote hosts relay these themselves (host-agent → /api/hosts/...).
+    if let Some(host_id) = local_host_id {
         let forge_state = state.clone();
-        let sink: engram_core::traits::ForgeSink = std::sync::Arc::new(move |stream| {
-            let st = forge_state.clone();
-            tokio::spawn(async move {
-                crate::api::forge::handle_vsock_connection(st, stream).await;
+        let forge: engram_core::traits::ForgeSink =
+            std::sync::Arc::new(move |sandbox_id, stream| {
+                let st = forge_state.clone();
+                tokio::spawn(crate::api::forge::handle_vsock_connection(
+                    st, host_id, sandbox_id, stream,
+                ));
             });
-        });
-        state.services.host.set_forge_sink(sink);
-    }
-
-    // ADR 0026: register an UploadSink so per-VM artifact-upload vsock
-    // dials are served by the coord (Firecracker in-proc path). Split
-    // mode uses the host-agent's own relay → POST /api/hosts/upload;
-    // ProcessBackend's default no-op is fine.
-    {
+        state.services.host.set_forge_sink(forge);
         let upload_state = state.clone();
-        let sink: engram_core::traits::UploadSink = std::sync::Arc::new(move |stream| {
-            let st = upload_state.clone();
-            tokio::spawn(async move {
-                crate::api::upload::handle_vsock_connection(st, stream).await;
+        let upload: engram_core::traits::UploadSink =
+            std::sync::Arc::new(move |sandbox_id, stream| {
+                let st = upload_state.clone();
+                tokio::spawn(crate::api::upload::handle_vsock_connection(
+                    st, host_id, sandbox_id, stream,
+                ));
             });
-        });
-        state.services.host.set_upload_sink(sink);
+        state.services.host.set_upload_sink(upload);
     }
 
     // ADR 0051 B: the orchestrator-facing app gRPC surface, served

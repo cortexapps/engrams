@@ -3,7 +3,7 @@
 //! composed [`SecretStore`](crate::traits::SecretStore) (the org backend
 //! layered in front of the deployment backend).
 //!
-//! Two shapes, mirroring the [`SessionBrokerToken`](crate::types::registry::SessionBrokerToken)
+//! Two shapes, mirroring the [`SessionSecrets`](crate::types::registry::SessionSecrets)
 //! envelope: [`SealedOrgSecret`] is what crosses to/from Postgres (ciphertext
 //! only — the value never appears); [`OrgSecret`] is the *listable* metadata
 //! (name + key id + timestamps, never a value) the admin UI renders as
@@ -14,8 +14,8 @@ use chrono::{DateTime, Utc};
 /// A KEK-sealed org secret row. The plaintext value is never carried — only
 /// the AES-GCM envelope (`wrapped_dek` + `nonce` + `ciphertext`) and the KEK
 /// `key_id` in effect at seal time, so a rotation can be detected. Mirrors
-/// [`SessionBrokerToken`](crate::types::registry::SessionBrokerToken), keyed
-/// by `name` instead of a session id.
+/// [`SessionSecrets`](crate::types::registry::SessionSecrets), keyed by
+/// `name` instead of a session id.
 #[derive(Clone, Debug)]
 pub struct SealedOrgSecret {
     pub name: String,

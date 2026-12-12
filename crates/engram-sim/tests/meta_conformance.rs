@@ -3407,33 +3407,6 @@ async fn resident_sandbox_assignments_state_matrix(ctx: &Ctx) {
     assert_eq!(rows, expected);
 }
 
-/// ADR 0023 broker tokens (R2): first-writer-wins insert, get, delete.
-async fn broker_token_flow(ctx: &Ctx) {
-    let meta = &ctx.meta;
-    let id = meta.create_session(spec("conf:broker")).await.unwrap();
-    let token = engram_core::types::registry::SessionBrokerToken {
-        session_id: id,
-        wrapped_dek: vec![1, 2, 3],
-        nonce: vec![4, 5],
-        ciphertext: vec![6, 7, 8, 9],
-        key_id: "conf:kek:v1".to_string(),
-    };
-    assert!(meta.insert_broker_token(token.clone()).await.unwrap());
-    // ON CONFLICT DO NOTHING: the racing sibling loses cleanly.
-    assert!(!meta.insert_broker_token(token.clone()).await.unwrap());
-    let got = meta.get_broker_token(id).await.unwrap().expect("present");
-    assert_eq!(got.wrapped_dek, token.wrapped_dek);
-    assert_eq!(got.key_id, token.key_id);
-    meta.delete_broker_token(id).await.unwrap();
-    assert!(meta.get_broker_token(id).await.unwrap().is_none());
-    // A never-inserted session reads None (not an error).
-    assert!(meta
-        .get_broker_token(SessionId::new())
-        .await
-        .unwrap()
-        .is_none());
-}
-
 /// ADR 0101 C: the parked lifecycle + the durability-floor settle.
 /// `parked` is a real state (`list_parked_sessions` finds it, the
 /// eviction sweep does not), and `settle_evicted_session_idle` is a
@@ -4324,7 +4297,6 @@ conformance!(
     t_registry_credential_aws_ecr,
     super::registry_credential_aws_ecr
 );
-conformance!(t_broker_token_flow, super::broker_token_flow);
 conformance!(
     t_oauth_credential_and_flow,
     super::oauth_credential_and_flow

@@ -77,7 +77,7 @@ struct Cli {
     /// Test-only service-account credential; production reads CODEX_API_KEY.
     #[arg(skip)]
     test_api_key: Option<String>,
-    /// Test-only credential broker override.
+    /// Test-only credential-control override.
     #[arg(skip)]
     test_credential_control: Option<CredentialControl>,
 }
@@ -188,22 +188,14 @@ struct AppServer {
     generation: u64,
 }
 
-#[derive(Clone)]
+/// The session's credential-control channel. The host authorizes a request
+/// as the session of this VM; the guest holds no credential for it.
+#[derive(Clone, Debug)]
 struct CredentialControl {
     session_id: SessionId,
-    broker_token: String,
+    /// Test-only: an HTTP stand-in for the vsock channel, which macOS test
+    /// runs cannot dial.
     endpoint: Option<String>,
-}
-
-impl std::fmt::Debug for CredentialControl {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CredentialControl")
-            .field("session_id", &self.session_id)
-            .field("endpoint", &self.endpoint)
-            .field("broker_token", &"[redacted]")
-            .finish()
-    }
 }
 
 struct OAuthSession {
@@ -224,8 +216,6 @@ fn codex_app_server_command(bin: &Path, runtime_home: &Path) -> Command {
         // shell policy below removes it from tool processes.
         .env_remove("CODEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("ENGRAM_CREDENTIAL_BROKER_TOKEN")
-        .env_remove("ENGRAM_CREDENTIAL_ENDPOINT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -234,20 +224,17 @@ fn codex_app_server_command(bin: &Path, runtime_home: &Path) -> Command {
 }
 
 impl CredentialControl {
-    fn from_env(session_id: SessionId) -> Result<Self, String> {
-        let broker_token = std::env::var("ENGRAM_CREDENTIAL_BROKER_TOKEN")
-            .map_err(|_| "OpenAI is not connected for this session".to_string())?;
-        Ok(Self {
+    fn for_session(session_id: SessionId) -> Self {
+        Self {
             session_id,
-            broker_token,
-            endpoint: std::env::var("ENGRAM_CREDENTIAL_ENDPOINT").ok(),
-        })
+            endpoint: None,
+        }
     }
 
     async fn exchange(&self, op: ForgeOp) -> Result<ForgeResponse, String> {
         let request = ForgeRequest {
             session_id: self.session_id,
-            broker_token: self.broker_token.clone(),
+            broker_token: String::new(),
             op,
         };
         if let Some(endpoint) = &self.endpoint {
@@ -285,7 +272,7 @@ impl CredentialControl {
 
 impl OAuthSession {
     async fn fetch(session_id: SessionId) -> Result<Self, String> {
-        Self::fetch_from(CredentialControl::from_env(session_id)?).await
+        Self::fetch_from(CredentialControl::for_session(session_id)).await
     }
 
     async fn fetch_from(control: CredentialControl) -> Result<Self, String> {
@@ -2368,7 +2355,7 @@ fn thread_params() -> Value {
         "sandbox": "danger-full-access",
         "config": {
             "shell_environment_policy": {
-                "exclude": ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_HOME", "ENGRAM_CREDENTIAL_BROKER_TOKEN", "ENGRAM_CREDENTIAL_ENDPOINT", "ENGRAM_MODEL_ROUTER_API_KEY", "ENGRAM_MODEL_ROUTER_BASE_URL", "ENGRAM_MODEL_ROUTER_ID", "ENGRAM_MODEL_ROUTER_MODEL", "ENGRAM_MODEL_ROUTER_PROTOCOL"]
+                "exclude": ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_HOME", "ENGRAM_MODEL_ROUTER_API_KEY", "ENGRAM_MODEL_ROUTER_BASE_URL", "ENGRAM_MODEL_ROUTER_ID", "ENGRAM_MODEL_ROUTER_MODEL", "ENGRAM_MODEL_ROUTER_PROTOCOL"]
             }
         }
     });
@@ -2845,7 +2832,6 @@ done
         cli.test_api_key = None;
         cli.test_credential_control = Some(CredentialControl {
             session_id: cli.session_id,
-            broker_token: "session-broker-token".into(),
             endpoint: Some(endpoint),
         });
 
@@ -3956,13 +3942,7 @@ done
             .pointer("/config/shell_environment_policy/exclude")
             .and_then(Value::as_array)
             .unwrap();
-        for name in [
-            "CODEX_API_KEY",
-            "OPENAI_API_KEY",
-            "CODEX_HOME",
-            "ENGRAM_CREDENTIAL_BROKER_TOKEN",
-            "ENGRAM_CREDENTIAL_ENDPOINT",
-        ] {
+        for name in ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_HOME"] {
             assert!(excluded.iter().any(|value| value == name));
         }
         assert_eq!(params.get("approvalPolicy"), Some(&json!("never")));
@@ -3972,12 +3952,7 @@ done
     #[test]
     fn app_server_child_environment_removes_all_credentials() {
         let command = codex_app_server_command(Path::new("codex"), Path::new("/tmp/codex-home"));
-        for name in [
-            "CODEX_API_KEY",
-            "OPENAI_API_KEY",
-            "ENGRAM_CREDENTIAL_BROKER_TOKEN",
-            "ENGRAM_CREDENTIAL_ENDPOINT",
-        ] {
+        for name in ["CODEX_API_KEY", "OPENAI_API_KEY"] {
             assert!(command
                 .as_std()
                 .get_envs()

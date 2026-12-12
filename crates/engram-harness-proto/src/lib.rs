@@ -672,11 +672,14 @@ pub struct CheckpointAck {
 /// ready (1027) ports so the host can demux at accept time.
 pub const FORGE_VSOCK_PORT: u32 = 1028;
 
-/// One-shot request from an in-guest credential client to the host.
-/// Authenticated by the per-session credential-broker token.
+/// One-shot request from an in-guest credential client to the host. The
+/// host authorizes it as the session of the VM that dialled; `session_id`
+/// must name that session.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ForgeRequest {
     pub session_id: SessionId,
+    /// Unread and sent empty. Kept for its bincode position: a guest
+    /// resumed from an earlier build still sends a value here.
     pub broker_token: String,
     pub op: ForgeOp,
 }
@@ -747,9 +750,8 @@ pub enum ForgeResponse {
 // the body is bounded by `MAX_ARTIFACT_BYTES`, which the coord enforces
 // while draining (and aborts + deletes the partial object on exceed).
 //
-// Authenticated by the same per-session broker token as the forge
-// bridge (injected as `ENGRAM_UPLOAD_TOKEN`), but the upload path is NOT
-// git-gated — every baked image gets it.
+// Authorized like the credential-control bridge: as the session of the VM
+// that dialled.
 
 /// Vsock port the in-guest `engram-share` helper dials (guest→host).
 /// Distinct from agentd exec (1024), harness (1026), agentd ready
@@ -763,11 +765,13 @@ pub const UPLOAD_VSOCK_PORT: u32 = 1029;
 pub const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Header frame from the in-guest `engram-share` helper to the host,
-/// sent before the raw body stream. Authenticated by the per-session
-/// broker token (injected into the guest as `ENGRAM_UPLOAD_TOKEN`).
+/// sent before the raw body stream. The host authorizes it as the session
+/// of the VM that dialled; `session_id` must name that session.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UploadRequest {
     pub session_id: SessionId,
+    /// Unread and sent empty. Kept for its bincode position: a guest
+    /// resumed from an earlier build still sends a value here.
     pub broker_token: String,
     pub op: UploadOp,
 }

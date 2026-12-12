@@ -76,15 +76,9 @@ fn build_app_with_tokens(meta: Arc<SimMetadataStore>, tokens: Vec<String>) -> ax
     api::router(state)
 }
 
-/// ADR 0023: build a router with a configured (mock) git forge + a
-/// seeded session whose credential-broker token is `broker-tok-123`.
-/// Returns the router, the session id, and the forge handle (so tests
-/// can assert recorded change requests).
-async fn build_forge_app() -> (
-    axum::Router,
-    SessionId,
-    Arc<engram_git_dev::StaticGitHubIntegration>,
-) {
+/// ADR 0023: build a router with a seeded session bound to a sandbox on a
+/// host. Returns the router, the session, the host and the sandbox.
+async fn build_forge_app() -> (axum::Router, SessionId, HostId, engram_core::SandboxId) {
     let meta = sim_meta();
     let session_id = meta
         .create_session(engram_core::types::session::SessionSpec {
@@ -93,10 +87,14 @@ async fn build_forge_app() -> (
         })
         .await
         .expect("seed session");
+    let host_id = HostId::new();
+    let sandbox_id = engram_core::SandboxId::new();
+    meta.with_db_mut(|db| {
+        let row = db.sessions.get_mut(&session_id).unwrap();
+        row.session.host_id = Some(host_id);
+        row.session.sandbox_id = Some(sandbox_id);
+    });
     let sandbox_dir = tempfile::tempdir().expect("sandbox tempdir").keep();
-    let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
-        "ghs_test_xyz",
-    ));
     let services = Services {
         meta,
         host: Arc::new(engram_host_agent::LocalHostClient::with_noop_hub(Arc::new(
@@ -128,39 +126,30 @@ async fn build_forge_app() -> (
         default_image_version: "warm-bootstrap".into(),
         ..CoordinatorConfig::default()
     };
-    let mut app = AppState::new(cfg, services);
-    app.integrations = engram_coordinator::integrations::IntegrationBroker::with(forge.clone());
-    let state = Arc::new(app);
-    state
-        .git_broker_tokens
-        .insert(session_id, "broker-tok-123".to_string());
-    (api::router(state), session_id, forge)
+    let state = Arc::new(AppState::new(cfg, services));
+    (api::router(state), session_id, host_id, sandbox_id)
 }
 
-#[tokio::test]
-async fn forge_forward_runs_the_core_for_split_hosts() {
-    // ADR 0023 split-mode forwarding: an FC host can't run the forge sink
-    // locally, so it POSTs the in-guest ForgeRequest (with its broker
-    // token) to /api/hosts/forge and gets back the same ForgeResponse the
-    // vsock path would produce.
-    let (app, sid, _forge) = build_forge_app().await;
-
-    // A valid broker token in the body runs the core: the retired git
-    // credential op is answered with an error, never a credential.
+async fn forward_forge(
+    app: &axum::Router,
+    host: HostId,
+    session: SessionId,
+    sandbox: engram_core::SandboxId,
+    claimed: SessionId,
+) -> serde_json::Value {
     let req = engram_harness_proto::ForgeRequest {
-        session_id: sid,
-        broker_token: "broker-tok-123".to_string(),
-        op: engram_harness_proto::ForgeOp::FetchCredential {
-            host: "github.com".to_string(),
-            owner: None,
-        },
+        session_id: claimed,
+        broker_token: String::new(),
+        op: engram_harness_proto::ForgeOp::FetchOAuthCredential,
     };
     let resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/api/v1/hosts/forge")
+                .uri(format!(
+                    "/api/v1/hosts/{host}/sessions/{session}/sandboxes/{sandbox}/credential-control"
+                ))
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&req).unwrap()))
                 .unwrap(),
@@ -168,39 +157,44 @@ async fn forge_forward_runs_the_core_for_split_hosts() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let v = body_json(resp.into_body()).await;
-    assert_eq!(
-        v["Error"]["message"], "git credentials are injected by the egress proxy",
-        "got {v:?}"
-    );
+    body_json(resp.into_body()).await
+}
 
-    // Wrong broker token → ForgeResponse::Error (200, error in the body),
-    // never a minted credential — the body token is still validated.
-    let bad = engram_harness_proto::ForgeRequest {
-        session_id: sid,
-        broker_token: "wrong".to_string(),
-        op: engram_harness_proto::ForgeOp::FetchCredential {
-            host: "github.com".to_string(),
-            owner: None,
-        },
-    };
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/hosts/forge")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&bad).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v = body_json(resp.into_body()).await;
-    assert!(
-        v.get("Error").is_some(),
-        "bad token must yield Error, got {v:?}"
-    );
+/// Split-mode forwarding: the host names the calling sandbox and the
+/// session its binding store holds. The request runs for the session the
+/// sandbox is bound to, and is refused when the guest or the host names
+/// another one.
+#[tokio::test]
+async fn forge_forward_acts_for_the_calling_sandbox_session() {
+    let (app, sid, host, sandbox) = build_forge_app().await;
+    let not_this = "the request names a session the calling sandbox does not serve";
+
+    // The calling VM's own session: the op runs (no OAuth credential is
+    // bound to it, which is the op's own answer, not a refusal).
+    let v = forward_forge(&app, host, sid, sandbox, sid).await;
+    assert_ne!(v["Error"]["message"], not_this, "got {v:?}");
+    assert!(v.get("Error").is_some(), "got {v:?}");
+
+    // The guest names another session.
+    let v = forward_forge(&app, host, sid, sandbox, SessionId::new()).await;
+    assert_eq!(v["Error"]["message"], not_this, "got {v:?}");
+
+    // The host's binding store names another session.
+    let other = SessionId::new();
+    let v = forward_forge(&app, host, other, sandbox, other).await;
+    assert_eq!(v["Error"]["message"], not_this, "got {v:?}");
+
+    // A sandbox no session binds, or the right sandbox on another host.
+    for (h, sb) in [
+        (host, engram_core::SandboxId::new()),
+        (HostId::new(), sandbox),
+    ] {
+        let v = forward_forge(&app, h, sid, sb, sid).await;
+        assert_eq!(
+            v["Error"]["message"], "no session binds the calling sandbox",
+            "got {v:?}"
+        );
+    }
 }
 
 /// Fully-wired axum router over in-memory components, exposing the

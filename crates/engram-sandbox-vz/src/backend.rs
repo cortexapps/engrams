@@ -344,12 +344,16 @@ impl VzBackend {
     /// later dial never races an unbound listener.
     async fn attach_bridge(
         &self,
+        sandbox_id: SandboxId,
         vm: &Arc<VzVm>,
         vsock_uds_path: &Path,
     ) -> Result<(VsockBridge, VsockConnector), SandboxError> {
         let harness_sink = self.harness_sink.lock().clone();
-        let forge_sink = self.forge_sink.lock().clone();
-        let upload_sink = self.upload_sink.lock().clone();
+        // The bridge serves one VM, so each sink is bound to its id here.
+        let for_this_vm =
+            |sink: ForgeSink| -> HarnessSink { Arc::new(move |stream| sink(sandbox_id, stream)) };
+        let forge_sink = self.forge_sink.lock().clone().map(for_this_vm);
+        let upload_sink = self.upload_sink.lock().clone().map(for_this_vm);
         VsockBridge::start(
             vm.raw_clone(),
             vm.queue_clone(),
@@ -440,7 +444,7 @@ impl VzBackend {
         vm.restore(&src.join(crate::snapshot::MACHINE_STATE_FILENAME))
             .await?;
         let vsock_uds_path = self.vsock_uds_path_for(new_id)?;
-        let (bridge, connector) = self.attach_bridge(&vm, &vsock_uds_path).await?;
+        let (bridge, connector) = self.attach_bridge(new_id, &vm, &vsock_uds_path).await?;
         vm.resume().await?;
         self.step_guest_clock(new_id, &vsock_uds_path).await;
         self.sandboxes.insert(
@@ -527,7 +531,7 @@ impl VzBackend {
         let vm = Arc::new(VzVm::new(vm_cfg)?);
         vm.start().await?;
         let vsock_uds_path = self.vsock_uds_path_for(new_id)?;
-        let (bridge, connector) = self.attach_bridge(&vm, &vsock_uds_path).await?;
+        let (bridge, connector) = self.attach_bridge(new_id, &vm, &vsock_uds_path).await?;
 
         self.sandboxes.insert(
             new_id,
@@ -663,7 +667,7 @@ impl SandboxBackend for VzBackend {
         let vm = Arc::new(VzVm::new(vm_cfg)?);
         vm.start().await?;
         let vsock_uds_path = self.vsock_uds_path_for(id)?;
-        let (bridge, connector) = self.attach_bridge(&vm, &vsock_uds_path).await?;
+        let (bridge, connector) = self.attach_bridge(id, &vm, &vsock_uds_path).await?;
 
         self.sandboxes.insert(
             id,

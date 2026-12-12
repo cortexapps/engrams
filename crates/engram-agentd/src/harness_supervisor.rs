@@ -218,8 +218,8 @@ impl HarnessSupervisor {
         for (k, v) in &req.session_env {
             cmd.env(k, v);
         }
-        // Harness-only extras layered on top (upload broker token, initial
-        // prompt, dial address). The working directory rides in on a
+        // Harness-only extras layered on top (initial prompt, dial
+        // address). The working directory rides in on a
         // reserved env key (see `engram_harness_proto::HARNESS_CWD_ENV`
         // for why it's not a wire-struct field). Pull it out so it sets
         // `current_dir` rather than leaking into the child's environment.

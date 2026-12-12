@@ -54,22 +54,19 @@ pub type HarnessByteStream = Pin<Box<dyn HarnessByteStreamObj + Send + Unpin + '
 /// `Fn` (not `FnOnce`) so a single sink handles many connections.
 pub type HarnessSink = Arc<dyn Fn(HarnessByteStream) + Send + Sync>;
 
-/// ADR 0023: handler for inbound in-guest forge connections (one
-/// stream per guest dial on `FORGE_VSOCK_PORT`). Same shape as
-/// [`HarnessSink`] but a separate channel — the host reads a
-/// `ForgeRequest`, validates the broker token, and replies. FC wires
-/// this through its vsock UDS; `ProcessBackend` doesn't need it (its
-/// in-guest helper hits the coord's HTTP forge endpoint on loopback).
-pub type ForgeSink = Arc<dyn Fn(HarnessByteStream) + Send + Sync>;
+/// ADR 0023: handler for inbound in-guest credential-control connections
+/// (one stream per guest dial on `FORGE_VSOCK_PORT`). The backend passes
+/// the id of the sandbox that dialled: the request is authorized as that
+/// VM's session, never as a session the guest names. FC and VZ wire this
+/// through their per-VM vsock listeners; `ProcessBackend` has none.
+pub type ForgeSink = Arc<dyn Fn(SandboxId, HarnessByteStream) + Send + Sync>;
 
 /// ADR 0026: handler for inbound in-guest artifact-upload connections
-/// (one stream per guest dial on `UPLOAD_VSOCK_PORT`). Same shape as
-/// [`ForgeSink`] but a separate channel — the host reads an
-/// `UploadRequest` header frame, then the raw file body, streams it to
-/// the coord, and replies. FC wires this through its vsock UDS;
-/// `ProcessBackend` doesn't need it (its in-guest helper hits the
-/// coord's loopback HTTP artifact endpoint).
-pub type UploadSink = Arc<dyn Fn(HarnessByteStream) + Send + Sync>;
+/// (one stream per guest dial on `UPLOAD_VSOCK_PORT`), with the id of the
+/// sandbox that dialled, as for [`ForgeSink`]. The host reads an
+/// `UploadRequest` header frame, then the raw file body, streams it to the
+/// coord, and replies.
+pub type UploadSink = Arc<dyn Fn(SandboxId, HarnessByteStream) + Send + Sync>;
 
 /// VM lifecycle seam. Production implementation: `engram-sandbox-firecracker`
 /// (Firecracker over its HTTP-over-Unix-socket API). Dev implementation:
