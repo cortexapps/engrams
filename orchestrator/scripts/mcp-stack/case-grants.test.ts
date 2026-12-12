@@ -9,6 +9,7 @@ import {
   assertPlanApprovalCompletion,
   assertAbsentToolDenial,
   assertNoProjectedAuthority,
+  projectionTransport,
   assertDeltaOneConstraints,
 } from "./case-grants.ts";
 import { create } from "@bufbuild/protobuf";
@@ -181,6 +182,90 @@ test("absent-tool proof requires the actual native unknown-tool refusal", () => 
     { ...proof, selectedSchemaSha256: "sha256:" + "2".repeat(64) },
   ])
     expect(() => assertAbsentToolDenial("claude", changed)).toThrow();
+});
+
+describe("premature guest completion", () => {
+  const call = { runId: "turn", toolCallId: "call" };
+  const alias = "mcp_write";
+  function event(idx: bigint, kind: string, fields: Record<string, unknown>) {
+    return {
+      idx,
+      kind,
+      payloadJson: JSON.stringify({ run_id: call.runId, ...fields }),
+    };
+  }
+  const request = event(3n, "tool_call_requested", {
+    tool_call_id: call.toolCallId,
+    name: alias,
+  });
+  const ack = event(5n, "tool_call_completed", {
+    tool_call_id: call.toolCallId,
+    tool_name: "mcp__engrams__mcp_write",
+    ok: true,
+  });
+  const finished = event(7n, "run_completed", { ok: true });
+
+  test("Codex must finish the same turn without acknowledging an unseen result", () => {
+    const check = (...events: (typeof request)[]) =>
+      projectionTransport("codex", call, alias, events);
+    expect(check(request)).toBeUndefined();
+    expect(check(request, finished)).toEqual({
+      requestIdx: "3",
+      finishedIdx: "7",
+      completion: null,
+    });
+    const codexAck = event(5n, "tool_call_completed", {
+      tool_call_id: call.toolCallId,
+      tool_name: alias,
+      ok: true,
+    });
+    expect(() => check(request, codexAck, finished)).toThrow();
+    expect(() => check(request, finished, { ...codexAck, idx: 8n })).toThrow();
+    expect(() => check(finished)).toThrow();
+    expect(() => check(request, request, finished)).toThrow();
+    expect(() => check(request, { ...finished, idx: 2n })).toThrow();
+    expect(() => check(request, event(7n, "run_interrupted", {}))).toThrow();
+    expect(() =>
+      check(request, event(7n, "run_completed", { ok: false })),
+    ).toThrow();
+    expect(() =>
+      check(request, event(7n, "run_completed", { run_id: "other", ok: true })),
+    ).toThrow();
+    expect(() =>
+      check(
+        event(3n, "tool_call_requested", {
+          tool_call_id: "other",
+          name: alias,
+        }),
+        finished,
+      ),
+    ).toThrow();
+  });
+
+  test("Claude must report one matching success between request and turn end", () => {
+    const check = (...events: (typeof request)[]) =>
+      projectionTransport("claude", call, alias, events);
+    expect(check(request, ack)).toBeUndefined();
+    expect(check(request, ack, finished)).toMatchObject({ completionIdx: "5" });
+    expect(() => check(request, finished)).toThrow();
+    expect(() => check(request, ack, ack, finished)).toThrow();
+    expect(() => check(request, { ...ack, idx: 2n }, finished)).toThrow();
+    expect(() => check(request, { ...ack, idx: 7n }, finished)).toThrow();
+    for (const invalid of [
+      { ok: false },
+      { tool_name: alias },
+      { tool_call_id: "other" },
+      { run_id: "other" },
+    ]) {
+      const bad = event(5n, "tool_call_completed", {
+        tool_call_id: call.toolCallId,
+        tool_name: "mcp__engrams__mcp_write",
+        ok: true,
+        ...invalid,
+      });
+      expect(() => check(request, bad, finished)).toThrow();
+    }
+  });
 });
 
 test("guest success projection cannot become journal authority or result", () => {

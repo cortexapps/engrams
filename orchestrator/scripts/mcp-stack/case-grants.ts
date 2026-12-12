@@ -11,6 +11,8 @@ import {
 } from "./bootstrap.ts";
 import { grantUpdateRequest } from "./rebind.ts";
 export { grantUpdateRequest } from "./rebind.ts";
+import type { Harness } from "./manifest.ts";
+import type { SessionEvent } from "../../src/gen/engram/app/v1/session_pb.ts";
 import type { CallPlan } from "./call-plan.ts";
 import { requireThat, RunnerFailure, sha256 } from "./context.ts";
 import {
@@ -92,6 +94,63 @@ export function assertAbsentToolDenial(
     "actual_absent_tool_native_refusal",
   );
 }
+// This probe uses one fresh session with one call and one turn. A successful
+// turn proves the harness processed the stream past the premature event.
+export function projectionTransport(
+  harness: Harness,
+  call: { runId: string; toolCallId: string },
+  alias: string,
+  events: Pick<SessionEvent, "idx" | "kind" | "payloadJson">[],
+) {
+  requireThat(events.length < 16, "fresh_projection_event_bound");
+  const requests = events.filter((e) => e.kind === "tool_call_requested");
+  const completions = events.filter((e) => e.kind === "tool_call_completed");
+  const turns = events.filter((e) => e.kind === "run_completed");
+  requireThat(
+    events.length === requests.length + completions.length + turns.length &&
+      requests.length <= 1 &&
+      completions.length <= 1 &&
+      turns.length <= 1,
+    "single_uninterrupted_projection",
+  );
+  // Codex suppresses item/completed until it has sent the real result.
+  // A completion here would acknowledge a result the guest never saw.
+  if (harness === "codex")
+    requireThat(!completions.length, "no_premature_codex_ack");
+  const finished = turns[0];
+  if (!finished) return undefined;
+  const request = requests[0];
+  requireThat(
+    request?.idx !== undefined &&
+      finished.idx !== undefined &&
+      request.idx < finished.idx,
+    "projection_request_before_turn_end",
+  );
+  const run = z.object({ run_id: z.literal(call.runId) });
+  const tool = run.extend({ tool_call_id: z.literal(call.toolCallId) });
+  tool
+    .extend({ name: z.literal(alias) })
+    .parse(JSON.parse(request.payloadJson));
+  run.extend({ ok: z.literal(true) }).parse(JSON.parse(finished.payloadJson));
+  const bounds = {
+    requestIdx: request.idx.toString(),
+    finishedIdx: finished.idx.toString(),
+  };
+  if (harness === "codex") return { ...bounds, completion: null };
+  const ack = completions[0];
+  requireThat(
+    ack?.idx !== undefined && request.idx < ack.idx && ack.idx < finished.idx,
+    "native_projection_matches_real_call",
+  );
+  const completion = tool
+    .extend({
+      tool_name: z.literal(`mcp__engrams__${alias}`),
+      ok: z.literal(true),
+    })
+    .parse(JSON.parse(ack.payloadJson));
+  return { ...bounds, completion, completionIdx: ack.idx.toString() };
+}
+
 export function assertNoProjectedAuthority(
   call: {
     state: string;
@@ -714,13 +773,28 @@ export const grantDenialsDriver: CaseDriver = async (input) => {
       emitted.length === 1 && emitted[0]!.proof.eventSha256,
       "actual_guest_completion_emission",
     );
-    const completedEvent = z.object({
-      run_id: z.string(),
-      tool_call_id: z.string(),
-      tool_name: z.string(),
-      ok: z.boolean(),
-    });
-    const runEvent = z.object({ run_id: z.string() });
+    // Check the exact Codex event because the harness must suppress its ACK.
+    if (harness === "codex") {
+      const event = {
+        method: "item/completed",
+        params: {
+          threadId: "fixture-thread",
+          turnId: pending.runId,
+          item: {
+            id: pending.toolCallId,
+            type: "dynamicToolCall",
+            tool: forged.alias,
+            status: "completed",
+            success: true,
+          },
+        },
+      };
+      requireThat(
+        emitted[0]!.proof.eventSha256 ===
+          `sha256:${sha256(canonicalJson(event))}`,
+        "exact_premature_codex_event",
+      );
+    }
     const transported = await waitFor(
       ctx,
       "actual_transported_guest_completion",
@@ -728,45 +802,14 @@ export const grantDenialsDriver: CaseDriver = async (input) => {
         const page = await forged.reviewClient.sessions.listSessionEvents({
           sessionId: forged.sessionId,
           limit: 16n,
-          kinds: ["tool_call_completed", "run_completed", "run_interrupted"],
+          kinds: [
+            "tool_call_requested",
+            "tool_call_completed",
+            "run_completed",
+            "run_interrupted",
+          ],
         });
-        requireThat(page.events.length < 16, "fresh_projection_event_bound");
-        const completions = page.events
-          .filter((event) => event.kind === "tool_call_completed")
-          .map((event) => ({
-            idx: event.idx,
-            value: completedEvent.parse(JSON.parse(event.payloadJson)),
-          }))
-          .filter(
-            (event) =>
-              event.value.tool_call_id === pending.toolCallId &&
-              event.value.run_id === pending.runId,
-          );
-        requireThat(completions.length <= 1, "single_transported_projection");
-        const completion = completions[0];
-        const finished = page.events.find(
-          (event) =>
-            event.kind !== "tool_call_completed" &&
-            runEvent.parse(JSON.parse(event.payloadJson)).run_id ===
-              pending.runId,
-        );
-        if (!completion || !finished) return undefined;
-        requireThat(
-          completion.idx !== undefined &&
-            finished.idx !== undefined &&
-            finished.idx > completion.idx &&
-            completion.value.ok &&
-            completion.value.tool_name ===
-              (harness === "claude"
-                ? `mcp__engrams__${forged.alias}`
-                : forged.alias),
-          "native_projection_matches_real_call",
-        );
-        return {
-          completion: completion.value,
-          completionIdx: completion.idx.toString(),
-          finishedIdx: finished.idx.toString(),
-        };
+        return projectionTransport(harness, pending, forged.alias, page.events);
       },
       (value) => !!value,
     );
