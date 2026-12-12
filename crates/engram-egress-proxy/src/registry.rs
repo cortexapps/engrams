@@ -136,11 +136,14 @@ impl InjectEntry {
         self.cred.secret()
     }
 
-    /// A minted entry with no credential, or one past its expiry. Its
-    /// requests are refused: sending them without the header would reach the
-    /// upstream unauthenticated, and an expired token authenticates nothing.
+    /// A minted entry with no credential, or one past a hard expiry
+    /// ([`CredentialMintSource::expiry_is_hard`]). Its requests are refused:
+    /// sending them without the header would reach the upstream
+    /// unauthenticated, and an expired token authenticates nothing.
     pub fn credential_unavailable(&self) -> bool {
-        self.mint_source.is_some() && !self.cred.usable()
+        self.mint_source
+            .as_ref()
+            .is_some_and(|source| !self.cred.usable(source.expiry_is_hard()))
     }
 
     /// Every form of the current secret the rendered header carries.
@@ -203,8 +206,8 @@ impl InjectEntry {
                 tracing::warn!(
                     source = ?mint_source,
                     %session_id,
-                    "egress inject refresh failed; keeping the stale credential \
-                     (a 401 is recoverable; a dropped request is not)",
+                    "egress inject refresh failed; the entry keeps its current \
+                     credential, which is not sent past a hard expiry",
                 );
             }
         }
@@ -265,20 +268,22 @@ impl RefreshableCred {
         self.current.read().secret.clone()
     }
 
+    /// Is there a secret to send? With `hard_expiry`, it must also be before
+    /// `expires_at`.
+    fn usable(&self, hard_expiry: bool) -> bool {
+        let state = self.current.read();
+        !state.secret.is_empty()
+            && (!hard_expiry
+                || state
+                    .expires_at
+                    .is_none_or(|exp| exp > crate::time_source::wall_now()))
+    }
+
     /// Is the credential comfortably inside its validity window? A static secret
     /// (no TTL) is always fresh; a minted one is fresh until 5 min before expiry —
     /// the same window the coordinator's own token cache re-mints on
     /// (`GitHubApp::mint_basic`), so the proxy asks for a re-mint exactly when a
     /// fresh token is actually available.
-    /// Is there a secret that has not expired?
-    fn usable(&self) -> bool {
-        let state = self.current.read();
-        !state.secret.is_empty()
-            && state
-                .expires_at
-                .is_none_or(|exp| exp > crate::time_source::wall_now())
-    }
-
     fn fresh_enough(&self) -> bool {
         match self.current.read().expires_at {
             None => true,
@@ -294,8 +299,8 @@ impl RefreshableCred {
 #[async_trait]
 pub trait InjectRefresher: Send + Sync {
     /// Re-mint the credential for `mint_source` on `session_id`, in the form
-    /// `purpose` takes. `None` means the refresh failed (the caller keeps the
-    /// stale secret).
+    /// `purpose` takes. `None` means the refresh failed: the entry keeps its
+    /// current secret (see [`InjectEntry::credential_unavailable`]).
     async fn refresh(
         &self,
         session_id: SessionId,
@@ -1242,8 +1247,9 @@ mod tests {
         assert_eq!(*r.purposes.lock(), vec![CredentialPurpose::api()]);
     }
 
-    /// A failed refresh keeps a token that has not expired; past its expiry
-    /// the entry is unavailable and the proxy refuses its requests.
+    /// A failed refresh keeps a token that has not expired; past a hard expiry
+    /// (an installation token) the entry is unavailable and the proxy refuses
+    /// its requests.
     #[tokio::test]
     async fn an_expired_token_is_unavailable_after_a_failed_refresh() {
         let failing = StubRefresher {
@@ -1259,6 +1265,43 @@ mod tests {
         assert!(expired.credential_unavailable());
         assert_eq!(failing.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(!format!("{:?}", expired.cred).contains("expired\""));
+    }
+
+    /// A user token's `expires_at` can be only the time to resolve it again
+    /// (a personal access token never expires). After a failed re-check the
+    /// entry keeps sending the token it has.
+    #[tokio::test]
+    async fn a_user_token_stays_in_use_after_a_failed_recheck() {
+        let failing = StubRefresher {
+            calls: Default::default(),
+            purposes: Default::default(),
+            result: None,
+        };
+        for source in [
+            CredentialMintSource::OauthUser {
+                user_id: "u1".into(),
+                connection_id: "github-default".into(),
+                provider: "github".into(),
+            },
+            CredentialMintSource::OauthConnector {
+                connection_id: "github-default".into(),
+                provider: "github".into(),
+            },
+        ] {
+            let e = InjectEntry {
+                mint_source: Some(source),
+                ..mint_entry("ghp_user", Some(Utc::now() - Duration::seconds(1)))
+            };
+            e.refresh_if_stale(SessionId::new(), &failing).await;
+            assert!(!e.credential_unavailable());
+            assert_eq!(e.secret(), "ghp_user");
+            // With no token at all, it is still unavailable.
+            let empty = InjectEntry {
+                cred: RefreshableCred::new(String::new(), Some(Utc::now())),
+                ..e
+            };
+            assert!(empty.credential_unavailable());
+        }
     }
 
     /// A git host entry holds the raw token and asks for the raw token again,
