@@ -2679,14 +2679,13 @@ impl MetadataStore for PostgresStore {
         host_id: HostId,
         sandbox_id: engram_core::SandboxId,
     ) -> Result<Option<SessionId>, MetaError> {
-        let row: Option<uuid::Uuid> = sqlx::query_scalar(
-            r#"
-            SELECT id FROM sessions
-            WHERE sandbox_id = $1 AND host_id = $2
-              AND status NOT IN ('failed','completed','dead')
-            LIMIT 1
-            "#,
-        )
+        let row: Option<uuid::Uuid> = sqlx::query_scalar(&format!(
+            "SELECT id FROM sessions
+              WHERE sandbox_id = $1 AND host_id = $2
+                AND status NOT IN ({terminal})
+              LIMIT 1",
+            terminal = terminal_states_sql(),
+        ))
         .bind(sandbox_id.as_uuid())
         .bind(host_id.as_uuid())
         .fetch_optional(&self.pool)
@@ -4648,13 +4647,13 @@ impl MetadataStore for PostgresStore {
         // partitioned, possibly returning) host reaps its own disowned
         // VMs from an explicit coordinator fact instead of a
         // successor's inference.
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             r#"
             WITH prior AS (
                 SELECT id, sandbox_id, status AS prev_status
                   FROM sessions
                  WHERE host_id = $1
-                   AND status NOT IN ('completed','failed','dead')
+                   AND status NOT IN ({terminal})
                    AND NOT EXISTS (SELECT 1 FROM session_teleports r WHERE r.session_id=sessions.id AND r.source_host_id=$1 AND r.phase NOT IN ('done','aborted','failed'))
                    FOR UPDATE
             ),
@@ -4677,7 +4676,8 @@ impl MetadataStore for PostgresStore {
             )
             SELECT p.id, p.prev_status FROM prior p
             "#,
-        )
+            terminal = terminal_states_sql(),
+        ))
         .bind(host_id.as_uuid())
         .bind(now)
         .fetch_all(&mut *tx)
