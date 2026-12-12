@@ -1321,8 +1321,9 @@ mod tests {
             ) -> Result<engram_core::types::session::Session, MetaError> {
                 unreachable!()
             }
-            async fn list_active_sessions(
+            async fn list_active_sessions_with_labels(
                 &self,
+                _: &engram_core::types::SessionLabels,
             ) -> Result<Vec<engram_core::types::session::Session>, MetaError> {
                 unreachable!()
             }

@@ -137,6 +137,7 @@ impl Cosim {
                 Vec::new(),
             ),
             oauth_binding: None,
+            labels: Default::default(),
         };
         let candidates = vec![self.world.host_id];
         let disp = self

@@ -27,7 +27,7 @@ use engram_core::types::{
     ArtifactRow, BindingDisposition, Capability, CaptureJobAssignment, CaptureJobReport,
     CaptureJobRow, CaptureTerminalReport, ColdBaseRow, EnableJob, EnableJobState, EnabledImage,
     EventCursor, HostRecord, HostStatus, NewCaptureJob, PersistedEvent, RegistryCredential,
-    Session, SessionSecrets, SessionSpec, SessionState, SnapshotRecord,
+    Session, SessionLabels, SessionSecrets, SessionSpec, SessionState, SnapshotRecord,
 };
 use engram_core::{CaptureJobId, HostId, MetaError, SandboxId, SessionId, SnapshotId};
 use row::col_err;
@@ -1510,8 +1510,8 @@ impl MetadataStore for PostgresStore {
                         (id, status, host_id, sandbox_id,
                          image_uri, mode, mem_budget_mib, cpu_budget_vcpus,
                          harness,
-                         created_at, last_active_at)
-                    VALUES ($1, 'pending', $2, NULL, $3, $4, $5, $6, $7, $8, $8)
+                         created_at, last_active_at, labels)
+                    VALUES ($1, 'pending', $2, NULL, $3, $4, $5, $6, $7, $8, $8, $9)
                     "#,
                 )
                 .bind(ws.session_id.as_uuid())
@@ -1526,6 +1526,7 @@ impl MetadataStore for PostgresStore {
                 // below (migration 0090 dropped the column).
                 .bind(ws.runtime_spec.selected_harness.as_deref())
                 .bind(now)
+                .bind(sqlx::types::Json(ws.labels.as_map()))
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -1542,8 +1543,8 @@ impl MetadataStore for PostgresStore {
                          mem_budget_mib, cpu_budget_vcpus,
                          harness,
                          queued_at, queue_origin,
-                         created_at, last_active_at)
-                    VALUES ($1, 'queued', NULL, NULL, $2, $3, $4, $5, $6, $7, 'create', $7, $7)
+                         created_at, last_active_at, labels)
+                    VALUES ($1, 'queued', NULL, NULL, $2, $3, $4, $5, $6, $7, 'create', $7, $7, $8)
                     "#,
                 )
                 .bind(ws.session_id.as_uuid())
@@ -1555,6 +1556,7 @@ impl MetadataStore for PostgresStore {
                 // selected_skills column (lives in the RuntimeSpec below).
                 .bind(ws.runtime_spec.selected_harness.as_deref())
                 .bind(now)
+                .bind(sqlx::types::Json(ws.labels.as_map()))
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -2450,10 +2452,9 @@ impl MetadataStore for PostgresStore {
     async fn list_queued_sessions_fifo(
         &self,
     ) -> Result<Vec<engram_core::types::session::QueuedSession>, MetaError> {
-        let rows = sqlx::query(
+        let sql = format!(
             r#"
-            SELECT id, status, host_id, sandbox_id, image_uri, mode,
-                   created_at, last_active_at,
+            SELECT {cols},
                    COALESCE(mem_budget_mib, 0)::BIGINT AS mem_budget_mib,
                    COALESCE(cpu_budget_vcpus, 0) AS cpu_budget_vcpus,
                    queue_origin, queued_at
@@ -2461,10 +2462,12 @@ impl MetadataStore for PostgresStore {
             WHERE status = 'queued'
             ORDER BY queued_at ASC
             "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+            cols = row::SESSION_COLUMNS,
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(row::queued_session_from_row).collect()
     }
 
@@ -2594,20 +2597,16 @@ impl MetadataStore for PostgresStore {
     }
 
     async fn get_session(&self, id: SessionId) -> Result<Session, MetaError> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at, last_event_at,
-                   park_rung, parked_at, suggested_title
-            FROM sessions WHERE id = $1
-            "#,
-        )
-        .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?
-        .ok_or(MetaError::NotFound)?;
+        let sql = format!(
+            "SELECT {cols} FROM sessions WHERE id = $1",
+            cols = row::SESSION_COLUMNS
+        );
+        let row = sqlx::query(&sql)
+            .bind(id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+            .ok_or(MetaError::NotFound)?;
         row::session_from_row(&row)
     }
 
@@ -2675,7 +2674,10 @@ impl MetadataStore for PostgresStore {
         ))
     }
 
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &SessionLabels,
+    ) -> Result<Vec<Session>, MetaError> {
         // Every non-terminal state except `host_lost` (limbo pending the
         // reconciler; its bindings are stale by definition) — spelled as
         // the reserving set (from the const, so a new resident state can't
@@ -2692,17 +2694,16 @@ impl MetadataStore for PostgresStore {
         // holds a paused-in-place VM with its sandbox bound (ADR 0101 C).
         let sql = format!(
             r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at, last_event_at,
-                   park_rung, parked_at,
-                   suggested_title
+            SELECT {cols}
             FROM sessions
             WHERE status IN ({reserving},'idle')
+              AND labels @> $1
             "#,
+            cols = row::SESSION_COLUMNS,
             reserving = reserving_states_sql(),
         );
         let rows = sqlx::query(&sql)
+            .bind(sqlx::types::Json(selector.as_map()))
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -2938,18 +2939,14 @@ impl MetadataStore for PostgresStore {
     }
 
     async fn list_host_lost_sessions(&self) -> Result<Vec<Session>, MetaError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at
-            FROM sessions
-            WHERE status = 'host_lost'
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let sql = format!(
+            "SELECT {cols} FROM sessions WHERE status = 'host_lost'",
+            cols = row::SESSION_COLUMNS
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             out.push(row::session_from_row(r)?);
@@ -2961,20 +2958,14 @@ impl MetadataStore for PostgresStore {
     /// partial `idx_sessions_evicting` from migration 0050 so the
     /// cost stays flat as the global session row count grows.
     async fn list_evicting_sessions(&self) -> Result<Vec<(Session, u32)>, MetaError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at,
-                   park_rung, parked_at,
-                   evict_attempts
-            FROM sessions
-            WHERE status = 'evicting'
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let sql = format!(
+            "SELECT {cols}, evict_attempts FROM sessions WHERE status = 'evicting'",
+            cols = row::SESSION_COLUMNS
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let session = row::session_from_row(r)?;
@@ -2989,20 +2980,14 @@ impl MetadataStore for PostgresStore {
     /// ADR 0101 C: parked-session sweep, via the partial
     /// `idx_sessions_parked` (0107).
     async fn list_parked_sessions(&self) -> Result<Vec<Session>, MetaError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, status, host_id, sandbox_id,
-                   image_uri, mode,
-                   created_at, last_active_at,
-                   park_rung, parked_at,
-                   evict_attempts
-            FROM sessions
-            WHERE status = 'parked'
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let sql = format!(
+            "SELECT {cols} FROM sessions WHERE status = 'parked'",
+            cols = row::SESSION_COLUMNS
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(row::session_from_row).collect()
     }
 

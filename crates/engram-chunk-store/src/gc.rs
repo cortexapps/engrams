@@ -531,7 +531,10 @@ mod tests {
         async fn get_session(&self, _id: SessionId) -> Result<Session, MetaError> {
             Err(MetaError::NotFound)
         }
-        async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+        async fn list_active_sessions_with_labels(
+            &self,
+            _: &engram_core::types::SessionLabels,
+        ) -> Result<Vec<Session>, MetaError> {
             Ok(Vec::new())
         }
         async fn transition_session(
