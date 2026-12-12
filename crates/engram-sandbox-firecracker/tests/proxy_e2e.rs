@@ -175,15 +175,17 @@ async fn fake_platform_metadata(hits: Arc<AtomicUsize>) -> SocketAddr {
     addr
 }
 
-/// Install a competing metadata rule before `host_startup`. The real GKE rule
-/// matches all non-eth0 bridge traffic; this test narrows it to the cold-path
-/// TAP so unrelated CI traffic cannot affect the assertion.
-fn install_platform_metadata_rule(port: u16) {
-    let output = std::process::Command::new("iptables")
+/// Install (`-A`), check (`-C`) or delete (`-D`) a competing metadata rule.
+/// The real GKE rule matches all non-eth0 bridge traffic; this test narrows
+/// it to the cold-path TAP so unrelated CI traffic cannot affect the
+/// assertion. Its comment is not an owned name, so `host_startup` keeps it,
+/// as it keeps the platform's own rule.
+fn platform_metadata_rule(action: &str, port: u16) -> std::process::Output {
+    std::process::Command::new("iptables")
         .args([
             "-t",
             "nat",
-            "-A",
+            action,
             "PREROUTING",
             "-i",
             "tap-engr-+",
@@ -200,10 +202,15 @@ fn install_platform_metadata_rule(port: u16) {
             "-m",
             "comment",
             "--comment",
-            "engram-test-platform-metadata",
+            "test-platform-metadata",
         ])
         .output()
-        .expect("install competing metadata rule");
+        .expect("iptables")
+}
+
+/// Install the competing metadata rule before `host_startup`.
+fn install_platform_metadata_rule(port: u16) {
+    let output = platform_metadata_rule("-A", port);
     assert!(
         output.status.success(),
         "install competing metadata rule: {}",
@@ -575,5 +582,13 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         platform_metadata_hits.load(Ordering::Relaxed),
         0,
         "the pre-existing platform metadata rule must not intercept Engrams VM traffic",
+    );
+    // Zero hits mean something only while the competing rule is still in
+    // place: Engrams' redirect won by its position, not by removing it.
+    let present = platform_metadata_rule("-C", platform_metadata_addr.port());
+    let _ = platform_metadata_rule("-D", platform_metadata_addr.port());
+    assert!(
+        present.status.success(),
+        "host_startup must keep another component's metadata rule"
     );
 }
