@@ -1421,7 +1421,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "367eb650ea6ba40abeb35107432d840290295c64215d2310a945dd704746adb0"
 dependencies = [
  "libc",
- "statime-base",
+ "statime-base 0.1.1",
 ]
 
 [[package]]
@@ -2256,7 +2256,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "statime-base",
+ "statime-base 0.2.0",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -7931,6 +7931,15 @@ name = "statime-base"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb9da483f2a8c672a3ef88aae31e6eaa4346a79b4ad7a1b161c6e40cb0d18233"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "statime-base"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b32db2ed41b61ee78fe29323e7e87d85608751bb1ebd65c8c724ab1fc3e7a1c3"
 dependencies = [
  "libm",
 ]
