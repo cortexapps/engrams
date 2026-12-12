@@ -1,20 +1,18 @@
 # Built-in incident.io connector
 
-Proposed for review on 2026-11-11.
-
 ## Intent
 
-An engineer can use incident.io from an Engrams session to triage an incident,
-find the responder on duty, and record an update when the profile permits it.
-The same session can read incident.io AI Investigation findings, prior incident
-context, and runbooks. The first release includes both the PagerDuty workflows
-Engrams already supports and these incident.io workflows.
+An engineer can use incident.io from an Engrams session to triage incidents, find
+the responder on duty, and read incident history. When the profile permits it,
+the engineer can also record an update or respond to an escalation. The built-in
+connector follows the PagerDuty pattern. It uses the existing connector registry,
+credential injection, grant editor, and CLI bundle.
 
-Example acceptance scenario. A responder asks for the on-call engineer, the
-latest timeline, and the Investigation findings for a test incident. The
-session returns each available result with its incident or source link. A
-profile with incident write access can post an internal incident update or
-resolve that test incident.
+The native connector has its own release and live trial criteria. Inline AI
+Investigation findings and runbook search remain in scope and have their own
+qualification criteria. incident.io documents these features through its
+remote MCP service. A profile with both capabilities can use them in the same
+session after each qualifies.
 
 ## Approaches
 
@@ -24,8 +22,8 @@ resolve that test incident.
 | Hosted MCP alone | Covers Investigation findings and runbooks. Makes routine responder operations depend on the hosted tool catalog and managed MCP availability. |
 | Native REST connector and managed hosted MCP | Uses the existing native connector model for response. Adds incident.io Investigation findings and runbooks through the managed tool path. Requires both paths to work in the same session. |
 
-The selected approach is the native connector plus managed hosted MCP. AI
-Investigation findings are a first-release requirement.
+Use the native connector for incident response. Qualify managed access to
+findings and runbooks separately. The complete v1 scope includes both.
 
 ## Capabilities in v1
 
@@ -99,12 +97,10 @@ receives a placeholder. Add explicit method and path rules for the operations
 in the table. Disallow unlisted endpoints and HTTP methods, including when
 a session uses the CLI's raw API command.
 
-First qualify the vendor's pinned `inc` binary for the architectures supported
-by the shared integrations CLI bundle. Verify that its API requests use the
-session proxy with a placeholder key, that it works without a local login,
-and that its retry behavior is suitable for permitted writes. If it fails these
-checks, use a small shell wrapper like `pd` for the approved operations. Both
-options use the same network grants.
+The bundled `inc` command uses a shell wrapper and curl, like `pd`. The
+vendor CLI wrapped error responses during qualification. The wrapper
+preserves the provider response body and returns a failure exit code on HTTP
+errors. It makes one request without redirects or automatic retries.
 
 The incident list and create operations share a path and use different
 methods. The create, edit, update, and escalation response routes accept
@@ -117,11 +113,12 @@ state before a retry.
 
 ## Investigation and document execution
 
-Use the Engrams managed MCP worker for
+Use a managed server-side connection for
 `https://mcp.incident.io/mcp`. The operator approves that exact endpoint.
-The session uses the existing managed tool binding for Claude or Codex. The
-worker gets its MCP credential from the existing credential broker. Reserve
-that key for MCP and keep it out of native secret injection.
+Enforce the approved tool bindings outside the guest on every call for
+Claude and Codex. Resolve a separate credential in the trusted service.
+Keep that key out of native secret injection. Do not grant raw access to
+the shared MCP endpoint or to a generic tool executor.
 
 The catalog is an allowlist. Review and publish only `incident_show`,
 `document_search`, and `document_show` as reads, after checking their
@@ -152,30 +149,30 @@ access and retention rules.
 | Incident.io data | A test session reads effective on-call coverage, service ownership, timeline and update history, follow-ups, and a post-mortem from known records. Confirm pagination where the provider returns paged data. |
 | Managed MCP | A live session gets actual findings from a seeded Investigation and can find and open a known runbook. A session without the MCP grant cannot call the tools. The catalog excludes Investigation mutations and any other write. Check revoked credentials, a changed tool schema, an incident with no findings, a missing product entitlement, and private-record access. Confirm the tool grant's documented access to incident details with the REST history grant absent. |
 | Combined session | A profile with both connections can read REST incident history and MCP findings for the same known incident. The combination works for Claude and Codex. Use VZ as the local check and Firecracker for production isolation. Confirm the managed origin stays blocked from the guest while REST succeeds through the proxy. |
-| Release readiness | The managed external MCP runtime and operator publication must be available in the target deployment. Pass the applicable current-head CI gates. Verify a real incident.io organization has the necessary products, permissions, and test data. A mock server can verify the wiring. Release requires provider evidence for findings. |
+| Native release | Pass the applicable current-head CI gates and qualify native workflows against an API-enabled test organization. Record read-only and separately authorized write evidence independently. |
+| Findings and runbook release | Verify the reviewed tools against real provider data and pass the combined session checks and applicable CI gates. |
 
-Implement the native and managed portions in separate changes if helpful. Expose
-the integration as complete when both are qualified. Keep the connector usable
-for native triage when an upstream MCP call fails after session start. Report
-that Investigation access is unavailable in the tool result. If a new session
-requires an unavailable MCP binding, use the platform's existing failure
-behavior. An admin can also provide a native-only profile for triage.
+The native connector can run its read-only trial and ship independently.
+A mock verifies wiring. Report blocked live cases separately. Require
+specific authorization before live writes. If a tool fails after launch,
+keep native triage available and report the tool error. If a new session
+requires an unavailable binding, use the existing launch failure behavior.
 
 ## Implementation boundaries
 
 Use the [PagerDuty connector](../orchestrator/src/connectors/pagerduty.json),
 [shared CLI bundle](../deploy/bundles/integrations-cli/build.sh), and
 [connector registry](../orchestrator/src/connectors/registry.ts) as
-the native reference. Use the external MCP runtime once it lands on the
-implementation base. Reuse its existing reviewed catalog and credential
-authority. The builder chooses the specific CLI release, fixtures, and
-user-facing text after qualification. The design needs no new credential
-store or generic execution path.
+the native reference. Keep the native connection independent of managed
+tool setup, discovery, and publication. Use the separate qualification
+steps in the [implementation plan](incident-io-connector-implementation-plan.md)
+for findings and runbooks.
 
 ## Provider references
 
 - [incident.io API and authentication](https://docs.incident.io/api-reference/introduction)
 - [incident.io OpenAPI specification](https://api.incident.io/v1/openapiV3.json)
+- [API key permissions](https://docs.incident.io/admin/api-keys)
 - [Official incident.io CLI](https://github.com/incident-io/inc)
 - [Remote MCP tools and authentication](https://docs.incident.io/ai/remote-mcp)
 - [incident.io webhook setup and private-resource behavior](https://docs.incident.io/api-reference/webhooks)
