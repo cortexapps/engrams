@@ -426,8 +426,8 @@ describe("SessionProfileEditor (create)", () => {
 
 describe("SessionProfileEditor (incident.io grants)", () => {
   it.each([
-    ["incidents:create", /create incidents with invite-only visibility/i],
-    ["incidents:write", /write can edit fields the api key permits/i],
+    ["incidents:create", /create incidents, including invite-only incidents/i],
+    ["incidents:write", /edit incident fields and post updates, including status changes/i],
     ["escalations:respond", /acknowledge or snooze escalations/i],
   ] as const)("explains and independently grants %s", async (operation, disclosure) => {
     incidentIoConnected.value = true;

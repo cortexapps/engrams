@@ -102,8 +102,8 @@ import {
 } from "@/components/ui/select";
 
 const INCIDENT_IO_GRANT_NOTES: Record<string, string | undefined> = {
-  "incidents:create": "Create incidents with invite-only visibility.",
-  incidents: "Write can edit fields the API key permits.",
+  "incidents:create": "Create incidents, including invite-only incidents if the API key permits.",
+  incidents: "Write can edit incident fields and post updates, including status changes.",
   "escalations:respond": "Acknowledge or snooze escalations.",
 };
 
