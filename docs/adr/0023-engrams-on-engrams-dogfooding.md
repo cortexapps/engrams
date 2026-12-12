@@ -114,11 +114,11 @@ all.
 
 Mechanism — **the egress proxy injects the credential.** git smart-HTTP is
 header-authenticated: the session's host proxy adds `Authorization` (git's Basic
-`x-access-token` form of the installation token) to the git requests the session's
-capabilities cover, so git gets no 401 and never asks for a credential. The coordinator
-derives those entries from the capabilities on every boot, resume and teleport, and the proxy
-asks the coordinator for a fresh token shortly before the old one expires, so **token expiry
-is invisible in-guest**. The guest holds no git credential and no credential configuration
+`x-access-token` form of the session's GitHub credential, the same one the API host gets) to
+every request to the git host, so git gets no 401 and never asks for a credential. GitHub
+decides what the credential may read or push. The coordinator derives that entry on every
+boot, resume and teleport, and the proxy asks the coordinator for a fresh token shortly before
+the old one expires, so **token expiry is invisible in-guest**. The guest holds no git credential and no credential configuration
 (ADR 0056, "git credentials at the egress proxy").
 
 An earlier version of this design put a per-session broker token in the guest and had a
