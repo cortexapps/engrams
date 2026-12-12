@@ -182,8 +182,8 @@ sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null
 sysctl -w net.ipv4.conf.lo.route_localnet=1 >/dev/null
 gw=192.168.5.2
 for port in 5001 4443 4317; do
-    dnat="-p tcp -d 127.0.0.1 --dport $port -m comment --comment engram-dev-fwd -j DNAT --to-destination $gw:$port"
-    masq="-p tcp -d $gw --dport $port -m comment --comment engram-dev-fwd -j MASQUERADE"
+    dnat="-p tcp -d 127.0.0.1 --dport $port -m comment --comment dev-mac-fwd -j DNAT --to-destination $gw:$port"
+    masq="-p tcp -d $gw --dport $port -m comment --comment dev-mac-fwd -j MASQUERADE"
     iptables -t nat -C OUTPUT $dnat 2>/dev/null || iptables -t nat -A OUTPUT $dnat
     iptables -t nat -C POSTROUTING $masq 2>/dev/null || iptables -t nat -A POSTROUTING $masq
 done
