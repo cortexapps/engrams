@@ -599,6 +599,25 @@ async fn session_value_is_injected_on_any_request_and_replaces_the_guest_header(
     );
 }
 
+// Two sessions intercepted at the same time, for the same host name, each
+// send only their own value: the value comes from the connection's own
+// entries, and nothing is shared between connections.
+#[tokio::test]
+async fn two_sessions_on_one_host_each_send_their_own_value() {
+    const REQUEST: &[u8] = b"GET /o/r.git/info/refs HTTP/1.1\r\nHost: fake-upstream\r\n\
+          Content-Length: 0\r\n\r\n";
+    let ((first, _, seen_first), (second, _, seen_second)) = tokio::join!(
+        run_one_request(session_value_entry("Bearer session-one", None), REQUEST),
+        run_one_request(session_value_entry("Bearer session-two", None), REQUEST),
+    );
+    first.expect("first session's request completes");
+    second.expect("second session's request completes");
+    assert!(seen_first.contains("Authorization: Bearer session-one\r\n"));
+    assert!(!seen_first.contains("session-two"), "{seen_first}");
+    assert!(seen_second.contains("Authorization: Bearer session-two\r\n"));
+    assert!(!seen_second.contains("session-one"), "{seen_second}");
+}
+
 // Past its expiry a static value is never sent, and the request is refused
 // with a 403 instead of going out without the header.
 #[tokio::test]

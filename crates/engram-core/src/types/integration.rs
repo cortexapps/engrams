@@ -368,6 +368,70 @@ pub fn merge_harness_egress(
 mod tests {
     use super::*;
 
+    /// The previous build reads a policy that this build writes: its
+    /// `IntegrationInject` had no `session_value` or `expires_at`, and serde
+    /// ignores the unknown fields. `PreviousInject` copies the previous
+    /// fields and serde attributes one for one.
+    #[test]
+    fn the_previous_inject_shape_reads_a_new_policy() {
+        #[derive(Deserialize)]
+        struct PreviousInject {
+            hosts: Vec<String>,
+            header_name: String,
+            header_template: String,
+            #[serde(default)]
+            secret_ref: String,
+            #[serde(default)]
+            mint_source: Option<CredentialMintSource>,
+            #[serde(default)]
+            methods: Vec<String>,
+            #[serde(default)]
+            path_globs: Vec<String>,
+            #[serde(default)]
+            graphql_operation: String,
+            #[serde(default)]
+            graphql_field: String,
+        }
+        #[derive(Deserialize)]
+        struct PreviousPolicy {
+            #[serde(default)]
+            injects: Vec<PreviousInject>,
+            #[serde(default)]
+            network: crate::types::image::NetworkPolicy,
+        }
+        let policy = IntegrationPolicy {
+            injects: vec![IntegrationInject {
+                hosts: vec!["git.example.test".into()],
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                secret_ref: String::new(),
+                mint_source: None,
+                session_value: Some("0".into()),
+                expires_at: Some(chrono::DateTime::UNIX_EPOCH),
+                methods: Vec::new(),
+                path_globs: Vec::new(),
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+            }],
+            network: crate::types::image::NetworkPolicy {
+                allow_hosts: vec!["git.example.test".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&policy).unwrap();
+        let previous: PreviousPolicy = serde_json::from_str(&json).unwrap();
+        let inject = &previous.injects[0];
+        assert_eq!(inject.hosts, ["git.example.test"]);
+        assert_eq!(inject.header_name, "Authorization");
+        assert_eq!(inject.header_template, "{}");
+        // With no source it knows, the previous build skips the entry.
+        assert!(inject.secret_ref.is_empty() && inject.mint_source.is_none());
+        assert!(inject.methods.is_empty() && inject.path_globs.is_empty());
+        assert!(inject.graphql_operation.is_empty() && inject.graphql_field.is_empty());
+        assert_eq!(previous.network.allow_hosts, ["git.example.test"]);
+    }
+
     #[test]
     fn empty_parses_to_none() {
         assert_eq!(IntegrationPolicy::parse("").unwrap(), None);
