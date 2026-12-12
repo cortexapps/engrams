@@ -57,10 +57,8 @@ async fn session_exec_env(
     // agentd holds the durable session env (image `[env]` + secrets +
     // session id) from the bind and applies it to every exec, so we don't
     // re-resolve it here (that would just duplicate what agentd already
-    // has). The exec wire env carries only the per-request forge broker
-    // token — a short-lived credential deliberately kept out of the cached
-    // session env so it's minted fresh and survives a coord restart — plus
-    // the manifest's default workdir.
+    // has). The exec wire env carries only the session's broker token (valid
+    // for the life of the session) and the manifest's default workdir.
     let session = match state.services.meta.get_session(id).await {
         Ok(s) => s,
         Err(e) => {
