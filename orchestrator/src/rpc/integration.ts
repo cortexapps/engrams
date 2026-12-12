@@ -126,6 +126,7 @@ export interface IntegrationOpAccess {
       oauthConnectionId: string;
       mintKind: string;
       mintDraftFields: Record<string, string>;
+      probe: boolean;
     };
   }): Promise<{ status: number; body: Uint8Array }>;
 }
@@ -765,6 +766,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
               oauthConnectionId: "",
               mintKind: c.credential.mint.kind,
               mintDraftFields: draft,
+              probe: true,
             }
           : {
               source: "inject",
@@ -785,6 +787,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
                 : "",
               mintKind: "",
               mintDraftFields: {},
+              probe: true,
             };
       try {
         const resp = await integrationOp.runIntegrationOp({

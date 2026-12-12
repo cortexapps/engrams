@@ -1305,7 +1305,7 @@ describe("TestConnector", () => {
       await s.client.testConnector({ provider: "github", draftValues: { app_id: "1357924" } });
       expect(op.calls[0]).toMatchObject({
         provider: "github",
-        credential: { source: "mint", mintKind: "github_app" },
+        credential: { source: "mint", mintKind: "github_app", probe: true },
       });
       const cred = op.calls[0]!.credential as Record<string, unknown>;
       expect((cred.mintDraftFields as Record<string, string>).app_id).toBe("1357924");

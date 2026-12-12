@@ -62,6 +62,9 @@ message CredentialSpec {
   // `mint_kind` selects the builder. Rejected on ResolveIntegrationCredential.
   string mint_kind = 5;
   map<string, string> mint_draft_fields = 6;
+  // The connect sheet's Test: a mint asks only for what proves the
+  // credential works. Unset, a mint gets what an orchestrator action needs.
+  bool probe = 7;
 }
 
 message RunIntegrationOpRequest {
