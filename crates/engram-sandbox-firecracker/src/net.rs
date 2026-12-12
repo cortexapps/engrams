@@ -765,10 +765,7 @@ pub async fn provision(
 /// straight through; this only ever runs in host root, so it can call
 /// `create_persistent_tap` directly (no setns dance).
 #[cfg(target_os = "linux")]
-pub async fn provision_with_named_tap(
-    vm_cidr: VmCidr,
-    tap_name: &str,
-) -> Result<NetSetup, NetError> {
+async fn provision_with_named_tap(vm_cidr: VmCidr, tap_name: &str) -> Result<NetSetup, NetError> {
     let (conn, handle, _) = rtnetlink::new_connection()
         .map_err(|e| netlink_err("host netlink socket", e.to_string()))?;
     let conn_task = tokio::spawn(conn);
@@ -1369,7 +1366,11 @@ async fn restore_iptables(
 
 /// Run `f` on a new thread that has entered the netns `ns_file` is open
 /// on. `setns` changes only the calling thread, so the thread is a
-/// throwaway one, never a tokio pool thread.
+/// throwaway one, never a tokio pool thread. This is for in-process work
+/// (procfs writes, the TAP ioctl, a netlink socket); a child process
+/// enters a netns with `setns` in `pre_exec` instead, as
+/// [`restore_iptables`] and the Firecracker spawn do, which needs no
+/// extra thread.
 #[cfg(target_os = "linux")]
 async fn in_netns<T, F>(ns_file: std::fs::File, f: F) -> Result<T, NetError>
 where
@@ -1473,23 +1474,8 @@ pub async fn reattach_netns_name(netns_name: &str, fc_pid: u32) -> Result<(), Ne
     .await
 }
 
-// Non-Linux stubs.
-#[cfg(not(target_os = "linux"))]
-pub async fn provision_netns(
-    _sandbox_id: SandboxId,
-    _bake_cidr: VmCidr,
-    _tap_name: &str,
-    _allocator: &parking_lot::Mutex<NetworkAllocator>,
-) -> Result<NetnsSetup, NetError> {
-    Err(NetError::Spawn(
-        "provision_netns".into(),
-        std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "FC networking is Linux-only",
-        ),
-    ))
-}
-
+// Non-Linux stubs: the backend compiles on macOS, where FC networking
+// is never called.
 #[cfg(not(target_os = "linux"))]
 pub async fn teardown_netns(
     _setup: &NetnsSetup,
@@ -1519,7 +1505,6 @@ pub async fn harden_reattached_netns(_setup: &NetnsSetup) -> Result<(), NetError
     ))
 }
 
-// Non-Linux stubs.
 #[cfg(not(target_os = "linux"))]
 pub async fn host_startup(
     _proxy_port: Option<u16>,
@@ -1554,20 +1539,6 @@ pub async fn provision(
 ) -> Result<NetSetup, NetError> {
     Err(NetError::Spawn(
         "provision".into(),
-        std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "FC networking is Linux-only",
-        ),
-    ))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub async fn provision_with_named_tap(
-    _vm_cidr: VmCidr,
-    _tap_name: &str,
-) -> Result<NetSetup, NetError> {
-    Err(NetError::Spawn(
-        "provision_with_named_tap".into(),
         std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "FC networking is Linux-only",
