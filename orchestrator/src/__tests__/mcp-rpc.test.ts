@@ -22,6 +22,7 @@ const row: IntegrationConnectionRow = {
   provider: "mcp",
   displayName: "Tools",
   isDefault: false,
+  genericOidcIssuer: true,
   enabled: false,
   testedAt: null,
   createdAt: new Date(0),

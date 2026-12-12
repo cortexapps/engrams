@@ -1,3 +1,4 @@
+import { apiFetch } from "@/lib/api-fetch";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { DownloadIcon, Loader2 } from "lucide-react";
@@ -44,7 +45,7 @@ function useArtifactText(url: string, enabled: boolean) {
     enabled,
     staleTime: Infinity, // versions are immutable; the URL changes when content does
     queryFn: async () => {
-      const res = await fetch(url, { credentials: "include" });
+      const res = await apiFetch(url, { headers: { Accept: "*/*" } });
       if (!res.ok) throw new Error(`fetch failed (${res.status})`);
       const length = Number(res.headers.get("content-length") ?? 0);
       if (length > MAX_TEXT_BYTES) throw new Error("too large to preview");

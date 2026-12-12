@@ -1,7 +1,8 @@
 import { screen } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 
-import type { SpecTicket, SpecTicketSyncLedger } from "@/hooks/useSpecTicketSync";
+import type { SpecTicket } from "@/hooks/useSpecTickets";
+import type { SpecTicketSyncLedger } from "@/hooks/useSpecTicketSync";
 import { renderWithProviders } from "@/test-utils";
 
 const hooks = vi.hoisted(() => ({
@@ -12,6 +13,7 @@ const hooks = vi.hoisted(() => ({
 const { useSpecTickets, useSpecTicketSyncLedger, useSyncSpecTickets } = hooks;
 
 vi.mock("@/hooks/useSpecTicketSync", () => hooks);
+vi.mock("@/hooks/useSpecTickets", () => ({ useSpecTickets: hooks.useSpecTickets }));
 
 import { SpecTicketSyncPanel } from "./SpecTicketSyncPanel";
 

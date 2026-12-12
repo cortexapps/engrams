@@ -11,22 +11,14 @@
 
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { getSessionFromHeaders } from "../auth/session.ts";
-import { abilityFor } from "../authz/ability.ts";
+import { requireAdmin, type GetSession } from "./guard.ts";
 import { runIntegrationOp, type RunOpDeps } from "../integrations/run-op.ts";
 
-export function makeIntegrationOpRoute(deps?: RunOpDeps): Hono {
+export function makeIntegrationOpRoute(deps?: RunOpDeps & { getSession?: GetSession }): Hono {
   const app = new Hono();
 
-  async function requireAdmin(headers: Headers): Promise<void> {
-    const session = await getSessionFromHeaders(headers);
-    if (!session) throw new HTTPException(401, { message: "unauthenticated" });
-    const ability = abilityFor({ id: session.user.id, role: session.user.role ?? "user" });
-    if (!ability.can("manage", "all")) throw new HTTPException(403, { message: "admin required" });
-  }
-
   app.post("/api/v1/integrations/:provider/run-op", async (c) => {
-    await requireAdmin(c.req.raw.headers);
+    await requireAdmin(c.req.raw.headers, deps?.getSession);
     const provider = c.req.param("provider");
     let req: { method?: string; path?: string; body?: unknown; contentType?: string };
     try {

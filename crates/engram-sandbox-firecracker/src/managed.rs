@@ -23,6 +23,8 @@ use engram_core::{
     SandboxError,
 };
 use engram_egress_proto::private::{Allocation, RegisteredPrivateNetwork};
+#[cfg(target_os = "linux")]
+use engram_host_core::{guest_client, ENGRAM_AGENTD_PORT};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ManagedFcClosedReceipt {
@@ -237,7 +239,8 @@ impl PreparedManagedFc {
                 self.inner.process.live_pid()?;
                 self.inner.adapter.check_ready(agent.binding_epoch)?;
                 if let Ok(conn) =
-                    crate::FirecrackerBackend::connect_fc_vsock_once(&vsock, 1024).await
+                    crate::FirecrackerBackend::connect_fc_vsock_once(&vsock, ENGRAM_AGENTD_PORT)
+                        .await
                 {
                     return Ok::<_, SandboxError>(conn);
                 }
@@ -246,16 +249,9 @@ impl PreparedManagedFc {
         })
         .await
         .map_err(|_| std::io::Error::other("managed agent connection timed out"))??;
-        let request =
-            engram_agentd::WireRequest::SpawnHarness(engram_agentd::SpawnHarnessRequest {
-                argv: agent.argv,
-                env: agent.env.into_iter().collect(),
-                session_env: agent.session_env.into_iter().collect(),
-                host_ca_pem: agent.host_ca_pem,
-            });
-        // Never retry the write or unknown response in this fresh guest context.
-        engram_agentd::write_msg(&mut conn, &request).await?;
-        let response: engram_agentd::WireResponse = engram_agentd::read_msg(&mut conn).await?;
+        let request = guest_client::bound_spawn_harness_request(agent);
+        // An unknown response cannot authorize a second spawn.
+        let response = guest_client::spawn_harness(&mut conn, &request).await?;
         if !matches!(response, engram_agentd::WireResponse::HarnessSpawned { .. }) {
             return Err(std::io::Error::other("managed harness start failed").into());
         }
@@ -277,7 +273,7 @@ impl PreparedManagedFc {
         }
         crate::FirecrackerBackend::connect_fc_vsock_once(
             &self.inner.files.path.join("guest.vsock"),
-            1024,
+            ENGRAM_AGENTD_PORT,
         )
         .await
     }

@@ -81,7 +81,7 @@ lands where.
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string (from the coordinator Secret) |
-| `ENGRAM_AUTH_TOKENS` | Comma-separated machine bearer allow-list (host-agents + app-gRPC default) |
+| `ENGRAM_AUTH_TOKENS` | Comma-separated machine bearer allow-list (host-agents + app-gRPC default). Empty refuses every internal HTTP request |
 | `ENGRAM_BLOB_BACKEND` | `gcs` \| `s3` (\| `local` dev) |
 | `ENGRAM_GCS_BUCKET` | gcs: the chunks bucket |
 | `ENGRAM_S3_BUCKET` / `ENGRAM_S3_REGION` / `ENGRAM_S3_ENDPOINT_URL` | s3: bucket, SigV4 region, optional S3-compatible endpoint (MinIO/R2 — flips path-style) |
@@ -92,6 +92,7 @@ lands where.
 | `ENGRAM_GCP_PROJECT_ID` | gcp secrets backend: the Secret Manager project |
 | `ENGRAM_CHUNK_GC_INTERVAL_SECS` / `ENGRAM_CHUNK_GC_RETAIN_SECS` | chunk-GC cadence / unreferenced retention |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer (fail-closed when empty) |
+| `ENGRAM_CONNECTION_BROKER_BEARER` | The bearer for calls to the orchestrator's connection credential broker. Must match the orchestrator's `CONNECTION_BROKER_BEARER`. The chart reads both from `orchestrator.connectionBrokerSecret`; unset, both use `CONTROL_PLANE_BEARER` |
 
 Cloud credentials are ambient: GKE Workload Identity / EKS IRSA on
 the coordinator's ServiceAccount — no key files.

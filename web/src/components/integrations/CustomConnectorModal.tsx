@@ -1,11 +1,16 @@
 /**
- * CustomConnectorModal — author a brokered (inject-only) connector (spec §E).
+ * CustomConnectorModal — add a custom connector, in one of two modes.
  *
- * Mint providers are built-in only, so `credential.source` is forced to `inject`.
- * Collects the provider identity (monogram + color + optional logo), the egress
- * hosts, the header/template/org-secret + write-only credential, and the
- * operations grid. The connector JSON is validated server-side by `parseConnector`
- * (the admin-trust boundary); the logo bytes upload after the connector exists.
+ *  - Form: author a brokered (inject-only) connector. Mint providers are
+ *    built-in only, so `credential.source` is forced to `inject`. Collects the
+ *    provider identity (monogram + color + optional logo), the egress hosts,
+ *    the header/template/org-secret + write-only credential, and the
+ *    operations grid. The logo bytes upload after the connector exists.
+ *  - Import JSON: paste a full connector definition, for the connectors the
+ *    form cannot build (a federated connector, settings).
+ *
+ * Both modes send the connector JSON to `parseConnector` server-side (the
+ * admin-trust boundary).
  */
 
 import { memo, useCallback, useMemo, useState } from "react";
@@ -38,6 +43,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Text } from "@/components/ui/text";
 import { useUpsertConnector, useUploadConnectorLogo } from "@/hooks/useIntegrations";
 import { useUploadSkill } from "@/hooks/useSkills";
@@ -45,6 +51,7 @@ import { usePutOrgSecret } from "@/hooks/useOrgSecrets";
 import { accessOf, defaultIconMono, humanizeAction, powerAccess } from "@/lib/connectorModel";
 import { ProviderTile } from "./ProviderTile";
 import { AccessTag } from "./chips";
+import { ConnectorJsonImport } from "./ConnectorJsonImport";
 import { SecretField } from "./SecretField";
 
 const CATEGORIES = [
@@ -494,347 +501,358 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
         <DialogHeader>
           <DialogTitle>Custom connector</DialogTitle>
           <DialogDescription>
-            For any token-authenticated HTTP API. Map each power to the calls it unlocks.
+            For any HTTP API. Map each power to the calls it unlocks.
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col gap-4">
-          <div className="grid grid-cols-2 gap-3">
-            <label className="flex flex-col gap-1.5">
-              <Text variant="label">Provider</Text>
-              <Input
-                className="font-mono"
-                placeholder="sentry"
-                spellCheck={false}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </label>
-            <label className="flex flex-col gap-1.5">
-              <Text variant="label">Category</Text>
-              <Select value={category} onValueChange={setCategory}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {CATEGORIES.map((c) => (
-                    <SelectItem key={c} value={c}>
-                      {c}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </label>
-          </div>
-
-          {/* identity */}
-          <div className="flex flex-col gap-2">
-            <Text variant="label">Icon</Text>
-            <div className="flex items-center gap-4 rounded-md border bg-card p-3">
-              <ProviderTile
-                mono={monogram}
-                color={color}
-                {...(logoUrl ? { logo: logoUrl } : {})}
-                size={46}
-              />
-              <div className="flex min-w-0 flex-1 flex-col gap-2">
-                <div className="flex items-center gap-2">
+        <Tabs defaultValue="form" className="gap-4">
+          <TabsList>
+            <TabsTrigger value="form">Form</TabsTrigger>
+            <TabsTrigger value="json">Import JSON</TabsTrigger>
+          </TabsList>
+          <TabsContent value="json">
+            <ConnectorJsonImport onClose={onClose} />
+          </TabsContent>
+          <TabsContent value="form">
+            <div className="flex flex-col gap-4">
+              <div className="grid grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1.5">
+                  <Text variant="label">Provider</Text>
                   <Input
-                    className="w-16 text-center font-mono"
-                    placeholder={autoMono}
-                    maxLength={2}
-                    value={mono}
-                    onChange={(e) => setMono(e.target.value.slice(0, 2))}
+                    className="font-mono"
+                    placeholder="sentry"
+                    spellCheck={false}
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
                   />
-                  <div className="flex flex-wrap gap-1.5">
-                    {PALETTE.map((sw) => (
-                      <button
-                        key={sw}
-                        type="button"
-                        aria-label={`color ${sw}`}
-                        onClick={() => setColor(sw)}
-                        className="size-5 rounded-sm ring-offset-1"
-                        style={{
-                          background: sw,
-                          outline: color === sw ? "2px solid var(--ring)" : "none",
-                        }}
+                </label>
+                <label className="flex flex-col gap-1.5">
+                  <Text variant="label">Category</Text>
+                  <Select value={category} onValueChange={setCategory}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {CATEGORIES.map((c) => (
+                        <SelectItem key={c} value={c}>
+                          {c}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </label>
+              </div>
+
+              {/* identity */}
+              <div className="flex flex-col gap-2">
+                <Text variant="label">Icon</Text>
+                <div className="flex items-center gap-4 rounded-md border bg-card p-3">
+                  <ProviderTile
+                    mono={monogram}
+                    color={color}
+                    {...(logoUrl ? { logo: logoUrl } : {})}
+                    size={46}
+                  />
+                  <div className="flex min-w-0 flex-1 flex-col gap-2">
+                    <div className="flex items-center gap-2">
+                      <Input
+                        className="w-16 text-center font-mono"
+                        placeholder={autoMono}
+                        maxLength={2}
+                        value={mono}
+                        onChange={(e) => setMono(e.target.value.slice(0, 2))}
                       />
-                    ))}
+                      <div className="flex flex-wrap gap-1.5">
+                        {PALETTE.map((sw) => (
+                          <button
+                            key={sw}
+                            type="button"
+                            aria-label={`color ${sw}`}
+                            onClick={() => setColor(sw)}
+                            className="size-5 rounded-sm ring-offset-1"
+                            style={{
+                              background: sw,
+                              outline: color === sw ? "2px solid var(--ring)" : "none",
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-primary">
+                        <UploadIcon className="size-3.5" />
+                        {logo ? "Replace logo" : "Upload logo"}
+                        <input
+                          type="file"
+                          accept="image/svg+xml,image/png"
+                          className="hidden"
+                          onChange={(e) => setLogo(e.target.files?.[0] ?? null)}
+                        />
+                      </label>
+                      {logo && (
+                        <button
+                          type="button"
+                          onClick={() => setLogo(null)}
+                          className="inline-flex items-center gap-1 text-xs text-muted-foreground"
+                        >
+                          <XIcon className="size-3" />
+                          Remove
+                        </button>
+                      )}
+                      <span className="text-2xs text-muted-foreground">
+                        SVG or square PNG · falls back to the monogram
+                      </span>
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-3">
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-primary">
-                    <UploadIcon className="size-3.5" />
-                    {logo ? "Replace logo" : "Upload logo"}
-                    <input
-                      type="file"
-                      accept="image/svg+xml,image/png"
-                      className="hidden"
-                      onChange={(e) => setLogo(e.target.files?.[0] ?? null)}
-                    />
-                  </label>
-                  {logo && (
-                    <button
-                      type="button"
-                      onClick={() => setLogo(null)}
-                      className="inline-flex items-center gap-1 text-xs text-muted-foreground"
-                    >
-                      <XIcon className="size-3" />
-                      Remove
-                    </button>
-                  )}
-                  <span className="text-2xs text-muted-foreground">
-                    SVG or square PNG · falls back to the monogram
-                  </span>
-                </div>
               </div>
-            </div>
-          </div>
 
-          <div className="flex items-center gap-2.5 rounded-md border bg-secondary p-3">
-            <LockIcon className="size-4 shrink-0 text-instrument-nominal" />
-            <span className="text-xs leading-relaxed text-muted-foreground">
-              <strong className="text-foreground">Brokered credential.</strong> The token is sealed
-              as an org secret and substituted into the request at the egress proxy — it never
-              enters the sandbox. Platform-minted providers (like GitHub) are built-in and can't be
-              added here.
-            </span>
-          </div>
+              <div className="flex items-center gap-2.5 rounded-md border bg-secondary p-3">
+                <LockIcon className="size-4 shrink-0 text-instrument-nominal" />
+                <span className="text-xs leading-relaxed text-muted-foreground">
+                  <strong className="text-foreground">Brokered credential.</strong> The token is
+                  sealed as an org secret and substituted into the request at the egress proxy — it
+                  never enters the sandbox. Platform-minted providers (like GitHub) are built-in and
+                  can't be added here.
+                </span>
+              </div>
 
-          <label className="flex flex-col gap-1.5">
-            <Text variant="label">Hosts (egress)</Text>
-            <Input
-              className="font-mono"
-              placeholder="sentry.io, *.sentry.io"
-              spellCheck={false}
-              value={hosts}
-              onChange={(e) => setHosts(e.target.value)}
-            />
-          </label>
-
-          {/* credential headers — one or more, each backed by its own org secret */}
-          <div className="flex flex-col gap-2">
-            <h3 className="text-sm font-semibold">Credential header(s)</h3>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Each header is injected at the egress proxy from its own org secret. Most APIs need
-              one; some (e.g. Datadog) need several.
-            </p>
-            {creds.map((c) => (
-              <CredentialRow
-                key={c.id}
-                cred={c}
-                provider={provider}
-                canRemove={creds.length > 1}
-                onPatch={patchCred}
-                onRemove={removeCred}
-              />
-            ))}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="self-start"
-              onClick={() => setCreds((r) => [...r, newCred()])}
-            >
-              <PlusIcon className="size-3.5" />
-              Header
-            </Button>
-          </div>
-
-          {/* operations */}
-          <div className="flex flex-col gap-2">
-            <h3 className="text-sm font-semibold">Operations</h3>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              The <strong>action slug</strong> is the capability a profile grants. For{" "}
-              <strong>REST</strong> the <strong>method + path</strong> are the proxy's gate (the
-              path is a glob — <code className="font-mono">*</code> matches any characters); for{" "}
-              <strong>GraphQL</strong> the <strong>operation + field</strong> are matched against
-              the request body, so the same power can cover both surfaces. Read/write and the label
-              are derived for display — not stored.
-            </p>
-            {hasGraphql && (
-              <div className="grid grid-cols-[1.4fr_1fr] items-center gap-2">
-                <span className="text-xs text-muted-foreground">GraphQL endpoint</span>
+              <label className="flex flex-col gap-1.5">
+                <Text variant="label">Hosts (egress)</Text>
                 <Input
-                  className="font-mono text-xs"
-                  placeholder="/graphql"
-                  aria-label="graphql endpoint"
+                  className="font-mono"
+                  placeholder="sentry.io, *.sentry.io"
                   spellCheck={false}
-                  value={graphqlEndpoint}
-                  onChange={(e) => setGraphqlEndpoint(e.target.value)}
+                  value={hosts}
+                  onChange={(e) => setHosts(e.target.value)}
                 />
-              </div>
-            )}
-            {ops.map((o) => (
-              <OperationRow
-                key={o.id}
-                op={o}
-                provider={provider}
-                onPatch={patchOp}
-                onRemove={removeOp}
-              />
-            ))}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="self-start"
-              onClick={() => setOps((r) => [...r, newOp()])}
-            >
-              <PlusIcon className="size-3.5" />
-              Operation
-            </Button>
-          </div>
+              </label>
 
-          {/* CLI tool (ADR 0058 uploaded-binary arm) */}
-          <div className="flex flex-col gap-2">
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                className="size-3.5"
-                checked={cliOn}
-                onChange={(e) => setCliOn(e.target.checked)}
-              />
-              <Text variant="label">Drive a CLI (optional)</Text>
-            </label>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Give the agent a command-line tool for this integration. Auth is brokered — the CLI
-              runs with a harmless placeholder; the proxy injects the real credential on the hosts
-              above. The binary is staged read-only into sessions that grant a power.
-            </p>
-            {cliOn && (
-              <div className="flex flex-col gap-3 rounded-md border p-3">
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="flex flex-col gap-1.5">
-                    <Text variant="label">Binary source</Text>
-                    <Select
-                      value={cliSource}
-                      onValueChange={(v) => setCliSource(v as "uploaded" | "bundled")}
-                    >
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="uploaded">Upload a binary bundle</SelectItem>
-                        <SelectItem value="bundled">Reuse a built-in tool</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </label>
-                  <label className="flex flex-col gap-1.5">
-                    <Text variant="label">
-                      {cliSource === "uploaded"
-                        ? "Binary path(s) in the archive"
-                        : "Command name(s)"}
-                    </Text>
+              {/* credential headers — one or more, each backed by its own org secret */}
+              <div className="flex flex-col gap-2">
+                <h3 className="text-sm font-semibold">Credential header(s)</h3>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  Each header is injected at the egress proxy from its own org secret. Most APIs
+                  need one; some (e.g. Datadog) need several.
+                </p>
+                {creds.map((c) => (
+                  <CredentialRow
+                    key={c.id}
+                    cred={c}
+                    provider={provider}
+                    canRemove={creds.length > 1}
+                    onPatch={patchCred}
+                    onRemove={removeCred}
+                  />
+                ))}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="self-start"
+                  onClick={() => setCreds((r) => [...r, newCred()])}
+                >
+                  <PlusIcon className="size-3.5" />
+                  Header
+                </Button>
+              </div>
+
+              {/* operations */}
+              <div className="flex flex-col gap-2">
+                <h3 className="text-sm font-semibold">Operations</h3>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  The <strong>action slug</strong> is the capability a profile grants. For{" "}
+                  <strong>REST</strong> the <strong>method + path</strong> are the proxy's gate (the
+                  path is a glob — <code className="font-mono">*</code> matches any characters); for{" "}
+                  <strong>GraphQL</strong> the <strong>operation + field</strong> are matched
+                  against the request body, so the same power can cover both surfaces. Read/write
+                  and the label are derived for display — not stored.
+                </p>
+                {hasGraphql && (
+                  <div className="grid grid-cols-[1.4fr_1fr] items-center gap-2">
+                    <span className="text-xs text-muted-foreground">GraphQL endpoint</span>
                     <Input
                       className="font-mono text-xs"
+                      placeholder="/graphql"
+                      aria-label="graphql endpoint"
                       spellCheck={false}
-                      placeholder={cliSource === "uploaded" ? "bin/mytool" : "gh"}
-                      value={cliBins}
-                      onChange={(e) => setCliBins(e.target.value)}
+                      value={graphqlEndpoint}
+                      onChange={(e) => setGraphqlEndpoint(e.target.value)}
                     />
-                  </label>
-                </div>
-                {cliSource === "uploaded" && (
-                  <>
+                  </div>
+                )}
+                {ops.map((o) => (
+                  <OperationRow
+                    key={o.id}
+                    op={o}
+                    provider={provider}
+                    onPatch={patchOp}
+                    onRemove={removeOp}
+                  />
+                ))}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="self-start"
+                  onClick={() => setOps((r) => [...r, newOp()])}
+                >
+                  <PlusIcon className="size-3.5" />
+                  Operation
+                </Button>
+              </div>
+
+              {/* CLI tool (ADR 0058 uploaded-binary arm) */}
+              <div className="flex flex-col gap-2">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    className="size-3.5"
+                    checked={cliOn}
+                    onChange={(e) => setCliOn(e.target.checked)}
+                  />
+                  <Text variant="label">Drive a CLI (optional)</Text>
+                </label>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  Give the agent a command-line tool for this integration. Auth is brokered — the
+                  CLI runs with a harmless placeholder; the proxy injects the real credential on the
+                  hosts above. The binary is staged read-only into sessions that grant a power.
+                </p>
+                {cliOn && (
+                  <div className="flex flex-col gap-3 rounded-md border p-3">
                     <div className="grid grid-cols-2 gap-3">
                       <label className="flex flex-col gap-1.5">
-                        <Text variant="label">Bundle name</Text>
+                        <Text variant="label">Binary source</Text>
+                        <Select
+                          value={cliSource}
+                          onValueChange={(v) => setCliSource(v as "uploaded" | "bundled")}
+                        >
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="uploaded">Upload a binary bundle</SelectItem>
+                            <SelectItem value="bundled">Reuse a built-in tool</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </label>
+                      <label className="flex flex-col gap-1.5">
+                        <Text variant="label">
+                          {cliSource === "uploaded"
+                            ? "Binary path(s) in the archive"
+                            : "Command name(s)"}
+                        </Text>
                         <Input
                           className="font-mono text-xs"
                           spellCheck={false}
-                          placeholder={`${provider}-cli`}
-                          value={cliBundle}
-                          onChange={(e) => setCliBundle(e.target.value)}
-                        />
-                      </label>
-                      <label className="flex flex-col gap-1.5">
-                        <Text variant="label">Archive (.tar / .tar.gz / .zip)</Text>
-                        <input
-                          type="file"
-                          accept=".tar,.gz,.tgz,.zip"
-                          className="text-xs file:mr-2 file:rounded file:border file:bg-secondary file:px-2 file:py-1"
-                          onChange={(e) => setCliFile(e.target.files?.[0] ?? null)}
+                          placeholder={cliSource === "uploaded" ? "bin/mytool" : "gh"}
+                          value={cliBins}
+                          onChange={(e) => setCliBins(e.target.value)}
                         />
                       </label>
                     </div>
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      The archive must contain your executable at the path(s) above plus a top-level{" "}
-                      <code className="font-mono">SKILL.md</code> describing the tool. It's
-                      content-addressed and staged fleet-wide; the binary runs against the base
-                      image's libc (statically-linked is safest).
-                    </p>
-                  </>
+                    {cliSource === "uploaded" && (
+                      <>
+                        <div className="grid grid-cols-2 gap-3">
+                          <label className="flex flex-col gap-1.5">
+                            <Text variant="label">Bundle name</Text>
+                            <Input
+                              className="font-mono text-xs"
+                              spellCheck={false}
+                              placeholder={`${provider}-cli`}
+                              value={cliBundle}
+                              onChange={(e) => setCliBundle(e.target.value)}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1.5">
+                            <Text variant="label">Archive (.tar / .tar.gz / .zip)</Text>
+                            <input
+                              type="file"
+                              accept=".tar,.gz,.tgz,.zip"
+                              className="text-xs file:mr-2 file:rounded file:border file:bg-secondary file:px-2 file:py-1"
+                              onChange={(e) => setCliFile(e.target.files?.[0] ?? null)}
+                            />
+                          </label>
+                        </div>
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          The archive must contain your executable at the path(s) above plus a
+                          top-level <code className="font-mono">SKILL.md</code> describing the tool.
+                          It's content-addressed and staged fleet-wide; the binary runs against the
+                          base image's libc (statically-linked is safest).
+                        </p>
+                      </>
+                    )}
+                    <label className="flex flex-col gap-1.5">
+                      <Text variant="label">Placeholder env (KEY=value per line)</Text>
+                      <textarea
+                        className="min-h-[3rem] rounded-md border bg-transparent px-3 py-2 font-mono text-xs"
+                        placeholder="GH_TOKEN=x-engrams-managed"
+                        spellCheck={false}
+                        value={cliEnv}
+                        onChange={(e) => setCliEnv(e.target.value)}
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1.5">
+                      <Text variant="label">How-to (shown to the agent)</Text>
+                      <textarea
+                        className="min-h-[4rem] rounded-md border bg-transparent px-3 py-2 text-xs"
+                        placeholder="Use `mytool` to query… Authentication is automatic — do NOT log in."
+                        value={cliDoc}
+                        onChange={(e) => setCliDoc(e.target.value)}
+                      />
+                    </label>
+                  </div>
                 )}
-                <label className="flex flex-col gap-1.5">
-                  <Text variant="label">Placeholder env (KEY=value per line)</Text>
-                  <textarea
-                    className="min-h-[3rem] rounded-md border bg-transparent px-3 py-2 font-mono text-xs"
-                    placeholder="GH_TOKEN=x-engrams-managed"
-                    spellCheck={false}
-                    value={cliEnv}
-                    onChange={(e) => setCliEnv(e.target.value)}
-                  />
-                </label>
-                <label className="flex flex-col gap-1.5">
-                  <Text variant="label">How-to (shown to the agent)</Text>
-                  <textarea
-                    className="min-h-[4rem] rounded-md border bg-transparent px-3 py-2 text-xs"
-                    placeholder="Use `mytool` to query… Authentication is automatic — do NOT log in."
-                    value={cliDoc}
-                    onChange={(e) => setCliDoc(e.target.value)}
-                  />
-                </label>
               </div>
-            )}
-          </div>
 
-          {/* appears-as */}
-          <div className="flex flex-col gap-2">
-            <h3 className="text-sm font-semibold">Appears as</h3>
-            <div className="flex flex-wrap items-center gap-4 rounded-md border border-dashed p-3">
-              <span className="inline-flex items-center gap-2">
-                <ProviderTile
-                  mono={monogram}
-                  color={color}
-                  {...(logoUrl ? { logo: logoUrl } : {})}
-                  size={28}
-                />
-                <span className="text-sm font-semibold">{name.trim() || "Provider"}</span>
-              </span>
-              <span className="h-5 w-px bg-border" />
-              <span className="inline-flex items-center gap-2 text-sm">
-                <ProviderTile
-                  mono={monogram}
-                  color={color}
-                  {...(logoUrl ? { logo: logoUrl } : {})}
-                  size={18}
-                />
-                <span>Created issue</span>
-                <code className="font-mono text-xs text-muted-foreground">#1481</code>
-                <ExternalLinkIcon className="size-3 text-muted-foreground" />
-              </span>
+              {/* appears-as */}
+              <div className="flex flex-col gap-2">
+                <h3 className="text-sm font-semibold">Appears as</h3>
+                <div className="flex flex-wrap items-center gap-4 rounded-md border border-dashed p-3">
+                  <span className="inline-flex items-center gap-2">
+                    <ProviderTile
+                      mono={monogram}
+                      color={color}
+                      {...(logoUrl ? { logo: logoUrl } : {})}
+                      size={28}
+                    />
+                    <span className="text-sm font-semibold">{name.trim() || "Provider"}</span>
+                  </span>
+                  <span className="h-5 w-px bg-border" />
+                  <span className="inline-flex items-center gap-2 text-sm">
+                    <ProviderTile
+                      mono={monogram}
+                      color={color}
+                      {...(logoUrl ? { logo: logoUrl } : {})}
+                      size={18}
+                    />
+                    <span>Created issue</span>
+                    <code className="font-mono text-xs text-muted-foreground">#1481</code>
+                    <ExternalLinkIcon className="size-3 text-muted-foreground" />
+                  </span>
+                </div>
+                <span className="text-xs leading-relaxed text-muted-foreground">
+                  This mark follows the integration everywhere — the catalog, profile powers, the
+                  session policy, and in-session events.
+                </span>
+              </div>
+              {error && (
+                <EmptyState tone="error" inline>
+                  {error}
+                </EmptyState>
+              )}
             </div>
-            <span className="text-xs leading-relaxed text-muted-foreground">
-              This mark follows the integration everywhere — the catalog, profile powers, the
-              session policy, and in-session events.
-            </span>
-          </div>
-          {error && (
-            <EmptyState tone="error" inline>
-              {error}
-            </EmptyState>
-          )}
-        </div>
 
-        <DialogFooter className="mt-2">
-          <Button type="button" variant="ghost" onClick={onClose} disabled={pending}>
-            Cancel
-          </Button>
-          <Button type="button" onClick={save} disabled={!valid || pending}>
-            {pending ? "Adding…" : "Add connector"}
-          </Button>
-        </DialogFooter>
+            <DialogFooter className="mt-2">
+              <Button type="button" variant="ghost" onClick={onClose} disabled={pending}>
+                Cancel
+              </Button>
+              <Button type="button" onClick={save} disabled={!valid || pending}>
+                {pending ? "Adding…" : "Add connector"}
+              </Button>
+            </DialogFooter>
+          </TabsContent>
+        </Tabs>
       </DialogContent>
     </Dialog>
   );

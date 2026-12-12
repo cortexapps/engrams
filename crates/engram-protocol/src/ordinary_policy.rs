@@ -1,4 +1,4 @@
-//! Ordinary wire 38 policy boundary. Managed authority has a separate RPC contract.
+//! Ordinary wire 39 policy boundary. Managed authority has a separate RPC contract.
 use bincode::Options;
 use engram_core::types::{
     egress::{
@@ -11,7 +11,7 @@ use engram_core::{SandboxError, SandboxId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
-// Field order is pinned to the ordinary wire 38 contract.
+// Field order is pinned to the ordinary wire 39 contract.
 #[derive(Serialize, Deserialize)]
 struct OrdinaryPolicy {
     session_id: SessionId,

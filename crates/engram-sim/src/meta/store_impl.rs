@@ -9,6 +9,7 @@ use engram_core::types::host::{
     RetirementStatus, ENABLE_MATERIALIZE_LEASE_SECS,
 };
 use engram_core::types::ids::TeleportId;
+use engram_core::types::labels::SessionLabels;
 use engram_core::types::teleport::*;
 use std::time::Duration;
 
@@ -476,7 +477,7 @@ impl MetadataStore for SimMetadataStore {
         s.next_event_idx += 1;
         let recovery_epoch = s.recovery_epoch;
         db.session_events.entry(req.session_id).or_default().push(PersistedEvent {idx, kind:"status_changed".into(),payload:serde_json::json!({"type":"status_changed","from":"active","to":"evacuating","at":now,"idempotency_key":format!("teleport:{}:admitted",req.id)}),created_at:now,recovery_epoch,rewound_at:None});
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: req.session_id,
             from: SessionState::Active,
             to: SessionState::Evacuating,
@@ -646,6 +647,7 @@ impl MetadataStore for SimMetadataStore {
             s.session.status = target;
             s.session.sandbox_id = None;
             s.updated_at = now;
+            db.status_written(r.session_id, target);
             if let Some(idx) = append_event_idempotent_locked(
                 &mut db,
                 r.session_id,
@@ -789,6 +791,7 @@ impl MetadataStore for SimMetadataStore {
                     park_rung: 0,
                     parked_at: None,
                     suggested_title: None,
+                    labels: Default::default(),
                 },
                 mem_budget_mib: 0,
                 cpu_budget_vcpus: 0,
@@ -828,7 +831,7 @@ impl MetadataStore for SimMetadataStore {
         row.session.last_active_at = now;
         row.binding_epoch += 1;
         let epoch = row.binding_epoch as u64;
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: id,
             from: SessionState::Pending,
             to: SessionState::Created,
@@ -848,18 +851,22 @@ impl MetadataStore for SimMetadataStore {
 
     /// `WHERE status IN (pending,created,active,unreachable,idle,
     /// evacuating,evicting)` — queued and host_lost excluded.
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &SessionLabels,
+    ) -> Result<Vec<Session>, MetaError> {
         self.gate()?;
         let db = self.db.lock();
         // PG twin: every non-terminal state except `host_lost` — the
         // reserving set (so a new resident state like ADR 0101 C's
-        // `parked` can't drift out) plus `idle`.
+        // `parked` can't drift out) plus `idle` — narrowed by `labels @>`.
         Ok(db
             .sessions
             .values()
             .filter(|r| {
                 r.session.status.reserves_host_memory() || r.session.status == SessionState::Idle
             })
+            .filter(|r| selector.matches(&r.session.labels))
             .map(|r| r.session.clone())
             .collect())
     }
@@ -1818,6 +1825,7 @@ impl MetadataStore for SimMetadataStore {
                     park_rung: 0,
                     parked_at: None,
                     suggested_title: None,
+                    labels: ws.labels.into(),
                 },
                 mem_budget_mib: ws.mem_budget_mib,
                 cpu_budget_vcpus: ws.cpu_budget_vcpus,
@@ -1841,6 +1849,9 @@ impl MetadataStore for SimMetadataStore {
         db.runtime_specs.insert(ws.session_id, ws.runtime_spec);
         if let Some(secrets) = ws.sealed_secrets {
             db.session_secrets.insert(ws.session_id, secrets);
+        }
+        if let Some(values) = ws.sealed_credential_values {
+            db.session_credential_values.insert(ws.session_id, values);
         }
         if !ws.capabilities.is_empty() {
             db.session_capabilities
@@ -1905,6 +1916,8 @@ impl MetadataStore for SimMetadataStore {
                 ))));
             }
             db.sessions.remove(&session_id);
+            // PG: the table's ON DELETE CASCADE.
+            db.session_credential_values.remove(&session_id);
         }
         Ok(())
     }
@@ -1954,7 +1967,7 @@ impl MetadataStore for SimMetadataStore {
             row.queued_at = Some(now);
             row.queue_origin = Some(row.queue_origin.unwrap_or(QueueOrigin::Create));
         }
-        db.transition_log.push(log_entry);
+        db.log_transition(log_entry);
         drop(db);
         if reserves(current) && !reserves(target) {
             self.notify("placement_changed", "session_freed");
@@ -2017,7 +2030,7 @@ impl MetadataStore for SimMetadataStore {
         row.queue_origin = Some(QueueOrigin::Resume);
         row.queued_at = Some(now);
         row.session.last_active_at = now;
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: id,
             from: SessionState::Idle,
             to: SessionState::Queued,
@@ -2087,7 +2100,7 @@ impl MetadataStore for SimMetadataStore {
         row.session.status = SessionState::Pending;
         row.session.host_id = Some(host);
         row.session.last_active_at = now;
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: id,
             from: SessionState::Queued,
             to: SessionState::Pending,
@@ -3398,6 +3411,19 @@ impl MetadataStore for SimMetadataStore {
         Ok(())
     }
 
+    async fn get_session_credential_values(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError> {
+        self.gate()?;
+        Ok(self
+            .db
+            .lock()
+            .session_credential_values
+            .get(&session_id)
+            .cloned())
+    }
+
     // ================= sessions: guarded / fenced / scan extras =========
 
     /// Reset strikes on `present`; +1 each `missing`; rows crossing
@@ -3431,8 +3457,8 @@ impl MetadataStore for SimMetadataStore {
         Ok(crossed)
     }
 
-    /// Every Active+bound session with its newest event (fallback:
-    /// created_at) — TTL params unused, classification is caller-side.
+    /// Every Active+bound session with its newest event kind and
+    /// `quiet_since` — TTL params unused, classification is caller-side.
     async fn list_idle_scan_candidates(
         &self,
         _soft_ttl_secs: i64,
@@ -3445,13 +3471,21 @@ impl MetadataStore for SimMetadataStore {
             .values()
             .filter(|r| r.session.status == SessionState::Active && r.session.sandbox_id.is_some())
             .map(|r| {
-                let last = db.session_events.get(&r.session.id).and_then(|v| v.last());
+                let newest_first = db
+                    .session_events
+                    .get(&r.session.id)
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .map(|e| (e.kind.as_str(), e.created_at));
+                let (quiet_since, last_event_kind) =
+                    engram_core::traits::metadata::quiet_since(newest_first, r.session.created_at);
                 engram_core::traits::metadata::IdleScanCandidate {
                     session_id: r.session.id,
                     sandbox_id: r.session.sandbox_id,
                     host_id: r.session.host_id,
-                    last_event_at: last.map(|e| e.created_at).unwrap_or(r.session.created_at),
-                    last_event_kind: last.map(|e| e.kind.clone()),
+                    quiet_since,
+                    last_event_kind,
                     shell_pinned_until: r.shell_pinned_until,
                 }
             })
@@ -3557,7 +3591,7 @@ impl MetadataStore for SimMetadataStore {
             row.queued_at = Some(now);
             row.queue_origin = Some(row.queue_origin.unwrap_or(QueueOrigin::Create));
         }
-        db.transition_log.push(log_entry);
+        db.log_transition(log_entry);
         drop(db);
         if reserves(current) && !reserves(to) {
             self.notify("placement_changed", "session_freed");
@@ -3640,7 +3674,7 @@ impl MetadataStore for SimMetadataStore {
                     rewound_at: None,
                 });
         }
-        db.transition_log.push(super::TransitionLogEntry {
+        db.log_transition(super::TransitionLogEntry {
             session: session_id,
             from: current,
             to,
@@ -4611,6 +4645,24 @@ impl MetadataStore for SimMetadataStore {
         Ok(Some(db.chunk_gc_sweep.next_shard))
     }
 
+    /// Cursor persist + claim renewal, guarded on the claimant.
+    async fn checkpoint_chunk_gc_sweep(
+        &self,
+        claimant: &str,
+        next_shard: u32,
+    ) -> Result<(), MetaError> {
+        self.gate()?;
+        let now = self.now();
+        let mut db = self.db.lock();
+        if db.chunk_gc_sweep.claimed_by.as_deref() == Some(claimant) {
+            check_shard_cursor(next_shard)?;
+            db.chunk_gc_sweep.claimed_at = Some(now);
+            db.chunk_gc_sweep.next_shard = next_shard;
+            db.chunk_gc_sweep.updated_at = Some(now);
+        }
+        Ok(())
+    }
+
     /// Cursor persist + release, guarded on the claimant.
     async fn release_chunk_gc_sweep(
         &self,
@@ -4621,6 +4673,7 @@ impl MetadataStore for SimMetadataStore {
         let now = self.now();
         let mut db = self.db.lock();
         if db.chunk_gc_sweep.claimed_by.as_deref() == Some(claimant) {
+            check_shard_cursor(next_shard)?;
             db.chunk_gc_sweep.claimed_by = None;
             db.chunk_gc_sweep.claimed_at = None;
             db.chunk_gc_sweep.next_shard = next_shard;
@@ -4649,7 +4702,7 @@ impl MetadataStore for SimMetadataStore {
             .collect())
     }
 
-    /// Shard-scoped expiry read; unordered, exactly like the SQL.
+    /// The BTreeMap iterates in the same hash order as the SQL query.
     async fn list_expired_gc_candidates_in_range(
         &self,
         cutoff: DateTime<Utc>,
@@ -5367,7 +5420,8 @@ impl MetadataStore for SimMetadataStore {
 
     /// The bundle-GC pin union: every snapshot's aux_bundles ∪ every
     /// live (ready|draining) host's per-sandbox attachments (the ADR 0035 amendment
-    /// D2) ∪ every live host's bake stamp, plus the (unmodeled)
+    /// D2) ∪ every live host's bake stamp ∪ managed selections and intents.
+    /// The remaining sources are the (unmodeled)
     /// mount/harness catalogs — SimDb has no catalog tables yet, so
     /// those unions are the empty set, faithfully matching a
     /// catalog-less database. Sorted by `(drive_id, sha256)` to match
@@ -7408,4 +7462,17 @@ fn q_match(db: &SimDb, q: &ManagedCreationQuery) -> Result<(), MetaError> {
             .get(&q.identity.session_id)
             .ok_or(MetaError::NotFound)?,
     )
+}
+
+/// The 0119 CHECK on `chunk_gc_sweep_state.next_shard`. Postgres checks
+/// only a row the guarded UPDATE matches, so callers test it after the
+/// claimant guard.
+fn check_shard_cursor(next_shard: u32) -> Result<(), MetaError> {
+    if next_shard < 256 {
+        Ok(())
+    } else {
+        Err(MetaError::Db(
+            format!("sim: chunk_gc_sweep_state next_shard {next_shard} violates its check").into(),
+        ))
+    }
 }

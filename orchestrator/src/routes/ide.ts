@@ -82,9 +82,7 @@ export function parseIdePath(pathname: string, search: string): { sessionId: str
 export function makeIdeRoute(deps?: IdeDeps): { app: Hono } {
   const app = new Hono();
   const sessions: IdeSessionsClient = deps?.sessions ?? defaultSessions;
-  const relay: PortRelayClient =
-    (deps?.portRelay as PortRelayClient | undefined) ??
-    (defaultPortRelay as unknown as PortRelayClient);
+  const relay: PortRelayClient = deps?.portRelay ?? defaultPortRelay;
   const guardFn = makeGuard(deps?.getSession, deps?.resolveOwner);
 
   // Bare `/ide` → `/ide/` so code-server's relative asset paths resolve
@@ -137,9 +135,7 @@ export function makeIdeUpgradeHandler(
   deps?: IdeDeps,
 ): (req: IncomingMessage, socket: Socket, head: Buffer) => Promise<boolean> {
   const sessions: IdeSessionsClient = deps?.sessions ?? defaultSessions;
-  const relay: PortRelayClient =
-    (deps?.portRelay as PortRelayClient | undefined) ??
-    (defaultPortRelay as unknown as PortRelayClient);
+  const relay: PortRelayClient = deps?.portRelay ?? defaultPortRelay;
   const headerGuard = makeHeaderGuard(deps?.getSession, deps?.resolveOwner);
 
   // A dedicated WS server (noServer) — NOT the shell's, whose handleProtocols

@@ -637,6 +637,7 @@ impl Sim {
                     mem_budget_mib: 2048,
                     cpu_budget_vcpus: 2,
                     sealed_secrets: None,
+                    sealed_credential_values: None,
                     capabilities: Vec::new(),
                     integration_policy_json: None,
                     runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -646,6 +647,7 @@ impl Sim {
                         Vec::new(),
                     ),
                     oauth_binding: None,
+                    labels: Default::default(),
                 };
                 let candidates = self.world.host_ids.clone();
                 let disp = state

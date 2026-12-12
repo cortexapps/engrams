@@ -56,6 +56,10 @@ service SessionService {
   // (ADR 0066), exactly as EnsureBrowser does for VNC.
   rpc EnsureIde(EnsureIdeRequest) returns (EnsureIdeResponse);
   rpc Resume(ResumeRequest) returns (ResumeResponse);
+  // Admin-only: freeze the guest in place without changing session state.
+  rpc PauseSession(PauseSessionRequest) returns (PauseSessionResponse);
+  // Admin-only: unfreeze in place. Use Resume to rehydrate an idle session.
+  rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse);
   rpc EvictLocal(EvictLocalRequest) returns (EvictLocalResponse);
   // ADR 0051: the explicit admin trigger for the idle-eviction primitive
   // (was POST /api/admin/sessions/:id/evict-idle). Fires the SAME pipeline
@@ -92,7 +96,19 @@ service PortRelayService {
   rpc Relay(stream RelayPortRequest) returns (stream RelayPortResponse);
 }
 
-message ListSessionsRequest {}
+message ListSessionsRequest {
+  // Return only sessions whose labels hold every key=value pair given here.
+  // Empty = every active session. Keys and values obey the same rules as
+  // CreateSessionRequest.labels.
+  //
+  // ListSessions returns active sessions only. A session that is still
+  // queued for capacity is not listed, even when its labels match.
+  //
+  // A server older than this field ignores it and returns every active
+  // session. Before a destructive action, check the labels of each
+  // returned session.
+  map<string, string> label_selector = 1;
+}
 
 message ListSessionsResponse {
   repeated SessionListItem sessions = 1;
@@ -142,6 +158,8 @@ message Session {
   // `last_active_at` when unset (rows that predate migration 0068, and a
   // session that has not emitted an event yet).
   optional string last_event_at = 10;
+  // Operator labels set at create (CreateSessionRequest.labels); immutable.
+  map<string, string> labels = 11;
 }
 
 message CreateSessionRequest {
@@ -155,8 +173,12 @@ message CreateSessionRequest {
   // correlate its optimistic bubble with the server echo + RunStarted.
   // Ignored when `prompt` is unset; the coord mints one if absent.
   optional string prompt_id = 7;
-  // Per-request secret values keyed by env-var name. Only honored under
-  // SecretMode::Literal; broker-mode images reject overrides.
+  // Per-request secret values. A key that an inject entry of
+  // `integration_policy_json` names in `session_value` is the full value of
+  // that entry's header: it is stored encrypted for this session only, never
+  // set in the session's environment, and never returned. So naming a key in
+  // `session_value` takes it out of the session's environment. Every other
+  // key is an environment variable set in the session.
   map<string, string> secrets = 5;
   // Orchestrator-resolved harness identity env (e.g. CLAUDE_CODE_OAUTH_TOKEN).
   // The caller is the single trusted orchestrator (bearer-authed); it owns the
@@ -213,6 +235,14 @@ message CreateSessionRequest {
   // connection back into the sibling's port instead of sending it to the
   // internet. Empty = no apps.
   repeated AppEndpoint apps = 15;
+  // Operator metadata (for example team, job, or pull request), returned on
+  // reads and usable as a ListSessions filter. Immutable after create; no
+  // effect on placement. Limits:
+  //   - at most 32 labels;
+  //   - a key is 1 to 63 bytes and uses only a-z, 0-9, '-', '_', '.' and '/';
+  //   - a value is at most 255 bytes and has no control characters.
+  // A violation is INVALID_ARGUMENT.
+  map<string, string> labels = 16;
 }
 
 // ADR 0118: one app's RESOLVED public address. Distinct from the declaration
@@ -780,3 +810,18 @@ message PortOpen {
 
 // Clean teardown sentinel (see ProxyPortClose in host_service.proto).
 message PortClose {}
+
+message PauseSessionRequest {
+  string session_id = 1;
+}
+message PauseSessionResponse {
+  string session_id = 1;
+  string note = 2;
+}
+message ResumeSessionRequest {
+  string session_id = 1;
+}
+message ResumeSessionResponse {
+  string session_id = 1;
+  string note = 2;
+}

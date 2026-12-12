@@ -49,7 +49,7 @@ impl PostCopyFinish {
         if !self.clear_persisted_role().await {
             return;
         }
-        let sealed = control_sock.with_file_name(engram_sandbox_firecracker::POST_COPY_SEALED_FILE);
+        let sealed = control_sock.with_file_name(engram_host_core::POST_COPY_SEALED_FILE);
         match self.source_manifest {
             Some(source) if sealed.exists() => {
                 let seed = crate::pooled_backend::ChainSeed::PostCopy {

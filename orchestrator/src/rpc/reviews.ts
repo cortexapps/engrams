@@ -1,5 +1,6 @@
 /** Orchestrator-native ReviewService (ADR 0100). */
 
+import type { GetSession } from "../auth/types.ts";
 import { timestampFromDate } from "@bufbuild/protobuf/wkt";
 import { Code, ConnectError } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -31,11 +32,7 @@ import {
   type ReviewVerdict as ReviewVerdictProto,
 } from "../gen/engram/app/v1/review_pb.ts";
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{
-  user: { id: string; role?: string | null };
-} | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export interface ReviewDeps {
   getSession?: GetSession;

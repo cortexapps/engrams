@@ -33,6 +33,7 @@ use engram_core::types::BindingDisposition;
 use engram_core::{HostId, SandboxId, SessionId, SessionState};
 use engram_harness_proto::HarnessEvent;
 use engram_protocol::heartbeat::{EnabledImageRef, HostCapacityReport, ManifestDigest};
+use engram_protocol::HandoffMarker;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument as _;
 
@@ -70,23 +71,6 @@ pub struct RegisterRequest {
     /// `#[serde(default)]` for legacy host-agents.
     #[serde(default)]
     pub handoff_marker: Option<HandoffMarker>,
-}
-
-/// ADR 0116 A-D2: the durable note a shutting-down host-agent leaves
-/// beside its binding records for the successor generation. Mirrored in
-/// `engram-host-core::shutdown` (the writer); duplicated shape rather
-/// than a shared dep because the coordinator only OBSERVES it.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct HandoffMarker {
-    /// Predecessor's wall clock at declaration (unix ms). Same-node
-    /// clock, so adoption latency derived from it is honest to within
-    /// node clock error — fine for a histogram, never a decision input.
-    pub declared_at_unix_ms: i64,
-    /// The TTL the predecessor asked its belt POST for.
-    pub ttl_secs: u64,
-    /// Sandboxes resident at declaration (diagnostics only).
-    #[serde(default)]
-    pub resident_sandboxes: u32,
 }
 
 #[derive(Serialize)]
@@ -1670,24 +1654,44 @@ pub struct RefreshInjectResponse {
     pub expires_at: DateTime<Utc>,
 }
 
-/// WS4: the egress proxy's minted inject credential (a GitHub App installation
-/// token, ~1h TTL) is nearing expiry on a long-lived session. Re-mint it against
-/// the session's bound capabilities — the same scope `resolve_inject_entries`
-/// used at boot — and hand back the fresh header + TTL. This closes the
-/// campaign's reads-401/writes-succeed asymmetry: the boot-time inject token was
-/// minted ONCE and went stale ~1h later while the askpass write path re-minted
-/// per call. Fail-loud (4xx/5xx) so the proxy keeps the stale secret rather than
-/// injecting an empty header; the mint itself is cached + single-flighted
-/// server-side (`GitHubApp::mint_basic`), so a refresh burst re-mints once.
+/// Refresh a credential for a non-terminal session bound to the requesting host.
 pub async fn refresh_inject(
     State(state): State<SharedState>,
     Path((host_id, session_id)): Path<(HostId, SessionId)>,
     Json(req): Json<RefreshInjectRequest>,
 ) -> Result<Json<RefreshInjectResponse>, ApiError> {
+    let session = state.services.meta.get_session(session_id).await?;
+    // Check ownership first, so that a host cannot read the state of a
+    // session that it does not run.
+    if session.host_id != Some(host_id) {
+        return Err(ApiError::Forbidden(format!(
+            "session {session_id} is not assigned to host {host_id}"
+        )));
+    }
+    if session.status.is_terminal() {
+        return Err(ApiError::Conflict(format!(
+            "session {session_id} is terminal ({})",
+            session.status.as_str()
+        )));
+    }
+    // A host-only purpose exists only for a source the orchestrator mints.
+    let remote_connection = {
+        use engram_core::types::integration::CredentialMintSource as Source;
+        match &req.mint_source {
+            Source::Federated { connection_id, .. } => Some(connection_id),
+            Source::Connection {
+                connection_id,
+                provider,
+            } if !state.integrations.has_local_provider(provider) => Some(connection_id),
+            Source::Connection { .. }
+            | Source::OauthConnector { .. }
+            | Source::OauthUser { .. } => None,
+        }
+    };
     let (header_name, secret, expires_at) = if req.purpose.as_str() == "api" {
         let (header, expires_at) =
             crate::session_boot::refresh_inject_header(&state, session_id, &req.mint_source)
-                .await
+                .await?
                 .ok_or_else(|| {
                     ApiError::Internal(format!(
                         "inject refresh for {:?} on session {session_id} could not be minted",
@@ -1695,12 +1699,9 @@ pub async fn refresh_inject(
                     ))
                 })?;
         (header.name, header.value, expires_at)
-    } else if let engram_core::types::integration::CredentialMintSource::Connection {
-        connection_id,
-        ..
-    } = &req.mint_source
-    {
+    } else if let Some(connection_id) = remote_connection {
         let (token, expires_at) = crate::session_boot::mint_remote_connection_credential(
+            &state,
             session_id,
             connection_id,
             req.purpose.clone(),
@@ -1872,30 +1873,208 @@ mod tests {
     use crate::Services;
     use engram_core::traits::SandboxBackend;
 
-    fn sim_state(
-        meta: Arc<engram_sim::SimMetadataStore>,
-        clock: Arc<engram_sim::ManualClock>,
-    ) -> SharedState {
-        let blob = Arc::new(engram_sim::MemBlobStorage::new());
-        let services = Services {
-            meta: meta.clone(),
-            host: Arc::new(HostRegistry::new(meta)),
-            host_pool: Arc::new(engram_protocol::grpc_pool::GrpcHostPool::new()),
-            secrets: Arc::new(engram_secrets_dev::InMemorySecretStore::new()),
-            kek: Arc::new(engram_crypto::EnvVarKeyProvider::from_bytes(
-                [0u8; 32], "test:v1",
-            )),
-            oci: Arc::new(engram_oci::OciClient::new(Arc::new(
-                engram_oci::AnonymousResolver,
-            ))),
-            auth_resolver: Arc::new(engram_oci::AnonymousResolver),
-            blob: blob.clone(),
-            chunk_store: engram_chunk_store::ChunkStore::new(blob),
-            materialize_dir: None,
-            clock,
-            entropy: Arc::new(engram_sim::SimEntropy::seeded(0xF1EE7)),
+    use crate::test_support::sim_state;
+
+    #[tokio::test]
+    async fn refresh_requires_a_bound_nonterminal_session() {
+        use engram_core::traits::MetadataStore;
+        use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let mut state = sim_state(meta.clone(), clock);
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
+            "test-token",
+        ));
+        Arc::get_mut(&mut state).unwrap().integrations =
+            crate::integrations::IntegrationBroker::with(forge.clone());
+        let session = meta
+            .create_session(engram_core::types::session::SessionSpec {
+                image: "test/image:v1".into(),
+                mode: Default::default(),
+            })
+            .await
+            .unwrap();
+        let host = HostId::from(uuid::Uuid::from_u128(1));
+        let other = HostId::from(uuid::Uuid::from_u128(2));
+        let missing = SessionId::from(uuid::Uuid::from_u128(3));
+        let request = || {
+            Json(RefreshInjectRequest {
+                mint_source: CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "github".into(),
+                },
+                purpose: CredentialPurpose::default(),
+            })
         };
-        Arc::new(AppState::new(CoordinatorConfig::default(), services))
+        let call =
+            |host, session| refresh_inject(State(state.clone()), Path((host, session)), request());
+        assert!(matches!(
+            call(host, missing).await,
+            Err(ApiError::NotFound(_))
+        ));
+        assert!(matches!(
+            call(host, session).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        meta.assign_session_host(session, Some(host)).await.unwrap();
+        assert!(matches!(
+            call(other, session).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        for status in [
+            SessionState::Completed,
+            SessionState::Failed,
+            SessionState::Dead,
+        ] {
+            meta.with_db_mut(|db| db.sessions.get_mut(&session).unwrap().session.status = status);
+            assert!(matches!(
+                call(host, session).await,
+                Err(ApiError::Conflict(_))
+            ));
+            assert!(matches!(
+                call(other, session).await,
+                Err(ApiError::Forbidden(_))
+            ));
+        }
+        let remote_request = || {
+            Json(RefreshInjectRequest {
+                mint_source: CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "gcp".into(),
+                },
+                purpose: CredentialPurpose::new("tunnel"),
+            })
+        };
+        assert!(matches!(
+            refresh_inject(
+                State(state.clone()),
+                Path((host, session)),
+                remote_request()
+            )
+            .await,
+            Err(ApiError::Conflict(_))
+        ));
+        meta.with_db_mut(|db| {
+            db.sessions.get_mut(&session).unwrap().session.status = SessionState::Active
+        });
+        assert!(matches!(
+            refresh_inject(
+                State(state.clone()),
+                Path((other, session)),
+                remote_request()
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            refresh_inject(
+                State(state.clone()),
+                Path((host, missing)),
+                remote_request()
+            )
+            .await,
+            Err(ApiError::NotFound(_))
+        ));
+        assert!(forge.recorded_mint_caps().is_empty());
+        let response = call(host, session).await.unwrap();
+        assert!(!response.secret.is_empty());
+        assert_eq!(forge.recorded_mint_caps().len(), 1);
+        meta.set_outage(true);
+        assert!(matches!(
+            call(host, session).await,
+            Err(ApiError::Internal(_))
+        ));
+        assert_eq!(forge.recorded_mint_caps().len(), 1);
+    }
+
+    /// A host-only purpose (a Cloud SQL tunnel login) returns the raw token
+    /// for both remote sources, and is refused for a source the orchestrator
+    /// does not mint.
+    #[tokio::test]
+    async fn a_host_only_purpose_mints_the_raw_token_for_remote_sources() {
+        use crate::test_support::{FakeConnectionBroker, FAKE_BROKER_EXPIRY};
+        use engram_core::traits::MetadataStore;
+        use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let mut state = sim_state(meta.clone(), clock);
+        let broker = FakeConnectionBroker::start().await;
+        Arc::get_mut(&mut state).unwrap().integrations = broker.integrations();
+        let session = meta
+            .create_session(engram_core::types::session::SessionSpec {
+                image: "test/image:v1".into(),
+                mode: Default::default(),
+            })
+            .await
+            .unwrap();
+        let host = HostId::from(uuid::Uuid::from_u128(1));
+        meta.assign_session_host(session, Some(host)).await.unwrap();
+        let call = |mint_source| {
+            refresh_inject(
+                State(state.clone()),
+                Path((host, session)),
+                Json(RefreshInjectRequest {
+                    mint_source,
+                    purpose: CredentialPurpose::new("cloud_sql_login"),
+                }),
+            )
+        };
+
+        for (index, mint_source) in [
+            CredentialMintSource::Federated {
+                connection_id: "conn-new".into(),
+                provider: "gcp".into(),
+            },
+            CredentialMintSource::Connection {
+                connection_id: "conn-old".into(),
+                provider: "gcp".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = call(mint_source).await.unwrap();
+            assert_eq!(response.header_name, "");
+            assert_eq!(response.secret, format!("tok-{}", index + 1));
+            assert_eq!(
+                response.expires_at,
+                FAKE_BROKER_EXPIRY.parse::<DateTime<Utc>>().unwrap()
+            );
+        }
+        let requests = broker.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| (
+                    request.body["connectionId"].as_str().unwrap(),
+                    request.body["purpose"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("conn-new", "cloud_sql_login"),
+                ("conn-old", "cloud_sql_login")
+            ]
+        );
+
+        for local in [
+            CredentialMintSource::OauthConnector {
+                connection_id: "conn-linear".into(),
+                provider: "linear".into(),
+            },
+            CredentialMintSource::Connection {
+                connection_id: "conn-github".into(),
+                provider: "github".into(),
+            },
+        ] {
+            assert!(matches!(call(local).await, Err(ApiError::BadRequest(_))));
+        }
+        assert_eq!(broker.requests().len(), 2);
     }
 
     /// Heartbeats within one window share a read; the next window reads
@@ -1952,28 +2131,6 @@ mod tests {
         assert!(ingest_span(session_id, &chunk, None).is_none());
         assert!(!ingest_span(session_id, &chunk, Some(traceparent)).is_none());
         assert!(!ingest_span(session_id, &idle, None).is_none());
-    }
-
-    /// ADR 0116 A-D2 wire pin: the coordinator's `HandoffMarker` mirror
-    /// must decode exactly what `engram_host_core::shutdown::HandoffMarker`
-    /// serializes — the shapes are deliberately duplicated (the coord only
-    /// OBSERVES the marker), so this JSON literal is the interop contract.
-    /// A field rename on either side fails here, not in a mixed fleet.
-    #[test]
-    fn handoff_marker_wire_shape_is_pinned() {
-        let from_host = r#"{
-            "declared_at_unix_ms": 1765432100000,
-            "ttl_secs": 600,
-            "resident_sandboxes": 4
-        }"#;
-        let m: HandoffMarker = serde_json::from_str(from_host).expect("decode host marker");
-        assert_eq!(m.declared_at_unix_ms, 1_765_432_100_000);
-        assert_eq!(m.ttl_secs, 600);
-        assert_eq!(m.resident_sandboxes, 4);
-        // Legacy host (no resident count field) decodes with the default.
-        let minimal = r#"{"declared_at_unix_ms": 1, "ttl_secs": 2}"#;
-        let m: HandoffMarker = serde_json::from_str(minimal).expect("decode minimal");
-        assert_eq!(m.resident_sandboxes, 0);
     }
 
     use engram_core::types::session::SessionMode;
@@ -2046,6 +2203,7 @@ mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         }
     }
 

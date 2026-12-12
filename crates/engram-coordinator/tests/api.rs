@@ -39,8 +39,7 @@ async fn build_app(meta: Arc<SimMetadataStore>) -> axum::Router {
 }
 
 /// Like `build_app` but seeds the bearer-token allow-list. Used by the
-/// auth middleware tests; everything else relies on the default empty
-/// list (auth-disabled).
+/// auth middleware tests. Other fixtures explicitly enable the development bypass.
 fn build_app_with_tokens(meta: Arc<SimMetadataStore>, tokens: Vec<String>) -> axum::Router {
     let sandbox_dir = tempfile::tempdir().expect("sandbox tempdir").keep();
     let services = Services {
@@ -126,6 +125,7 @@ async fn build_forge_app() -> (
         entropy: Arc::new(engram_core::traits::OsEntropy),
     };
     let cfg = CoordinatorConfig {
+        allow_insecure_internal_auth: true,
         default_image_version: "warm-bootstrap".into(),
         ..CoordinatorConfig::default()
     };
@@ -322,6 +322,7 @@ impl TestFixture {
             entropy: Arc::new(engram_core::traits::OsEntropy),
         };
         let cfg = CoordinatorConfig {
+            allow_insecure_internal_auth: true,
             default_image_version: "warm-bootstrap".into(),
             ..CoordinatorConfig::default()
         };
@@ -399,12 +400,7 @@ fn json_request(method: Method, uri: &str, body: Value) -> Request<Body> {
 // Bearer-token middleware
 // ---------------------------------------------------------------------
 
-// ADR 0031: the deployment bearer no longer gates *human* routes — those are
-// authenticated by the principal layer (cookie / service-bearer / synthetic).
-// The bearer now guards only the `internal` control-plane router (host →
-// coord ingestion). These tests target an internal route (`/hosts/register`)
-// to exercise that gate. A separate test below confirms human routes are
-// principal-authed (synthetic admin → 200) regardless of the bearer.
+// The deployment bearer protects host ingestion and internal control routes.
 
 const INTERNAL_ROUTE: &str = "/api/v1/hosts/register";
 
@@ -554,4 +550,18 @@ async fn heartbeat_persist_failure_returns_5xx_not_swallowed_200() {
         StatusCode::OK,
         "healthy persist should ack 200",
     );
+}
+
+#[tokio::test]
+async fn empty_auth_configuration_rejects_internal_requests() {
+    let app = build_app_with_tokens(sim_meta(), vec![]);
+    let response = app
+        .oneshot(
+            Request::post("/api/v1/hosts/register")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

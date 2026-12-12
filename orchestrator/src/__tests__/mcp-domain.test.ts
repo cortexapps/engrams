@@ -159,6 +159,7 @@ test("MCP grants cannot become generic guest capabilities", async () => {
     config,
     enabled: true,
     isDefault: false,
+    genericOidcIssuer: true,
     testedAt: null,
     createdAt: new Date(0),
     updatedAt: new Date(0),

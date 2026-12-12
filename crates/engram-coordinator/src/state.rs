@@ -2664,9 +2664,8 @@ pub(crate) mod tests {
         }
 
         /// ADR 0073: derive the idle-scan candidate from the mock's own
-        /// session + event rows — the same "newest event" semantics the
-        /// PG lateral implements, so idle_detector tests exercise real
-        /// classification against realistic state.
+        /// session + event rows with the stores' `quiet_since`, so
+        /// idle_detector tests exercise real classification.
         async fn list_idle_scan_candidates(
             &self,
             _soft_ttl_secs: i64,
@@ -2677,13 +2676,16 @@ pub(crate) mod tests {
                 return Ok(Vec::new());
             }
             let events = self.events.lock();
-            let last = events.last();
+            let (quiet_since, last_event_kind) = engram_core::traits::metadata::quiet_since(
+                events.iter().rev().map(|e| (e.kind.as_str(), e.created_at)),
+                session.created_at,
+            );
             Ok(vec![engram_core::traits::metadata::IdleScanCandidate {
                 session_id: session.id,
                 sandbox_id: session.sandbox_id,
                 host_id: session.host_id,
-                last_event_at: last.map(|e| e.created_at).unwrap_or(session.created_at),
-                last_event_kind: last.map(|e| e.kind.clone()),
+                quiet_since,
+                last_event_kind,
                 shell_pinned_until: None,
             }])
         }
@@ -2717,8 +2719,16 @@ pub(crate) mod tests {
                 Err(MetaError::NotFound)
             }
         }
-        async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
-            Ok(vec![self.session.lock().clone()])
+        async fn list_active_sessions_with_labels(
+            &self,
+            selector: &engram_core::types::SessionLabels,
+        ) -> Result<Vec<Session>, MetaError> {
+            let session = self.session.lock().clone();
+            Ok(selector
+                .matches(&session.labels)
+                .then_some(session)
+                .into_iter()
+                .collect())
         }
         async fn transition_session(
             &self,
@@ -3369,6 +3379,25 @@ pub(crate) mod tests {
         async fn delete_session_secrets(&self, _: SessionId) -> Result<(), MetaError> {
             Ok(())
         }
+        async fn get_session_capabilities(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Vec<engram_core::types::capability::Capability>, engram_core::MetaError>
+        {
+            Ok(Vec::new())
+        }
+        async fn get_session_credential_values(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<engram_core::types::SessionSecrets>, engram_core::MetaError> {
+            Ok(None)
+        }
+        async fn get_session_integration_policy(
+            &self,
+            _: engram_core::SessionId,
+        ) -> Result<Option<String>, engram_core::MetaError> {
+            Ok(None)
+        }
 
         // ADR 0079: the op log — delegate to the reference in-memory
         // implementation so claim exclusion, epoch bumps, and fenced
@@ -3748,6 +3777,7 @@ pub(crate) mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3801,6 +3831,7 @@ pub(crate) mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3922,6 +3953,7 @@ pub(crate) mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let mini = Arc::new(MiniMeta::new(session));
         let meta: Arc<dyn MetadataStore> = mini.clone();
@@ -3981,6 +4013,7 @@ pub(crate) mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let sid = session.id;
         let mini = Arc::new(MiniMeta::new(session));

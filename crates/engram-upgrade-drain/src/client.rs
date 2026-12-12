@@ -195,7 +195,11 @@ impl Coordinator {
     pub async fn list_sessions(&self) -> Result<Vec<UpgradeSession>, DrainError> {
         let resp = read("list_sessions", || {
             let mut sessions = self.sessions.clone();
-            async move { sessions.list_sessions(app::ListSessionsRequest {}).await }
+            async move {
+                sessions
+                    .list_sessions(app::ListSessionsRequest::default())
+                    .await
+            }
         })
         .await?;
         resp.sessions

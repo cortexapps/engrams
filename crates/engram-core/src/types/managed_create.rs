@@ -111,8 +111,9 @@ impl ManagedCreation {
             )
             || ws
                 .sealed_secrets
-                .as_ref()
-                .is_some_and(|s| s.session_id != ws.session_id)
+                .iter()
+                .chain(&ws.sealed_credential_values)
+                .any(|s| s.session_id != ws.session_id)
             || ws
                 .oauth_binding
                 .as_ref()

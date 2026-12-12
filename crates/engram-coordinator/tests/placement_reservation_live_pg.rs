@@ -134,6 +134,7 @@ fn bare_write_set(
         mem_budget_mib,
         cpu_budget_vcpus,
         sealed_secrets: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -143,6 +144,7 @@ fn bare_write_set(
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     }
 }
 
@@ -353,6 +355,7 @@ async fn reserve_and_persist_create_commits_the_full_write_set_together() {
             key_id: "test-key".into(),
             created_at: Utc::now(),
         }),
+        sealed_credential_values: None,
         capabilities: vec![cap.clone()],
         integration_policy_json: Some(r#"{"network":{"allow_hosts":[]}}"#.into()),
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -362,6 +365,7 @@ async fn reserve_and_persist_create_commits_the_full_write_set_together() {
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     let disposition = meta
         .reserve_and_persist_create(ws, &[host], 0)

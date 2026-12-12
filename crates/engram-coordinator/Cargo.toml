@@ -17,6 +17,7 @@ name = "engram-coordinator"
 path = "src/main.rs"
 
 [dependencies]
+engram-heap-profile.workspace = true
 jsonwebtoken.workspace = true
 engram-tls.workspace = true
 engram-core.workspace = true

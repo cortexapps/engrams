@@ -1,3 +1,5 @@
+import type { MessageInitShape } from "@bufbuild/protobuf";
+import type { AddRegistryRequestSchema } from "@/gen/engram/app/v1/image_pb";
 import { useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Controller, useForm } from "react-hook-form";
@@ -241,10 +243,7 @@ function AddRegistryDialog() {
   const authKind = form.watch("authKind");
 
   const onSubmit = async (data: RegistryValues) => {
-    // Build the proto oneof auth field. MessageInitShape allows plain objects
-    // for message fields; we assert the type here to satisfy the compiler.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let auth: any;
+    let auth: MessageInitShape<typeof AddRegistryRequestSchema>["auth"];
     if (data.authKind === "static") {
       auth = {
         case: "static",

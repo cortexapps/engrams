@@ -175,6 +175,10 @@ mod publication_race {
         transition_session_created(session_id: SessionId, sandbox_id: SandboxId,) -> Result<u64, MetaError>;
         get_session(id: SessionId) -> Result<Session, MetaError>;
         list_active_sessions() -> Result<Vec<Session>, MetaError>;
+        list_active_sessions_with_labels(selector: &engram_core::types::labels::SessionLabels) -> Result<Vec<Session>, MetaError>;
+        get_session_capabilities(session_id: SessionId) -> Result<Vec<engram_core::types::Capability>, MetaError>;
+        get_session_credential_values(session_id: SessionId) -> Result<Option<SessionSecrets>, MetaError>;
+        get_session_integration_policy(session_id: SessionId) -> Result<Option<String>, MetaError>;
         reserve_and_persist_create(ws: SessionCreateWriteSet, candidates: &[HostId], affinity_len: usize,) -> Result<CreateDisposition, MetaError>;
         transition_session(id: SessionId, target: SessionState, disposition: BindingDisposition,) -> Result<SessionState, MetaError>;
         assign_session_host(id: SessionId, host_id: Option<HostId>,) -> Result<(), MetaError>;

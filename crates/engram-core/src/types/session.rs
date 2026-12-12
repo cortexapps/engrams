@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use super::ids::{HostId, SandboxId, SessionId};
@@ -635,6 +636,11 @@ pub struct Session {
     /// operational fact, never user attribution.
     #[serde(default)]
     pub suggested_title: Option<String>,
+    /// Operator labels set at create; immutable. Written only from a
+    /// validated [`super::labels::SessionLabels`]; a read returns the stored
+    /// map and does not validate it again.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[cfg(test)]
@@ -1083,6 +1089,7 @@ mod tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let blob = serde_json::to_string(&original).unwrap();
         let back: Session = serde_json::from_str(&blob).unwrap();

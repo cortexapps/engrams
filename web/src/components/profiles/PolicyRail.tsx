@@ -92,7 +92,7 @@ export function PolicyRail({
             <div className="flex flex-col gap-1.5">
               {policy.credentials.map((cr, i) => {
                 const Icon =
-                  cr.kind === "mint"
+                  cr.kind === "mint" || cr.kind === "federated"
                     ? ShieldCheckIcon
                     : cr.kind === "literal"
                       ? KeyRoundIcon

@@ -20,7 +20,7 @@ import { CustomConnectorModal } from "@/components/integrations/CustomConnectorM
 import { ProviderCard } from "@/components/integrations/ProviderCard";
 import { McpConnections } from "@/components/integrations/McpConnections";
 import { CategoryFilter } from "@/components/integrations/CategoryFilter";
-import { GoogleCloudConnectDialog } from "@/components/integrations/GoogleCloudConnections";
+import { CreateConnectionDialog } from "@/components/integrations/ConnectionFormDialog";
 import { useConnectorViews, type ConnectorView } from "@/components/integrations/useConnectorViews";
 import { PageHeading } from "../page-heading";
 import { WebhookRegistrationsPanel } from "./WebhookRegistrationsPanel";
@@ -134,7 +134,10 @@ export function IntegrationsPanel() {
       <WebhookRegistrationsPanel />
 
       {connectView?.connectionModel === "named" && (
-        <GoogleCloudConnectDialog
+        <CreateConnectionDialog
+          provider={connectView.provider}
+          connectorName={connectView.name}
+          settings={connectView.settingDescriptors ?? []}
           open
           onOpenChange={(open) => {
             if (!open) setConnect(null);

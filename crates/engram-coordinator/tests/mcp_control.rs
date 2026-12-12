@@ -279,6 +279,8 @@ async fn control_listener_requires_tls_client_certificate_pin_and_protocol_one()
 
         meta.reserve_and_persist_create(
             engram_core::traits::SessionCreateWriteSet {
+                labels: Default::default(),
+                sealed_credential_values: None,
                 managed_boot_selection: None,
                 managed_initial_prompt: None,
                 managed_creation: Some(ManagedCreation {
@@ -504,6 +506,8 @@ async fn control_listener_requires_tls_client_certificate_pin_and_protocol_one()
             let policy_sid = engram_core::SessionId(uuid::Uuid::from_u128(1200));
             meta.reserve_and_persist_create(
                 engram_core::traits::SessionCreateWriteSet {
+                    labels: Default::default(),
+                    sealed_credential_values: None,
                     managed_boot_selection: None,
                     managed_initial_prompt: None,
                     managed_creation: None,

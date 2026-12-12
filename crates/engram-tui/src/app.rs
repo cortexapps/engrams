@@ -695,7 +695,6 @@ pub enum Screen {
 
 #[derive(Debug)]
 pub struct App {
-    pub screen: Screen,
     pub sessions: SessionList,
     pub attached: Option<Attached>,
     /// The palette overlay (Ctrl+P) reuses the session list with this
@@ -737,9 +736,16 @@ pub struct App {
 }
 
 impl App {
+    /// The attached session is the single source of screen state.
+    pub fn screen(&self) -> Screen {
+        match self.attached {
+            Some(_) => Screen::Attached,
+            None => Screen::Sessions,
+        }
+    }
+
     pub fn new(inline: bool, width: u16, height: u16) -> Self {
         App {
-            screen: Screen::Sessions,
             sessions: SessionList {
                 loading: true,
                 ..Default::default()
@@ -786,7 +792,7 @@ impl App {
     /// is on screen, 15 s for the terminal's records alone, doubled per
     /// failed load in a row up to a minute.
     pub fn poll_interval(&self) -> Duration {
-        let base = if self.screen == Screen::Sessions || self.palette {
+        let base = if self.screen() == Screen::Sessions || self.palette {
             5
         } else {
             15
@@ -797,7 +803,7 @@ impl App {
     /// Is anything showing the session list: the terminal's records, the
     /// list, or the palette?
     pub fn wants_poll(&self) -> bool {
-        self.program_status || self.screen == Screen::Sessions || self.palette
+        self.program_status || self.screen() == Screen::Sessions || self.palette
     }
 
     pub fn note(&mut self, text: impl Into<String>) {
@@ -828,7 +834,6 @@ impl App {
             .as_ref()
             .is_some_and(|a| a.session_id == session_id)
         {
-            self.screen = Screen::Attached;
             self.palette = false;
             return;
         }
@@ -848,7 +853,6 @@ impl App {
         self.attach_seq += 1;
         self.unseen = None;
         self.inbox.opened(session_id);
-        self.screen = Screen::Attached;
         self.palette = false;
         self.cmds.push(Cmd::Attach {
             session_id: session_id.to_string(),
@@ -861,7 +865,6 @@ impl App {
         }
         self.attach_seq += 1;
         self.unseen = None;
-        self.screen = Screen::Sessions;
         self.sessions.filter.clear();
         self.sessions.loading = true;
         self.cmds.push(Cmd::LoadSessions);
@@ -948,7 +951,7 @@ impl App {
                         NewStage::Prompt => ns.composer.paste(&text),
                         NewStage::Pick => ns.filter.push_str(text.trim()),
                     }
-                } else if self.screen == Screen::Attached && !self.palette {
+                } else if self.screen() == Screen::Attached && !self.palette {
                     if let Some(a) = &mut self.attached {
                         if let Some(sh) = a.shell.as_ref().filter(|s| s.focused && s.connected) {
                             let mut out = Vec::with_capacity(text.len() + 12);
@@ -973,9 +976,6 @@ impl App {
         let Some(a) = &mut self.attached else {
             return;
         };
-        if self.screen != Screen::Attached {
-            return;
-        }
         // The transcript row under the pointer, clamped into the rows
         // the last frame showed (a drag past the edge keeps selecting).
         let hit = |a: &Attached, clamp: bool| -> Option<(usize, u16, u16)> {
@@ -1054,7 +1054,7 @@ impl App {
             }
             return;
         }
-        if self.screen == Screen::Attached
+        if self.screen() == Screen::Attached
             && !self.palette
             && self
                 .attached
@@ -1093,7 +1093,7 @@ impl App {
         }
         if self.new_session.is_some() {
             self.new_session_key(action);
-        } else if self.screen == Screen::Sessions || self.palette {
+        } else if self.screen() == Screen::Sessions || self.palette {
             self.list_key(action);
         } else if self.attached.as_ref().is_some_and(|a| a.search.is_some()) {
             self.search_key(action);

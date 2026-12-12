@@ -74,6 +74,8 @@ pub async fn login(host: &str, status: &crate::status::Status) -> CliResult {
             "ENGRAMS_API_KEY is set — it would shadow any stored login. Unset it to use `auth login`.",
         );
     }
+    // Check the credential file before creating a new server-side key.
+    stored_credential(host)?;
     // A plain client for the non-RPC auth routes.
     let plain = Transport::new(host, Auth::None);
     let http = plain.http();
@@ -159,7 +161,7 @@ async fn whoami(host: &str, api_key: &str) -> Result<WhoAmIResponse, Error> {
 }
 
 pub async fn logout(host: &str) -> CliResult {
-    let Some(stored) = stored_credential(host) else {
+    let Some(stored) = stored_credential(host)? else {
         return fail(format!("no stored login for {host}"));
     };
     // Best-effort server-side revoke, authenticated by the key being revoked.
@@ -196,7 +198,7 @@ struct StatusJson<'a> {
 }
 
 pub async fn status(host: &str, json: bool) -> CliResult {
-    let key = resolve_api_key(host);
+    let key = resolve_api_key(host)?;
     let source = if env_api_key_set() {
         "ENGRAMS_API_KEY".to_string()
     } else {

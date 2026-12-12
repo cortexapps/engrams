@@ -109,10 +109,7 @@ pub(crate) struct BootInputs {
     /// both the live-request and queued-re-prepare paths, not because the
     /// boot pipeline binds it (it doesn't any more).
     pub capabilities: Vec<engram_core::types::Capability>,
-    /// ADR 0056 (B′): the orchestrator-compiled integration policy, if any. Its
-    /// inject `secret_ref`s are resolved host-side into the egress policy's
-    /// inject entries at boot. `None` on the queued/resume re-prepare for now
-    /// (persistence + re-inject is Phase 3b-2).
+    /// A queued boot reloads the saved policy and resolves its injects on the host.
     pub integration_policy: Option<engram_core::types::IntegrationPolicy>,
     /// ADR 0062: the selected harness name (catalog key). Issue #535 (b):
     /// persisted by `reserve_and_persist_create`, not the boot pipeline.
@@ -125,6 +122,10 @@ pub(crate) struct BootInputs {
     /// inner`'s shared shape; nothing downstream of `boot_prepared` reads it
     /// any more.
     pub deferred_session_secrets: Option<HashMap<String, String>>,
+    /// The PLAINTEXT values named by the policy's `session_value` entries, carried like
+    /// `deferred_session_secrets`: `boot_prepared` takes and seals them into
+    /// the write set. The boot reads the sealed row, never this field.
+    pub credential_values: Option<crate::session_credentials::CredentialValues>,
     /// The create-time initial prompt. Read ONCE by `create_session_core`
     /// (right after the session row commits) to enqueue it onto the durable
     /// outbox via `send_prompt_core` — the same path every follow-up uses
@@ -221,6 +222,7 @@ pub(crate) async fn boot_on_reserved_host(
         integration_policy,
         selected_harness: _,
         deferred_session_secrets: _,
+        credential_values: _,
         // The create-time prompt was enqueued to the outbox by
         // `create_session_core`; the boot pipeline no longer delivers it.
         prompt: _,
@@ -289,10 +291,7 @@ pub(crate) async fn boot_on_reserved_host(
         if let Some(a) = agent.as_mut() {
             crate::api::sessions::inject_harness_env(state, session_id, &mut a.env).await?;
         }
-        Ok::<_, ApiError>(
-            resolve_inject_entries(state, session_id, integration_policy.as_ref(), &image_ref)
-                .await,
-        )
+        resolve_inject_entries(state, session_id, integration_policy.as_ref(), &image_ref).await
     };
     // Issue #535 correction: neither `coord_prepare` nor `coord_finalize`
     // covers this join itself — `coord_finalize` only starts once it
@@ -384,8 +383,15 @@ pub(crate) async fn boot_on_reserved_host(
             .unwrap_or_default(),
         apps,
     };
-    let egress_policy =
-        assemble_egress_policy(state, session_id, sandbox_id, &network, resolved_policy).await;
+    let egress_policy = assemble_egress_policy(
+        state,
+        session_id,
+        sandbox_id,
+        fence,
+        &network,
+        resolved_policy,
+    )
+    .await?;
 
     // ADR 0099 H6 (site 1): a freshly minted epoch is threaded into BOTH
     // the AgentSpec stamp and the durable bind RPC below, and every fence
@@ -501,15 +507,6 @@ pub(crate) async fn boot_on_reserved_host(
     // the next thing that trips this is as invisible as the VZ boot race
     // was (a 2s guest-IP timeout that lost to a 2.5s guest boot; fixed in
     // `engram-sandbox-vz`'s `guest_endpoints`, which now waits).
-    if egress_policy.is_none()
-        && integration_policy
-            .as_ref()
-            .is_some_and(|p| p.managed_deny.is_some())
-    {
-        return Err(BootError::NotStarted(ApiError::BadRequest(
-            "managed policy requires an enforceable guest identity".into(),
-        )));
-    }
     let policy = egress_policy.unwrap_or_else(|| {
         tracing::warn!(
             %session_id,
@@ -682,15 +679,8 @@ fn map_restore_error(e: engram_core::SandboxError) -> ApiError {
     }
 }
 
-/// Issue #535 (c): the SANDBOX-INDEPENDENT half of what `build_egress_
-/// policy` used to compute inline — `injects` (`resolve_inject_entries`,
-/// which can round-trip an external mint provider) and `observes` are both
-/// resolved by the overlapped env/egress leg in `boot_on_reserved_host`,
-/// concurrently with the restore RPC, since neither needs a `sandbox_id`.
-/// This function is the remaining sandbox-DEPENDENT half: fetch `guest_ip`
-/// and assemble the final policy. `None` when the backend exposes no guest
-/// IP (process backend / some VZ configs) — the caller synthesizes an
-/// unspecified-IP fallback.
+/// Egress inputs resolved before the host provides the guest IP.
+#[derive(Default)]
 struct ResolvedEgressPolicy {
     managed_deny: Option<engram_core::types::managed_deny::ManagedDenyPolicy>,
     secrets: Vec<engram_core::types::egress::EgressSecretEntry>,
@@ -706,11 +696,23 @@ async fn assemble_egress_policy(
     state: &SharedState,
     session_id: SessionId,
     sandbox_id: SandboxId,
+    fence: SessionFence,
     network: &engram_core::types::image::NetworkPolicy,
     resolved: ResolvedEgressPolicy,
-) -> Option<engram_core::types::egress::SessionEgressPolicy> {
-    let guest_ip = state.services.host.guest_ip(sandbox_id).await?;
-    Some(engram_core::types::egress::SessionEgressPolicy {
+) -> Result<Option<engram_core::types::egress::SessionEgressPolicy>, BootError> {
+    let Some(guest_ip) = state.services.host.guest_ip(sandbox_id).await else {
+        if resolved.managed_deny.is_none() {
+            return Ok(None);
+        }
+        // The row is already Created. Fail it before binding the harness.
+        if let Err(error) = state.services.host.destroy(sandbox_id, fence).await {
+            tracing::warn!(%session_id, %sandbox_id, %error, "teardown after missing guest identity failed");
+        }
+        return Err(BootError::Started(ApiError::BadRequest(
+            "managed policy requires an enforceable guest identity".into(),
+        )));
+    };
+    Ok(Some(engram_core::types::egress::SessionEgressPolicy {
         managed_deny: resolved.managed_deny,
         session_id,
         sandbox_id,
@@ -730,7 +732,7 @@ async fn assemble_egress_policy(
         // substitutes per `EgressSecretEntry`. Kept Broker for the (vestigial)
         // wire field — substitution is driven by the entries, not this flag.
         secret_mode: engram_core::types::image::SecretMode::Broker,
-    })
+    }))
 }
 
 /// ADR 0080 (wire v13): the capture flavor of egress assembly — build the
@@ -843,45 +845,44 @@ pub(crate) fn build_observe_entries(
         .collect()
 }
 
-/// ADR 0056 (B′): resolve an integration policy's Plane-B injections into
-/// host-side egress entries. Each inject's `secret_ref` is resolved via the
-/// deployment `SecretStore` (the session's image ref is the lookup context);
-/// the resolved value rides the policy to the host, never to the orchestrator
-/// or guest. A ref that doesn't resolve is skipped + logged (the connector
-/// gates the request regardless, but without a credential it would fail
-/// upstream — so we drop it rather than inject an empty header).
-/// Lossy by design: a resolution failure (secret-store error, failed
-/// mint, a capabilities lookup error under a mint entry) skips that
-/// entry and the session boots with a reduced policy — the user is
-/// present to retry, and the mint refresh seam repairs stale entries
-/// on first use. Structurally invalid entries (no `mint_source` AND an
-/// empty `secret_ref` — the "mutually exclusive" invariant on
-/// `IntegrationInject` violated) are persistent config state: they are
-/// skipped before any store call and reported once, aggregated, not
-/// per-entry (prod 2026-08-03: 77 such entries logged 77 WARNs per
-/// resume and starved the retry machinery built for transients).
+/// Resolve the host-side inject entries. Capability read errors and a
+/// session value the session does not hold stop the boot. Other invalid
+/// entries and unavailable credentials are logged and omitted.
 pub(crate) async fn resolve_inject_entries(
     state: &SharedState,
     session_id: SessionId,
     integration_policy: Option<&engram_core::types::IntegrationPolicy>,
     image: &str,
-) -> Vec<engram_core::types::egress::EgressInjectEntry> {
+) -> Result<Vec<engram_core::types::egress::EgressInjectEntry>, ApiError> {
     let Some(policy) = integration_policy else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let structurally_invalid = policy
-        .injects
-        .iter()
-        .filter(|i| i.mint_source.is_none() && i.secret_ref.trim().is_empty())
-        .count();
+    let has_no_source = |i: &engram_core::types::IntegrationInject| {
+        i.mint_source.is_none() && i.session_value.is_none() && i.secret_ref.trim().is_empty()
+    };
+    let structurally_invalid = policy.injects.iter().filter(|i| has_no_source(i)).count();
     if structurally_invalid > 0 {
         tracing::warn!(
             %session_id,
             entries = structurally_invalid,
-            "integration policy carries inject entries with neither a \
-             mint_source nor a secret_ref; skipping them (policy-shape defect)",
+            "integration policy carries inject entries with no mint_source, \
+             session_value, or secret_ref; skipping them (policy-shape defect)",
         );
     }
+    // Opened only when an entry names one, so other sessions pay no KEK call.
+    let session_values = if policy.injects.iter().any(|i| i.session_value.is_some()) {
+        Some(
+            crate::session_credentials::load(state, session_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::Internal(
+                        "session policy names header values the session does not hold".into(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let (repo, image_tag) = {
         let (r, t) = engram_core::types::session::split_image_ref(image);
         (r.to_string(), t.to_string())
@@ -893,48 +894,38 @@ pub(crate) async fn resolve_inject_entries(
     // ADR 0056 amendment: mint entries scope their token to the session's bound
     // capabilities. Fetch them once, only when a mint entry is actually present.
     let caps = if policy.injects.iter().any(|i| i.mint_source.is_some()) {
-        match state
+        state
             .services
             .meta
             .get_session_capabilities(session_id)
-            .await
-        {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(%session_id, error = %e,
-                    "capabilities lookup failed; skipping mint injections");
-                None
-            }
-        }
+            .await?
     } else {
-        None
+        Vec::new()
     };
     let mut out = Vec::with_capacity(policy.injects.len());
     for inj in &policy.injects {
-        if inj.mint_source.is_none() && inj.secret_ref.trim().is_empty() {
+        if has_no_source(inj) {
             // Structurally invalid — aggregated warn above; never a
             // store call (an empty ref can resolve to nothing).
             continue;
         }
         let entry = if let Some(mint_source) = &inj.mint_source {
-            let Some(caps) = caps.as_deref() else {
-                continue;
-            };
             // Minted: the GATING is policy-owned (this entry's hosts/methods/paths),
             // but the HEADER (name + rendered value) is the integration's — so the
             // auth scheme is the provider's, not hardcoded by the policy compiler.
             // The scoped credential never enters the guest.
-            match mint_inject_header(state, session_id, mint_source, caps).await {
+            match mint_inject_header(state, session_id, mint_source, &caps).await {
                 Some((h, expires_at)) => {
                     // Connection mints return a pre-rendered header (name +
-                    // full value; template collapses to "{}"). Connector
-                    // OAuth returns the RAW token: the policy's own header
+                    // full value; template collapses to "{}"). The other
+                    // sources return the RAW token: the policy's own header
                     // name and template render around it, and a refresh only
                     // has to supply a new raw token.
                     let (header_name, header_template) = match mint_source {
                         CredentialMintSource::Connection { .. } => (h.name, "{}".to_string()),
                         CredentialMintSource::OauthConnector { .. }
-                        | CredentialMintSource::OauthUser { .. } => {
+                        | CredentialMintSource::OauthUser { .. }
+                        | CredentialMintSource::Federated { .. } => {
                             (inj.header_name.clone(), inj.header_template.clone())
                         }
                     };
@@ -962,6 +953,18 @@ pub(crate) async fn resolve_inject_entries(
                     continue;
                 }
             }
+        } else if let Some(key) = &inj.session_value {
+            // A value the API caller gave at create, from the sealed row.
+            let secret = session_values
+                .as_ref()
+                .and_then(|values| values.get(key))
+                .ok_or_else(|| {
+                    ApiError::Internal(format!(
+                        "session policy names header value `{key}`, which the session \
+                         does not hold"
+                    ))
+                })?;
+            static_inject_entry(inj, secret.to_string())
         } else {
             // Static secret: value from the SecretStore, header from the config.
             let secret = match crate::api::sessions::resolve_explicit_secret_ref(
@@ -988,35 +991,43 @@ pub(crate) async fn resolve_inject_entries(
                     continue;
                 }
             };
-            engram_core::types::egress::EgressInjectEntry {
-                secret,
-                header_name: inj.header_name.clone(),
-                header_template: inj.header_template.clone(),
-                allow_hosts: inj.hosts.clone(),
-                allow_host_patterns: Vec::new(),
-                methods: inj.methods.clone(),
-                path_globs: inj.path_globs.clone(),
-                // ADR 0059: a static-token connector can also gate GraphQL ops.
-                graphql_operation: inj.graphql_operation.clone(),
-                graphql_field: inj.graphql_field.clone(),
-                // WS4: a static secret is not refreshable (empty provider, no TTL).
-                mint_source: None,
-                expires_at: None,
-            }
+            static_inject_entry(inj, secret)
         };
         out.push(entry);
     }
-    out
+    Ok(out)
 }
 
-/// ADR 0056 amendment: resolve a connection's egress inject header — mint a
-/// credential scoped to the session's caps, then let the integration render it
-/// into a header (`Integration::inject_header`, e.g. github → `Bearer`). The
-/// scoped credential never enters the guest. Returns the rendered header AND the
-/// credential's `expires_at` (WS4: the egress proxy threads the TTL so it can
-/// re-mint before the token goes stale). `None` (logged) when the provider isn't
-/// resolvable, minting fails, or the credential isn't header-injectable (e.g. AWS
-/// SigV4).
+/// The host-side entry for a static value: a `secret_ref` or a session value.
+fn static_inject_entry(
+    inj: &engram_core::types::IntegrationInject,
+    secret: String,
+) -> engram_core::types::egress::EgressInjectEntry {
+    engram_core::types::egress::EgressInjectEntry {
+        secret,
+        header_name: inj.header_name.clone(),
+        header_template: inj.header_template.clone(),
+        allow_hosts: inj.hosts.clone(),
+        allow_host_patterns: Vec::new(),
+        methods: inj.methods.clone(),
+        path_globs: inj.path_globs.clone(),
+        // ADR 0059: a static-token connector can also gate GraphQL ops.
+        graphql_operation: inj.graphql_operation.clone(),
+        graphql_field: inj.graphql_field.clone(),
+        // WS4: a static secret is not refreshable (empty provider, no TTL).
+        mint_source: None,
+        expires_at: None,
+    }
+}
+
+/// Mint the credential of one inject entry. A local engine mints a credential
+/// scoped to the session's caps and renders it into a header
+/// (`Integration::inject_header`, e.g. github → `Bearer`). The orchestrator
+/// mints every other source; the OAuth and `Federated` sources give the raw
+/// token with an empty header name. The credential never enters the guest.
+/// The `expires_at` lets the egress proxy mint again before the token goes
+/// stale. `None` (logged) when the provider isn't resolvable, minting fails, or
+/// the credential isn't header-injectable (e.g. AWS SigV4).
 async fn mint_inject_header(
     state: &SharedState,
     session_id: SessionId,
@@ -1104,9 +1115,28 @@ async fn mint_inject_header(
                 }
             };
         }
+        CredentialMintSource::Federated { connection_id, .. } => {
+            let (token, expires_at) = mint_remote_connection_credential(
+                state,
+                session_id,
+                connection_id,
+                engram_core::types::integration::CredentialPurpose::api(),
+            )
+            .await?;
+            return Some((
+                engram_core::traits::InjectHeader {
+                    name: String::new(),
+                    value: token,
+                },
+                expires_at,
+            ));
+        }
     };
-    if provider == "gcp" {
-        return mint_remote_connection_inject_header(session_id, connection_id).await;
+    // The orchestrator mints a `Connection` entry of a provider with no local
+    // engine. The entry holds no header template, so the header is rendered
+    // here.
+    if !state.integrations.has_local_provider(provider) {
+        return mint_remote_connection_inject_header(state, session_id, connection_id).await;
     }
     let engine = state
         .integrations
@@ -1191,6 +1221,7 @@ fn connection_broker_client() -> &'static reqwest::Client {
 /// credential. Provider-specific exchange stays behind that broker. The
 /// credential travels only between host-side processes.
 async fn mint_remote_connection_inject_header(
+    state: &SharedState,
     session_id: SessionId,
     connection_id: &str,
 ) -> Option<(
@@ -1198,6 +1229,7 @@ async fn mint_remote_connection_inject_header(
     chrono::DateTime<chrono::Utc>,
 )> {
     let (token, expires_at) = mint_remote_connection_credential(
+        state,
         session_id,
         connection_id,
         engram_core::types::integration::CredentialPurpose::api(),
@@ -1214,29 +1246,21 @@ async fn mint_remote_connection_inject_header(
 
 /// Mint one raw connection credential for a fixed host-only use.
 pub(crate) async fn mint_remote_connection_credential(
+    state: &SharedState,
     session_id: SessionId,
     connection_id: &str,
     purpose: engram_core::types::integration::CredentialPurpose,
 ) -> Option<(String, chrono::DateTime<chrono::Utc>)> {
-    let base = match std::env::var("ENGRAM_ORCHESTRATOR_INTERNAL_URL") {
-        Ok(value) if !value.trim().is_empty() => value.trim_end_matches('/').to_string(),
-        _ => {
-            tracing::warn!("connection credential mint requested but ENGRAM_ORCHESTRATOR_INTERNAL_URL is unset");
-            return None;
-        }
-    };
-    let bearer = match std::env::var("ENGRAM_CONNECTION_BROKER_BEARER") {
-        Ok(value) if !value.trim().is_empty() => value,
-        _ => {
-            tracing::warn!(
-                "connection credential mint requested but no broker bearer is configured"
-            );
-            return None;
-        }
+    let Some(broker) = state.integrations.remote() else {
+        tracing::warn!(
+            "connection credential mint requested but the orchestrator broker is not configured \
+             (ENGRAM_ORCHESTRATOR_INTERNAL_URL, ENGRAM_CONNECTION_BROKER_BEARER)"
+        );
+        return None;
     };
     let response = match connection_broker_client()
-        .post(format!("{base}/internal/v1/integrations/credentials/mint"))
-        .bearer_auth(bearer.trim())
+        .post(broker.mint_url())
+        .bearer_auth(broker.bearer())
         .json(&ConnectionBrokerRequest {
             session_id: session_id.to_string(),
             connection_id,
@@ -1288,46 +1312,26 @@ pub(crate) async fn mint_remote_connection_credential(
     }
 }
 
-/// WS4: re-mint the egress inject header for a single provider on demand — the
-/// reusable core the proxy-refresh route (`POST /hosts/:id/sessions/:sid/
-/// inject/refresh`) runs when the proxy's minted credential nears expiry. Fetches
-/// the session's bound capabilities (the same scope `resolve_inject_entries` uses
-/// at boot) and re-runs the mint. Returns the freshly rendered header + its new
-/// `expires_at`, or `None` on any lookup or mint failure — the
-/// proxy then keeps the stale secret rather than failing the request.
+/// Refresh an inject credential with the session's bound capabilities.
+/// Metadata errors stop the refresh before any credential is minted.
 pub(crate) async fn refresh_inject_header(
     state: &SharedState,
     session_id: SessionId,
     source: &CredentialMintSource,
-) -> Option<(
-    engram_core::traits::InjectHeader,
-    chrono::DateTime<chrono::Utc>,
-)> {
-    let caps = match state
+) -> Result<
+    Option<(
+        engram_core::traits::InjectHeader,
+        chrono::DateTime<chrono::Utc>,
+    )>,
+    ApiError,
+> {
+    let caps = state
         .services
         .meta
         .get_session_capabilities(session_id)
-        .await
-    {
-        Ok(caps) => caps,
-        Err(e) => {
-            tracing::warn!(%session_id, error = %e,
-                "capabilities lookup failed; refusing mint refresh");
-            return None;
-        }
-    };
-    mint_inject_header(state, session_id, source, &caps).await
+        .await?;
+    Ok(mint_inject_header(state, session_id, source, &caps).await)
 }
-
-// Issue #535 (b): `persist_integration_policy` (ADR 0056 B′) retired — the
-// compiled policy is now serialized once in `boot_prepared` and persisted by
-// `reserve_and_persist_create`'s transaction, alongside the row and every
-// other satellite. `MetadataStore::bind_session_integration_policy` stays on
-// the trait (still directly exercised by the checkpoint/reconcile PG tests).
-
-// ADR 0057: `egress_secret_entries` (manifest-secret → egress pairing) is
-// retired — the per-secret broker entries are built in
-// `crate::api::sessions::resolve_policy_secrets` from the session policy.
 
 #[cfg(test)]
 mod capture_egress_tests {
@@ -1425,14 +1429,14 @@ mod capture_egress_tests {
 
 #[cfg(test)]
 pub(crate) mod credential_tests {
-    use std::sync::Arc;
-
+    use super::*;
     use engram_core::traits::{Clock, CredentialHint, Integration, ScopedCredential};
-    use engram_core::types::{Capability, IntegrationPolicy, Session, SessionMode, SessionState};
+    use engram_core::types::integration::{IntegrationInject, IntegrationPolicy};
+    use engram_core::types::{Capability, Session, SessionMode, SessionState};
+    use engram_core::MetadataStore;
     use engram_sim::{SimClock, SimEntropy, SimMetadataStore};
     use parking_lot::Mutex;
-
-    use super::*;
+    use std::sync::Arc;
 
     pub(crate) fn fixture() -> (
         SharedState,
@@ -1456,6 +1460,7 @@ pub(crate) mod credential_tests {
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
+            labels: Default::default(),
         };
         let (mut state, _, dir) = crate::state::tests::build_state_for_session(session.clone());
         let app = Arc::get_mut(&mut state).unwrap();
@@ -1464,6 +1469,40 @@ pub(crate) mod credential_tests {
         app.services.entropy = entropy;
         app.boot_bundles = Arc::new(crate::boot_bundle::BootBundleCache::new(clock));
         (state, meta, session, dir)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_guest_identity_is_terminal_for_a_created_session_with_managed_denies() {
+        let (state, _meta, session, _dir) = fixture();
+        // The host lost the sandbox after restore. Its route still exists.
+        let sandbox = SandboxId::from(uuid::Uuid::from_u128(72));
+        let host = state.host_registry.host_ids()[0];
+        state.host_registry.record_sandbox_owner(sandbox, host);
+        let fence = SessionFence::new(session.id, 1);
+        let network = Default::default();
+        let assemble = |managed_deny| {
+            assemble_egress_policy(
+                &state,
+                session.id,
+                sandbox,
+                fence,
+                &network,
+                ResolvedEgressPolicy {
+                    managed_deny,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(matches!(assemble(None).await, Ok(None)));
+        assert_eq!(state.host_registry.host_of(sandbox), Some(host));
+        let deny =
+            engram_core::types::managed_deny::ManagedDenyPolicy::new(1, ["managed.example".into()])
+                .unwrap();
+        assert!(matches!(
+            assemble(Some(deny)).await,
+            Err(BootError::Started(ApiError::BadRequest(_)))
+        ));
+        assert_eq!(state.host_registry.host_of(sandbox), None);
     }
 
     #[derive(Default)]
@@ -1523,45 +1562,368 @@ pub(crate) mod credential_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn capability_read_failure_skips_mint_but_keeps_static_injection() {
+    async fn capability_read_failure_stops_boot_and_refresh_mints() {
         let (mut state, meta, session, _dir) = fixture();
         let mint = install_mint(&mut state);
         meta.set_outage(true);
-        let entries =
-            resolve_inject_entries(&state, session.id, Some(&policy()), &session.image).await;
-        assert!(
-            mint.0.lock().is_empty(),
-            "failed scope reads must never invoke the mint"
-        );
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].secret, "static-token");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn capability_read_failure_prevents_refresh_mint() {
-        let (mut state, meta, session, _dir) = fixture();
-        let mint = install_mint(&mut state);
-        meta.set_outage(true);
-        assert!(refresh_inject_header(&state, session.id, &mint_source())
-            .await
-            .is_none());
+        assert!(matches!(
+            resolve_inject_entries(&state, session.id, Some(&policy()), &session.image).await,
+            Err(ApiError::Internal(_))
+        ));
+        assert!(matches!(
+            refresh_inject_header(&state, session.id, &mint_source()).await,
+            Err(ApiError::Internal(_))
+        ));
         assert!(mint.0.lock().is_empty());
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn successful_empty_capabilities_still_allow_boot_and_refresh_mints() {
-        let (mut state, _meta, session, _dir) = fixture();
-        let mint = install_mint(&mut state);
-        let entries =
-            resolve_inject_entries(&state, session.id, Some(&policy()), &session.image).await;
+        meta.set_outage(false);
+        let entries = resolve_inject_entries(&state, session.id, Some(&policy()), &session.image)
+            .await
+            .unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].secret, "Bearer minted-token");
+        assert_eq!(entries[1].secret, "static-token");
         assert!(refresh_inject_header(&state, session.id, &mint_source())
             .await
+            .unwrap()
             .is_some());
         assert_eq!(
             mint.0.lock().as_slice(),
             &[Vec::<Capability>::new(), Vec::new()]
         );
+    }
+
+    /// A session's `session_value` entries resolve from its sealed row, and every
+    /// resolve (the first boot, a resume, or a teleport, on this coordinator
+    /// or another one with the same KEK) gives the same entries.
+    #[tokio::test]
+    async fn session_values_resolve_from_the_sealed_row() {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let state = crate::test_support::sim_state(meta.clone(), clock.clone());
+        let policy = IntegrationPolicy {
+            injects: vec![IntegrationInject {
+                hosts: vec!["git.example.test".into()],
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                secret_ref: String::new(),
+                mint_source: None,
+                session_value: Some("GIT_AUTH".into()),
+                methods: Vec::new(),
+                path_globs: Vec::new(),
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+            }],
+            network: engram_core::types::image::NetworkPolicy {
+                allow_hosts: vec!["git.example.test".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut secrets = Some(HashMap::from([(
+            "GIT_AUTH".to_string(),
+            "Basic dXNlcjp0MQ==".to_string(),
+        )]));
+        let values = crate::session_credentials::take(Some(&policy), &mut secrets).unwrap();
+        let session = SessionId::from(uuid::Uuid::from_u128(11));
+
+        // Before the row exists, a policy that names a value stops the boot.
+        assert!(matches!(
+            resolve_inject_entries(&state, session, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
+
+        let sealed = crate::session_credentials::seal(&state, session, &values.unwrap())
+            .await
+            .unwrap();
+        assert!(!sealed
+            .ciphertext
+            .windows(b"dXNlcjp0MQ==".len())
+            .any(|w| w == b"dXNlcjp0MQ=="));
+        let write_set =
+            |session_id: SessionId, sealed: engram_core::types::registry::SessionSecrets| {
+                engram_core::traits::SessionCreateWriteSet {
+                    managed_boot_selection: None,
+                    managed_initial_prompt: None,
+                    managed_creation: None,
+                    mcp_policy: None,
+                    session_id,
+                    spec: engram_core::types::SessionSpec {
+                        image: "test/image:v1".into(),
+                        mode: Default::default(),
+                    },
+                    mem_budget_mib: 1024,
+                    cpu_budget_vcpus: 1,
+                    sealed_secrets: None,
+                    sealed_credential_values: Some(sealed),
+                    capabilities: Vec::new(),
+                    integration_policy_json: Some(serde_json::to_string(&policy).unwrap()),
+                    runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                    ),
+                    oauth_binding: None,
+                    labels: Default::default(),
+                }
+            };
+        meta.reserve_and_persist_create(write_set(session, sealed.clone()), &[], 0)
+            .await
+            .unwrap();
+
+        // The row is bound to its session: the same bytes stored under
+        // another session's id do not open.
+        let other = SessionId::from(uuid::Uuid::from_u128(12));
+        let copied = engram_core::types::registry::SessionSecrets {
+            session_id: other,
+            ..sealed
+        };
+        meta.reserve_and_persist_create(write_set(other, copied), &[], 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            crate::session_credentials::load(&state, other).await,
+            Err(ApiError::Internal(_))
+        ));
+        assert!(matches!(
+            resolve_inject_entries(&state, other, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
+
+        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+            .await
+            .unwrap();
+        assert_eq!(
+            entries,
+            vec![engram_core::types::egress::EgressInjectEntry {
+                secret: "Basic dXNlcjp0MQ==".into(),
+                header_name: "Authorization".into(),
+                header_template: "{}".into(),
+                allow_hosts: vec!["git.example.test".into()],
+                allow_host_patterns: Vec::new(),
+                methods: Vec::new(),
+                path_globs: Vec::new(),
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+                mint_source: None,
+                expires_at: None,
+            }]
+        );
+
+        // A second coordinator (fresh state, same store and KEK) rebuilds
+        // the same entries from the persisted policy.
+        let restarted = crate::test_support::sim_state(meta.clone(), clock.clone());
+        let persisted = crate::api::sessions::load_session_policy(&restarted, session)
+            .await
+            .unwrap();
+        assert_eq!(persisted.as_ref(), Some(&policy));
+        assert_eq!(
+            resolve_inject_entries(&restarted, session, persisted.as_ref(), "test/image:v1")
+                .await
+                .unwrap(),
+            entries
+        );
+
+        // Once the session ends, its values are gone.
+        meta.transition_session(
+            session,
+            engram_core::types::session::SessionState::Failed,
+            engram_core::types::session::BindingDisposition::Detach,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_inject_entries(&state, session, Some(&policy), "test/image:v1").await,
+            Err(ApiError::Internal(_))
+        ));
+    }
+
+    use crate::test_support::{FakeConnectionBroker, FAKE_BROKER_BEARER, FAKE_BROKER_EXPIRY};
+
+    const SESSION: u128 = 7;
+
+    fn state_with(integrations: crate::integrations::IntegrationBroker) -> SharedState {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let mut state = crate::test_support::sim_state(meta, clock);
+        Arc::get_mut(&mut state).unwrap().integrations = integrations;
+        state
+    }
+
+    fn policy_with(
+        source: &CredentialMintSource,
+        header_name: &str,
+        header_template: &str,
+    ) -> IntegrationPolicy {
+        IntegrationPolicy {
+            injects: vec![IntegrationInject {
+                hosts: vec!["api.example.com".into()],
+                header_name: header_name.into(),
+                header_template: header_template.into(),
+                secret_ref: String::new(),
+                mint_source: Some(source.clone()),
+                session_value: None,
+                methods: vec![],
+                path_globs: vec![],
+                graphql_operation: String::new(),
+                graphql_field: String::new(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn api_mint_request(connection_id: &str) -> crate::test_support::FakeBrokerRequest {
+        crate::test_support::FakeBrokerRequest {
+            authorization: format!("Bearer {FAKE_BROKER_BEARER}"),
+            body: serde_json::json!({
+                "sessionId": SessionId::from(uuid::Uuid::from_u128(SESSION)).to_string(),
+                "connectionId": connection_id,
+                "purpose": "api",
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn federated_source_gets_the_raw_token_and_keeps_the_policy_header() {
+        let broker = FakeConnectionBroker::start().await;
+        let state = state_with(broker.integrations());
+        let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
+        let source = CredentialMintSource::Federated {
+            connection_id: "conn-entra".into(),
+            provider: "entra_graph".into(),
+        };
+        let policy = policy_with(&source, "X-Api-Token", "Token {}");
+
+        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].secret, "tok-1");
+        assert_eq!(entries[0].header_name, "X-Api-Token");
+        assert_eq!(entries[0].header_template, "Token {}");
+        assert_eq!(entries[0].mint_source, Some(source.clone()));
+        assert_eq!(
+            entries[0].expires_at,
+            Some(
+                FAKE_BROKER_EXPIRY
+                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .unwrap()
+            )
+        );
+
+        // A refresh supplies a new raw token; the proxy keeps the template.
+        let (header, expires_at) = refresh_inject_header(&state, session, &source)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.name, "");
+        assert_eq!(header.value, "tok-2");
+        assert_eq!(
+            expires_at,
+            FAKE_BROKER_EXPIRY
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        );
+
+        assert_eq!(
+            broker.requests(),
+            vec![
+                api_mint_request("conn-entra"),
+                api_mint_request("conn-entra")
+            ]
+        );
+    }
+
+    /// A `Connection` entry for a provider the orchestrator mints has no
+    /// template, so boot and refresh both give the rendered header.
+    #[tokio::test]
+    async fn connection_source_without_a_local_engine_gets_a_rendered_bearer_header() {
+        let broker = FakeConnectionBroker::start().await;
+        let state = state_with(broker.integrations());
+        let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
+        let source = CredentialMintSource::Connection {
+            connection_id: "conn-gcp".into(),
+            provider: "gcp".into(),
+        };
+        let policy = policy_with(&source, "", "");
+
+        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].secret, "Bearer tok-1");
+        assert_eq!(entries[0].header_name, "Authorization");
+        assert_eq!(entries[0].header_template, "{}");
+
+        let (header, _) = refresh_inject_header(&state, session, &source)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.name, "Authorization");
+        assert_eq!(header.value, "Bearer tok-2");
+
+        assert_eq!(
+            broker.requests(),
+            vec![api_mint_request("conn-gcp"), api_mint_request("conn-gcp")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_a_mint_kind_never_reaches_the_orchestrator_broker() {
+        let broker = FakeConnectionBroker::start().await;
+        // `github` has a mint kind and no configured secret.
+        let state = state_with(broker.integrations());
+        let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
+        let source = CredentialMintSource::Connection {
+            connection_id: "conn-github".into(),
+            provider: "github".into(),
+        };
+        let policy = policy_with(&source, "", "");
+
+        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+            .await
+            .unwrap();
+        assert!(entries.is_empty());
+        assert!(refresh_inject_header(&state, session, &source)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(broker.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_remote_mint_without_a_configured_broker_gives_no_entry() {
+        let state = state_with(crate::integrations::IntegrationBroker::new());
+        let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
+        for source in [
+            CredentialMintSource::Federated {
+                connection_id: "conn-entra".into(),
+                provider: "entra_graph".into(),
+            },
+            CredentialMintSource::Connection {
+                connection_id: "conn-gcp".into(),
+                provider: "gcp".into(),
+            },
+        ] {
+            let policy = policy_with(&source, "Authorization", "Bearer {}");
+            // No entry means the upstream host stays unreachable.
+            assert!(
+                resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(refresh_inject_header(&state, session, &source)
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 }

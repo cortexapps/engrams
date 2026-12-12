@@ -28,7 +28,7 @@ spec:
       hostPID: true
       # ADR 0044 K2: hostPID alone keeps the FC *process* alive across a pod
       # restart, but the VM's network plumbing — the veth host-side and the
-      # MASQUERADE/SNAT iptables — lives in the host-agent's network namespace.
+      # iptables rules — lives in the host-agent's network namespace.
       # In a pod-scoped netns that's torn down on delete, so the successor pod
       # can't reattach ("net slot reserve failed: netns gone"). hostNetwork
       # puts the host-agent (and everything it plumbs) in the NODE root netns,

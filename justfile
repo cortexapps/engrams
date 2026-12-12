@@ -10,7 +10,7 @@
 #   0024). `just bake-demo` bakes the Claude image; `just pull-kernel`
 #   fetches the right kernel.
 
-set shell := ["bash", "-cu"]
+set shell := ["bash", "-euo", "pipefail", "-c"]
 set dotenv-load := true
 
 # `just` with no args prints the recipe list.

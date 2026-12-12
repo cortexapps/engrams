@@ -17,6 +17,9 @@
 
 set -euo pipefail
 
+seed_output="$(mktemp)"
+trap 'rm -f "$seed_output"' EXIT
+
 EMULATOR="${STORAGE_EMULATOR_HOST:-http://localhost:4443}"
 S3_ENDPOINT="${ENGRAM_TEST_S3_ENDPOINT:-${ENGRAM_S3_ENDPOINT_URL:-}}"
 # Honor either env var so the script works in both contexts:
@@ -55,7 +58,7 @@ seed_gcs() {
     # POST the bucket. The `name` field is what the SDK references; the
     # `location` and `storageClass` defaults match what the prod-shape
     # tooling expects but are otherwise irrelevant under the emulator.
-    HTTP_STATUS=$(curl -sw '%{http_code}' -o /tmp/seed-buckets.out \
+    HTTP_STATUS=$(curl -sw '%{http_code}' -o "$seed_output" \
         -X POST "${EMULATOR}/storage/v1/b?project=engram-dev" \
         -H 'Content-Type: application/json' \
         -d "{\"name\":\"${BUCKET}\"}" || true)
@@ -69,7 +72,7 @@ seed_gcs() {
             ;;
         *)
             echo "seed-buckets: unexpected status ${HTTP_STATUS} from emulator:" >&2
-            cat /tmp/seed-buckets.out >&2
+            cat "$seed_output" >&2
             exit 1
             ;;
     esac

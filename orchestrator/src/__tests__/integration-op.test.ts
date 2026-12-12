@@ -16,6 +16,9 @@ import {
   invalidateIntegrationClient,
 } from "../integrations/clients.ts";
 import { invalidateRegistry } from "../connectors/registry.ts";
+import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
+import type { GuardedRequest } from "../integrations/guarded-https.ts";
+import type { MintIdentity } from "../integrations/oidc.ts";
 import {
   RunIntegrationOpResponseSchema,
   ResolveIntegrationCredentialResponseSchema,
@@ -199,5 +202,104 @@ describe("runIntegrationOp — the settings facet picks the host", () => {
     );
     expect(asked).toBe(0);
     expect(calls.run[0]!.host).toBe("api.datadoghq.com");
+  });
+});
+
+describe("a federated connector outside a session", () => {
+  beforeEach(() => invalidateRegistry());
+
+  const settings = {
+    tenant_id: "11111111-1111-4111-8111-111111111111",
+    client_id: "22222222-2222-4222-8222-222222222222",
+  };
+  const withScope = (subjectScope: string) => ({
+    ...entraGraph,
+    credential: { ...entraGraph.credential, federated: { ...entraGraph.credential.federated, subjectScope } },
+  });
+
+  /** `connectionId` is distinct in each test: the token cache is process-wide. */
+  function deps(connectionId: string, config: unknown = entraGraph) {
+    const identities: MintIdentity[] = [];
+    const requests: GuardedRequest[] = [];
+    const { client, calls } = fakeClient();
+    return {
+      identities,
+      requests,
+      calls,
+      deps: {
+        connectors: { list: async () => [{ provider: "entra_graph", config }] },
+        integrationOp: client,
+        settingsFor: async () => settings,
+        connectionIdFor: async () => connectionId,
+        now: () => new Date("2026-07-31T12:00:00Z"),
+        federated: {
+          async mint(_connection: unknown, identity: MintIdentity) {
+            identities.push(identity);
+            return { token: `access-${identities.length}`, expiresAt: new Date("2026-07-31T12:30:00Z") };
+          },
+        },
+        https: async (request: GuardedRequest) => {
+          requests.push(request);
+          return { status: 200, body: '{"value":[]}', contentType: "application/json" };
+        },
+      },
+    };
+  }
+
+  test("a connection subject mints in process and reuses the token", async () => {
+    const h = deps("connection-a");
+    const first = await runIntegrationOp("entra_graph", { method: "GET", path: "/v1.0/users" }, h.deps);
+    expect(first.status).toBe(200);
+    expect(new TextDecoder().decode(first.body)).toBe('{"value":[]}');
+    await runIntegrationOp("entra_graph", { method: "POST", path: "/v1.0/users", body: "{}" }, h.deps);
+    // The coordinator holds no secret for this connector, so it gets no call.
+    expect(h.calls.run).toHaveLength(0);
+    expect(h.identities).toHaveLength(1);
+    expect(h.identities[0]).toMatchObject({ connectionId: "connection-a", profileId: null });
+    expect(h.requests).toEqual([
+      {
+        url: "https://graph.microsoft.com/v1.0/users",
+        method: "GET",
+        headers: { Authorization: "Bearer access-1" },
+      },
+      {
+        url: "https://graph.microsoft.com/v1.0/users",
+        method: "POST",
+        headers: { Authorization: "Bearer access-1", "content-type": "application/json" },
+        body: "{}",
+      },
+    ]);
+  });
+
+  test("a request path with no leading slash is refused before a mint", async () => {
+    const h = deps("connection-path");
+    await expect(
+      runIntegrationOp("entra_graph", { method: "GET", path: ".example.org/x" }, h.deps),
+    ).rejects.toThrow('must start with "/"');
+    expect(h.identities).toHaveLength(0);
+    expect(h.requests).toHaveLength(0);
+  });
+
+  test("the raw credential is a bearer token with its expiry", async () => {
+    const h = deps("connection-b");
+    const credential = await resolveIntegrationCredential("entra_graph", h.deps);
+    expect(asBearer(credential)).toBe("access-1");
+    expect(credential.expiresAt).toBe("2026-07-31T12:30:00.000Z");
+    expect(h.calls.resolve).toHaveLength(0);
+  });
+
+  test("a session or profile subject has no identity outside a session", async () => {
+    for (const scope of ["session", "profile"]) {
+      invalidateRegistry();
+      const h = deps(`connection-${scope}`, withScope(scope));
+      await expect(
+        runIntegrationOp("entra_graph", { method: "GET", path: "/v1.0/users" }, h.deps),
+      ).rejects.toThrow(`has one identity for each ${scope}`);
+      await expect(resolveIntegrationCredential("entra_graph", h.deps)).rejects.toThrow(
+        `has one identity for each ${scope}`,
+      );
+      expect(h.identities).toHaveLength(0);
+      expect(h.requests).toHaveLength(0);
+    }
   });
 });

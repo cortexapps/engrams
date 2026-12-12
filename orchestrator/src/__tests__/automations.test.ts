@@ -1276,7 +1276,8 @@ describe("integration triggers + catalogs", () => {
         connections: {
           getDefault: async () => ({
             id: "conn-github", alias: "default", provider: "github", displayName: "GitHub (default)",
-            isDefault: true, config: {}, enabled: true, testedAt: null, createdAt: NOW, updatedAt: NOW,
+            isDefault: true, genericOidcIssuer: true, config: {}, enabled: true, testedAt: null,
+            createdAt: NOW, updatedAt: NOW,
           }),
         },
         integrationEvents: {

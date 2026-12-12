@@ -7,7 +7,7 @@ export interface ProfileIntegrationGrantLike {
 export interface ConnectorViewLike {
   provider: string;
   defaultConnectionId: string;
-  /** Named per-connection providers, such as Google Cloud (ADR 0109). */
+  /** A named connector: an administrator creates its connections. */
   connectionModel?: "named";
   capabilities: readonly { action: string }[];
 }
@@ -16,13 +16,10 @@ export interface ConnectorViewLike {
  * Project profile grants into the flat `provider:action[@resource]` capability
  * format the policy preview consumes.
  *
- * Default-connection providers match on the grant's `connectionId` ==
- * the provider's `defaultConnectionId`. Named-connection providers (Google
- * Cloud) mint one connection ID per connection, so the catalog cannot
- * enumerate them; a grant that matches no default connection is attributed to
- * the named provider that offers its operation. Without this arm the policy
- * rail and the launch receipt showed "No powers granted" on a profile that
- * can call Compute.
+ * A singleton connector matches on the grant's `connectionId` == its
+ * `defaultConnectionId`. A named connector has one ID per connection, which
+ * the member catalog does not list, so a grant that matches no default
+ * connection goes to the named connector that offers its operation.
  */
 export function defaultCapabilitiesForGrants(
   grants: readonly ProfileIntegrationGrantLike[],

@@ -28,11 +28,12 @@
 //! Postgres schema stores them as four columns rather than one packed
 //! BYTEA so they're individually queryable / auditable.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key};
 use async_trait::async_trait;
 use rand::rngs::SysRng;
 use rand::TryRng;
+use zeroize::Zeroizing;
 
 pub mod providers;
 
@@ -42,8 +43,7 @@ pub use providers::{EnvVarKeyProvider, GcpKmsProvider};
 ///
 /// Implementations are responsible for the master key's lifecycle:
 /// `EnvVarKeyProvider` reads from process env (key never persists past
-/// the process); `GcpKmsProvider` calls KMS so the master key never
-/// leaves the KMS at all.
+/// the process). KMS providers keep the master key in the KMS.
 #[async_trait]
 pub trait MasterKeyProvider: Send + Sync {
     /// Wrap a 32-byte DEK. The returned bytes are opaque — the
@@ -51,10 +51,8 @@ pub trait MasterKeyProvider: Send + Sync {
     async fn wrap(&self, dek: &[u8]) -> Result<Vec<u8>, CryptoError>;
 
     /// Unwrap a previously-wrapped DEK. Errors if the wrapped value
-    /// was produced by a different KEK or a different provider, or if
-    /// `key_id()` no longer matches what produced it (the caller can
-    /// detect rotation by comparing the row's `key_id` against this
-    /// method).
+    /// was produced by an incompatible KEK or provider. The caller checks
+    /// the stored `key_id` to detect rotation.
     async fn unwrap(&self, wrapped: &[u8]) -> Result<Vec<u8>, CryptoError>;
 
     /// Stable identifier for the active KEK. Stored alongside each
@@ -91,32 +89,43 @@ impl<'a> CredCipher<'a> {
     /// AES-256-GCM, wrap the DEK with the KEK, and tag the result
     /// with the active KEK's `key_id`.
     pub async fn seal(&self, plaintext: &[u8]) -> Result<SealedCred, CryptoError> {
-        // SysRng is `Send` (unit struct around the OS RNG). We avoid
-        // `rand::rng()` here because it returns a `!Send` handle,
-        // which would poison the future with `!Send` and break axum
-        // handlers that hold a `CredCipher` across an await point.
-        //
-        // rand 0.10 makes the OS RNG explicitly fallible: SysRng
-        // implements only `TryRng`, where 0.9's `OsRng` implemented
-        // the infallible `RngCore` and panicked internally on a failed
-        // syscall. Propagate instead — a DEK or nonce must never come
-        // from a degraded source, and both callers already handle
-        // `CryptoError`.
+        self.seal_with_aad(plaintext, &[]).await
+    }
+
+    /// [`Self::seal`] with associated data: the GCM tag also covers `aad`,
+    /// which is not stored. [`Self::open_with_aad`] succeeds only with the
+    /// same `aad`, so a row that binds an owner's id cannot be opened as
+    /// another owner's. An empty `aad` is the same as [`Self::seal`].
+    pub async fn seal_with_aad(
+        &self,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<SealedCred, CryptoError> {
+        // `SysRng` is `Send`; `rand::rng()` is not, and a `!Send` handle held
+        // here would make the future `!Send` for callers that await across it.
+        // The OS RNG is fallible: a DEK or nonce never comes from a degraded
+        // source, so its error propagates.
         let mut rng = SysRng;
 
-        let mut dek = [0u8; 32];
-        rng.try_fill_bytes(&mut dek)
+        let mut dek = Zeroizing::new([0u8; 32]);
+        rng.try_fill_bytes(&mut *dek)
             .map_err(|e| CryptoError::Provider(format!("OS RNG failed for DEK: {e}")))?;
         let mut nonce = [0u8; 12];
         rng.try_fill_bytes(&mut nonce)
             .map_err(|e| CryptoError::Provider(format!("OS RNG failed for nonce: {e}")))?;
 
-        let cipher = Aes256Gcm::new((&dek).into());
+        let cipher = Aes256Gcm::new((&*dek).into());
         let ciphertext = cipher
-            .encrypt((&nonce).into(), plaintext)
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
             .map_err(|_| CryptoError::Aead("encrypt"))?;
 
-        let wrapped_dek = self.kek.wrap(&dek).await?;
+        let wrapped_dek = self.kek.wrap(&*dek).await?;
 
         Ok(SealedCred {
             wrapped_dek,
@@ -130,15 +139,28 @@ impl<'a> CredCipher<'a> {
     /// can't be unwrapped (wrong KEK, corrupted bytes) or the GCM tag
     /// doesn't authenticate (tampered ciphertext / nonce).
     pub async fn open(&self, sealed: &SealedCred) -> Result<Vec<u8>, CryptoError> {
-        let dek = self.kek.unwrap(&sealed.wrapped_dek).await?;
-        // A DEK that is not exactly 32 bytes means the wrong KEK or a wrap
-        // format mismatch. `TryFrom` is the length check — it is the same
-        // condition the explicit comparison used to test.
+        self.open_with_aad(sealed, &[]).await
+    }
+
+    /// Reverse of [`Self::seal_with_aad`]; fails unless `aad` is the same.
+    pub async fn open_with_aad(
+        &self,
+        sealed: &SealedCred,
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let dek = Zeroizing::new(self.kek.unwrap(&sealed.wrapped_dek).await?);
+        // A DEK that is not 32 bytes means the wrong KEK or a wrap format mismatch.
         let key =
             <&Key<Aes256Gcm>>::try_from(&dek[..]).map_err(|_| CryptoError::DekLength(dek.len()))?;
         let cipher = Aes256Gcm::new(key);
         cipher
-            .decrypt((&sealed.nonce).into(), sealed.ciphertext.as_slice())
+            .decrypt(
+                (&sealed.nonce).into(),
+                Payload {
+                    msg: sealed.ciphertext.as_slice(),
+                    aad,
+                },
+            )
             .map_err(|_| CryptoError::Aead("decrypt"))
     }
 }
@@ -190,20 +212,10 @@ mod tests {
             .collect()
     }
 
-    /// A `SealedCred` produced by aes-gcm **0.10.3** — the version this
-    /// repo shipped before the 0.11 bump — must still open.
-    ///
-    /// Every other test in this module seals and opens with the same code,
-    /// so all of them would keep passing if an upgrade silently changed the
-    /// envelope's wire format. Rows already sealed in Postgres would then be
-    /// permanently unreadable, and nothing would say so. This test is the
-    /// only thing standing between that failure and a green build.
-    ///
-    /// The bytes below were generated by running the 0.10.3 encrypt path
-    /// against fixed inputs (KEK `00..1f`, DEK `42*32`, wrap nonce `11*12`,
-    /// DEK nonce `22*12`). Treat a failure here the way you would treat a
-    /// content-addressing digest failure: it is a data-migration problem,
-    /// never a new expected value to paste in.
+    /// Fixed ciphertext from aes-gcm 0.10.3 pins the persisted envelope format.
+    /// KEK is 00..1f, DEK is 42*32, and wrap/data nonces are 11*12 and 22*12.
+    /// A failure here means rows already sealed in Postgres no longer open:
+    /// fix the code, never the expected bytes.
     #[tokio::test]
     async fn opens_an_envelope_sealed_by_aes_gcm_0_10_3() {
         let kek = EnvVarKeyProvider::from_bytes(
@@ -250,6 +262,27 @@ mod tests {
 
         let opened = cipher.open(&sealed).await.unwrap();
         assert_eq!(opened, b"hunter2");
+    }
+
+    #[tokio::test]
+    async fn associated_data_must_match_to_open() {
+        let kek = EnvVarKeyProvider::from_bytes([2u8; 32], "test:v1");
+        let cipher = CredCipher::new(&kek);
+        let sealed = cipher.seal_with_aad(b"bound", b"owner-a").await.unwrap();
+        assert_eq!(
+            cipher.open_with_aad(&sealed, b"owner-a").await.unwrap(),
+            b"bound"
+        );
+        for other in [&b"owner-b"[..], &b""[..]] {
+            assert!(matches!(
+                cipher.open_with_aad(&sealed, other).await,
+                Err(CryptoError::Aead("decrypt"))
+            ));
+        }
+        assert!(cipher.open(&sealed).await.is_err());
+        // Empty associated data is the plain `seal`, so existing rows open.
+        let plain = cipher.seal(b"plain").await.unwrap();
+        assert_eq!(cipher.open_with_aad(&plain, b"").await.unwrap(), b"plain");
     }
 
     #[tokio::test]

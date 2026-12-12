@@ -1,5 +1,4 @@
-//! GCP cloud integrations. Today this is only the GKE node-pool
-//! scaler (`gke`); the per-host `CloudBackend` metadata reader that
-//! used to live here was unused and was removed.
+//! GCP cloud API clients and metadata authentication.
 
+pub mod auth;
 pub mod gke;

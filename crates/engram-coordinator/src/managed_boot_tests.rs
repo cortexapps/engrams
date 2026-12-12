@@ -306,6 +306,8 @@ async fn fixture() -> (
         },
     };
     let ws = engram_core::traits::SessionCreateWriteSet {
+        labels: Default::default(),
+        sealed_credential_values: None,
         managed_boot_selection: None,
         managed_creation: Some(creation.clone()),
         managed_initial_prompt: None,
@@ -913,6 +915,8 @@ async fn managed_boot_interruption_publishes_through_pg_listener() {
     let creation = sim.read_managed_creation(&key.creation).await.unwrap();
     meta.reserve_and_persist_create(
         engram_core::traits::SessionCreateWriteSet {
+            labels: Default::default(),
+            sealed_credential_values: None,
             managed_boot_selection: None,
             session_id: sid,
             spec: engram_core::types::SessionSpec {

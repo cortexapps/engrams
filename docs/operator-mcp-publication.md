@@ -1,5 +1,12 @@
 # Publish an external MCP operator configuration
 
+Before an upgrade, check for a custom connector or an ordinary connection with
+the provider key `mcp`. The migration job stops if it finds a conflict, even
+when external MCP is disabled. Keep the existing deployment running until the
+operator has moved the connector and its grants to a different key. Do not
+change provider keys during a mixed rollout. Existing managed MCP connections
+keep their provider key.
+
 The coordinator can run a separate operator mTLS listener. Its client CA and
 exact SHA-256 leaf pins identify the operator. Operator pins must not overlap
 with orchestrator pins. Shared operator-controlled PKI roots are allowed; the

@@ -822,6 +822,343 @@ async fn capture_job_scan_boundary(ctx: &Ctx) {
         .is_empty());
 }
 
+/// Labels written at create come back on `get_session` and the active
+/// list, and the label selector keeps only sessions that hold every given
+/// pair. The selector narrows the active set; it does not widen it (a
+/// queued session stays out). The queued, host-lost, evicting and parked
+/// lists return the same labels.
+async fn session_labels(ctx: &Ctx) {
+    use engram_core::types::labels::SessionLabels;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let meta = &ctx.meta;
+    let host = HostId::new();
+    meta.upsert_host(host_record(host, "conf-labels", ctx.clock.now_utc()))
+        .await
+        .unwrap();
+    let mut hb = heartbeat_fixture();
+    hb.utilization =
+        serde_json::from_value(serde_json::json!({"allocatable_mib": 8192})).expect("utilization");
+    meta.touch_host_heartbeat(host, hb).await.unwrap();
+
+    let labels = |pairs: &[(&str, &str)]| -> SessionLabels {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<BTreeMap<_, _>>()
+            .try_into()
+            .unwrap()
+    };
+    let ws = |sid: SessionId, labels: SessionLabels| {
+        engram_core::traits::metadata::SessionCreateWriteSet {
+            managed_boot_selection: None,
+            managed_initial_prompt: None,
+            managed_creation: None,
+            mcp_policy: None,
+            session_id: sid,
+            spec: spec("conf:labels"),
+            mem_budget_mib: 1024,
+            cpu_budget_vcpus: 1,
+            sealed_secrets: None,
+            sealed_credential_values: None,
+            capabilities: Vec::new(),
+            integration_policy_json: None,
+            runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            ),
+            oauth_binding: None,
+            labels,
+        }
+    };
+
+    let (a, b, c, queued) = (
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+    );
+    for (sid, l) in [
+        (a, labels(&[("team", "a"), ("job", "j1")])),
+        (b, labels(&[("team", "a"), ("job", "j2")])),
+        (c, SessionLabels::default()),
+    ] {
+        let d = meta
+            .reserve_and_persist_create(ws(sid, l), &[host], 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            d,
+            engram_core::traits::metadata::CreateDisposition::Placed(_)
+        ));
+    }
+    let d = meta
+        .reserve_and_persist_create(ws(queued, labels(&[("team", "a")])), &[], 0)
+        .await
+        .unwrap();
+    assert!(matches!(
+        d,
+        engram_core::traits::metadata::CreateDisposition::Queued
+    ));
+
+    assert_eq!(
+        meta.get_session(a).await.unwrap().labels,
+        labels(&[("team", "a"), ("job", "j1")]).as_map().clone()
+    );
+    assert!(meta.get_session(c).await.unwrap().labels.is_empty());
+
+    let ids = |selector: SessionLabels| async move {
+        meta.list_active_sessions_with_labels(&selector)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        ids(SessionLabels::default()).await,
+        BTreeSet::from([a, b, c])
+    );
+    assert_eq!(ids(labels(&[("team", "a")])).await, BTreeSet::from([a, b]));
+    assert_eq!(
+        ids(labels(&[("team", "a"), ("job", "j1")])).await,
+        BTreeSet::from([a])
+    );
+    assert!(ids(labels(&[("team", "b")])).await.is_empty());
+    assert!(ids(labels(&[("team", "a"), ("pr", "1")])).await.is_empty());
+
+    let listed_a = meta
+        .list_active_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == a)
+        .expect("a is active");
+    assert_eq!(listed_a.labels.get("job").map(String::as_str), Some("j1"));
+
+    // Every other read that returns a `Session` carries the same labels.
+    let labels_of = |sessions: Vec<engram_core::types::Session>, sid: SessionId| {
+        sessions
+            .into_iter()
+            .find(|s| s.id == sid)
+            .unwrap_or_else(|| panic!("{sid} listed"))
+            .labels
+    };
+    let queued_row = meta
+        .list_queued_sessions_fifo()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|q| q.session.id == queued)
+        .expect("queued listed");
+    assert_eq!(
+        queued_row.session.labels,
+        labels(&[("team", "a")]).as_map().clone()
+    );
+
+    let (host_lost, evicting, parked) = (SessionId::new(), SessionId::new(), SessionId::new());
+    for (sid, path) in [
+        (host_lost, &[SessionState::HostLost][..]),
+        (evicting, &[SessionState::Evicting][..]),
+        (parked, &[SessionState::Evicting, SessionState::Parked][..]),
+    ] {
+        meta.reserve_and_persist_create(ws(sid, labels(&[("job", "j3")])), &[host], 0)
+            .await
+            .unwrap();
+        for target in [SessionState::Created, SessionState::Active]
+            .iter()
+            .chain(path)
+        {
+            meta.transition_session(sid, *target, BindingDisposition::Retain)
+                .await
+                .unwrap();
+        }
+    }
+    let j3 = labels(&[("job", "j3")]).as_map().clone();
+    assert_eq!(
+        labels_of(meta.list_host_lost_sessions().await.unwrap(), host_lost),
+        j3
+    );
+    let evicting_sessions = meta
+        .list_evicting_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(labels_of(evicting_sessions, evicting), j3);
+    assert_eq!(
+        labels_of(meta.list_parked_sessions().await.unwrap(), parked),
+        j3
+    );
+}
+
+/// The sealed credential values ride the create transaction, read back
+/// byte for byte, are absent for a create that gave none, and survive
+/// non-terminal transitions. Every write of a terminal status deletes them
+/// in the same transaction, whichever store method makes it (`session_status_written` in
+/// PG, `SimDb::status_written` in the sim), and a deleted session row takes
+/// them along (PG: ON DELETE CASCADE).
+async fn session_credential_values(ctx: &Ctx) {
+    use engram_core::types::teleport::*;
+    let meta = &ctx.meta;
+    let host = HostId::new();
+    meta.upsert_host(host_record(host, "conf-egress-values", ctx.clock.now_utc()))
+        .await
+        .unwrap();
+    let mut hb = heartbeat_fixture();
+    hb.utilization =
+        serde_json::from_value(serde_json::json!({"allocatable_mib": 65536})).expect("utilization");
+    meta.touch_host_heartbeat(host, hb).await.unwrap();
+
+    let sealed = |sid: SessionId, byte: u8| engram_core::types::SessionSecrets {
+        session_id: sid,
+        wrapped_dek: vec![byte; 4],
+        nonce: vec![byte; 12],
+        ciphertext: vec![byte; 9],
+        key_id: format!("kek-{byte}"),
+        created_at: ctx.clock.now_utc(),
+    };
+    let held = |sid: SessionId| async move {
+        meta.get_session_credential_values(sid)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    // A placed create with values, optionally driven to Active.
+    let create = |byte: u8, active: bool| async move {
+        let sid = SessionId::new();
+        let d = meta
+            .reserve_and_persist_create(
+                credential_values_write_set(sid, Some(sealed(sid, byte))),
+                &[host],
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            d,
+            engram_core::traits::metadata::CreateDisposition::Placed(_)
+        ));
+        if active {
+            meta.transition_session_created(sid, engram_core::SandboxId::new())
+                .await
+                .unwrap();
+            meta.transition_session(sid, SessionState::Active, BindingDisposition::Retain)
+                .await
+                .unwrap();
+            assert!(
+                held(sid).await,
+                "a non-terminal transition keeps the values"
+            );
+        }
+        sid
+    };
+
+    let with = create(1, false).await;
+    let got = meta
+        .get_session_credential_values(with)
+        .await
+        .unwrap()
+        .expect("sealed values persisted");
+    let want = sealed(with, 1);
+    assert_eq!(got.session_id, with);
+    assert_eq!(got.wrapped_dek, want.wrapped_dek);
+    assert_eq!(got.nonce, want.nonce);
+    assert_eq!(got.ciphertext, want.ciphertext);
+    assert_eq!(got.key_id, want.key_id);
+
+    let without = SessionId::new();
+    meta.reserve_and_persist_create(credential_values_write_set(without, None), &[host], 0)
+        .await
+        .unwrap();
+    assert!(!held(without).await);
+
+    // `transition_session`: a boot that fails before the session runs.
+    meta.transition_session(with, SessionState::Failed, BindingDisposition::Detach)
+        .await
+        .unwrap();
+    assert!(!held(with).await, "failed");
+
+    // `fenced_transition_session`: host loss ends in dead.
+    let dead = create(2, true).await;
+    meta.fenced_transition_session(dead, 0, SessionState::Dead, BindingDisposition::Detach)
+        .await
+        .unwrap()
+        .expect("fence holds");
+    assert!(!held(dead).await, "dead");
+
+    // `fenced_transition_session_with_events`: the destroy op's completed.
+    let completed = create(3, true).await;
+    meta.fenced_transition_session_with_events(
+        completed,
+        0,
+        SessionState::Completed,
+        BindingDisposition::Detach,
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("fence holds");
+    assert!(!held(completed).await, "completed");
+
+    // `teleport_settle`: a failed teleport that leaves the session dead.
+    let req = teleport_admission_fixture_with(ctx, |sid| Some(sealed(sid, 4))).await;
+    let row = admit_teleport(ctx, req).await;
+    assert!(held(row.session_id).await);
+    assert!(meta
+        .teleport_settle(
+            row.id,
+            0,
+            TeleportSettle {
+                error: "lost".into(),
+                session: Some(SessionState::Dead),
+                entomb_source: false,
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        meta.get_session(row.session_id).await.unwrap().status,
+        SessionState::Dead
+    );
+    assert!(!held(row.session_id).await, "teleport settled dead");
+
+    let cascaded = create(5, false).await;
+    meta.delete_pending_session(cascaded).await.unwrap();
+    assert!(!held(cascaded).await, "deleted row");
+}
+
+fn credential_values_write_set(
+    sid: SessionId,
+    values: Option<engram_core::types::SessionSecrets>,
+) -> engram_core::traits::metadata::SessionCreateWriteSet {
+    engram_core::traits::metadata::SessionCreateWriteSet {
+        managed_boot_selection: None,
+        managed_initial_prompt: None,
+        managed_creation: None,
+        mcp_policy: None,
+        session_id: sid,
+        spec: spec("conf:egress-values"),
+        mem_budget_mib: 1024,
+        cpu_budget_vcpus: 1,
+        sealed_secrets: None,
+        sealed_credential_values: values,
+        capabilities: Vec::new(),
+        integration_policy_json: None,
+        runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+        oauth_binding: None,
+        labels: Default::default(),
+    }
+}
+
 /// Transition legality: illegal edges are Conflict, transitions return
 /// the PREVIOUS state, terminal states have no exits, missing rows are
 /// NotFound.
@@ -1104,6 +1441,7 @@ async fn queue_fifo(ctx: &Ctx) {
         mem_budget_mib: 1024,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -1113,6 +1451,7 @@ async fn queue_fifo(ctx: &Ctx) {
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     // No candidate hosts: both dispositions are Queued.
     let a = SessionId::new();
@@ -2596,15 +2935,23 @@ async fn gc_candidates_shard_range(ctx: &Ctx) {
         "a cutoff before first_seen_at excludes the shard's rows"
     );
 
-    // The limit caps the page.
-    let (lo, hi) = bounds(0x00);
-    assert_eq!(
-        meta.list_expired_gc_candidates_in_range(cutoff, &lo, &hi, 1)
+    // The limit caps the page, and pages come in key order: the next
+    // page starts at the smallest key above the last hash returned.
+    let (mut lo, hi) = bounds(0x00);
+    let mut paged = Vec::new();
+    loop {
+        let page = meta
+            .list_expired_gc_candidates_in_range(cutoff, &lo, &hi, 1)
             .await
-            .unwrap()
-            .len(),
-        1
-    );
+            .unwrap();
+        assert!(page.len() <= 1, "the limit caps the page");
+        let Some(last) = page.last() else { break };
+        lo = [last.as_slice(), &[0]].concat();
+        paged.extend(page);
+    }
+    let mut sorted = vec![h00, h00b];
+    sorted.sort();
+    assert_eq!(paged, sorted, "key-ordered pages cover the shard once");
 }
 
 /// Past `exact_cap` the backlog stops being an exact count: a 22.7M-row
@@ -2741,6 +3088,61 @@ async fn chunk_gc_sweep_lease(ctx: &Ctx) {
     assert_eq!(
         meta.claim_chunk_gc_sweep("pod-a", stale).await.unwrap(),
         Some(255)
+    );
+}
+
+/// The mid-sweep checkpoint: it persists the cursor, keeps the lease,
+/// and renews it, so a holder that dies after its mark pass still
+/// advances the walk. A wrong claimant or a displaced holder changes
+/// nothing, and a cursor outside 0..=255 is refused.
+async fn chunk_gc_sweep_checkpoint(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let stale = Duration::from_secs(1800);
+
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-a", stale).await.unwrap(),
+        Some(0)
+    );
+
+    // The holder checkpoints late in its window. The lease stays held.
+    ctx.clock.advance(Duration::from_secs(1700));
+    meta.checkpoint_chunk_gc_sweep("pod-a", 32).await.unwrap();
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-b", stale).await.unwrap(),
+        None,
+        "a checkpoint keeps the lease"
+    );
+
+    // A wrong claimant moves nothing: the takeover below must read 32.
+    meta.checkpoint_chunk_gc_sweep("pod-b", 99).await.unwrap();
+
+    // A cursor outside the shard space is refused, and moves nothing.
+    assert!(meta.checkpoint_chunk_gc_sweep("pod-a", 256).await.is_err());
+
+    // Past the ORIGINAL claim's window but inside the renewed one.
+    ctx.clock.advance(Duration::from_secs(200));
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-b", stale).await.unwrap(),
+        None,
+        "a checkpoint renews the lease"
+    );
+
+    // The holder dies. Takeover resumes at the checkpointed cursor, not
+    // the one it claimed at.
+    ctx.clock.advance(Duration::from_secs(1801));
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-b", stale).await.unwrap(),
+        Some(32)
+    );
+
+    // The displaced holder wakes up and checkpoints: it must not move the
+    // new holder's cursor.
+    meta.checkpoint_chunk_gc_sweep("pod-a", 77).await.unwrap();
+    meta.release_chunk_gc_sweep("pod-b", 48).await.unwrap();
+    assert_eq!(
+        meta.claim_chunk_gc_sweep("pod-a", stale).await.unwrap(),
+        Some(48),
+        "only the holder's writes reach the cursor"
     );
 }
 
@@ -3063,6 +3465,8 @@ async fn a_host_without_reported_cores_has_no_cpu_gate(ctx: &Ctx) {
     hb.total_vcpus = 0;
     meta.touch_host_heartbeat(host, hb.clone()).await.unwrap();
     let mut ws = SessionCreateWriteSet {
+        labels: Default::default(),
+        sealed_credential_values: None,
         managed_boot_selection: None,
         managed_initial_prompt: None,
         managed_creation: None,
@@ -3176,6 +3580,7 @@ async fn session_budget_is_the_create_time_reservation(ctx: &Ctx) {
                 mem_budget_mib: 4096,
                 cpu_budget_vcpus: 2,
                 sealed_secrets: None,
+                sealed_credential_values: None,
                 capabilities: Vec::new(),
                 integration_policy_json: None,
                 runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -3185,6 +3590,7 @@ async fn session_budget_is_the_create_time_reservation(ctx: &Ctx) {
                     Vec::new(),
                 ),
                 oauth_binding: None,
+                labels: Default::default(),
             },
             &[host],
             0,
@@ -4320,6 +4726,11 @@ conformance!(
     t_resident_sandbox_assignments_state_matrix,
     super::resident_sandbox_assignments_state_matrix
 );
+conformance!(t_session_labels, super::session_labels);
+conformance!(
+    t_session_credential_values,
+    super::session_credential_values
+);
 conformance!(t_session_lifecycle, super::session_lifecycle);
 conformance!(
     t_binding_disposition_contract,
@@ -4388,6 +4799,10 @@ conformance!(
     super::gc_candidates_shard_range
 );
 conformance!(t_chunk_gc_sweep_lease, super::chunk_gc_sweep_lease);
+conformance!(
+    t_chunk_gc_sweep_checkpoint,
+    super::chunk_gc_sweep_checkpoint
+);
 conformance!(t_host_lifecycle, super::host_lifecycle);
 conformance!(t_bundle_pin_set_union, super::bundle_pin_set_union);
 
@@ -4423,6 +4838,7 @@ async fn stale_pending_reservation(ctx: &Ctx) {
         mem_budget_mib: 2048,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -4432,6 +4848,7 @@ async fn stale_pending_reservation(ctx: &Ctx) {
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     let d = meta
         .reserve_and_persist_create(ws(with_op), &[host], 0)
@@ -6173,6 +6590,7 @@ async fn teleport_reservation_arm_counts_open_rows(ctx: &Ctx) {
         mem_budget_mib: 1,
         cpu_budget_vcpus: 1,
         sealed_secrets: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -6182,6 +6600,7 @@ async fn teleport_reservation_arm_counts_open_rows(ctx: &Ctx) {
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     m.reserve_and_persist_create(ws, &[], 0).await.unwrap();
     for phase in [
@@ -6633,6 +7052,12 @@ conformance!(
 async fn teleport_admission_fixture(
     ctx: &Ctx,
 ) -> engram_core::types::teleport::TeleportAdmitRequest {
+    teleport_admission_fixture_with(ctx, |_| None).await
+}
+async fn teleport_admission_fixture_with(
+    ctx: &Ctx,
+    credential_values: impl FnOnce(SessionId) -> Option<engram_core::types::SessionSecrets>,
+) -> engram_core::types::teleport::TeleportAdmitRequest {
     use engram_core::types::teleport::*;
     let source = HostId::new();
     let dest = HostId::new();
@@ -6655,6 +7080,7 @@ async fn teleport_admission_fixture(
         mem_budget_mib: 4096,
         cpu_budget_vcpus: 2,
         sealed_secrets: None,
+        sealed_credential_values: credential_values(sid),
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -6664,6 +7090,7 @@ async fn teleport_admission_fixture(
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     assert!(matches!(
         ctx.meta
@@ -7713,6 +8140,8 @@ async fn mcp_guest_binding_rejected(ctx: &Ctx) {
         .unwrap();
     let sid = SessionId::from(uuid::Uuid::from_u128(4));
     let ws = engram_core::traits::SessionCreateWriteSet {
+        labels: Default::default(),
+        sealed_credential_values: None,
         managed_boot_selection: None,
         managed_initial_prompt: None,
         managed_creation: None,
@@ -8299,6 +8728,8 @@ async fn mcp_write_policy_create(
     ctx.meta
         .reserve_and_persist_create(
             engram_core::traits::SessionCreateWriteSet {
+                labels: Default::default(),
+                sealed_credential_values: None,
                 managed_boot_selection: None,
                 managed_initial_prompt: None,
                 managed_creation: None,
@@ -9310,6 +9741,8 @@ fn managed_creation_ws(id: SessionId) -> engram_core::traits::SessionCreateWrite
     };
     let bytes = br#" [ {"name":"native","description":"all fields","inputSchema":{},"execution":"sync","nativeBindings":{"codex":"native"},"extra":true} ] "#.to_vec();
     engram_core::traits::SessionCreateWriteSet {
+        labels: Default::default(),
+        sealed_credential_values: None,
         managed_boot_selection: None,
         managed_initial_prompt: None,
         managed_creation: Some(ManagedCreation {
@@ -9484,6 +9917,32 @@ async fn managed_creation_rejects_changes_and_rolls_back(ctx: &Ctx) {
             assert!(ctx.meta.get_session(bad.session_id).await.is_err());
         }
     }
+    // A new reservation cannot write another session's sealed header values.
+    let mut other = managed_creation_ws(SessionId::new());
+    other.sealed_credential_values = Some(engram_core::types::SessionSecrets {
+        session_id: ws.session_id,
+        wrapped_dek: vec![1; 4],
+        nonce: vec![2; 12],
+        ciphertext: vec![3; 9],
+        key_id: "test-key".into(),
+        created_at: ctx.clock.now_utc(),
+    });
+    let other_id = other.session_id;
+    assert!(matches!(
+        ctx.meta.reserve_and_persist_create(other, &[], 0).await,
+        Err(MetaError::Conflict(_))
+    ));
+    assert!(matches!(
+        ctx.meta.get_session(other_id).await,
+        Err(MetaError::NotFound)
+    ));
+    assert!(ctx
+        .meta
+        .get_session_credential_values(ws.session_id)
+        .await
+        .unwrap()
+        .is_none());
+
     let mut wrong = original.identity.clone();
     wrong.task_id = "other-task".into();
     assert!(ctx.meta.read_managed_creation(&wrong).await.is_err());
@@ -12958,3 +13417,64 @@ conformance!(
     t_teleport_commit_and_ordinary_policy_child_do_not_deadlock,
     teleport_commit_and_ordinary_policy_child_do_not_deadlock
 );
+
+/// The idle scan's `quiet_since`: a trailing run of one re-announced
+/// harness state counts from the run's first event, any other newest
+/// event counts from itself, and a session with no events counts from
+/// its creation. Only Active, bound sessions are listed.
+async fn idle_scan_quiet_since(ctx: &Ctx) {
+    let meta = &ctx.meta;
+    let id = meta.create_session(spec("conf:idle-scan")).await.unwrap();
+    meta.transition_session_created(id, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    let candidate = || async {
+        let all = meta.list_idle_scan_candidates(300, 28_800).await.unwrap();
+        let mine: Vec<_> = all.into_iter().filter(|c| c.session_id == id).collect();
+        assert_eq!(mine.len(), 1, "an Active, bound session is listed once");
+        let c = mine.into_iter().next().unwrap();
+        (c.quiet_since, c.last_event_kind)
+    };
+    let created_at = meta.get_session(id).await.unwrap().created_at;
+    assert_eq!(candidate().await, (created_at, None));
+
+    let append = |kind: &'static str| async move {
+        ctx.clock.advance(Duration::from_secs(60));
+        meta.append_session_event(id, kind, serde_json::json!({}))
+            .await
+            .unwrap();
+        ctx.clock.now_utc()
+    };
+    let completed = append("run_completed").await;
+    assert_eq!(candidate().await, (completed, Some("run_completed".into())));
+
+    let first_idle = append("harness_idle").await;
+    for _ in 0..3 {
+        append("harness_idle").await;
+    }
+    assert_eq!(candidate().await, (first_idle, Some("harness_idle".into())));
+
+    let busy = append("harness_busy").await;
+    assert_eq!(candidate().await, (busy, Some("harness_busy".into())));
+    let idle_again = append("harness_idle").await;
+    append("harness_idle").await;
+    assert_eq!(candidate().await, (idle_again, Some("harness_idle".into())));
+
+    append("agent_message").await;
+    let newest = append("agent_message").await;
+    assert_eq!(candidate().await, (newest, Some("agent_message".into())));
+
+    meta.transition_session(id, SessionState::Evicting, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert!(meta
+        .list_idle_scan_candidates(300, 28_800)
+        .await
+        .unwrap()
+        .iter()
+        .all(|c| c.session_id != id));
+}
+conformance!(t_idle_scan_quiet_since, super::idle_scan_quiet_since);

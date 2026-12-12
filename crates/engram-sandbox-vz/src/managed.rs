@@ -3,6 +3,7 @@ use engram_core::{
     types::sandbox::{SessionFileMetadata, SessionFileSpec, SessionFileStream},
     SandboxError,
 };
+use engram_host_core::{guest_client, ENGRAM_AGENTD_PORT};
 use std::{io, path::Path};
 
 fn verify_file(path: &Path, digest: &str, size: Option<u64>) -> io::Result<()> {
@@ -138,16 +139,10 @@ impl PreparedManagedVz {
         .map_err(io::Error::other)?;
         self.bridge = Some(bridge);
         self.connector = Some(connector.clone());
-        let mut conn = connector.connect_stream(1024).await?;
-        let request =
-            engram_agentd::WireRequest::SpawnHarness(engram_agentd::SpawnHarnessRequest {
-                argv: agent.argv,
-                env: agent.env.into_iter().collect(),
-                session_env: agent.session_env.into_iter().collect(),
-                host_ca_pem: agent.host_ca_pem,
-            });
-        engram_agentd::write_msg(&mut conn, &request).await?;
-        let response: engram_agentd::WireResponse = engram_agentd::read_msg(&mut conn).await?;
+        let mut conn = connector.connect_stream(ENGRAM_AGENTD_PORT).await?;
+        let request = guest_client::bound_spawn_harness_request(agent);
+        // An unknown response cannot authorize a second spawn.
+        let response = guest_client::spawn_harness(&mut conn, &request).await?;
         if !matches!(response, engram_agentd::WireResponse::HarnessSpawned { .. }) {
             return Err(io::Error::other("managed harness start failed").into());
         }
@@ -170,7 +165,7 @@ impl PreparedManagedVz {
             .connector
             .as_ref()
             .ok_or_else(|| io::Error::other("managed connector unavailable"))?
-            .connect_stream(1024)
+            .connect_stream(ENGRAM_AGENTD_PORT)
             .await?)
     }
     pub async fn exec_stream(
@@ -179,7 +174,7 @@ impl PreparedManagedVz {
         cmd: engram_core::types::sandbox::ExecRequest,
     ) -> Result<engram_core::types::sandbox::ExecStream, engram_core::SandboxError> {
         let probe = self.exec_connection(epoch).await?;
-        let durable = crate::backend::probe_durable_exec(probe).await?;
+        let durable = guest_client::probe_durable_exec(Box::new(probe)).await?;
         let connection = self.exec_connection(epoch).await?;
         let (reader, writer) = tokio::io::split(connection);
         crate::backend::drive_exec_protocol(

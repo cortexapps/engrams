@@ -231,7 +231,17 @@ async fn managed_host_requires_pinned_mutual_tls() {
         Err(engram_core::SandboxError::Unsupported(_))
     ));
     let calls_before = backend.calls.load(std::sync::atomic::Ordering::SeqCst);
-    for marker in [None, Some("38"), Some("44"), Some("043"), Some("invalid")] {
+    let current = engram_protocol::WIRE_VERSION.to_string();
+    let wire = current.as_str();
+    for (version, marker) in [
+        (wire, None),
+        (wire, Some("38")),
+        (wire, Some(wire)),
+        (wire, Some("44")),
+        (wire, Some("043")),
+        (wire, Some("invalid")),
+        ("38", Some("43")),
+    ] {
         let mut raw =
             engram_protocol::grpc::host_service_client::HostServiceClient::new(connect(&client));
         macro_rules! refused {
@@ -239,7 +249,7 @@ async fn managed_host_requires_pinned_mutual_tls() {
                 let mut request = tonic::Request::new($message);
                 request
                     .metadata_mut()
-                    .insert("x-engram-wire-version", "38".parse().unwrap());
+                    .insert("x-engram-wire-version", version.parse().unwrap());
                 if let Some(marker) = marker {
                     request
                         .metadata_mut()

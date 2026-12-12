@@ -117,6 +117,7 @@ import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 import { auth } from "./better-auth.ts";
 import { config } from "../config.ts";
 import { extractApiKey } from "./api-key-header.ts";
+import { OIDC_PUBLIC_PATHS } from "../integrations/oidc.ts";
 
 // ---------------------------------------------------------------------------
 // Public (unauthenticated) paths
@@ -176,10 +177,7 @@ const PUBLIC_PATHS: ReadonlySet<string> = new Set([
   "/api/auth/device/token",
 ]);
 
-const PUBLIC_GET_PATHS: ReadonlySet<string> = new Set([
-  "/api/v1/integrations/google-cloud/oidc/.well-known/openid-configuration",
-  "/api/v1/integrations/google-cloud/oidc/jwks",
-]);
+const PUBLIC_GET_PATHS: ReadonlySet<string> = new Set(OIDC_PUBLIC_PATHS);
 
 const HOOK_PATH_RE = /^\/api\/v1\/hooks\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 

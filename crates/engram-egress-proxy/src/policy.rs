@@ -52,6 +52,23 @@ impl HostSpec {
         Ok(Self::Exact(s.to_ascii_lowercase()))
     }
 
+    /// [`Self::parse`] for a host name an API caller gives, where an entry
+    /// that can never match must be an error. Each label is 1 to 63 ASCII
+    /// letters, digits, or hyphens and does not start or end with a hyphen.
+    /// The name has no surrounding space, trailing dot, port, path, or IP
+    /// literal, and its last label is not all digits.
+    pub fn parse_host_name(raw: &str) -> Result<Self, ParseError> {
+        let spec = Self::parse(raw)?;
+        let name = match &spec {
+            Self::Exact(host) => host.as_str(),
+            Self::Wildcard { suffix } => &suffix[1..],
+        };
+        if raw != raw.trim() || !is_dns_name(name) {
+            return Err(ParseError::NotAHostName(raw.into()));
+        }
+        Ok(spec)
+    }
+
     pub fn matches(&self, hostname: &str) -> bool {
         let h = hostname.to_ascii_lowercase();
         match self {
@@ -68,10 +85,28 @@ impl HostSpec {
     }
 }
 
+fn is_dns_name(name: &str) -> bool {
+    let label_ok = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    name.len() <= 253
+        && name.split('.').all(label_ok)
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[derive(Debug, Clone)]
 pub enum ParseError {
     Empty,
     UnsupportedWildcard(String),
+    NotAHostName(String),
 }
 
 impl std::fmt::Display for ParseError {
@@ -81,6 +116,11 @@ impl std::fmt::Display for ParseError {
             Self::UnsupportedWildcard(s) => write!(
                 f,
                 "unsupported allow_hosts wildcard `{s}` — only `*.foo.com` is supported"
+            ),
+            Self::NotAHostName(s) => write!(
+                f,
+                "`{s}` is not a DNS host name (no port, path, IP address, trailing dot, \
+                 or non-ASCII label)"
             ),
         }
     }
@@ -135,6 +175,38 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_host_name_accepts_dns_names_only() {
+        for ok in [
+            "git.example.test",
+            "*.example.test",
+            "a-1.example.test",
+            "localhost",
+        ] {
+            assert!(super::HostSpec::parse_host_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "git.example.test.",
+            "git.example.test:443",
+            "git.example.test/path",
+            "10.0.0.1",
+            "[::1]",
+            "::1",
+            "1.2.3",
+            "bücher.example.test",
+            "-git.example.test",
+            "git-.example.test",
+            "git..example.test",
+            "git_x.example.test",
+            " git.example.test",
+            "*.example.test.",
+            "",
+            "*",
+        ] {
+            assert!(super::HostSpec::parse_host_name(bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
 
     #[test]

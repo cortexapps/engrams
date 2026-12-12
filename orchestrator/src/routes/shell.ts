@@ -207,9 +207,7 @@ function waitForDrain(raw: { bufferedAmount?: number }): Promise<void> {
 export function makeShellUpgradeHandler(
   deps?: ShellDeps,
 ): (req: IncomingMessage, socket: Socket, head: Buffer) => Promise<boolean> {
-  const relayClient: ShellRelayClient =
-    (deps?.shellRelay as ShellRelayClient | undefined) ??
-    (defaultShellRelay as unknown as ShellRelayClient);
+  const relayClient: ShellRelayClient = deps?.shellRelay ?? defaultShellRelay;
   const guard = makeHeaderGuard(deps?.getSession, deps?.resolveOwner);
   const wss = new WebSocketServer({
     noServer: true,

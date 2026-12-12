@@ -33,6 +33,7 @@
  * Injectable deps (getSession, backend) for tests.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter, HandlerContext } from "@connectrpc/connect";
 import { and, eq, like, notExists } from "drizzle-orm";
@@ -45,11 +46,7 @@ import { requireAdmin } from "./require.ts";
 import { getDb } from "../db/client.ts";
 import { apikey, user } from "../db/schema.ts";
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{
-  user: { id: string; role?: string | null; email?: string | null; name?: string | null };
-} | null>;
+export type { GetSession } from "../auth/types.ts";
 
 /** The two roles a key can carry — exactly the admin plugin's user roles. */
 const ROLES = new Set(["admin", "user"]);

@@ -60,7 +60,7 @@ function modelToProto(row: RouterModelRow) {
 export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterServiceDeps): void {
   const getSession = deps?.getSession ?? getSessionFromHeaders;
   const store = deps?.store ?? makeModelRouterStore(getDb());
-  const secrets = deps?.orgSecret ?? (defaultOrgSecret as unknown as SecretMetadataClient);
+  const secrets = deps?.orgSecret ?? defaultOrgSecret;
   const refresh = deps?.refresh ?? refreshRouterCatalog;
 
   router.service(ModelRouterService, {

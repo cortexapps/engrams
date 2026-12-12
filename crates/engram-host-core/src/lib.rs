@@ -1,12 +1,9 @@
 //! Portable host-agent core (ADR 0098 Phase 2, the P-series).
 //!
 //! This crate holds the host-agent's side-effect seams and the
-//! prod-portable impls of them. It depends on `engram-core` and
-//! `engram-chunk-store` (plus the ambient async/serde/time crates) —
-//! deliberately NOT on `engram-host-agent`, reqwest, or anything
-//! Linux-gated — which is what makes the extracted lifecycle logic
-//! **runnable on macOS** and drivable by the boundary simulator
-//! (`engram-dst-cosim`).
+//! portable implementations, guest wire client, and transport primitives.
+//! Lifecycle logic runs on macOS and in the boundary simulator.
+//! Linux process operations have explicit unsupported results on other hosts.
 //!
 //! # Seams
 //!
@@ -30,9 +27,12 @@ pub mod checkpoint;
 pub mod coord;
 pub mod disk;
 pub mod disk_flows;
+pub mod epoch_stream;
 pub mod finalize;
 pub mod fs;
+pub mod guest_client;
 pub mod image_volumes;
+pub mod pidfd;
 pub mod session_volumes;
 pub mod shutdown;
 #[cfg(test)]
@@ -45,7 +45,12 @@ pub use disk::{
     SourceDevice, SourceServer, Volume, VolumeName,
 };
 pub use disk_flows::{checkpoint, checkpoint_split, hydration_plan, stage, HydrationPlan};
+pub use epoch_stream::EpochSeveredStream;
 pub use finalize::{plan_finalize_retry, FinalizeRetry, FinalizeStage};
 pub use fs::{HostFs, TokioFs};
+pub use guest_client::ENGRAM_AGENTD_PORT;
 pub use session_volumes::SessionVolumes;
 pub use shutdown::{capture_drain_budget, HandoffMarker};
+
+/// Completed record of chunks supplied by a post-copy source.
+pub const POST_COPY_SEALED_FILE: &str = "postcopy-sealed.bin";

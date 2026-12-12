@@ -17,7 +17,7 @@ export interface SpecEventsRouteDeps {
 export function makeSpecEventsRoute(deps: SpecEventsRouteDeps): Hono {
   const app = new Hono();
   const authorize = makeSpecMemberHeaderGuard(deps.resolveMembership, deps.getSession);
-  const sessionsClient = deps.sessions ?? (defaultSessions as unknown as SessionsClient);
+  const sessionsClient = deps.sessions ?? defaultSessions;
 
   app.get("/api/v1/specs/:id/events", async (c) => {
     const specId = c.req.param("id");

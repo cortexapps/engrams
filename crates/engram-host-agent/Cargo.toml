@@ -33,6 +33,7 @@ name = "engram-host-agent"
 path = "src/main.rs"
 
 [dependencies]
+engram-heap-profile.workspace = true
 engram-tls.workspace = true
 engram-core.workspace = true
 engram-host-core.workspace = true
@@ -42,6 +43,7 @@ engram-chunk-store.workspace = true
 engram-fill.workspace = true
 engram-substrate-proto.workspace = true
 engram-migrate-proto.workspace = true
+engram-transport.workspace = true
 engram-storage-local.workspace = true
 engram-blob-client.workspace = true
 engram-cloud-sql.workspace = true
@@ -93,7 +95,7 @@ reqwest.workspace = true
 # memfd-backed self-test, no guest involved). The extra modules
 # compile to no-ops on non-Linux so the features are portable.
 # "signal": ADR 0121 — SIGKILL for a wedged egress daemon (identity-verified).
-nix = { version = "0.31", default-features = false, features = ["fs", "mman", "sched", "signal", "uio"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "mman", "sched", "signal", "uio"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 engram-telemetry.workspace = true
@@ -115,14 +117,6 @@ userfaultfd = { version = "0.9", features = ["linux5_13"] }
 # that wakes its queue thread.
 libublk = "0.4.8"
 io-uring = "0.7"
-# #1003: jemalloc as the global allocator (prod is musl-static; musl
-# mallocng retained 23 GB of ~48 MiB groups under chunk-buffer churn)
-# + the sampled heap profiler (SIGUSR2 → pprof dump) + allocator
-# stats exported as first-class Prometheus gauges. Linux-gated the
-# same way as userfaultfd so macOS dev builds stay allocator-default.
-tikv-jemallocator = { workspace = true }
-tikv-jemalloc-ctl = { workspace = true }
-jemalloc_pprof = { workspace = true }
 
 [dev-dependencies]
 engram-uffd-handler.workspace = true

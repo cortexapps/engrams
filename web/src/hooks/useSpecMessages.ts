@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { specRequest } from "@/lib/spec-api";
+import { apiRequest } from "@/lib/api-fetch";
 
 export interface SpecMessage {
   promptId: string;
@@ -28,7 +28,7 @@ interface SpecMessagesResponse {
 
 /** Read clean, attributed human turns after the supplied server cursor. */
 export async function getSpecMessages(specId: string, after = ""): Promise<SpecMessagesResult> {
-  const response = await specRequest<SpecMessagesResponse>(
+  const response = await apiRequest<SpecMessagesResponse>(
     `/specs/${encodeURIComponent(specId)}/messages?after=${encodeURIComponent(after)}`,
   );
   const messages = response.messages.map((message) => ({
@@ -57,7 +57,7 @@ export function mergeSpecMessagePages(
 
 /** Send one clean human turn to the shared spec session. */
 export function postSpecMessage(specId: string, message: string): Promise<{ promptId: string }> {
-  return specRequest<{ prompt_id: string }>(`/specs/${encodeURIComponent(specId)}/messages`, {
+  return apiRequest<{ prompt_id: string }>(`/specs/${encodeURIComponent(specId)}/messages`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ message }),

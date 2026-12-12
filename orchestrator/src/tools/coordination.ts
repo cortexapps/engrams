@@ -41,7 +41,6 @@ import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
 import {
   compileSessionCreateInput,
-  type HarnessCatalogClient,
   type SessionCreateInput,
 } from "../rpc/task-create.ts";
 import type { ImagesClient } from "../rpc/profiles.ts";
@@ -192,9 +191,13 @@ async function descendants(ctx: ToolContext): Promise<Array<TaskRow & { sessionI
   );
 }
 
-function snapshotConnectionStore(policy: TaskLaunchPolicy): IntegrationConnectionStore {
+/** A read-only connection store over the connections a parent launched with. */
+export function snapshotConnectionStore(
+  policy: Pick<TaskLaunchPolicy, "integrationConnections">,
+): IntegrationConnectionStore {
   const rows: IntegrationConnectionRow[] = policy.integrationConnections.map((connection) => ({
     ...connection,
+    genericOidcIssuer: connection.genericOidcIssuer ?? false,
     isDefault: false,
     enabled: true,
     testedAt: null,
@@ -298,7 +301,7 @@ async function compileChildInput(
     {
       images: imagesClient,
       connectors: { list: () => makeConnectorStore(db).list() },
-      harnessCatalog: harnessCatalog as unknown as HarnessCatalogClient,
+      harnessCatalog,
       toolRegistry: productionTools,
       resolveUserToken: (envVar) =>
         ownerId ? secrets.get(ownerId, envVar) : Promise.resolve(null),
@@ -337,6 +340,7 @@ async function compileChildInput(
       excludeHumanInteractionTools: true,
       spawningSessionId,
       inheritMcp,
+      inheritedConnections: policy.integrationConnections,
     },
   );
   if (input.mcpBindingEnvelope)
@@ -354,9 +358,6 @@ async function compileChildInput(
     integrationGrants: input.mcpBindingEnvelope
       ? input.integrationGrants
       : structuredClone(policy.integrationGrants),
-    integrationConnections: input.mcpBindingEnvelope
-      ? input.integrationConnections
-      : structuredClone(policy.integrationConnections),
     prompt: undefined,
     harnessMode: undefined,
   };

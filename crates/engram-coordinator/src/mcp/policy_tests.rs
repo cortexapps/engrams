@@ -426,6 +426,8 @@ async fn managed_retry_denies_requeued_nonzero_epoch() {
         .await
         .unwrap());
     let ws = engram_core::traits::SessionCreateWriteSet {
+        labels: Default::default(),
+        sealed_credential_values: None,
         managed_boot_selection: None,
         managed_initial_prompt: None,
         managed_creation: Some(frozen.clone()),

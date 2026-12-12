@@ -33,9 +33,12 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::ListSessionsRequest>,
     ) -> Result<Response<app::ListSessionsResponse>, Status> {
         self.auth.check(&req)?;
-        // Trusted caller: return ALL sessions, owner-annotated. The
-        // orchestrator scopes by task ownership (ADR §6).
-        let resp = crate::api::sessions::list_sessions_core(&self.state)
+        // Trusted caller: return ALL active sessions that match the label
+        // selector, with no owner annotation. The orchestrator scopes by task
+        // ownership (ADR §6).
+        let app::ListSessionsRequest { label_selector } = req.into_inner();
+        let selector = super::convert::labels_from_proto(label_selector).map_err(into_status)?;
+        let resp = crate::api::sessions::list_sessions_core(&self.state, &selector)
             .await
             .map_err(into_status)?;
         Ok(Response::new(super::convert::list_sessions_to_proto(resp)))
@@ -687,6 +690,36 @@ impl app::session_service_server::SessionService for AppSessionService {
         }))
     }
 
+    async fn pause_session(
+        &self,
+        req: Request<app::PauseSessionRequest>,
+    ) -> Result<Response<app::PauseSessionResponse>, Status> {
+        self.auth.check(&req)?;
+        let id = parse_session_id(&req.get_ref().session_id)?;
+        let result = crate::api::admin::pause_session_core(&self.state, id)
+            .await
+            .map_err(into_status)?;
+        Ok(Response::new(app::PauseSessionResponse {
+            session_id: result.session_id.to_string(),
+            note: result.note.to_string(),
+        }))
+    }
+
+    async fn resume_session(
+        &self,
+        req: Request<app::ResumeSessionRequest>,
+    ) -> Result<Response<app::ResumeSessionResponse>, Status> {
+        self.auth.check(&req)?;
+        let id = parse_session_id(&req.get_ref().session_id)?;
+        let result = crate::api::admin::resume_session_core(&self.state, id)
+            .await
+            .map_err(into_status)?;
+        Ok(Response::new(app::ResumeSessionResponse {
+            session_id: result.session_id.to_string(),
+            note: result.note.to_string(),
+        }))
+    }
+
     async fn evict_local(
         &self,
         req: Request<app::EvictLocalRequest>,
@@ -857,6 +890,7 @@ mod tests {
             prompt_id: None,
             harness: None,
             harness_mode: None,
+            labels: Default::default(),
         };
         let api =
             super::super::convert::create_request_from_proto(r).expect("converter must succeed");
@@ -888,6 +922,7 @@ mod tests {
             prompt_id: None,
             harness: Some("claude".into()),
             harness_mode: None,
+            labels: Default::default(),
         };
         let api =
             super::super::convert::create_request_from_proto(r).expect("converter must succeed");
@@ -919,6 +954,7 @@ mod tests {
             prompt_id: None,
             harness: None,
             harness_mode: None,
+            labels: Default::default(),
         };
         // Same expression the RPC handler uses.
         let identity_env: std::collections::HashMap<String, String> =

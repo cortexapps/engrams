@@ -142,7 +142,7 @@ export function setSlackPolicyFactoryForTest(
 export function makeSlackPolicy(deps: SlackPolicyDeps = {}): CommunicationPolicy {
   if (policyOverride) return policyOverride(deps);
   const getClient =
-    deps.client ?? (async () => (await getSlackClient()) as unknown as SlackPolicyClient);
+    deps.client ?? getSlackClient;
   const fetchArtifact: FetchArtifactFn =
     deps.fetchArtifact ??
     ((sessionId, artifactId) => fetchArtifactBytes(sessionId, artifactId, MAX_SLACK_UPLOAD_BYTES));

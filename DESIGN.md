@@ -368,14 +368,14 @@ source-matched Firecracker and VZ qualification, current-head CI, and final
 acceptance review. A manual Firecracker matrix passed all 24 cases at
 `c5dc8e7b`, with verified cleanup. That result and the earlier VZ result at
 `b75b0d7f` qualify only their recorded source, not the later upstream integration.
-Ordinary coordinator/host traffic uses the version-38 policy contract. Its wire
+Ordinary coordinator/host traffic uses the version-39 policy contract. Its wire
 conversion refuses managed deny data. Dedicated managed RPCs additionally require
 the exact managed protocol-43 marker and pinned mTLS; neither the ordinary
 version nor that marker supplies authority. The ordinary mixed-release path
 keeps its existing transport with managed creation disabled. A TLS-only managed
 listener cutover and managed-session rollback require separate qualification.
 Proxy replacement can preserve a VM while closing its active proxy streams.
-VZ parity is a separate gate. ADR 0127 records these limits.
+VZ parity is a separate gate. ADR 0128 records these limits.
 
 ### Snapshot manager (lives inside host agent)
 
@@ -737,7 +737,19 @@ Versioning: TODO. Two consumers exist now (the agentd vsock proto + the Phase 3 
 
 ## Database schema (Postgres)
 
-The authoritative schema lives in `deploy/migrations/*.sql` — currently 17 sequential migrations applied by `sqlx::migrate!()` at coordinator startup. The original founding-design sketch reproduced here drifted heavily as the system grew (`messages` was replaced by `session_events`; `enabled_images`, `harness_packs`, `registry_credentials`, and `session_secrets` were added in Phase 5; the snapshot row gained the sealed-blob-ref quartet `(wrapped_dek, nonce, ciphertext, key_id)` in ADR 0005); rather than restate it in two places, treat the migrations directory as the source of truth.
+The coordinator applies the SQL in `deploy/migrations/` at startup. Fresh
+databases and upstream installations use versions 129 and 130 for session
+labels and sealed header values, and 140 and 141 for MCP secret reservations
+and OAuth. A database with the original MCP reservation checksum at 129
+uses the opposite numbering for these two pairs. The coordinator selects
+the order under the SQLx migration lock. SQLx checks the applied checksums
+in both cases. No migration record is rewritten.
+
+The orchestrator uses a separate Drizzle ledger. The child-role and OIDC
+migrations keep their original timestamps and SQL at indices 116 and 117.
+The migration job checks the known history and fills a missing MCP suffix
+in a transaction before Drizzle applies later migrations. See the
+[provider key check](docs/operator-mcp-publication.md) before an upgrade.
 
 **Key tables, briefly:**
 

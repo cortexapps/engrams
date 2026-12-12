@@ -71,9 +71,7 @@ export function makeVncUpgradeHandler(
   deps?: VncDeps,
 ): (req: IncomingMessage, socket: Socket, head: Buffer) => Promise<boolean> {
   const sessions = deps?.sessions ?? defaultSessions;
-  const portRelay: PortRelayClient =
-    (deps?.portRelay as PortRelayClient | undefined) ??
-    (defaultPortRelay as unknown as PortRelayClient);
+  const portRelay: PortRelayClient = deps?.portRelay ?? defaultPortRelay;
   const guard = makeHeaderGuard(deps?.getSession, deps?.resolveOwner);
   const wss = new WebSocketServer({
     noServer: true,

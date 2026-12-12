@@ -12,6 +12,7 @@ import { capabilityGrant } from "../integrations/grants.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
 import { invalidateRegistry } from "../connectors/registry.ts";
 import { MCP_LIMITS } from "../mcp/limits.ts";
+import { googleCloudExtension } from "../connectors/gcp-extension.ts";
 
 const protoGrant = (capability: string) =>
   create(ProfileIntegrationGrantSchema, capabilityGrant(
@@ -110,6 +111,7 @@ async function spawn(deps: ProfileDeps) {
       provider: id.slice(8),
       displayName: id,
       isDefault: true,
+      genericOidcIssuer: true,
       config: {},
       enabled: true,
       testedAt: new Date(0),
@@ -439,6 +441,7 @@ describe("ProfileService — auth + field filtering", () => {
         provider: "gcp",
         displayName: "Production read only",
         isDefault: false,
+        genericOidcIssuer: true,
         config: {
           workloadIdentityProvider:
             "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
@@ -495,6 +498,42 @@ describe("ProfileService — auth + field filtering", () => {
       }), Code.InvalidArgument);
       const created = await s.client.createProfile(request);
       expect(created.profile?.integrationGrants[0]?.operation).toBe("compute.instances.get");
+
+      // Every operation the Google Cloud extension offers can be granted.
+      const all = await s.client.createProfile({
+        ...request,
+        name: "GCP all",
+        integrationGrants: googleCloudExtension.operations.map((operation) => ({
+          connectionId: "gcp-1",
+          operation: operation.action,
+          resourceConstraints: [],
+        })),
+      });
+      expect(all.profile?.integrationGrants.map((grant) => grant.operation))
+        .toEqual(googleCloudExtension.operations.map((operation) => operation.action));
+      const constrained = await s.client.createProfile({
+        ...request,
+        name: "GCP constrained",
+        integrationGrants: [
+          {
+            connectionId: "gcp-1",
+            operation: "monitoring.timeseries.list",
+            resourceConstraints: ["/v3/projects/prod/timeSeries"],
+          },
+          { connectionId: "gcp-1", operation: "api.call", resourceConstraints: ["/v1/projects/prod/*"] },
+        ],
+      });
+      expect(constrained.profile?.integrationGrants[1]?.resourceConstraints).toEqual(["/v1/projects/prod/*"]);
+
+      // A constraint the proxy cannot enforce, and an operation that can
+      // produce a credential, are refused.
+      for (const grant of [
+        { connectionId: "gcp-1", operation: "logging.entries.list", resourceConstraints: ["/projects/prod"] },
+        { connectionId: "gcp-1", operation: "iam.signjwt", resourceConstraints: [] },
+        { connectionId: "gcp-1", operation: "iam.serviceaccountkeys.create", resourceConstraints: [] },
+      ]) {
+        await expectErr(s.client.createProfile({ ...request, integrationGrants: [grant] }), Code.InvalidArgument);
+      }
     } finally {
       await s.close();
     }
@@ -512,6 +551,7 @@ describe("ProfileService — auth + field filtering", () => {
         provider: "gcp",
         displayName: "Production read only",
         isDefault: false,
+        genericOidcIssuer: true,
         config: {
           workloadIdentityProvider:
             "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/engrams/providers/prod",
@@ -735,7 +775,7 @@ describe("user-scoped grants (ADR 0115)", () => {
         id === "default-acme" || id === "alt-acme"
           ? {
               id, alias: id, provider: "acme", displayName: id,
-              isDefault: id === "default-acme", config: {}, enabled: true,
+              isDefault: id === "default-acme", genericOidcIssuer: true, config: {}, enabled: true,
               testedAt: new Date(0), createdAt: new Date(0), updatedAt: new Date(0),
             }
           : null,

@@ -270,7 +270,7 @@ const OLD_AGENT: &[u8] =
     include_bytes!("../../engram-protocol/tests/golden/ordinary_v38/agent_spec.bin");
 
 #[tokio::test]
-async fn predecessor_38_caller_reaches_new_host_with_exact_policy_and_fence() {
+async fn current_wire_preserves_existing_policy_bytes_and_fence() {
     use engram_protocol::grpc::{host_service_client::HostServiceClient, StartAgentRequest};
     let host = Arc::new(FakeHost::default());
     let addr = boot_grpc_server(host.clone()).await;
@@ -288,6 +288,7 @@ async fn predecessor_38_caller_reaches_new_host_with_exact_policy_and_fence() {
         session_id: expected.session_id.as_uuid().as_bytes().to_vec(),
         fencing_epoch: 7,
     };
+    let current = engram_protocol::WIRE_VERSION.to_string();
     let request = |message: StartAgentRequest, version: &str| {
         let mut req = tonic::Request::new(message);
         req.set_timeout(Duration::from_secs(3));
@@ -296,7 +297,7 @@ async fn predecessor_38_caller_reaches_new_host_with_exact_policy_and_fence() {
         req
     };
     client
-        .start_agent(request(message.clone(), "38"))
+        .start_agent(request(message.clone(), &current))
         .await
         .unwrap();
     {
@@ -308,7 +309,7 @@ async fn predecessor_38_caller_reaches_new_host_with_exact_policy_and_fence() {
         assert_eq!(starts[0].fence.session_id, expected.session_id);
         assert_eq!(starts[0].fence.epoch, 7);
     }
-    for version in ["0", "43", "unknown"] {
+    for version in ["0", "38", "43", "unknown"] {
         assert_eq!(
             client
                 .start_agent(request(message.clone(), version))
@@ -329,7 +330,7 @@ async fn predecessor_38_caller_reaches_new_host_with_exact_policy_and_fence() {
         bad.fencing_epoch = 8;
         assert_eq!(
             client
-                .start_agent(request(bad, "38"))
+                .start_agent(request(bad, &current))
                 .await
                 .unwrap_err()
                 .code(),
@@ -340,7 +341,7 @@ async fn predecessor_38_caller_reaches_new_host_with_exact_policy_and_fence() {
     stale.fencing_epoch = 6;
     assert_eq!(
         client
-            .start_agent(request(stale, "38"))
+            .start_agent(request(stale, &current))
             .await
             .unwrap_err()
             .code(),
@@ -359,7 +360,7 @@ async fn predecessor_38_caller_reaches_new_host_with_exact_policy_and_fence() {
     pause.set_timeout(Duration::from_secs(3));
     pause
         .metadata_mut()
-        .insert("x-engram-wire-version", "38".parse().unwrap());
+        .insert("x-engram-wire-version", current.parse().unwrap());
     client.pause_sandbox(pause).await.unwrap();
     assert_eq!(*host.calls.lock(), vec![("pause", expected.sandbox_id)]);
 }

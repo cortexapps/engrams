@@ -12,6 +12,7 @@
  * Injectable deps (getSession, store, identities, now) for tests.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import type { ConnectRouter, HandlerContext } from "@connectrpc/connect";
 
 import { ArtifactService } from "../gen/engram/app/v1/artifact_pb.ts";
@@ -35,11 +36,7 @@ import {
 } from "../artifacts/service.ts";
 import { mintRawToken, rawArtifactPath } from "../crypto/raw-token.ts";
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{
-  user: { id: string; role?: string | null; email?: string | null };
-} | null>;
+export type { GetSession } from "../auth/types.ts";
 
 export interface ArtifactRpcDeps {
   getSession?: GetSession;

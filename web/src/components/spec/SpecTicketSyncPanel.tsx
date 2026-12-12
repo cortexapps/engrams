@@ -1,10 +1,10 @@
+import { useSpecTickets } from "@/hooks/useSpecTickets";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/empty-state";
 import { SkeletonRows } from "@/components/skeleton-rows";
 import {
-  useSpecTickets,
   useSpecTicketSyncLedger,
   useSyncSpecTickets,
   type SpecTicketLinearIssue,
@@ -20,7 +20,7 @@ export interface SpecTicketSyncPanelProps {
 }
 
 /**
- * Ticketize (mock 2l): the tree on the canvas, the sync ledger on the rail.
+ * The ticket tree and its sync ledger share one view.
  *
  * The two halves read the same rows from two routes — the tree carries the
  * plan, the ledger carries what Linear did with it — so a row that failed

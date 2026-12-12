@@ -253,7 +253,7 @@ async fn publish_fixture(layer_media_types: Option<[&str; 2]>) -> Fixture {
 }
 
 fn oci_client() -> OciClient {
-    OciClient::new(Arc::new(AnonymousResolver))
+    OciClient::new(Arc::new(AnonymousResolver)).with_insecure_loopback(true)
 }
 
 // ---------------------------------------------------------------

@@ -8,7 +8,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::app::{shell_pane_rows, App, Attached, NewSession, NewStage, Screen};
+use crate::app::{shell_pane_rows, App, Attached, NewSession, NewStage};
 use crate::keymap::BINDINGS;
 use crate::markdown::{flags, Run};
 use crate::palette::{is_light, Palette};
@@ -1408,8 +1408,8 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App, th: &Theme) {
         put(buf, area.x, y, hint, w, th.dim);
         return;
     }
-    match (&app.attached, app.screen) {
-        (Some(a), Screen::Attached) => {
+    match &app.attached {
+        Some(a) => {
             let s = status_word(a);
             let st = if a.reducer.awaiting_decision() {
                 th.warn
@@ -1461,7 +1461,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App, th: &Theme) {
                 put(buf, area.x + cx, y, short, avail, th.dim);
             }
         }
-        _ => {
+        None => {
             let n = app.sessions.rows.len();
             cx += put(buf, area.x, y, " ", 1, th.dim);
             cx += put_num(buf, area.x + cx, y, n as u64, th.dim);
@@ -1813,6 +1813,98 @@ fn draw_help(buf: &mut Buffer, area: Rect, th: &Theme) {
     shade(buf, r, th);
 }
 
+fn draw_attached_fullscreen(
+    buf: &mut Buffer,
+    body: Rect,
+    footer: Rect,
+    a: &mut Attached,
+    th: &Theme,
+    scratch: &mut Vec<(usize, u16)>,
+) -> (Option<Position>, bool) {
+    let width = body.width.saturating_sub(2).max(1);
+    a.composer.layout(width);
+    let composer_rows = a.composer.rows().len().clamp(1, 8) as u16;
+    let queue_rows = (a.reducer.queued.len() as u16).min(4);
+    // The composer and its queue sit between two rules when the
+    // screen has the rows for them.
+    let rules = u16::from(body.height >= 8);
+    let rule_below = Rect {
+        y: body.bottom().saturating_sub(1),
+        height: rules,
+        ..body
+    };
+    let composer = Rect {
+        y: body.bottom().saturating_sub(rules + composer_rows),
+        height: composer_rows.min(body.height),
+        ..body
+    };
+    let queue = Rect {
+        y: composer.y.saturating_sub(queue_rows),
+        height: queue_rows.min(composer.y - body.y),
+        ..body
+    };
+    let rule_above = Rect {
+        y: queue.y.saturating_sub(rules),
+        height: rules,
+        ..body
+    };
+    let title_h = u16::from(body.height > 4);
+    let shell_rows = if a.shell.is_some() {
+        shell_pane_rows(body.height).min(rule_above.y.saturating_sub(body.y + title_h))
+    } else {
+        0
+    };
+    let shell = Rect {
+        y: rule_above.y.saturating_sub(shell_rows),
+        height: shell_rows,
+        ..body
+    };
+    let slash_h = slash_rows(a.composer.text()).min(shell.y.saturating_sub(body.y + title_h));
+    let slash = Rect {
+        y: shell.y.saturating_sub(slash_h),
+        height: slash_h,
+        ..body
+    };
+    let transcript = Rect {
+        y: body.y + title_h,
+        height: slash.y.saturating_sub(body.y + title_h),
+        ..body
+    };
+    a.page_rows = transcript.height;
+    if title_h == 1 {
+        put(
+            buf,
+            body.x + 1,
+            body.y,
+            &a.title,
+            body.width.saturating_sub(1),
+            th.accent,
+        );
+    }
+    let want_older = draw_transcript(buf, transcript, a, th, scratch);
+    if slash.height > 0 {
+        draw_slash(buf, slash, a.composer.text(), a.slash_sel, th);
+        shade(buf, slash, th);
+    }
+    draw_rule(buf, rule_above, th);
+    draw_queue(buf, queue, a, th);
+    let mut cursor = Some(draw_composer(buf, composer, a, th));
+    draw_rule(buf, rule_below, th);
+    if shell.height > 0 {
+        if let Some(c) = draw_shell(buf, shell, a, th) {
+            cursor = Some(c);
+        }
+    }
+    if let Some(s) = &a.search {
+        let qx = 2 + display_width(&s.query) as u16;
+        cursor = Some(Position::new(
+            footer.x + qx.min(footer.width.saturating_sub(1)),
+            footer.y,
+        ));
+    }
+    (cursor, want_older)
+}
+
 /// Fullscreen frame: transcript, queue rail, composer, footer; the
 /// session list or palette over it. Returns the cursor position and
 /// whether the transcript walk wants older history.
@@ -1836,99 +1928,13 @@ pub fn draw_fullscreen(
         height: area.height - 1,
         ..area
     };
-    let mut cursor = None;
-    let mut want_older = false;
-    match app.screen {
-        Screen::Sessions => draw_sessions(buf, body, app, th, "engrams · sessions"),
-        Screen::Attached => {
-            let a = app
-                .attached
-                .as_mut()
-                .expect("attached screen has a session");
-            let width = body.width.saturating_sub(2).max(1);
-            a.composer.layout(width);
-            let composer_rows = a.composer.rows().len().clamp(1, 8) as u16;
-            let queue_rows = (a.reducer.queued.len() as u16).min(4);
-            // The composer and its queue sit between two rules when the
-            // screen has the rows for them.
-            let rules = u16::from(body.height >= 8);
-            let rule_below = Rect {
-                y: body.bottom().saturating_sub(1),
-                height: rules,
-                ..body
-            };
-            let composer = Rect {
-                y: body.bottom().saturating_sub(rules + composer_rows),
-                height: composer_rows.min(body.height),
-                ..body
-            };
-            let queue = Rect {
-                y: composer.y.saturating_sub(queue_rows),
-                height: queue_rows.min(composer.y - body.y),
-                ..body
-            };
-            let rule_above = Rect {
-                y: queue.y.saturating_sub(rules),
-                height: rules,
-                ..body
-            };
-            let title_h = u16::from(body.height > 4);
-            let shell_rows = if a.shell.is_some() {
-                shell_pane_rows(body.height).min(rule_above.y.saturating_sub(body.y + title_h))
-            } else {
-                0
-            };
-            let shell = Rect {
-                y: rule_above.y.saturating_sub(shell_rows),
-                height: shell_rows,
-                ..body
-            };
-            let slash_h =
-                slash_rows(a.composer.text()).min(shell.y.saturating_sub(body.y + title_h));
-            let slash = Rect {
-                y: shell.y.saturating_sub(slash_h),
-                height: slash_h,
-                ..body
-            };
-            let transcript = Rect {
-                y: body.y + title_h,
-                height: slash.y.saturating_sub(body.y + title_h),
-                ..body
-            };
-            a.page_rows = transcript.height;
-            if title_h == 1 {
-                put(
-                    buf,
-                    body.x + 1,
-                    body.y,
-                    &a.title,
-                    body.width.saturating_sub(1),
-                    th.accent,
-                );
-            }
-            want_older = draw_transcript(buf, transcript, a, th, scratch);
-            if slash.height > 0 {
-                draw_slash(buf, slash, a.composer.text(), a.slash_sel, th);
-                shade(buf, slash, th);
-            }
-            draw_rule(buf, rule_above, th);
-            draw_queue(buf, queue, a, th);
-            cursor = Some(draw_composer(buf, composer, a, th));
-            draw_rule(buf, rule_below, th);
-            if shell.height > 0 {
-                if let Some(c) = draw_shell(buf, shell, a, th) {
-                    cursor = Some(c);
-                }
-            }
-            if let Some(s) = &a.search {
-                let qx = 2 + display_width(&s.query) as u16;
-                cursor = Some(Position::new(
-                    footer.x + qx.min(footer.width.saturating_sub(1)),
-                    footer.y,
-                ));
-            }
+    let (mut cursor, want_older) = match app.attached.as_mut() {
+        None => {
+            draw_sessions(buf, body, app, th, "engrams · sessions");
+            (None, false)
         }
-    }
+        Some(a) => draw_attached_fullscreen(buf, body, footer, a, th, scratch),
+    };
     draw_footer(buf, footer, app, th);
     if app.palette {
         let h = (app.sessions.rows.len() as u16 + 2).clamp(3, body.height.saturating_sub(2).max(3));
@@ -1964,6 +1970,56 @@ pub fn draw_fullscreen(
     (cursor, want_older)
 }
 
+fn draw_attached_inline(
+    buf: &mut Buffer,
+    body: Rect,
+    a: &mut Attached,
+    th: &Theme,
+    scratch: &mut Vec<(usize, u16)>,
+) -> Option<Position> {
+    let width = body.width.saturating_sub(2).max(1);
+    a.composer.layout(width);
+    let composer_rows = a.composer.rows().len().clamp(1, 6) as u16;
+    let queue_rows = (a.reducer.queued.len() as u16).min(2);
+    let composer = Rect {
+        y: body.bottom().saturating_sub(composer_rows),
+        height: composer_rows.min(body.height),
+        ..body
+    };
+    let queue = Rect {
+        y: composer.y.saturating_sub(queue_rows),
+        height: queue_rows.min(composer.y - body.y),
+        ..body
+    };
+    // One rule above the composer; the viewport is short.
+    let rule_above = Rect {
+        y: queue.y.saturating_sub(1),
+        height: u16::from(body.height >= 4 && queue.y > body.y),
+        ..body
+    };
+    let slash_h = slash_rows(a.composer.text()).min(rule_above.y.saturating_sub(body.y));
+    let slash = Rect {
+        y: rule_above.y.saturating_sub(slash_h),
+        height: slash_h,
+        ..body
+    };
+    let live = Rect {
+        y: body.y,
+        height: slash.y.saturating_sub(body.y),
+        ..body
+    };
+    a.scroll_up = 0;
+    a.page_rows = live.height;
+    draw_transcript(buf, live, a, th, scratch);
+    if slash.height > 0 {
+        draw_slash(buf, slash, a.composer.text(), a.slash_sel, th);
+        shade(buf, slash, th);
+    }
+    draw_rule(buf, rule_above, th);
+    draw_queue(buf, queue, a, th);
+    Some(draw_composer(buf, composer, a, th))
+}
+
 /// Inline (native scrollback) viewport: the in-flight cells, the queue
 /// rail, the composer and the footer. Finalized cells were already
 /// written above it by `commit_inline`.
@@ -1987,57 +2043,13 @@ pub fn draw_inline(
         height: area.height - 1,
         ..area
     };
-    let mut cursor = None;
-    match app.screen {
-        Screen::Sessions => draw_sessions(buf, body, app, th, "engrams · sessions"),
-        Screen::Attached => {
-            let a = app
-                .attached
-                .as_mut()
-                .expect("attached screen has a session");
-            let width = body.width.saturating_sub(2).max(1);
-            a.composer.layout(width);
-            let composer_rows = a.composer.rows().len().clamp(1, 6) as u16;
-            let queue_rows = (a.reducer.queued.len() as u16).min(2);
-            let composer = Rect {
-                y: body.bottom().saturating_sub(composer_rows),
-                height: composer_rows.min(body.height),
-                ..body
-            };
-            let queue = Rect {
-                y: composer.y.saturating_sub(queue_rows),
-                height: queue_rows.min(composer.y - body.y),
-                ..body
-            };
-            // One rule above the composer; the viewport is short.
-            let rule_above = Rect {
-                y: queue.y.saturating_sub(1),
-                height: u16::from(body.height >= 4 && queue.y > body.y),
-                ..body
-            };
-            let slash_h = slash_rows(a.composer.text()).min(rule_above.y.saturating_sub(body.y));
-            let slash = Rect {
-                y: rule_above.y.saturating_sub(slash_h),
-                height: slash_h,
-                ..body
-            };
-            let live = Rect {
-                y: body.y,
-                height: slash.y.saturating_sub(body.y),
-                ..body
-            };
-            a.scroll_up = 0;
-            a.page_rows = live.height;
-            draw_transcript(buf, live, a, th, scratch);
-            if slash.height > 0 {
-                draw_slash(buf, slash, a.composer.text(), a.slash_sel, th);
-                shade(buf, slash, th);
-            }
-            draw_rule(buf, rule_above, th);
-            draw_queue(buf, queue, a, th);
-            cursor = Some(draw_composer(buf, composer, a, th));
+    let mut cursor = match app.attached.as_mut() {
+        None => {
+            draw_sessions(buf, body, app, th, "engrams · sessions");
+            None
         }
-    }
+        Some(a) => draw_attached_inline(buf, body, a, th, scratch),
+    };
     draw_footer(buf, footer, app, th);
     if app.palette {
         fill(buf, body, Style::new());

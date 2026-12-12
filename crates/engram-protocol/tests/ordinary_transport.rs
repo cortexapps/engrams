@@ -1,4 +1,4 @@
-//! Real HTTP/2 exchange with the strict ordinary wire 38 source contract.
+//! Real HTTP/2 exchange with the strict ordinary wire 39 source contract.
 use engram_core::{traits::SessionFence, types::egress::SessionEgressPolicy};
 use engram_protocol::{grpc, grpc_client::GrpcHostClient};
 use std::{
@@ -71,9 +71,9 @@ impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> f
                 .headers()
                 .get("x-engram-wire-version")
                 .and_then(|v| v.to_str().ok())
-                != Some("38")
+                != Some("39")
             {
-                return Ok(Status::failed_precondition("ordinary wire 38 required").into_http());
+                return Ok(Status::failed_precondition("ordinary wire 39 required").into_http());
             }
             assert!(!request.headers().contains_key("x-engram-managed-protocol"));
             match request.uri().path() {

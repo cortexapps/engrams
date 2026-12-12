@@ -12,6 +12,7 @@
  * Injectable deps (getSession, orgSecret) for tests.
  */
 
+import type { GetSession } from "../auth/types.ts";
 import type { ConnectRouter } from "@connectrpc/connect";
 
 import { OrgSecretService } from "../gen/engram/app/v1/org_secret_pb.ts";
@@ -19,9 +20,7 @@ import { getSessionFromHeaders } from "../auth/session.ts";
 import { requireAdmin } from "./require.ts";
 import { orgSecret as defaultOrgSecret } from "../control-plane/client.ts";
 
-export type GetSession = (
-  headers: Headers,
-) => Promise<{ user: { id: string; role?: string | null } } | null>;
+export type { GetSession } from "../auth/types.ts";
 
 /** Org-secret metadata — never the value. */
 export interface OrgSecretMetaRow {
@@ -49,7 +48,7 @@ export function registerOrgSecret(router: ConnectRouter, deps?: OrgSecretDeps): 
     deps?.getSession ??
     getSessionFromHeaders;
   const client: OrgSecretClient =
-    deps?.orgSecret ?? (defaultOrgSecret as unknown as OrgSecretClient);
+    deps?.orgSecret ?? defaultOrgSecret;
 
   router.service(OrgSecretService, {
     // Admin-only: org-secret names describe the deployment's integration /

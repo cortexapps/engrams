@@ -248,10 +248,7 @@ pub async fn run(
     let materializer = Materializer::new(
         oci,
         InitInjection {
-            // Reserved in-guest agentd port; hard-coded here and in
-            // engram-sandbox-firecracker::ENGRAM_AGENTD_PORT (same
-            // convention as the retiring bake CLI).
-            vsock_port: engram_sandbox_firecracker::ENGRAM_AGENTD_PORT,
+            vsock_port: engram_host_core::ENGRAM_AGENTD_PORT,
             transport: Transport::Vsock,
             init_script: None,
         },

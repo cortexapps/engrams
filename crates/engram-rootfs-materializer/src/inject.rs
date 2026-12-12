@@ -17,10 +17,8 @@ use std::path::{Path, PathBuf};
 /// and the shim is the only engrams file in the rootfs.
 #[derive(Clone, Debug)]
 pub struct InitInjection {
-    /// Vsock port the agent should listen on inside the guest. Pair
-    /// this with the host-side `ENGRAM_AGENTD_PORT` constant
-    /// (`engram_sandbox_firecracker::ENGRAM_AGENTD_PORT`, currently
-    /// 1024).
+    /// Vsock port the agent listens on inside the guest. Hosts pass
+    /// `engram_host_core::ENGRAM_AGENTD_PORT`.
     pub vsock_port: u32,
     /// Which host↔guest transport the in-VM binaries (agentd,
     /// bootstrap, harness) should use. The default init shim sets

@@ -12,6 +12,35 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Upgrade notes
 
+- **Sessions cannot reach private addresses through the egress proxy.** The proxy now
+  refuses to connect to an allow-listed host whose name resolves to a loopback, private
+  (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package
+  registry or other service that resolves only to such an address in your network is no
+  longer reachable from sessions, and no setting turns this off. ([#1849])
+- **The coordinator requires `ENGRAM_AUTH_TOKENS`.** An empty or unset value used to turn off
+  authentication on the internal HTTP routes that hosts call. It now refuses every such
+  request, so hosts cannot register or send heartbeats. Set the chart's
+  `auth.existingSecret` (the hosts send one of its tokens as `ENGRAM_COORDINATOR_TOKEN`)
+  before you upgrade. For local development only, `ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1`
+  keeps the old behavior when no token is set. ([#1850])
+- **The coordinator and hosts refuse private image registries.** A registry whose name
+  resolves to a loopback, private (RFC 1918, CGNAT), link-local or metadata address is now
+  refused, so image enables and pulls from it fail. This includes a registry in the cluster
+  and a registry behind a private endpoint (an ECR VPC endpoint with private DNS, or
+  Artifact Registry through Private Service Connect). Public registries, such as `ghcr.io`
+  and `pkg.dev`, are not affected. To keep a private registry, set
+  `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on the coordinator and the host agents (the
+  charts' `extraEnv`) before you upgrade. Plain HTTP to a loopback registry also needs
+  `ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1`; use it for local development only. ([#1860])
+- **The host-fleet operator's DaemonSet and pod access is namespaced.** The chart moves
+  these rules from the operator's ClusterRole to a new Role and RoleBinding in the release
+  namespace. A deployer with cluster-admin rights needs no change. If you install the chart
+  with an identity that has limited RBAC rights, that identity must hold the new Role's
+  rules before you upgrade, because Kubernetes refuses to create a Role with rules its
+  creator does not hold: `get`, `list`, `watch` and `patch` on `daemonsets`, and `get`,
+  `list`, `watch` and `delete` on `pods`, in the release namespace. It also needs `create`
+  on `roles` and `rolebindings` there, and `bind` on the Role. A HostFleet whose
+  `daemonSet.namespace` is a different namespace now gets Forbidden. ([#1860])
 - **The GitHub `metadata:read` power covers less.** It gave every `GET` under
   `/repos/<owner>/<repo>/`. It now gives the repository itself and the metadata endpoints
   (events, forks, license, stargazers, subscribers, stats, rules, rulesets, topics,
@@ -30,17 +59,41 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 - **To use the new GitHub powers,** the GitHub App needs the matching permission:
   Dependabot alerts (`vulnerability_alerts`) for `vulnerability_alerts:read` and `:write`.
   ([#1822])
+- **`ENGRAM_CHUNK_GC_SHARDS_PER_TICK` is gone.** The chunk sweep now sizes its pin set by
+  memory: `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB` (default `512`) is the upper limit, and each
+  sweep covers as many shards as fit in it. The old variable is ignored. If you set it to
+  keep the coordinator under its memory limit, remove it, and lower the budget if the
+  coordinator has less than about 1 GiB to spare. ([#1869])
 
 ### Added
 
+- The coordinator uses jemalloc on Linux, exports its allocator statistics as
+  `engram_coordinator_allocator_*_bytes`, and writes a heap profile to `/tmp` on `SIGUSR2`,
+  as the host agent does. ([#1874])
 - The GitHub powers `vulnerability_alerts:read` (list Dependabot alerts) and
   `vulnerability_alerts:write` (dismiss one). ([#1822])
 - A session that spawns a child session gets a new prompt when the child finishes a turn.
   The prompt carries the child's outcome and its last message, so the parent does not have
   to poll for it. ([#1825])
+- The Helm value `orchestrator.connectionBrokerSecret` (`existingSecret`, `key`) gives the
+  connection credential broker its own bearer. The chart sets it on the coordinator and the
+  orchestrator. Unset, nothing changes: the broker uses the control-plane bearer. Set it
+  now: a later release will require it. ([#1860])
 
 ### Fixed
 
+- The chunk sweep walked no shards when reading the pinned manifests took its whole mark
+  budget, and its delete pass read every pinned manifest again before almost every batch. The
+  mark budget now starts after that read and every sweep walks at least one group of shards,
+  and the pin set is refreshed by reading only the manifests published since the last read.
+  ([#1874])
+- The chunk sweep ran out of memory on every run once the fleet pinned enough chunks, so it
+  never finished and reclaimed nothing. Its pin set now has a memory budget and uses 9
+  bytes per chunk instead of 33. A sweep that stops in its delete pass still moves the
+  shard cursor on, so the next sweep starts on new shards. ([#1869])
+- The chunk sweep could delete a chunk that a manifest published during its pin-set read
+  had just started to use. It now reads the pin generation before the pin set, so such a
+  publish forces a new read before the next delete. ([#1869])
 - A session could stop taking prompts after a burst of prompts broke its harness connection.
   The harness waited forever to exit while another task held its event channel, so it was
   never replaced. It now exits within seconds and a fresh harness takes over. ([#1826])
@@ -444,3 +497,8 @@ The first tagged release. See the
 [#1822]: https://github.com/cortexapps/engrams/pull/1822
 [#1825]: https://github.com/cortexapps/engrams/pull/1825
 [#1826]: https://github.com/cortexapps/engrams/pull/1826
+[#1849]: https://github.com/cortexapps/engrams/pull/1849
+[#1850]: https://github.com/cortexapps/engrams/pull/1850
+[#1860]: https://github.com/cortexapps/engrams/pull/1860
+[#1869]: https://github.com/cortexapps/engrams/pull/1869
+[#1874]: https://github.com/cortexapps/engrams/pull/1874

@@ -92,7 +92,7 @@ impl AwsSecretsManager {
             ));
         }
         Ok(Self {
-            client: Client::new(&cfg),
+            client: retrying_client(&cfg),
         })
     }
 
@@ -104,7 +104,7 @@ impl AwsSecretsManager {
         })
         .await;
         Self {
-            client: Client::new(&cfg),
+            client: retrying_client(&cfg),
         }
     }
 
@@ -139,14 +139,20 @@ impl AwsSecretsManager {
     }
 }
 
-/// Per-call deadline. The shared `engram-aws` transport bounds only
-/// the CONNECT (5 s) and disables SDK retries — correct for the
-/// GB-scale blob path, but a secret read that stalls after the
-/// handshake (an LB draining mid-response, a partial partition)
-/// would otherwise hang forever, wedging session-create and
-/// host-agent boot instead of failing them. 10 s matches the GCP
-/// twin's reqwest operation timeout
-/// (`engram-secrets-gcp`'s client builder).
+/// Secrets and CA reads share the same bounded SDK retry policy.
+pub(crate) fn retrying_client(cfg: &engram_aws::SdkConfig) -> Client {
+    Client::from_conf(
+        aws_sdk_secretsmanager::config::Builder::from(cfg)
+            .retry_config(
+                aws_sdk_secretsmanager::config::retry::RetryConfig::standard()
+                    .with_max_attempts(3)
+                    .with_initial_backoff(std::time::Duration::from_millis(100)),
+            )
+            .build(),
+    )
+}
+
+/// Total deadline for the operation, including SDK retries and backoff.
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Low-level `GetSecretValue`: map service errors to typed
@@ -242,6 +248,33 @@ mod tests {
 
     use wiremock::matchers::{body_string_contains, header};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn transient_secret_errors_exhaust_three_attempts() {
+        std::env::set_var("AWS_ACCESS_KEY_ID", "test");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        for (code, kind) in [(500, "InternalServiceError"), (429, "ThrottlingException")] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(code)
+                        .set_body_json(serde_json::json!({"__type": kind})),
+                )
+                .expect(3)
+                .mount(&server)
+                .await;
+            let manager = AwsSecretsManager::with_endpoint(server.uri()).await;
+            assert!(get_secret_string(
+                &manager.client,
+                &SecretRef {
+                    secret_id: "test-secret".into(),
+                    version_stage: None
+                }
+            )
+            .await
+            .is_err());
+        }
+    }
 
     fn ctx() -> SecretContext<'static> {
         SecretContext {

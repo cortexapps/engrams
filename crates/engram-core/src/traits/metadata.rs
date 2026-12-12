@@ -93,10 +93,13 @@ pub struct SessionCreateWriteSet {
     /// KEK-sealed BEFORE this call — async crypto has no place inside a DB
     /// transaction. `None` when there are no per-request secret overrides.
     pub sealed_secrets: Option<SessionSecrets>,
+    /// The values named by the policy's `session_value` entries, KEK-sealed before this
+    /// call like `sealed_secrets`. `None` when the request gave none.
+    pub sealed_credential_values: Option<SessionSecrets>,
     /// ADR 0056: profile-granted capabilities, already parsed + validated.
     pub capabilities: Vec<Capability>,
     /// ADR 0056 (B′): the compiled integration policy, pre-serialized to
-    /// JSON (mirrors `bind_session_integration_policy`'s wire shape).
+    /// JSON, stored verbatim in `session_integration_policy`.
     pub integration_policy_json: Option<String>,
     /// ADR 0077 phase 3: the session's boot inputs as ONE persisted
     /// document — `selected_skills` (the TODO(P1-D) fix), `selected_harness`
@@ -111,6 +114,8 @@ pub struct SessionCreateWriteSet {
     /// ADR 0106: human OAuth authorization, containing only the provider and
     /// opaque subject. Written atomically before a harness can attach.
     pub oauth_binding: Option<crate::types::oauth::SessionOAuthBinding>,
+    /// Operator labels, stored on the session row.
+    pub labels: crate::types::labels::SessionLabels,
 }
 
 /// One candidate host's fit verdict from
@@ -148,12 +153,87 @@ pub struct IdleScanCandidate {
     pub session_id: SessionId,
     pub sandbox_id: Option<crate::SandboxId>,
     pub host_id: Option<crate::HostId>,
-    /// Newest session_event time, falling back to the session's
-    /// created_at when no events exist yet.
-    pub last_event_at: chrono::DateTime<chrono::Utc>,
+    /// When the session last did something: see [`quiet_since`].
+    pub quiet_since: chrono::DateTime<chrono::Utc>,
     /// Kind of the newest event (`None` = no events yet).
     pub last_event_kind: Option<String>,
     pub shell_pinned_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Harness states that a harness announces again on every reattach.
+/// Every Firecracker snapshot resets vsock, so each checkpoint makes the
+/// harness reattach and log its current state again.
+pub const REANNOUNCED_EVENT_KINDS: [&str; 3] = ["harness_idle", "harness_parked", "harness_busy"];
+
+/// When a session last did something, from its events newest first
+/// (falling back to `created_at` when there are none), and the newest
+/// event's kind. A trailing run of one re-announced state counts from
+/// the run's first event: the later ones are reattaches, not activity.
+pub fn quiet_since<'a>(
+    newest_first: impl IntoIterator<Item = (&'a str, chrono::DateTime<chrono::Utc>)>,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> (chrono::DateTime<chrono::Utc>, Option<String>) {
+    let mut events = newest_first.into_iter();
+    let Some((kind, mut since)) = events.next() else {
+        return (created_at, None);
+    };
+    if REANNOUNCED_EVENT_KINDS.contains(&kind) {
+        for (_, at) in events.take_while(|(older, _)| *older == kind) {
+            since = at;
+        }
+    }
+    (since, Some(kind.to_owned()))
+}
+
+#[cfg(test)]
+mod quiet_since_tests {
+    use super::quiet_since;
+    use chrono::{DateTime, Duration, Utc};
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + Duration::seconds(secs)
+    }
+
+    #[test]
+    fn no_events_is_quiet_since_creation() {
+        assert_eq!(quiet_since([], at(5)), (at(5), None));
+    }
+
+    #[test]
+    fn a_run_of_one_reannounced_state_counts_from_its_first_event() {
+        let newest_first = [
+            ("harness_idle", at(40)),
+            ("harness_idle", at(30)),
+            ("harness_idle", at(20)),
+            ("run_completed", at(10)),
+        ];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(20), Some("harness_idle".into()))
+        );
+    }
+
+    #[test]
+    fn a_change_of_state_starts_a_new_run() {
+        let newest_first = [
+            ("harness_idle", at(40)),
+            ("harness_busy", at(30)),
+            ("harness_idle", at(20)),
+        ];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(40), Some("harness_idle".into()))
+        );
+    }
+
+    #[test]
+    fn other_kinds_count_from_the_newest_event() {
+        let newest_first = [("agent_message", at(40)), ("agent_message", at(30))];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(40), Some("agent_message".into()))
+        );
+    }
 }
 
 /// ADR 0103: the two durable-exec lifecycle markers in the session event
@@ -565,7 +645,18 @@ pub trait MetadataStore: Send + Sync {
     /// included: the sandbox stays bound while the eviction pipeline
     /// runs) MUST be listed here, or a coord restart strands the
     /// session with an unroutable sandbox.
-    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError>;
+    async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
+        self.list_active_sessions_with_labels(&crate::types::labels::SessionLabels::default())
+            .await
+    }
+
+    /// The [`Self::list_active_sessions`] set, narrowed to sessions whose
+    /// labels hold every key=value pair of `selector`. An empty selector
+    /// returns the whole set.
+    async fn list_active_sessions_with_labels(
+        &self,
+        selector: &crate::types::labels::SessionLabels,
+    ) -> Result<Vec<Session>, MetaError>;
 
     /// Diagnostic twin of the `reserve_and_persist_create` /
     /// `place_queued_session` 2D pick: for each candidate host, why the
@@ -1203,7 +1294,7 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<(), MetaError>;
 
     /// ADR 0073 phase 4: one row per Active+bound session for the idle
-    /// scan — newest event (kind + time), host, and the shell pin. The
+    /// scan — newest event kind, [`quiet_since`], host, and the shell pin. The
     /// detector classifies soft/hard client-side so the TTL policy
     /// lives in one place.
     async fn list_idle_scan_candidates(
@@ -3550,16 +3641,25 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Option<SessionSecrets>, MetaError>;
     async fn delete_session_secrets(&self, session_id: SessionId) -> Result<(), MetaError>;
 
+    /// The sealed values named by the session policy's `session_value` entries
+    /// (`session_credential_values`), or `None` when the create gave none or
+    /// the session is terminal. The row is written inside
+    /// `reserve_and_persist_create`'s transaction and deleted by the store
+    /// in the same transaction as the session's terminal transition.
+    async fn get_session_credential_values(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionSecrets>, MetaError>;
+
     // ---- session capabilities (ADR 0056) ----
     //
     // The `(provider, action, resource)` grants a profile declared, bound
     // to the session at create (`session_capabilities`). The broker reads
-    // them to clamp every guest credential/action request. Default impls so
-    // stores that don't model capabilities (test doubles) compile unchanged;
-    // `PostgresStore` is the authority. `bind` is idempotent and a no-op on
-    // an empty set — both create paths (boot + enqueue) call it, and the
-    // queued-then-booted re-prepare carries an empty set (the rows were
-    // bound at enqueue), so the no-op preserves them.
+    // them to clamp every guest credential/action request. `PostgresStore`
+    // is the authority, and every store states what `get` returns. `bind`
+    // is idempotent and a no-op on an empty set: both create paths (boot +
+    // enqueue) call it, and the queued-then-booted re-prepare carries an
+    // empty set (the rows were bound at enqueue), so the no-op keeps them.
     async fn bind_session_capabilities(
         &self,
         session_id: SessionId,
@@ -3571,18 +3671,14 @@ pub trait MetadataStore: Send + Sync {
     async fn get_session_capabilities(
         &self,
         session_id: SessionId,
-    ) -> Result<Vec<Capability>, MetaError> {
-        let _ = session_id;
-        Ok(Vec::new())
-    }
+    ) -> Result<Vec<Capability>, MetaError>;
 
     // ---- session integration policy (ADR 0056 B′) ----
     //
     // The orchestrator-compiled per-session policy, persisted verbatim as its
     // JSON string so the queued re-prepare + resume can rebuild the egress
-    // injects without the orchestrator. One blob per session (upsert). Default
-    // impls (no-op / None) so test doubles compile; `PostgresStore` is the
-    // authority.
+    // injects without the orchestrator. Creation stores the initial policy.
+    // Later updates must preserve all managed denies.
     /// Exact current physical placement. Missing and unbound sessions fail closed.
     async fn managed_policy_target(
         &self,
@@ -3608,15 +3704,12 @@ pub trait MetadataStore: Send + Sync {
         policy_json: &str,
     ) -> Result<(), MetaError> {
         let _ = (session_id, policy_json);
-        Ok(())
+        Err(MetaError::Conflict("policy updates unavailable".into()))
     }
     async fn get_session_integration_policy(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<String>, MetaError> {
-        let _ = session_id;
-        Ok(None)
-    }
+    ) -> Result<Option<String>, MetaError>;
 
     /// ADR 0062: the session's persisted harness selection, or `None`. The
     /// write happens inside `reserve_and_persist_create`'s transaction
@@ -3734,6 +3827,19 @@ pub trait MetadataStore: Send + Sync {
         Ok(Some(0))
     }
 
+    /// Persist the shard cursor and renew the sweep lease, keeping it.
+    /// The sweep calls this when its mark pass ends, so a sweep that dies
+    /// in its promote pass still advances the cursor. Guarded on
+    /// `claimant`, like the release. Default (mock): no-op.
+    async fn checkpoint_chunk_gc_sweep(
+        &self,
+        claimant: &str,
+        next_shard: u32,
+    ) -> Result<(), MetaError> {
+        let _ = (claimant, next_shard);
+        Ok(())
+    }
+
     /// Persist the shard cursor and release the sweep lease. Guarded on
     /// `claimant` so a stale holder that was taken over cannot clobber
     /// the new holder's cursor. Idempotent. Default (mock): no-op.
@@ -3769,14 +3875,11 @@ pub trait MetadataStore: Send + Sync {
     /// Expired candidates whose `content_hash` falls in `[lo, hi)`.
     ///
     /// The shard-scoped form of [`Self::list_expired_gc_candidates`].
-    /// Deliberately UNORDERED: the range predicate rides the
-    /// `content_hash` primary key, and adding `ORDER BY first_seen_at`
-    /// would force a sort of the whole range. Ordering only ever bought
-    /// oldest-first fairness, which shard-scoped promotion supersedes —
-    /// every shard is visited each cycle regardless.
-    ///
-    /// Verified against the 67M-row prod table: Bitmap Index Scan on
-    /// `chunk_gc_candidates_pkey`, no sort.
+    /// Ascending by `content_hash`, the primary key's own order, so a
+    /// caller pages by key: the next page starts just after the last hash
+    /// returned. Restarting each page at the shard's start would walk the
+    /// index entries of every row the earlier pages deleted, dead until
+    /// vacuum, so each page would cost more than the one before.
     async fn list_expired_gc_candidates_in_range(
         &self,
         _cutoff: chrono::DateTime<chrono::Utc>,

@@ -40,6 +40,9 @@ mod backend;
 mod managed;
 
 #[cfg(target_os = "macos")]
+mod queue_bound;
+
+#[cfg(target_os = "macos")]
 mod vm;
 
 #[cfg(target_os = "macos")]

@@ -1,3 +1,4 @@
+import { ErrorBoundary } from "./ErrorBoundary";
 import { useEffect, useRef, useState } from "react";
 
 import { apiWsUrl } from "../lib/base";
@@ -31,6 +32,9 @@ import { PaneStatus } from "./PaneStatus";
 
 export interface TerminalPaneProps {
   sessionId: string;
+  /** False while the pane is mounted but not shown. Opening the shell resumes
+   *  an idle session, so a hidden pane waits to reconnect until it is shown. */
+  visible?: boolean;
 }
 
 const ttyClient = {
@@ -105,23 +109,37 @@ function pickTheme() {
 let ghosttyModulePromise: Promise<typeof import("ghostty-web")> | null = null;
 function loadGhostty(): Promise<typeof import("ghostty-web")> {
   if (!ghosttyModulePromise) {
-    ghosttyModulePromise = import("ghostty-web").then(async (mod) => {
-      await mod.init();
-      return mod;
-    });
+    ghosttyModulePromise = import("ghostty-web")
+      .then(async (mod) => {
+        await mod.init();
+        return mod;
+      })
+      .catch((error: unknown) => {
+        ghosttyModulePromise = null;
+        throw error;
+      });
   }
   return ghosttyModulePromise;
 }
 
-export function TerminalPane({ sessionId }: TerminalPaneProps) {
+export function TerminalPane(props: TerminalPaneProps) {
+  return (
+    <ErrorBoundary key={props.sessionId}>
+      <TerminalContent {...props} />
+    </ErrorBoundary>
+  );
+}
+
+function TerminalContent({ sessionId, visible = true }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const visibleRef = useRef(visible);
+  // Set by the mount effect while a dropped connection waits for the pane to show.
+  const resumeRef = useRef<(() => void) | null>(null);
   const [status, setStatus] = useState<"loading" | "connecting" | "connected" | "closed" | "error">(
     "loading",
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  // Bumping this tears down the current terminal + socket (effect cleanup) and
-  // re-runs the mount — a real reconnect, driven by the Reconnect button on a
-  // dropped connection. Kept inside the pane so the parent stays out of it.
+  // Manual retry starts a new terminal and retry budget.
   const [reconnectKey, setReconnectKey] = useState(0);
 
   useEffect(() => {
@@ -131,6 +149,10 @@ export function TerminalPane({ sessionId }: TerminalPaneProps) {
     let term: import("ghostty-web").Terminal | null = null;
     let fitAddon: import("ghostty-web").FitAddon | null = null;
     let ws: WebSocket | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let stableTimer: ReturnType<typeof setTimeout> | undefined;
+    let retries = 0;
+    let opened = false;
 
     (async () => {
       let mod: typeof import("ghostty-web");
@@ -165,133 +187,149 @@ export function TerminalPane({ sessionId }: TerminalPaneProps) {
       fitAddon = new mod.FitAddon();
       term.loadAddon(fitAddon);
       term.open(container);
-      // ghostty-web creates a hidden <textarea> for keyboard/IME capture
-      // with `position:absolute; left:0; top:0` but no `caret-color:
-      // transparent`. Without a positioned ancestor the textarea escapes
-      // to the page origin and its blinking text caret shows at the
-      // top-left of the viewport. Two fixes together eliminate it:
-      //   1. The container carries `position:relative` (see JSX below) so
-      //      the textarea stays inside the terminal box.
-      //   2. We also set `caret-color:transparent` directly so the caret
-      //      is invisible even if the element somehow lands elsewhere.
-      // Keyboard input is unaffected — the textarea is still in the DOM,
-      // focusable, and receives events; only its paint caret is hidden.
-      try {
-        const ta = container.querySelector("textarea");
-        if (ta) {
-          (ta as HTMLTextAreaElement).style.caretColor = "transparent";
-        }
-      } catch {
-        // ignore — cosmetic-only; don't break the terminal for this
-      }
+      // Keep the renderer's input caret inside the terminal and out of view.
+      const textarea = container.querySelector("textarea");
+      if (textarea) textarea.style.caretColor = "transparent";
       try {
         fitAddon.fit();
         fitAddon.observeResize();
       } catch {
         // ignore — fit is best-effort
       }
-      // ghostty-web's WASM allocator can hand a freshly-created
-      // Terminal a cell grid that overlaps a previous mount's leaked
-      // grid memory, so the renderer paints stale glyphs from the
-      // prior bash session. Walk + zero every cell at the *final*
-      // post-fit grid size: \x1b[2J = clear viewport, \x1b[3J = clear
-      // scrollback, \x1b[H = cursor home. Writing this *before* fit()
-      // (an earlier shape of this code) only clears the pre-resize
-      // grid; the cells that fit() adds come back stale.
+      // Clear after fitting: the renderer can reuse cells from a previous mount.
       try {
         term.write("\x1b[2J\x1b[3J\x1b[H");
       } catch {
         // ignore
       }
 
-      setStatus("connecting");
-      const wsUrl = apiWsUrl(`/sessions/${encodeURIComponent(sessionId)}/shell`);
-      const localWs = new WebSocket(wsUrl, "tty");
-      ws = localWs;
-      localWs.binaryType = "arraybuffer";
-
-      localWs.onopen = () => {
+      const connect = () => {
         if (disposed) return;
-        const cols = term?.cols ?? 80;
-        const rows = term?.rows ?? 24;
+        setStatus("connecting");
+        setErrorMessage(null);
+        const wsUrl = apiWsUrl(`/sessions/${encodeURIComponent(sessionId)}/shell`);
+        let localWs: WebSocket;
         try {
-          localWs.send(JSON.stringify({ AuthToken: "", columns: cols, rows }));
-        } catch {
-          // ignore — close handler will surface the failure
-        }
-        setStatus("connected");
-      };
-
-      localWs.onmessage = (e) => {
-        if (!term) return;
-        // ttyd sends a single discriminator byte followed by the
-        // payload. Route purely on that byte regardless of whether
-        // the frame arrived as binary (modern ttyd) or text (legacy).
-        // Earlier we routed on frame opcode and wrote binary frames
-        // whole — that's why every keystroke surfaced as `0X` in the
-        // terminal: the prefix `0x30` was being rendered.
-        let bytes: Uint8Array;
-        if (typeof e.data === "string") {
-          bytes = new TextEncoder().encode(e.data);
-        } else if (e.data instanceof ArrayBuffer) {
-          bytes = new Uint8Array(e.data);
-        } else {
+          localWs = new WebSocket(wsUrl, "tty");
+        } catch (error) {
+          setStatus("error");
+          setErrorMessage(error instanceof Error ? error.message : "Shell connection failed");
           return;
         }
-        if (bytes.length === 0) return;
-        const cmd = bytes[0];
-        const body = bytes.subarray(1);
-        switch (cmd) {
-          case SERVER_OUTPUT:
-            term.write(body);
-            break;
-          case SERVER_TITLE:
-          case SERVER_PREFERENCES:
-            // Title and preferences are deliberately dropped — the
-            // dashboard owns the page chrome and we don't honor
-            // server-side prefs.
-            break;
-          default:
-            // Unknown command — drop silently rather than corrupt
-            // the buffer with a stray prefix byte.
-            break;
-        }
-      };
+        ws = localWs;
+        localWs.binaryType = "arraybuffer";
 
-      localWs.onerror = () => {
-        if (!disposed) {
-          setStatus("error");
-          setErrorMessage("shell connection error");
-        }
+        localWs.onopen = () => {
+          if (disposed || ws !== localWs) return;
+          const cols = term?.cols ?? 80;
+          const rows = term?.rows ?? 24;
+          try {
+            localWs.send(JSON.stringify({ AuthToken: "", columns: cols, rows }));
+          } catch {
+            // ignore — close handler will surface the failure
+          }
+          // ttyd starts a new shell for each connection, so the old screen
+          // stays above a fresh prompt. Mark where the new shell starts.
+          if (opened) term?.write("\r\n\x1b[2m[connection restored: new shell]\x1b[0m\r\n");
+          opened = true;
+          setStatus("connected");
+          // A brief open must not reset the budget during a repeated failure.
+          stableTimer = setTimeout(() => {
+            retries = 0;
+          }, 30_000);
+        };
+
+        localWs.onmessage = (e) => {
+          if (disposed || ws !== localWs || !term) return;
+          // ttyd prefixes both text and binary frames with a command byte.
+          let bytes: Uint8Array;
+          if (typeof e.data === "string") {
+            bytes = new TextEncoder().encode(e.data);
+          } else if (e.data instanceof ArrayBuffer) {
+            bytes = new Uint8Array(e.data);
+          } else {
+            return;
+          }
+          if (bytes.length === 0) return;
+          const cmd = bytes[0];
+          const body = bytes.subarray(1);
+          switch (cmd) {
+            case SERVER_OUTPUT:
+              term.write(body);
+              break;
+            case SERVER_TITLE:
+            case SERVER_PREFERENCES:
+              // Title and preferences are deliberately dropped — the
+              // dashboard owns the page chrome and we don't honor
+              // server-side prefs.
+              break;
+            default:
+              // Unknown command — drop silently rather than corrupt
+              // the buffer with a stray prefix byte.
+              break;
+          }
+        };
+
+        localWs.onerror = () => {
+          if (!disposed && ws === localWs) {
+            setStatus("error");
+            setErrorMessage("shell connection error");
+          }
+        };
+        localWs.onclose = (ev) => {
+          if (disposed || ws !== localWs) return;
+          clearTimeout(stableTimer);
+          // Retry transport failures and server restarts, not shell exits or refusals.
+          if ([1001, 1005, 1006, 1011, 1012, 1013].includes(ev.code) && retries < 5) {
+            const delay = Math.min(500 * 2 ** retries, 8_000);
+            retries += 1;
+            setStatus("connecting");
+            setErrorMessage(null);
+            const retryWhenVisible = () => {
+              if (visibleRef.current) {
+                connect();
+              } else {
+                resumeRef.current = () => {
+                  resumeRef.current = null;
+                  connect();
+                };
+              }
+            };
+            if (visibleRef.current) retryTimer = setTimeout(retryWhenVisible, delay);
+            else retryWhenVisible();
+            return;
+          }
+          const reason =
+            ev.reason ||
+            (ev.code === 1006 ? "abnormal close (no close frame received)" : `code ${ev.code}`);
+          setStatus("closed");
+          setErrorMessage(reason);
+        };
       };
-      localWs.onclose = (ev) => {
-        // The cleanup function calls `localWs.close()` deliberately;
-        // when that happens, `disposed` is already true and we skip
-        // the UI update. Any unsolicited close (server-side hangup,
-        // proxy error) flows through and surfaces with the close
-        // code so we can see *why* it died, not just "it died".
-        if (disposed) return;
-        const reason =
-          ev.reason ||
-          (ev.code === 1006 ? "abnormal close (no close frame received)" : `code ${ev.code}`);
-        setStatus("closed");
-        setErrorMessage(reason);
-      };
+      connect();
 
       term.onData((data) => {
-        if (localWs.readyState === WebSocket.OPEN) {
-          localWs.send(ttyClient.INPUT + data);
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(ttyClient.INPUT + data);
         }
       });
       term.onResize(({ cols, rows }) => {
-        if (localWs.readyState === WebSocket.OPEN) {
-          localWs.send(ttyClient.RESIZE + JSON.stringify({ columns: cols, rows }));
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(ttyClient.RESIZE + JSON.stringify({ columns: cols, rows }));
         }
       });
-    })();
+    })().catch((error: unknown) => {
+      if (!disposed) {
+        setStatus("error");
+        setErrorMessage(error instanceof Error ? error.message : "Terminal unavailable");
+      }
+    });
 
     return () => {
       disposed = true;
+      resumeRef.current = null;
+      clearTimeout(retryTimer);
+      clearTimeout(stableTimer);
       try {
         ws?.close();
       } catch {
@@ -302,23 +340,13 @@ export function TerminalPane({ sessionId }: TerminalPaneProps) {
       } catch {
         // ignore
       }
-      // Terminal.dispose() runs cleanupComponents() which already frees
-      // the underlying wasmTerm. Calling wasmTerm.free() ourselves first
-      // double-frees the WASM allocation: small writes survive on the
-      // *next* mount (e.g. `echo X`), but a larger one like the
-      // colorized output of `ls /` hits the corrupted region and throws
-      // `RuntimeError: memory access out of bounds` in term.write,
-      // freezing the canvas while the websocket keeps flowing.
+      // dispose() owns the WASM allocation; freeing it separately causes a double free.
       try {
         term?.dispose();
       } catch {
         // ignore
       }
-      // Clear any DOM left behind by the renderer. ghostty-web's
-      // dispose() doesn't always detach its canvas, and React only
-      // unmounts the wrapping <div> when the *parent* unmounts —
-      // tab switches inside SessionDetail keep the parent alive,
-      // so we'd otherwise stack canvases on each toggle.
+      // The renderer can leave its canvas attached after disposal.
       try {
         while (container.firstChild) {
           container.removeChild(container.firstChild);
@@ -328,6 +356,11 @@ export function TerminalPane({ sessionId }: TerminalPaneProps) {
       }
     };
   }, [sessionId, reconnectKey]);
+
+  useEffect(() => {
+    visibleRef.current = visible;
+    if (visible) resumeRef.current?.();
+  }, [visible]);
 
   const caption = status === "loading" ? "loading terminal renderer…" : "opening shell…";
   const message =

@@ -28,6 +28,7 @@ unused_dependencies = "allow"
 
 [dependencies]
 tempfile = "3"
+engram-host-core.workspace = true
 engram-core.workspace = true
 engram-egress-proto.workspace = true
 sha2.workspace = true

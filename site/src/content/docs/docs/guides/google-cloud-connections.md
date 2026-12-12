@@ -26,18 +26,28 @@ the identity of the machine it runs on.
   project.
 - Every Google API hostname a session may call, listed as an exact endpoint on the
   connection. Do not add the STS or OAuth endpoints; they are always denied from the guest.
+  A connection that only opens a Cloud SQL instance needs no endpoint.
 
 Common endpoints are `compute.googleapis.com`, `logging.googleapis.com`,
 `cloudtrace.googleapis.com`, and `container.googleapis.com`.
 
 ## Set up a connection
 
-1. Open **Settings → Integrations → Google Cloud** and select **Add connection**.
-2. Enter a name, the numeric project number, and the target service account's email, and
-   select the Google APIs sessions may reach. engrams generates the connection alias and the
-   federation provider resource; the pool and provider ids are under **Advanced settings**.
+1. Open **Settings → Integrations → Google Cloud** and add a connection.
+2. Enter a name and these settings:
+   - **Workload identity provider**: the full resource name of the provider that engrams
+     will use, in this form. The setup script creates the pool and the provider when they
+     do not exist.
+
+     ```text
+     //iam.googleapis.com/projects/<project number>/locations/global/workloadIdentityPools/<pool id>/providers/<provider id>
+     ```
+
+   - **Service account email**: the service account that sessions act as.
+   - **Endpoints**: the Google API hostnames that sessions may reach, separated by commas.
+   - **Cloud SQL PostgreSQL instance** (optional): `project:region:instance`.
 3. Create the connection. It starts disabled, and engrams opens its setup page.
-4. Apply the generated Terraform or `gcloud` configuration from that page. It fixes the
+4. Apply the generated Terraform or the shell script from that page. It fixes the
    allowed audience, the claim mapping, the connection condition, and the
    `roles/iam.workloadIdentityUser` binding.
 5. Select **Test**. engrams performs the token exchange and the service-account
@@ -54,6 +64,28 @@ Disabling, editing, or deleting a connection affects new sessions. A running ses
 the connection snapshot it launched with and can refresh from it until it ends; to cut it
 off, revoke the Google-side binding or end the session. Editing a connection disables it, so
 test again before you re-enable it.
+
+## Move a connection to the current issuer URL
+
+Each connection sends identity tokens with an issuer URL. A connection made on an earlier
+version uses an older issuer URL, and its list entry shows **Older issuer**. Such a
+connection continues to work. Move it when you can, because a later version removes the
+older URL.
+
+A Google provider trusts one issuer URL, so do not edit the provider that the connection
+uses now: sessions that are running depend on it.
+
+1. Open the setup page of the connection. It shows the current issuer URL.
+2. In the same pool, add a second OIDC provider. Give it the current issuer URL, its own
+   full resource name as the allowed audience, and the attribute mapping and attribute
+   condition of the first provider.
+3. Select **Move to the current issuer**, put the resource name of the new provider in
+   **Workload identity provider**, and confirm. You cannot undo the move.
+4. Test the connection, then enable it. The move disables the connection until its test
+   passes, so new sessions cannot use it during that time.
+
+Sessions that started before the move keep the older issuer URL and the first provider until
+they end. Delete the first provider after those sessions end.
 
 ## Resource constraints
 

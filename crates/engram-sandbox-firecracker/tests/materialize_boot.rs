@@ -340,7 +340,7 @@ async fn materialize_and_boot() {
     ));
     let scratch = tempfile::tempdir().expect("scratch");
     let materializer = Materializer::new(
-        OciClient::new(Arc::new(AnonymousResolver)),
+        OciClient::new(Arc::new(AnonymousResolver)).with_insecure_loopback(true),
         InitInjection {
             vsock_port: ENGRAM_AGENTD_PORT,
             transport: Transport::Vsock,

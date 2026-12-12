@@ -3,20 +3,11 @@ use std::sync::Arc;
 
 use clap::Parser;
 
-// #1003: jemalloc as the global allocator on Linux (prod is
-// musl-static, and musl mallocng retained 23 GB of ~48 MiB groups
-// under chunk-buffer churn). The exported `_rjem_malloc_conf` bakes
-// the profiler defaults in: sampled at ~512 KiB (`lg_prof_sample:19`,
-// negligible overhead), active from boot. Override at deploy with the
-// `_RJEM_MALLOC_CONF` env if a roll ever needs it off.
-#[cfg(target_os = "linux")]
-#[global_allocator]
-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+// jemalloc on Linux (prod is musl-static, and musl mallocng retained
+// 23 GB of ~48 MiB groups under chunk-buffer churn), with the sampled
+// heap profiler. See engram-heap-profile.
+engram_heap_profile::global_allocator!();
 
-#[cfg(target_os = "linux")]
-#[allow(non_upper_case_globals)]
-#[export_name = "_rjem_malloc_conf"]
-pub static malloc_conf: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 use engram_cloud_static::StaticCloud;
 use engram_core::traits::SandboxBackend;
 use engram_host_agent::{HostAgent, HostAgentConfig, HostAgentError, IdleEvictionHarness};
@@ -318,8 +309,7 @@ async fn main() -> Result<(), HostAgentError> {
     // #1003: SIGUSR2 → symbolized pprof heap dump; allocator stats as
     // Prometheus gauges every 30 s. Dumps land in the work_dir (the
     // node volume — survives the OOM kill the dump is usually for).
-    #[cfg(target_os = "linux")]
-    engram_host_agent::heap_profile::spawn(cli.work_dir.clone());
+    engram_heap_profile::spawn(cli.work_dir.clone(), "engram_host");
 
     // ADR 0013: resolve the gRPC listen + advertise addrs.
     //
@@ -434,11 +424,9 @@ async fn main() -> Result<(), HostAgentError> {
             fc_cfg.guest_otel_endpoint = std::env::var("ENGRAM_GUEST_OTEL_ENDPOINT")
                 .ok()
                 .filter(|s| !s.trim().is_empty());
-            // The egress proxy is mandatory (issue #240): always
-            // plumb the matching TCP/443 port into the FC config so
-            // iptables installs the REDIRECT rule (and the matching
-            // default-deny on FORWARD + udp/tcp 53 DNS REDIRECT).
-            // The DNS-redirect port is wired from the same `--egress-dns-port`
+            // The egress proxy is mandatory: the guest policy REDIRECTs
+            // guest tcp/443 and udp/tcp 53 to these listeners and admits
+            // nothing else. The DNS-redirect port is wired from the same `--egress-dns-port`
             // flag the proxy binds (below), so the iptables `:53 -> dns` REDIRECT
             // and the proxy's DNS listener can never drift. Defaults to 5353.
             fc_cfg.egress_proxy_port = Some(cli.egress_proxy_port);
@@ -498,20 +486,16 @@ async fn main() -> Result<(), HostAgentError> {
                 cli.work_dir.clone(),
                 fc_cfg,
             ));
-            // Apply per-host iptables: inter-VM block, host-LAN drops,
-            // proxy REDIRECTs (TCP/443 + DNS), and the
-            // engram-default-deny that makes the proxy the only egress.
-            // Without this, FC sessions still come up but nothing
-            // touches iptables and the guest gets no NAT — every
-            // outbound packet from the VM goes nowhere. Mirrors the
-            // mode=all wiring in `engram-coordinator::main`.
-            if let Err(e) = fc.host_startup().await {
-                tracing::warn!(
-                    error = %e,
-                    "FC host_startup failed; per-VM networking will fail at session create. \
-                     Check that the host-agent runs as root (or with CAP_NET_ADMIN) and \
-                     iptables/ip are on PATH."
-                );
+            // The guest network policy: without it a guest boots with no
+            // isolation, so a host that cannot apply it must not serve.
+            let guest_policy = fc.host_startup().await.map_err(|e| {
+                HostAgentError::Config(format!(
+                    "FC host_startup (guest network policy): {e}. The host-agent needs \
+                     root or CAP_NET_ADMIN, and the iptables and iproute2 programs on PATH."
+                ))
+            })?;
+            if let Some(policy) = guest_policy {
+                engram_host_agent::guest_net_policy::spawn(policy);
             }
             fc_for_reattach = Some(fc.clone());
             fc

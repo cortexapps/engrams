@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// Ordinary coordinator-to-host payload contract. Hosts advertise this version
-/// for registration and placement. Managed RPCs also require their own marker.
-pub const WIRE_VERSION: u32 = 38;
+/// Ordinary coordinator-to-host payload contract. Version 39 adds the
+/// federated mint source. Managed RPCs also require their own marker.
+pub const WIRE_VERSION: u32 = 39;
 
 /// Exact contract for the additive managed host RPCs.
 pub const MANAGED_PROTOCOL_VERSION: u32 = 43;

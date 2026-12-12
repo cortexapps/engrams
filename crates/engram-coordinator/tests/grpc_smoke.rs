@@ -146,6 +146,7 @@ async fn stream_events_smoke() {
         // agent-mode create needs a catalog harness, so these run as dev_vm.
         harness: None,
         harness_mode: None,
+        labels: Default::default(),
     });
     create_req.set_timeout(rpc_timeout);
     let create_resp = client
@@ -298,6 +299,7 @@ async fn session_crud_smoke() {
         // agent-mode create needs a catalog harness, so these run as dev_vm.
         harness: None,
         harness_mode: None,
+        labels: Default::default(),
     });
     create_req.set_timeout(rpc_timeout);
     let create_resp = client
@@ -426,6 +428,7 @@ async fn exec_streaming_smoke() {
         // agent-mode create needs a catalog harness, so these run as dev_vm.
         harness: None,
         harness_mode: None,
+        labels: Default::default(),
     });
     create_req.set_timeout(rpc_timeout);
     let create_resp = client
@@ -557,6 +560,7 @@ async fn write_file_smoke() {
         prompt_id: None,
         harness: None,
         harness_mode: None,
+        labels: Default::default(),
     });
     create_req.set_timeout(rpc_timeout);
     let session_id = client
@@ -657,6 +661,7 @@ async fn snapshot_evict_resume_smoke() {
         // agent-mode create needs a catalog harness, so these run as dev_vm.
         harness: None,
         harness_mode: None,
+        labels: Default::default(),
     });
     create_req.set_timeout(rpc_timeout);
     let session_id = client
@@ -785,6 +790,7 @@ async fn get_artifact_not_found_smoke() {
         // agent-mode create needs a catalog harness, so these run as dev_vm.
         harness: None,
         harness_mode: None,
+        labels: Default::default(),
     });
     create_req.set_timeout(rpc_timeout);
     let session_id = client
@@ -867,6 +873,7 @@ async fn shell_relay_smoke() {
         // agent-mode create needs a catalog harness, so these run as dev_vm.
         harness: None,
         harness_mode: None,
+        labels: Default::default(),
     });
     create_req.set_timeout(rpc_timeout);
     let session_id = session_client

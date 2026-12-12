@@ -1995,10 +1995,9 @@ mod tests {
 
     #[test]
     fn wire_version_skewed_host_is_drained_from_scheduling() {
-        // Ordinary hosts remain eligible through the wire 38 release window.
         // A managed protocol marker is not an ordinary placement version.
         let mut skewed = host(1);
-        skewed.wire_version = 43;
+        skewed.wire_version = engram_protocol::wire::MANAGED_PROTOCOL_VERSION;
         assert!(
             !host_wire_version_ok(&skewed),
             "a nonzero mismatched version must be excluded",
@@ -2014,7 +2013,7 @@ mod tests {
         assert!(host_is_schedulable(&not_reported, Utc::now(), TTL));
 
         let mut matched = host(3);
-        matched.wire_version = 38;
+        matched.wire_version = engram_protocol::WIRE_VERSION;
         assert!(host_wire_version_ok(&matched));
         assert!(host_is_schedulable(&matched, Utc::now(), TTL));
 

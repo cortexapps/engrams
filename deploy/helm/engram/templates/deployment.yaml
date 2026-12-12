@@ -146,13 +146,21 @@ spec:
                   key: {{ $agKey }}
             {{- end }}
             {{- if .Values.web.enabled }}
-            # ADR 0109: host-only bearer for coordinator calls to the connection
-            # credential broker. It must match the orchestrator's validated bearer.
+            # ADR 0109: the bearer for coordinator calls to the connection
+            # credential broker. It must match the orchestrator's broker bearer
+            # (orchestrator-deployment.yaml reads the same Secret key).
             - name: ENGRAM_CONNECTION_BROKER_BEARER
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.orchestrator.databaseSecret.existingSecret }}
-                  key: {{ .Values.orchestrator.databaseSecret.bearerKey }}
+                  {{- with .Values.orchestrator.connectionBrokerSecret }}
+                  {{- if .existingSecret }}
+                  name: {{ .existingSecret }}
+                  key: {{ .key }}
+                  {{- else }}
+                  name: {{ $.Values.orchestrator.databaseSecret.existingSecret }}
+                  key: {{ $.Values.orchestrator.databaseSecret.bearerKey }}
+                  {{- end }}
+                  {{- end }}
             {{- end }}
             {{- if eq .Values.forge.provider "github" }}
             # ADR 0023: the GitHub App private key (PEM). The coord reads

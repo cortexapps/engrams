@@ -320,9 +320,8 @@ async fn spawn_real_proxy() -> (u16, String, Arc<engram_egress_proxy::Registry>)
 
     // proxy_port can be anything (we wire it into FirecrackerConfig
     // so host_startup builds matching iptables REDIRECT rules).
-    // dns_port MUST be 5353 — that's the DEFAULT_DNS_PORT baked
-    // into engram-sandbox-firecracker::net::host_startup_lines's
-    // REDIRECT rules. Setting it to anything else means the
+    // dns_port MUST be 5353 — that's the DEFAULT_DNS_PORT the
+    // guest DNS REDIRECT goes to when no port is configured. Setting it to anything else means the
     // kernel REDIRECTs DNS to a port no one's listening on and
     // resolution silently times out (caught by an earlier run of
     // this test: iptables UDP/53 → 5353 had 40 packets, proxy was

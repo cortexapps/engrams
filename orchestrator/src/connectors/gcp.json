@@ -1,0 +1,54 @@
+{
+  "provider": "gcp",
+  "protocol": "http",
+  "connectionModel": "named",
+  "display": {
+    "name": "Google Cloud",
+    "category": "cloud",
+    "blurb": "Call Google Cloud APIs with a short-lived, policy-bound credential."
+  },
+  "hosts": [],
+  "credential": {
+    "source": "federated",
+    "federated": {
+      "exchange": "token_exchange",
+      "tokenUrl": "https://sts.googleapis.com/v1/token",
+      "audience": "{settings.workload_identity_provider}",
+      "scopes": ["https://www.googleapis.com/auth/cloud-platform"],
+      "subjectScope": "session"
+    },
+    "injects": [{ "header": "Authorization", "template": "Bearer {}" }]
+  },
+  "settings": [
+    {
+      "name": "workload_identity_provider",
+      "label": "Workload identity provider",
+      "kind": "string",
+      "pattern": "^//iam\\.googleapis\\.com/projects/[0-9]+/locations/global/workloadIdentityPools/[a-z][a-z0-9-]{3,31}/providers/[a-z][a-z0-9-]{3,31}$",
+      "hint": "The full provider resource: //iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>."
+    },
+    {
+      "name": "service_account_email",
+      "label": "Service account email",
+      "kind": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{2,62}@[a-z0-9-]{1,63}\\.iam\\.gserviceaccount\\.com$",
+      "hint": "The service account that sessions act as."
+    },
+    {
+      "name": "endpoints",
+      "label": "Endpoints",
+      "kind": "hosts",
+      "required": false,
+      "hint": "The exact Google API hosts, and other targets such as a GKE API server, that sessions can reach with this connection. Optional for a connection that only opens Cloud SQL."
+    },
+    {
+      "name": "cloud_sql_postgres_instance",
+      "label": "Cloud SQL PostgreSQL instance",
+      "kind": "string",
+      "required": false,
+      "pattern": "^[a-z][a-z0-9-]{4,28}[a-z0-9]:[a-z0-9-]{1,64}:[a-z][a-z0-9-]{0,96}$",
+      "hint": "Optional. The instance connection name, project:region:instance, that sessions can open through the host tunnel."
+    }
+  ],
+  "operations": []
+}

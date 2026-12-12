@@ -56,6 +56,7 @@ async fn reserve_session(sim: &mut Sim) -> (engram_coordinator::state::SharedSta
         mem_budget_mib: 2048,
         cpu_budget_vcpus: 2,
         sealed_secrets: None,
+        sealed_credential_values: None,
         capabilities: Vec::new(),
         integration_policy_json: None,
         runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
@@ -65,6 +66,7 @@ async fn reserve_session(sim: &mut Sim) -> (engram_coordinator::state::SharedSta
             Vec::new(),
         ),
         oauth_binding: None,
+        labels: Default::default(),
     };
     let disp = state
         .services

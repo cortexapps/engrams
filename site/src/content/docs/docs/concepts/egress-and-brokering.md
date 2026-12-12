@@ -111,3 +111,10 @@ secret each one reads, the operations as method and path patterns or GraphQL ope
 optionally a CLI binary to stage into sessions that grant it. The token is sealed as an org
 secret and injected at the proxy like the built-ins. A custom connector cannot replace a
 built-in one.
+
+A connector gets its credential from one of three sources: an org secret or an OAuth token
+the proxy injects, a token engrams mints from sealed fields (the built-in GitHub App, for
+example), or a federated token. A federated connector stores no secret. engrams signs a
+short-lived identity token, the provider's token endpoint exchanges it for an access token,
+and the proxy injects that token. The **Import JSON** tab of the same dialog adds a
+federated connector; see [Federated connectors](../../guides/federated-connectors/).

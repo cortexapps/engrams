@@ -4,13 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "GCP Secret Manager SecretStore implementation. Production target stub."
+description = "GCP Secret Manager SecretStore implementation."
 
 [lints]
 workspace = true
 
 [dependencies]
 engram-tls.workspace = true
+engram-cloud-gcp.workspace = true
 engram-core.workspace = true
 engram-egress-proxy.workspace = true
 async-trait.workspace = true

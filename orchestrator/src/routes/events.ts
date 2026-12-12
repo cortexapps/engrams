@@ -55,9 +55,7 @@ export interface EventsDeps {
 
 export function makeEventsRoute(deps?: EventsDeps): Hono {
   const app = new Hono();
-  const sessionsClient: SessionsClient =
-    (deps?.sessions as SessionsClient | undefined) ??
-    (defaultSessions as unknown as SessionsClient);
+  const sessionsClient: SessionsClient = deps?.sessions ?? defaultSessions;
   const guardFn = makeGuard(deps?.getSession, deps?.resolveOwner);
 
   app.get("/api/v1/sessions/:id/events", async (c) => {
