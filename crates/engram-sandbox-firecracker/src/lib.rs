@@ -1273,8 +1273,7 @@ impl FirecrackerBackend {
                 // the name so reattach can resolve it again. Under hostNetwork
                 // the host-side veth is in the node root netns and the SNAT
                 // rule is in the netns itself; both survived the pod delete,
-                // so re-naming the netns is the only missing piece. The network analog of the cgroup
-                // escape (the FC process itself survived the same way).
+                // so re-naming the netns is the only missing piece.
                 net::reattach_netns_name(&ns_rec.netns_name, fc.process.pid)
                     .await
                     .map_err(|e| {

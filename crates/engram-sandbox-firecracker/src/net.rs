@@ -7,16 +7,12 @@
 //! the kernel `ip=` cmdline (`CONFIG_IP_PNP_*=y`) — no DHCP server
 //! on the host, less attack surface.
 //!
-//! **Policy enforcement lives at the egress proxy, not iptables.**
-//! Earlier iterations applied a per-VM iptables chain with the
-//! `manifest.network.allow_hosts` list resolved to IPs; that
-//! suffered from DNS re-resolve drift and duplicated the secret
-//! broker's hostname allowlist at a different layer (L3 vs L7).
-//! The proxy is now the single source of truth: iptables shrinks to
-//! a static ruleset applied once at host-agent startup. Guest packets
-//! are matched by the interface they arrive on: none is forwarded, only
-//! the proxy, DNS and gateway pinholes reach the host, and a forged
-//! source address is dropped. The guest-facing interfaces carry no IPv6.
+//! **Hostname policy lives at the egress proxy, not in iptables.**
+//! iptables holds one host-wide guest policy (see `guest_policy`),
+//! installed at host-agent startup and re-asserted after: a guest
+//! reaches only the proxy, DNS and gateway listeners, through their
+//! REDIRECTs; nothing from or to a guest is forwarded; a forged source
+//! address is dropped; and the guest-facing interfaces carry no IPv6.
 //! Per-VM provisioning is TAP (or netns + veth) creation only.
 //!
 //! **Invariant: two deliberate subprocess spawns per happy-path
@@ -642,6 +638,8 @@ const RESTORE_ATTEMPTS: u32 = 4;
 /// Apply the host-wide guest network policy. Idempotent, and declarative
 /// across restarts: the owned chains are rebuilt from the current
 /// arguments, and the rules of the earlier ruleset shape are removed.
+/// Returns the installed policy, which [`reassert_guest_policy`] keeps
+/// in place.
 #[cfg(target_os = "linux")]
 pub async fn host_startup(
     proxy_port: Option<u16>,
@@ -963,9 +961,7 @@ pub async fn provision_netns(
     let snat_cidr = allocator.lock().alloc().map_err(NetError::Alloc)?;
     let t_provision = std::time::Instant::now();
     let res = provision_netns_inner(sandbox_id, bake_cidr, snat_cidr, tap_name).await;
-    // Lever-3 attribution: this leg was ~90 ms of subprocess spawns
-    // pre-netlink; it sits in every restore (and the teleport dest
-    // pipeline), so keep it honest in the logs.
+    // This leg is in every restore and the teleport dest pipeline.
     tracing::info!(
         sandbox_id = %sandbox_id,
         netns_provision_ms = t_provision.elapsed().as_millis() as u64,
@@ -1023,16 +1019,10 @@ async fn provision_netns_inner(
         let _ = handle.link().del(idx).execute().await;
     }
 
-    // `ip netns add` stays a subprocess: it owns the
-    // /var/run/netns/<name> bind-mount bookkeeping that the teardown
-    // cascade (`ip netns delete`) and the K2 reattach (`ip netns
-    // attach`) both key on. Everything below it is netlink/ioctl —
-    // the ~12 subprocess spawns this replaces (worst offenders: the
-    // `ip netns exec` forks) were ~90 ms of every sandbox boot AND
-    // the teleport dest pipeline (ADR 0045 C2 lever 3; ADR 0020 P4
-    // measured the same leg on the cold path). This is now down to
-    // exactly two deliberate spawns on the happy path: `ip netns
-    // add` here and the in-ns `iptables-restore` below.
+    // `ip netns add` is a subprocess: it owns the /var/run/netns/<name>
+    // bind-mount that the teardown (`ip netns delete`) and the reattach
+    // (`ip netns attach`) both key on. Everything else here is
+    // netlink/ioctl, except the in-ns `iptables-restore` below.
     run_cmd(HostBin::Ip, &["netns", "add", &netns_name]).await?;
 
     // veth pair: A in host root (gets the SNAT-slot host octet),
