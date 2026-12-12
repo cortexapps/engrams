@@ -1264,9 +1264,7 @@ impl FirecrackerBackend {
         // later tear it down + `guest_endpoints()` resolves `egress_identity`
         // to the SNAT IP. Mutually exclusive with `net_setup`.
         let netns_setup = if let Some(ns_rec) = manifest.netns.as_ref() {
-            let netns_path =
-                std::path::PathBuf::from(format!("/var/run/netns/{}", ns_rec.netns_name));
-            if !netns_path.exists() {
+            if !std::path::Path::new(&net::netns_path(&ns_rec.netns_name)).exists() {
                 // ADR 0044 K2: the named bind-mount lived in the predecessor
                 // pod's mount namespace and is gone — but the netns *kernel
                 // object* survives because the FC process still holds it open
@@ -1747,7 +1745,7 @@ impl FirecrackerBackend {
         #[cfg(target_os = "linux")]
         let _ns_file = match netns_name {
             Some(ns) => {
-                let ns_path = format!("/var/run/netns/{ns}");
+                let ns_path = crate::net::netns_path(ns);
                 let ns_file = std::fs::File::open(&ns_path)
                     .map_err(|e| vm_err(format!("open netns {ns} ({ns_path}): {e}")))?;
                 use std::os::unix::io::AsRawFd;

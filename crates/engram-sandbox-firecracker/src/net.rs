@@ -530,6 +530,9 @@ pub struct NetSetup {
 #[derive(Debug)]
 pub enum NetError {
     Spawn(String, std::io::Error),
+    /// A file-system operation (a procfs or sysfs read or write, a netns
+    /// open) failed: what was done, and the error.
+    Io(String, std::io::Error),
     Failed {
         cmd: String,
         status: i32,
@@ -542,6 +545,7 @@ impl std::fmt::Display for NetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spawn(cmd, e) => write!(f, "spawn {cmd}: {e}"),
+            Self::Io(what, e) => write!(f, "{what}: {e}"),
             Self::Failed {
                 cmd,
                 status,
@@ -571,17 +575,54 @@ impl std::fmt::Display for StringError {
 }
 impl std::error::Error for StringError {}
 
+/// A program the network code runs. The host-agent runtime image
+/// (`docker/host-agent.Dockerfile`) must carry each one; a unit test
+/// checks that the image installs the package that ships it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostBin {
+    Ip,
+    Iptables,
+    IptablesRestore,
+}
+
+impl HostBin {
+    #[cfg(test)]
+    const ALL: [HostBin; 3] = [HostBin::Ip, HostBin::Iptables, HostBin::IptablesRestore];
+
+    fn name(self) -> &'static str {
+        match self {
+            HostBin::Ip => "ip",
+            HostBin::Iptables => "iptables",
+            HostBin::IptablesRestore => "iptables-restore",
+        }
+    }
+
+    /// The Debian package that ships the program.
+    #[cfg(test)]
+    fn package(self) -> &'static str {
+        match self {
+            HostBin::Ip => "iproute2",
+            HostBin::Iptables | HostBin::IptablesRestore => "iptables",
+        }
+    }
+}
+
+/// The only way this module starts a process.
 #[cfg(target_os = "linux")]
-async fn run_cmd(bin: &str, args: &[&str]) -> Result<(), NetError> {
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(args);
-    let output = cmd
+fn host_command(bin: HostBin) -> tokio::process::Command {
+    tokio::process::Command::new(bin.name())
+}
+
+#[cfg(target_os = "linux")]
+async fn run_cmd(bin: HostBin, args: &[&str]) -> Result<(), NetError> {
+    let output = host_command(bin)
+        .args(args)
         .output()
         .await
-        .map_err(|e| NetError::Spawn(bin.to_string(), e))?;
+        .map_err(|e| NetError::Spawn(bin.name().to_string(), e))?;
     if !output.status.success() {
         return Err(NetError::Failed {
-            cmd: format!("{bin} {}", args.join(" ")),
+            cmd: format!("{} {}", bin.name(), args.join(" ")),
             status: output.status.code().unwrap_or(-1),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
@@ -599,13 +640,13 @@ const XTABLES_WAIT_SECS: &str = "10";
 async fn run_iptables(line: &str) -> Result<(), NetError> {
     let mut argv = vec!["-w", XTABLES_WAIT_SECS];
     argv.extend(line.split_whitespace());
-    run_cmd("iptables", &argv).await
+    run_cmd(HostBin::Iptables, &argv).await
 }
 
 /// `iptables -S <chain>` of `table`, or `None` when the listing fails.
 #[cfg(target_os = "linux")]
 async fn list_chain(table: &str, chain: &str) -> Option<String> {
-    let out = tokio::process::Command::new("iptables")
+    let out = host_command(HostBin::Iptables)
         .args(["-w", XTABLES_WAIT_SECS, "-t", table, "-S", chain])
         .output()
         .await
@@ -629,7 +670,7 @@ fn disable_ipv6(iface: &str) -> Result<(), NetError> {
         return Ok(());
     }
     let path = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
-    std::fs::write(&path, b"1").map_err(|e| NetError::Spawn(format!("write {path}"), e))
+    std::fs::write(&path, b"1").map_err(|e| NetError::Io(format!("write {path}"), e))
 }
 
 /// Install the owned guest chains (see [`guest_chain_rules`]) in one
@@ -649,9 +690,9 @@ async fn install_guest_chains(rules: &[(&'static OwnedChain, String)]) -> Result
         }
     }
     restore_iptables(
-        "iptables-restore",
         &["--noflush", "-w", XTABLES_WAIT_SECS],
         &guest_restore_script(rules, &stale),
+        None,
     )
     .await
     .map_err(name_missing_rpfilter)
@@ -699,7 +740,7 @@ pub async fn host_startup(
     // and a new netns copies `ip_forward` from the root netns. The root
     // FORWARD chain still drops every guest packet (`GUEST_FORWARD_CHAIN`).
     if let Err(e) = tokio::fs::write("/proc/sys/net/ipv4/ip_forward", b"1").await {
-        return Err(NetError::Spawn(
+        return Err(NetError::Io(
             "write /proc/sys/net/ipv4/ip_forward".into(),
             e,
         ));
@@ -708,7 +749,7 @@ pub async fn host_startup(
     // non-loopback interface is a martian unless `route_localnet` is set.
     if proxy_port.is_some() {
         if let Err(e) = tokio::fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1").await {
-            return Err(NetError::Spawn(
+            return Err(NetError::Io(
                 "write /proc/sys/net/ipv4/conf/all/route_localnet".into(),
                 e,
             ));
@@ -718,11 +759,11 @@ pub async fn host_startup(
     // earlier build made; new ones get IPv6 disabled at provision.
     let mut entries = tokio::fs::read_dir("/sys/class/net")
         .await
-        .map_err(|e| NetError::Spawn("read /sys/class/net".into(), e))?;
+        .map_err(|e| NetError::Io("read /sys/class/net".into(), e))?;
     while let Some(entry) = entries
         .next_entry()
         .await
-        .map_err(|e| NetError::Spawn("read /sys/class/net".into(), e))?
+        .map_err(|e| NetError::Io("read /sys/class/net".into(), e))?
     {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with("tap-engr-") || name.starts_with("vh-engr-") {
@@ -919,7 +960,7 @@ pub async fn provision_with_named_tap(
 /// Tear down the host-side networking. Best-effort.
 #[cfg(target_os = "linux")]
 pub async fn teardown(setup: &NetSetup, allocator: &parking_lot::Mutex<NetworkAllocator>) {
-    if let Err(e) = run_cmd("ip", &["link", "delete", &setup.tap_name]).await {
+    if let Err(e) = run_cmd(HostBin::Ip, &["link", "delete", &setup.tap_name]).await {
         tracing::debug!(tap = %setup.tap_name, error = %e, "tap delete failed");
     }
     allocator.lock().free(setup.vm_cidr);
@@ -964,7 +1005,12 @@ pub fn netns_name_for(sandbox_id: SandboxId) -> String {
 /// creates this; opening + `setns(CLONE_NEWNET)` is how the FC
 /// child enters the namespace.
 pub fn netns_path_for(sandbox_id: SandboxId) -> std::path::PathBuf {
-    std::path::PathBuf::from(format!("/var/run/netns/{}", netns_name_for(sandbox_id)))
+    std::path::PathBuf::from(netns_path(&netns_name_for(sandbox_id)))
+}
+
+/// `/var/run/netns/<name>`: where `ip netns add` publishes a netns.
+pub fn netns_path(netns_name: &str) -> String {
+    format!("/var/run/netns/{netns_name}")
 }
 
 /// veth pair names. Host side `vh-engr-XXXXXX`, netns side
@@ -1074,8 +1120,8 @@ pub async fn provision_netns(
         tracing::debug!(error = %e, "provision_netns failed; releasing snat slot");
         let (veth_host, _) = veth_names_for(sandbox_id);
         let netns = netns_name_for(sandbox_id);
-        let _ = run_cmd("ip", &["netns", "delete", &netns]).await;
-        let _ = run_cmd("ip", &["link", "delete", &veth_host]).await;
+        let _ = run_cmd(HostBin::Ip, &["netns", "delete", &netns]).await;
+        let _ = run_cmd(HostBin::Ip, &["link", "delete", &veth_host]).await;
         // Free ONLY the snat slot we allocated above. We must NOT free
         // the bake CIDR even though we may have been its first reserver:
         // a sibling same-template restore may already be live on it (its
@@ -1115,7 +1161,7 @@ async fn provision_netns_inner(
     //   - the host-side veth is a `link_index` netlink lookup; only
     //     issue a netlink `link().del()` when it's found.
     if netns_path_for(sandbox_id).exists() {
-        let _ = run_cmd("ip", &["netns", "delete", &netns_name]).await;
+        let _ = run_cmd(HostBin::Ip, &["netns", "delete", &netns_name]).await;
     }
     if let Ok(idx) = link_index(&handle, &veth_host).await {
         let _ = handle.link().del(idx).execute().await;
@@ -1131,7 +1177,7 @@ async fn provision_netns_inner(
     // measured the same leg on the cold path). This is now down to
     // exactly two deliberate spawns on the happy path: `ip netns
     // add` here and the in-ns `iptables-restore` below.
-    run_cmd("ip", &["netns", "add", &netns_name]).await?;
+    run_cmd(HostBin::Ip, &["netns", "add", &netns_name]).await?;
 
     // veth pair: A in host root (gets the SNAT-slot host octet),
     // B moved into the netns.
@@ -1145,9 +1191,9 @@ async fn provision_netns_inner(
     let host_idx = link_index(&handle, &veth_host).await?;
     let ns_idx = link_index(&handle, &veth_ns).await?;
 
-    let ns_path = format!("/var/run/netns/{netns_name}");
-    let ns_file =
-        std::fs::File::open(&ns_path).map_err(|e| netlink_err("open netns fd", e.to_string()))?;
+    let ns_path = netns_path(&netns_name);
+    let ns_file = std::fs::File::open(&ns_path)
+        .map_err(|e| NetError::Io(format!("open netns {ns_path}"), e))?;
     {
         use std::os::unix::io::AsRawFd;
         handle
@@ -1181,40 +1227,23 @@ async fn provision_netns_inner(
     // Inside the netns: loopback up, veth-B up + addressed at
     // snat_cidr.guest, TAP created + addressed at bake_cidr.host
     // (the VM's gateway), default route via veth-A peer. The netlink
-    // socket AND the tun fd must be created on a thread that has
-    // setns'd into the target ns — a THROWAWAY std::thread, never a
-    // tokio blocking-pool thread (setns is thread-sticky and would
-    // contaminate the pool).
+    // socket AND the tun fd must be created in the target ns.
     let tap = tap_name.to_string();
     // netlink-sys wraps the socket in tokio's AsyncFd at creation, so
     // the thread needs an ENTERED runtime handle — the fd is still
     // created inside the ns (that's thread state); only the reactor
     // registration rides the main runtime.
     let rt = tokio::runtime::Handle::current();
-    let (ns_conn, ns_handle) = tokio::task::spawn_blocking(move || {
-        std::thread::scope(|s| {
-            s.spawn(move || -> Result<_, NetError> {
-                use std::os::unix::io::AsRawFd;
-                if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-                    return Err(netlink_err(
-                        "setns",
-                        std::io::Error::last_os_error().to_string(),
-                    ));
-                }
-                // Covers lo, the veth already moved in, and the TAP.
-                disable_ipv6("all")?;
-                create_persistent_tap(&tap)?;
-                let _rt = rt.enter();
-                rtnetlink::new_connection()
-                    .map(|(c, h, _)| (c, h))
-                    .map_err(|e| netlink_err("netns netlink socket", e.to_string()))
-            })
-            .join()
-            .expect("netns setup thread panicked")
-        })
+    let (ns_conn, ns_handle) = in_netns(ns_file, move || {
+        // Covers lo, the veth already moved in, and the TAP.
+        disable_ipv6("all")?;
+        create_persistent_tap(&tap)?;
+        let _rt = rt.enter();
+        rtnetlink::new_connection()
+            .map(|(c, h, _)| (c, h))
+            .map_err(|e| netlink_err("netns netlink socket", e.to_string()))
     })
-    .await
-    .map_err(|e| netlink_err("netns setup join", e.to_string()))??;
+    .await?;
     let ns_conn_task = tokio::spawn(ns_conn);
     let ns_setup = async {
         let lo_idx = link_index(&ns_handle, "lo").await?;
@@ -1280,13 +1309,13 @@ async fn provision_netns_inner(
     ns_setup?;
 
     restore_iptables(
-        "ip",
-        &["netns", "exec", &netns_name, "iptables-restore"],
+        &["-w", XTABLES_WAIT_SECS],
         &format!(
             "{}{}",
             netns_nat_script(&veth_ns, snat_cidr.guest()),
             netns_filter_script(tap_name, bake_cidr.guest())
         ),
+        Some(&ns_path),
     )
     .await?;
 
@@ -1318,7 +1347,7 @@ pub async fn teardown_netns(setup: &NetnsSetup, allocator: &parking_lot::Mutex<N
     // the prod 2026-05-21 incident documented below. So veth-A gets
     // an unconditional, SYNCHRONOUS netlink delete first — a
     // syscall, not a subprocess, so the two-spawn invariant survives.
-    if let Err(e) = run_cmd("ip", &["netns", "delete", &setup.netns_name]).await {
+    if let Err(e) = run_cmd(HostBin::Ip, &["netns", "delete", &setup.netns_name]).await {
         tracing::debug!(netns = %setup.netns_name, error = %e, "netns delete failed");
     }
     match rtnetlink::new_connection() {
@@ -1418,18 +1447,53 @@ fn create_persistent_tap(tap: &str) -> Result<(), NetError> {
     Ok(())
 }
 
-/// Run `program args…` with `script` on stdin: an `iptables-restore`,
-/// directly or through `ip netns exec`.
+/// Run `iptables-restore args…` with `script` on stdin, in the netns at
+/// `netns` (a `/var/run/netns/<name>` path) or in the root netns. The
+/// child enters the netns itself between fork and exec, as the
+/// Firecracker spawn does, so no `ip netns exec` process runs.
 #[cfg(target_os = "linux")]
-async fn restore_iptables(program: &str, args: &[&str], script: &str) -> Result<(), NetError> {
+async fn restore_iptables(
+    args: &[&str],
+    script: &str,
+    netns: Option<&str>,
+) -> Result<(), NetError> {
     use tokio::io::AsyncWriteExt;
 
-    let cmd = format!("{program} {}", args.join(" "));
-    let mut child = tokio::process::Command::new(program)
+    let bin = HostBin::IptablesRestore;
+    let cmd = match netns {
+        Some(ns) => format!("{} {} (in {ns})", bin.name(), args.join(" ")),
+        None => format!("{} {}", bin.name(), args.join(" ")),
+    };
+    let mut command = host_command(bin);
+    command
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Held open until `spawn` returns: the child's copy of the fd is
+    // valid only while the parent's is.
+    let _ns_file = match netns {
+        Some(ns) => {
+            use std::os::unix::io::AsRawFd;
+            let file =
+                std::fs::File::open(ns).map_err(|e| NetError::Io(format!("open netns {ns}"), e))?;
+            let fd = file.as_raw_fd();
+            // SAFETY: the closure runs in the child between fork and exec,
+            // where only async-signal-safe calls are allowed; `setns(2)` is
+            // one. `fd` stays valid because `file` outlives `spawn`.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setns(fd, libc::CLONE_NEWNET) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Some(file)
+        }
+        None => None,
+    };
+    let mut child = command
         .spawn()
         .map_err(|e| NetError::Spawn(cmd.clone(), e))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
@@ -1453,6 +1517,36 @@ async fn restore_iptables(program: &str, args: &[&str], script: &str) -> Result<
         });
     }
     Ok(())
+}
+
+/// Run `f` on a new thread that has entered the netns `ns_file` is open
+/// on. `setns` changes only the calling thread, so the thread is a
+/// throwaway one, never a tokio pool thread.
+#[cfg(target_os = "linux")]
+async fn in_netns<T, F>(ns_file: std::fs::File, f: F) -> Result<T, NetError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, NetError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                use std::os::unix::io::AsRawFd;
+                // SAFETY: a valid netns fd; only this thread changes netns.
+                if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                    return Err(NetError::Io(
+                        "setns".into(),
+                        std::io::Error::last_os_error(),
+                    ));
+                }
+                f()
+            })
+            .join()
+            .expect("netns thread panicked")
+        })
+    })
+    .await
+    .map_err(|e| netlink_err("netns thread join", e.to_string()))?
 }
 
 /// The nat half of the `iptables-restore` input for a fresh per-VM
@@ -1496,30 +1590,23 @@ pub fn netns_filter_script(tap: &str, guest: Ipv4Addr) -> String {
 /// Bring the netns of a VM that outlived a host-agent restart to the
 /// current per-VM policy: the FORWARD filter and no IPv6. The netns may
 /// come from an earlier build that installed neither. Both steps are
-/// idempotent. Flows the filter allows keep their conntrack entries.
+/// idempotent, and the filter goes in even when the IPv6 step fails.
+/// Flows the filter allows keep their conntrack entries.
 #[cfg(target_os = "linux")]
 pub async fn harden_reattached_netns(setup: &NetnsSetup) -> Result<(), NetError> {
-    let ns = setup.netns_name.as_str();
-    // Writing `all` also sets every interface that exists in the netns.
-    run_cmd(
-        "ip",
-        &[
-            "netns",
-            "exec",
-            ns,
-            "sysctl",
-            "-q",
-            "-w",
-            "net.ipv6.conf.all.disable_ipv6=1",
-        ],
-    )
-    .await?;
-    restore_iptables(
-        "ip",
-        &["netns", "exec", ns, "iptables-restore"],
+    let ns_path = netns_path(&setup.netns_name);
+    let ipv6 = match std::fs::File::open(&ns_path) {
+        // Writing `all` also sets every interface that exists in the netns.
+        Ok(file) => in_netns(file, || disable_ipv6("all")).await,
+        Err(e) => Err(NetError::Io(format!("open netns {ns_path}"), e)),
+    };
+    let filter = restore_iptables(
+        &["-w", XTABLES_WAIT_SECS],
         &netns_filter_script(&setup.tap_name, setup.vm_cidr.guest()),
+        Some(&ns_path),
     )
-    .await
+    .await;
+    filter.and(ipv6)
 }
 
 /// ADR 0044 K2: re-create the `/var/run/netns/<name>` NAME for an already-
@@ -1532,7 +1619,11 @@ pub async fn harden_reattached_netns(setup: &NetnsSetup) -> Result<(), NetError>
 /// checks); the veth and the in-netns rules survive with the netns.
 #[cfg(target_os = "linux")]
 pub async fn reattach_netns_name(netns_name: &str, fc_pid: u32) -> Result<(), NetError> {
-    run_cmd("ip", &["netns", "attach", netns_name, &fc_pid.to_string()]).await
+    run_cmd(
+        HostBin::Ip,
+        &["netns", "attach", netns_name, &fc_pid.to_string()],
+    )
+    .await
 }
 
 // Non-Linux stubs.
@@ -1636,6 +1727,51 @@ mod tests {
 
     fn id() -> SandboxId {
         SandboxId::new()
+    }
+
+    /// The packages the host-agent runtime image installs: the words of
+    /// the `apt-get install` in its last stage.
+    fn runtime_image_packages() -> Vec<&'static str> {
+        let dockerfile = include_str!("../../../docker/host-agent.Dockerfile");
+        let runtime = dockerfile
+            .rsplit_once("\nFROM ")
+            .expect("a runtime stage")
+            .1;
+        let install = runtime
+            .split_once("apt-get install")
+            .expect("an apt-get install in the runtime stage")
+            .1;
+        install
+            .split("&&")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .filter(|w| !w.starts_with('-') && *w != "\\")
+            .collect()
+    }
+
+    /// Every program this module runs ships in a package the runtime
+    /// image installs.
+    #[test]
+    fn every_host_program_is_in_the_runtime_image() {
+        let packages = runtime_image_packages();
+        for bin in HostBin::ALL {
+            assert!(
+                packages.contains(&bin.package()),
+                "`{}` needs package `{}`, which the host-agent image does not install: {packages:?}",
+                bin.name(),
+                bin.package(),
+            );
+        }
+    }
+
+    /// No code path starts a process except through `host_command`, so
+    /// `HostBin` is the whole list of programs this module runs.
+    #[test]
+    fn processes_start_only_through_host_command() {
+        let source = include_str!("net.rs");
+        let spawn_sites = source.matches(concat!("Command", "::new(")).count();
+        assert_eq!(spawn_sites, 1, "a process spawn outside `host_command`");
     }
 
     #[test]
