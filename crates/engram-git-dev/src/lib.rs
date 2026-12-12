@@ -19,6 +19,8 @@ pub struct StaticGitHubIntegration {
     /// ADR 0056: the capability sets each `mint_credential` was asked for, in
     /// order — so a test can assert the bound caps reached the mint.
     minted_caps: Mutex<Vec<Vec<Capability>>>,
+    /// The owner hint of each `mint_credential`, in order.
+    minted_owners: Mutex<Vec<Option<String>>>,
 }
 
 impl StaticGitHubIntegration {
@@ -27,6 +29,7 @@ impl StaticGitHubIntegration {
         Self {
             token: token.into(),
             minted_caps: Mutex::new(Vec::new()),
+            minted_owners: Mutex::new(Vec::new()),
         }
     }
 
@@ -39,6 +42,11 @@ impl StaticGitHubIntegration {
     pub fn recorded_mint_caps(&self) -> Vec<Vec<Capability>> {
         self.minted_caps.lock().clone()
     }
+
+    /// Snapshot of the owner hint passed to each `mint_credential`.
+    pub fn recorded_mint_owners(&self) -> Vec<Option<String>> {
+        self.minted_owners.lock().clone()
+    }
 }
 
 #[async_trait]
@@ -50,9 +58,10 @@ impl Integration for StaticGitHubIntegration {
     async fn mint_credential(
         &self,
         caps: &[Capability],
-        _hint: &CredentialHint,
+        hint: &CredentialHint,
     ) -> Result<ScopedCredential, IntegrationError> {
         self.minted_caps.lock().push(caps.to_vec());
+        self.minted_owners.lock().push(hint.owner.clone());
         Ok(ScopedCredential::Basic {
             username: "x-access-token".to_string(),
             password: self.token.clone(),

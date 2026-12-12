@@ -77,10 +77,12 @@ fn build_app_with_tokens(meta: Arc<SimMetadataStore>, tokens: Vec<String>) -> ax
 }
 
 /// ADR 0023: build a router with a configured (mock) git forge + a
-/// seeded session whose credential-broker token is `broker-tok-123`.
-/// Returns the router, the session id, and the forge handle (so tests
-/// can assert recorded change requests).
-async fn build_forge_app() -> (
+/// seeded session that holds `caps` and whose credential-broker token is
+/// `broker-tok-123`. Returns the router, the session id, and the forge
+/// handle (so tests can assert what was minted).
+async fn build_forge_app(
+    caps: &[&str],
+) -> (
     axum::Router,
     SessionId,
     Arc<engram_git_dev::StaticGitHubIntegration>,
@@ -93,6 +95,13 @@ async fn build_forge_app() -> (
         })
         .await
         .expect("seed session");
+    let caps: Vec<engram_core::types::Capability> = caps
+        .iter()
+        .map(|c| engram_core::types::Capability::parse(c).expect("capability"))
+        .collect();
+    meta.bind_session_capabilities(session_id, &caps)
+        .await
+        .expect("bind capabilities");
     let sandbox_dir = tempfile::tempdir().expect("sandbox tempdir").keep();
     let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
         "ghs_test_xyz",
@@ -139,7 +148,7 @@ async fn build_forge_app() -> (
 
 #[tokio::test]
 async fn forge_git_credential_gated_by_broker_token() {
-    let (app, sid, _forge) = build_forge_app().await;
+    let (app, sid, _forge) = build_forge_app(&["github:contents:write"]).await;
     let uri = format!("/api/v1/sessions/{sid}/git-credential");
 
     // No token → 401.
@@ -185,7 +194,7 @@ async fn forge_forward_runs_the_core_for_split_hosts() {
     // locally, so it POSTs the in-guest ForgeRequest (with its broker
     // token) to /api/hosts/forge and gets back the same ForgeResponse the
     // vsock path would produce.
-    let (app, sid, _forge) = build_forge_app().await;
+    let (app, sid, _forge) = build_forge_app(&["github:contents:write"]).await;
 
     // Valid broker token in the body → a minted credential.
     let req = engram_harness_proto::ForgeRequest {
@@ -243,6 +252,120 @@ async fn forge_forward_runs_the_core_for_split_hosts() {
     assert!(
         v.get("Error").is_some(),
         "bad token must yield Error, got {v:?}"
+    );
+}
+
+fn fetch_credential(sid: SessionId, owner: Option<&str>) -> engram_harness_proto::ForgeRequest {
+    engram_harness_proto::ForgeRequest {
+        session_id: sid,
+        broker_token: "broker-tok-123".to_string(),
+        op: engram_harness_proto::ForgeOp::FetchCredential {
+            host: "github.com".to_string(),
+            owner: owner.map(str::to_string),
+        },
+    }
+}
+
+/// POST a framed guest request to `uri` and return the `ForgeResponse` JSON.
+async fn post_forge(
+    app: &axum::Router,
+    uri: &str,
+    req: &engram_harness_proto::ForgeRequest,
+) -> Value {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    body_json(resp.into_body()).await
+}
+
+async fn get_git_credential(app: &axum::Router, sid: SessionId, owner: Option<&str>) -> StatusCode {
+    let uri = match owner {
+        Some(o) => format!("/api/v1/sessions/{sid}/git-credential?host=github.com&owner={o}"),
+        None => format!("/api/v1/sessions/{sid}/git-credential?host=github.com"),
+    };
+    app.clone()
+        .oneshot(
+            Request::get(&uri)
+                .header("authorization", "Bearer broker-tok-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+/// A valid broker token is not enough: a session with no git capability gets
+/// no credential from any HTTP entry point, and the mint is never called.
+#[tokio::test]
+async fn session_without_git_capability_gets_no_credential() {
+    let (app, sid, forge) = build_forge_app(&["datadog:logs:read"]).await;
+    assert_eq!(
+        get_git_credential(&app, sid, None).await,
+        StatusCode::FORBIDDEN
+    );
+    for uri in [
+        "/api/v1/hosts/forge".to_string(),
+        format!("/api/v1/sessions/{sid}/credential-control"),
+    ] {
+        let v = post_forge(&app, &uri, &fetch_credential(sid, None)).await;
+        let message = v["Error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("no github capability"), "{uri}: {v:?}");
+    }
+    assert!(forge.recorded_mint_caps().is_empty());
+}
+
+/// The guest-supplied owner selects among the session's capabilities and
+/// never reaches an account outside them.
+#[tokio::test]
+async fn owner_outside_the_capabilities_is_denied() {
+    let (app, sid, forge) = build_forge_app(&["github:contents:write@acme/app"]).await;
+    assert_eq!(
+        get_git_credential(&app, sid, Some("intruder")).await,
+        StatusCode::FORBIDDEN
+    );
+    for uri in [
+        "/api/v1/hosts/forge".to_string(),
+        format!("/api/v1/sessions/{sid}/credential-control"),
+    ] {
+        let v = post_forge(&app, &uri, &fetch_credential(sid, Some("intruder"))).await;
+        assert!(v.get("Error").is_some(), "{uri}: {v:?}");
+    }
+    assert!(forge.recorded_mint_caps().is_empty());
+}
+
+/// A session that holds a git capability still gets its credential on every
+/// entry point, minted for its own capabilities and owner.
+#[tokio::test]
+async fn session_with_git_capability_gets_its_scoped_credential() {
+    let (app, sid, forge) = build_forge_app(&["github:contents:write@acme/app"]).await;
+    assert_eq!(
+        get_git_credential(&app, sid, Some("acme")).await,
+        StatusCode::OK
+    );
+    for uri in [
+        "/api/v1/hosts/forge".to_string(),
+        format!("/api/v1/sessions/{sid}/credential-control"),
+    ] {
+        let v = post_forge(&app, &uri, &fetch_credential(sid, Some("acme"))).await;
+        assert_eq!(v["Credential"]["password"], "ghs_test_xyz", "{uri}: {v:?}");
+    }
+    let expected =
+        vec![engram_core::types::Capability::parse("github:contents:write@acme/app").unwrap()];
+    assert_eq!(forge.recorded_mint_caps(), vec![expected; 3]);
+    assert_eq!(
+        forge.recorded_mint_owners(),
+        vec![Some("acme".to_string()); 3]
     );
 }
 

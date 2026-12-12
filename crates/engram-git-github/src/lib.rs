@@ -397,10 +397,11 @@ impl GitHubApp {
                 _ => permissions, // unknown grant — request as-is; 422 fallback covers it
             }
         };
-        // Permissions are computed from the bound caps; an empty set (a
-        // capability-less profile) falls back to the historical default scopes
-        // so existing forge-bound sessions are unaffected. `repositories` is
-        // added only when every cap names one (else installation-wide).
+        // An empty set gets the default scopes. Sessionless callers, such as
+        // the connector test, send one; the coordinator's git credential seam
+        // refuses a session with no github capability before it calls the
+        // mint. `repositories` is added only when every cap names one (else
+        // installation-wide).
         let permissions_json = if permissions.is_empty() {
             serde_json::json!({ "contents": "write", "pull_requests": "write" })
         } else {

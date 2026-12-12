@@ -84,6 +84,16 @@ impl Capability {
         }
     }
 
+    /// The first `/` segment of the resource (`org` in `org/repo` or `org/*`):
+    /// the account a forge credential for this capability is minted under.
+    /// `None` when there is no resource or its first segment is empty.
+    pub fn resource_owner(&self) -> Option<&str> {
+        self.resource
+            .as_deref()
+            .and_then(|r| r.split('/').next())
+            .filter(|o| !o.is_empty())
+    }
+
     /// Does `self` (a *bound* capability) cover `req` (a *requested* one)?
     /// Same provider + action, and the bound resource encompasses the
     /// requested resource:
@@ -139,6 +149,26 @@ fn resource_matches(pattern: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_owner_is_the_first_resource_segment() {
+        let owner = |s: &str| {
+            Capability::parse(s)
+                .unwrap()
+                .resource_owner()
+                .map(str::to_string)
+        };
+        assert_eq!(
+            owner("github:contents:write@acme/app").as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            owner("github:contents:read@acme/*").as_deref(),
+            Some("acme")
+        );
+        assert_eq!(owner("github:contents:read@app").as_deref(), Some("app"));
+        assert_eq!(owner("github:contents:write"), None);
+    }
 
     #[test]
     fn parses_provider_action_resource() {

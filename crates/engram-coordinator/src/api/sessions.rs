@@ -1870,15 +1870,10 @@ pub(crate) async fn inject_forge_env(
         .await
         .ok_or_else(|| ApiError::Internal("session broker token resolution failed".into()))?;
     env.insert("ENGRAM_FORGE_TOKEN".into(), token);
-    // Owner hint: the org segment of the first git-forge capability that scopes a
-    // resource (`github:contents:write@owner/repo` → `owner`). Omitted otherwise —
-    // the single-installation App resolves the installation without it.
-    if let Some(owner) = git_caps.iter().find_map(|c| {
-        c.resource
-            .as_deref()
-            .and_then(|r| r.split('/').next())
-            .filter(|o| !o.is_empty())
-    }) {
+    // The session's default forge owner; the credential seam applies the same
+    // rule. Omitted when no capability names one: the integration then uses its
+    // default installation.
+    if let Some(owner) = crate::api::forge::session_forge_owners(git_caps).next() {
         env.insert("ENGRAM_FORGE_OWNER".into(), owner.to_string());
     }
     // Where the in-guest helper reaches the forge endpoints. HostTcp
