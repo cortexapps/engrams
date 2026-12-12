@@ -64,6 +64,9 @@ const TEST_HOST: &str = "engram-test.invalid";
 /// The value of the session's injected header. Only the host holds it.
 const INJECTED_VALUE: &str = "Basic ZTJlLWluamVjdGVkLXZhbHVl";
 
+/// Separates the request output from the guest's process state in stdout.
+const GUEST_STATE_MARKER: &str = "--- guest process state ---";
+
 /// A `/proc/self/status`-based root check matching `host_startup.rs`.
 fn require_root() -> bool {
     let status = std::fs::read_to_string("/proc/self/status").expect("read status");
@@ -506,20 +509,24 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     // ---- 8. Exec curl from inside the VM ----
     // Seed /etc/hosts so the guest's resolver finds engram-test.invalid
     // (the IP is irrelevant — iptables REDIRECT catches all 443).
-    // Then issue the curl that should hit the proxy.
+    // Then issue the curl that should hit the proxy. Last, print every
+    // process's environment and command line, so the host can check that
+    // the injected value is in none of them. The guest is never told the
+    // value.
     let req = ExecRequest {
         command: vec![
             "/bin/sh".into(),
             "-c".into(),
             format!(
-                "! env | grep -qF '{INJECTED_VALUE}' && \
-                 echo '1.2.3.4 {TEST_HOST}' >> /etc/hosts && \
+                "echo '1.2.3.4 {TEST_HOST}' >> /etc/hosts && \
                  curl -sS --max-time 10 \
                  -H 'Authorization: Bearer engram_ph_e2e_xxx' \
                  https://{TEST_HOST}/v1/test && printf '\n' && \
                  curl -sS --max-time 10 \
                  -H 'Metadata-Flavor: Google' \
-                 http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
+                 http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token && \
+                 printf '\n{GUEST_STATE_MARKER}\n' && \
+                 {{ cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null; true; }}"
             ),
         ],
         stdin: None,
@@ -568,14 +575,21 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     assert_eq!(
         exit,
         Some(0),
-        "the guest env must not hold the injected value, and curl should succeed \
-         (CA must be installed + proxy reachable). \
+        "curl should succeed (CA must be installed + proxy reachable). \
          stdout=`{stdout}` stderr=`{stderr}`",
     );
     let body = String::from_utf8_lossy(&captured_bytes);
     assert!(
         body.contains("Authorization: Bearer sk-real-secret-from-host"),
         "upstream should have received the real secret after substitution; got: {body}",
+    );
+    let guest_state = stdout
+        .split_once(GUEST_STATE_MARKER)
+        .map(|(_, state)| state)
+        .expect("the guest printed its process state");
+    assert!(
+        !guest_state.contains(INJECTED_VALUE),
+        "no guest process environment or command line may hold the injected value",
     );
     assert!(
         body.to_ascii_lowercase()
