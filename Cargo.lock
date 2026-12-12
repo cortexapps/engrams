@@ -1416,12 +1416,12 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "clock-steering"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "367eb650ea6ba40abeb35107432d840290295c64215d2310a945dd704746adb0"
+checksum = "17502b677da180e750b27a4dbcfad0bdb10d79576dff90c44830b1659a9f7df5"
 dependencies = [
  "libc",
- "statime-base",
+ "statime-base 0.2.0",
 ]
 
 [[package]]
@@ -2256,7 +2256,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "statime-base",
+ "statime-base 0.1.1",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -7931,6 +7931,15 @@ name = "statime-base"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb9da483f2a8c672a3ef88aae31e6eaa4346a79b4ad7a1b161c6e40cb0d18233"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "statime-base"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b32db2ed41b61ee78fe29323e7e87d85608751bb1ebd65c8c724ab1fc3e7a1c3"
 dependencies = [
  "libm",
 ]
