@@ -471,6 +471,10 @@ fn complete_tool_call_request(
     req
 }
 
+#[cfg_attr(
+    not(feature = "harness"),
+    ignore = "an agent session needs the `harness` feature"
+)]
 #[tokio::test]
 async fn complete_tool_call_appends_submitted_event_and_enqueues_outbox() {
     let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
@@ -508,6 +512,10 @@ async fn complete_tool_call_appends_submitted_event_and_enqueues_outbox() {
     assert_eq!(row.payload["result_json"], r#" { "saved": true } "#);
 }
 
+#[cfg_attr(
+    not(feature = "harness"),
+    ignore = "an agent session needs the `harness` feature"
+)]
 #[tokio::test]
 async fn complete_tool_call_rejects_empty_tool_call_id() {
     let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
@@ -532,6 +540,10 @@ async fn complete_tool_call_rejects_empty_tool_call_id() {
     assert!(outbox_rows(&meta).is_empty());
 }
 
+#[cfg_attr(
+    not(feature = "harness"),
+    ignore = "an agent session needs the `harness` feature"
+)]
 #[tokio::test]
 async fn complete_tool_call_rejects_terminal_session() {
     let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
@@ -565,6 +577,10 @@ async fn complete_tool_call_rejects_terminal_session() {
     assert!(outbox_rows(&meta).is_empty());
 }
 
+#[cfg_attr(
+    not(feature = "harness"),
+    ignore = "an agent session needs the `harness` feature"
+)]
 #[tokio::test]
 async fn complete_tool_call_is_idempotent_on_tool_call_id() {
     let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
@@ -603,6 +619,10 @@ async fn complete_tool_call_is_idempotent_on_tool_call_id() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "harness"),
+    ignore = "an agent session needs the `harness` feature"
+)]
 #[tokio::test]
 async fn complete_tool_call_namespaces_outbox_identity_by_session() {
     let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
@@ -691,8 +711,8 @@ async fn session_get_bad_uuid_and_not_found_mapping() {
 }
 
 /// CreateSession against an image that is not enabled returns
-/// InvalidArgument (the image gate runs before any sandbox work).
-/// Replaces REST `create_session_with_unknown_image_returns_400`.
+/// InvalidArgument (the image gate runs before any sandbox work), in each
+/// mode the build serves.
 #[tokio::test]
 async fn create_session_unknown_image_is_invalid_argument() {
     let (state, _meta) = test_state(vec![TEST_TOKEN.into()]);
@@ -703,33 +723,130 @@ async fn create_session_unknown_image_is_invalid_argument() {
         bearer(TEST_TOKEN),
     );
 
+    let modes: &[&str] = if cfg!(feature = "harness") {
+        &["dev_vm", "agent"]
+    } else {
+        &["dev_vm"]
+    };
+    for mode in modes {
+        let err = client
+            .create_session(app::CreateSessionRequest {
+                capabilities: Vec::new(),
+                integration_policy_json: String::new(),
+                requested_session_id: None,
+                selected_skills: Vec::new(),
+                apps: Vec::new(),
+                image_uri: "localhost:5001/never-enabled:warm".into(),
+                mode: (*mode).into(),
+                prompt: None,
+                harness_env: HashMap::new(),
+                secrets: HashMap::new(),
+                oauth_credential: None,
+                prompt_id: None,
+                harness: None,
+                harness_mode: None,
+                labels: Default::default(),
+            })
+            .await
+            .expect_err("non-enabled image must error");
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "{mode}: non-enabled image → InvalidArgument: {err:?}"
+        );
+    }
+
+    server.abort();
+}
+
+/// A build without `harness` refuses an agent create and every
+/// prompt-delivery RPC before any side effect, and still serves a dev-VM
+/// create up to its image check.
+#[tokio::test]
+#[cfg_attr(
+    feature = "harness",
+    ignore = "the build includes the `harness` feature"
+)]
+async fn without_harness_agent_creates_and_prompts_are_unimplemented() {
+    let (state, meta) = test_state(vec![TEST_TOKEN.into()]);
+    let (addr, server) = serve(state.clone()).await;
+    let channel = dial(addr).await;
+    let mut client = app::session_service_client::SessionServiceClient::with_interceptor(
+        channel,
+        bearer(TEST_TOKEN),
+    );
+    let create = |mode: &str| app::CreateSessionRequest {
+        capabilities: Vec::new(),
+        integration_policy_json: String::new(),
+        requested_session_id: None,
+        selected_skills: Vec::new(),
+        apps: Vec::new(),
+        image_uri: "localhost:5001/never-enabled:warm".into(),
+        mode: mode.into(),
+        prompt: None,
+        harness_env: HashMap::new(),
+        secrets: HashMap::new(),
+        oauth_credential: None,
+        prompt_id: None,
+        harness: None,
+        harness_mode: None,
+        labels: Default::default(),
+    };
+    let unimplemented = |err: tonic::Status| {
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "{err:?}");
+        assert!(err.message().contains("`harness`"), "{err:?}");
+    };
+
+    unimplemented(
+        client
+            .create_session(create("agent"))
+            .await
+            .expect_err("agent create"),
+    );
     let err = client
-        .create_session(app::CreateSessionRequest {
-            capabilities: Vec::new(),
-            integration_policy_json: String::new(),
-            requested_session_id: None,
-            selected_skills: Vec::new(),
-            apps: Vec::new(),
-            image_uri: "localhost:5001/never-enabled:warm".into(),
-            mode: "agent".into(),
-            prompt: None,
-            harness_env: HashMap::new(),
-            secrets: HashMap::new(),
-            oauth_credential: None,
-            prompt_id: None,
-            // ADR 0062: unused — this create fails at the unknown-image lookup
-            // before harness resolution.
-            harness: None,
-            harness_mode: None,
-            labels: Default::default(),
+        .create_session(create("dev_vm"))
+        .await
+        .expect_err("the image is not enabled");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+
+    let session_id = meta
+        .create_session(SessionSpec {
+            image: "localhost:5001/demo:warm".into(),
+            mode: Default::default(),
         })
         .await
-        .expect_err("non-enabled image must error");
-    assert_eq!(
-        err.code(),
-        tonic::Code::InvalidArgument,
-        "non-enabled image → InvalidArgument: {err:?}"
+        .expect("seed session")
+        .to_string();
+    unimplemented(
+        client
+            .send_prompt(app::SendPromptRequest {
+                session_id: session_id.clone(),
+                text: "hello".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("send prompt"),
     );
+    unimplemented(
+        client
+            .complete_tool_call(app::CompleteToolCallRequest {
+                session_id: session_id.clone(),
+                tool_call_id: "call_1".into(),
+                result_json: "{}".into(),
+            })
+            .await
+            .expect_err("tool result"),
+    );
+    unimplemented(
+        client
+            .interrupt(app::InterruptRequest {
+                session_id,
+                ..Default::default()
+            })
+            .await
+            .expect_err("interrupt"),
+    );
+    assert!(outbox_rows(&meta).is_empty());
 
     server.abort();
 }

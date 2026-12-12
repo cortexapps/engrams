@@ -903,9 +903,7 @@ pub struct AppState {
     pub harness_hub: Arc<HarnessHub>,
     /// Issue #535 (a): per-enabled-image manifest/snapshot/budget cache +
     /// the fleet bundle-catalog cache, invalidated by `pg_listener` on
-    /// `enabled_image_changed` / `fleet_catalog_changed` NOTIFYs. Shared
-    /// with the listener task the same way `host_registry`/`integrations`
-    /// are (an `Arc` clone at spawn time).
+    /// `enabled_image_changed` / `fleet_catalog_changed` NOTIFYs.
     pub boot_bundles: Arc<crate::boot_bundle::BootBundleCache>,
     /// ADR 0073: wakes the outbox delivery driver on local enqueues.
     pub outbox_wake: Arc<tokio::sync::Notify>,
@@ -945,13 +943,14 @@ pub struct AppState {
     /// (port-forward) connections. Kept here (not on `Services`) so the many
     /// test `Services` literals don't need touching.
     pub preview_conns: Arc<PreviewConnLimiter>,
-    /// ADR 0056: the configured provider integrations (GitHub App, etc) —
-    /// subsumes the old single `forge`. Set on `main`'s run path via
-    /// `run_with_registry_and_local`; empty in tests and when `--git-forge`
-    /// is unset (the forge endpoints then 501). Kept here rather than on
+    /// ADR 0056: the provider integrations (the GitHub App, etc) and the
+    /// orchestrator's connection broker. `run_with_registry_and_local` sets
+    /// the serving broker; tests set their own. Kept here rather than on
     /// `Services` so the many test `Services` literals don't need touching.
+    #[cfg(feature = "integrations")]
     pub integrations: crate::integrations::IntegrationBroker,
     /// ADR 0106: shared provider registry, sealed store, and active flow owner.
+    #[cfg(feature = "oauth")]
     pub oauth: Arc<crate::oauth::OAuthManager>,
     // ADR 0051: the per-user auth runtime (`auth: Option<Arc<AuthRuntime>>`)
     // is removed. The coordinator no longer resolves human principals — the
@@ -1026,6 +1025,7 @@ impl AppState {
             services.clock.clone(),
         ));
         Self {
+            #[cfg(feature = "oauth")]
             oauth: crate::oauth::OAuthManager::new(
                 services.meta.clone(),
                 services.kek.clone(),
@@ -1050,6 +1050,7 @@ impl AppState {
             reconciler,
             git_broker_tokens: Arc::new(dashmap::DashMap::new()),
             preview_conns: Arc::new(PreviewConnLimiter::from_env()),
+            #[cfg(feature = "integrations")]
             integrations: crate::integrations::IntegrationBroker::new(),
             shutdown_tx: tokio::sync::watch::channel(false).0,
             heartbeat_fleet: Default::default(),

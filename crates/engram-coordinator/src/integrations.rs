@@ -96,9 +96,15 @@ impl Default for IntegrationBroker {
 }
 
 impl IntegrationBroker {
-    /// An empty broker carrying the built-in mint-kind registry (production).
+    /// An empty broker carrying the built-in mint-kind registry.
     pub fn new() -> Self {
         Self::with_registry(mint_kind_registry())
+    }
+
+    /// The serving broker: the built-in mint kinds, and the orchestrator's
+    /// connection broker when [`RemoteConnectionBroker::from_env`] finds one.
+    pub fn from_env() -> Self {
+        Self::new().with_remote(RemoteConnectionBroker::from_env())
     }
 
     /// A broker over a specific mint-kind registry (tests).

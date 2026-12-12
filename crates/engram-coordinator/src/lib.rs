@@ -19,24 +19,36 @@ pub mod bundle_gc;
 pub mod checkpoint_retention;
 pub mod chunk_gc;
 pub mod config;
+#[cfg(feature = "integrations")]
+mod credential_mint;
 pub mod dead_host;
 pub mod enable_scanner;
 pub mod error;
+pub mod feature;
 pub mod grpc_app;
+#[cfg(feature = "catalog")]
 pub mod harness_catalog;
 pub mod harness_desync;
 pub mod harness_paths;
 pub mod host_registry;
 pub mod idle_detector;
 pub mod idle_evictor;
+#[cfg(feature = "integrations")]
 pub mod integration_ops;
+#[cfg(feature = "integrations")]
 pub mod integrations;
 pub mod metrics;
+#[cfg(feature = "oauth")]
 pub mod oauth;
+#[cfg(feature = "oauth")]
 pub mod oauth_client_credentials;
+#[cfg(feature = "oauth")]
 pub mod oauth_redirect;
+#[cfg(feature = "oauth")]
 pub mod oauth_refresh;
+#[cfg(feature = "oauth")]
 pub mod oauth_service_account;
+#[cfg(feature = "integrations")]
 pub mod org_secrets;
 pub mod outbox_delivery;
 pub mod pg_listener;
@@ -48,10 +60,12 @@ pub mod session_boot;
 pub mod session_ops;
 pub mod session_shell_pin;
 pub mod session_verbs;
+#[cfg(feature = "catalog")]
 pub mod skill_pack;
 pub mod snapshot_blob_gc;
 #[cfg(test)]
 mod span_parenting_tests;
+#[cfg(feature = "catalog")]
 pub mod squashfs;
 pub mod state;
 pub mod teleport;
@@ -123,31 +137,82 @@ pub struct Services {
     pub entropy: Arc<dyn engram_core::traits::Entropy>,
 }
 
-/// Variant of [`run_with_registry`] that also accepts a local VMM
-/// backend to register as an in-process host. Used by `--mode=all`:
-/// the backend is wrapped in a `LocalHostClient` that shares the
-/// AppState's `HarnessHub`, so harness ops routed through
-/// `services.host` land on the same hub that `lib.rs::set_harness_sink`
-/// plumbs vsock dials into. Without this, in-process harness routing
-/// would target a different hub than the FC backend's sink writes to.
+/// Session credential sources that the deployment configures at boot.
+/// Public because the coordinator binary (`src/main.rs`, its own crate
+/// target) builds it from its flags.
+#[derive(Default)]
+pub struct SessionCredentials {
+    /// The git forge's GitHub App key from the boot environment. An org
+    /// secret of the same name wins over it.
+    #[cfg(feature = "integrations")]
+    pub github_app: Option<org_secrets::GitHubAppKey>,
+}
+
+/// Build the coordinator state from the deployment's services.
+///
+/// Boot fails when the environment configures a feature this build does not
+/// include. With `integrations`, the session secret store resolves org
+/// secrets first, then the boot GitHub App key, then the deployment backend
+/// in `services.secrets`; and the integration broker reaches the
+/// orchestrator's connection broker when the environment names one.
+pub(crate) fn build_state(
+    cfg: CoordinatorConfig,
+    services: Services,
+    host_registry: Arc<HostRegistry>,
+    credentials: SessionCredentials,
+) -> Result<AppState, CoordinatorError> {
+    feature::check_env(|name| std::env::var(name).ok()).map_err(CoordinatorError::Config)?;
+    let SessionCredentials {
+        #[cfg(feature = "integrations")]
+        github_app,
+    } = credentials;
+    #[cfg(feature = "integrations")]
+    let services = Services {
+        secrets: org_secrets::session_secret_store(&services, github_app),
+        ..services
+    };
+    let app = AppState::new_with_registry(cfg, services, host_registry);
+    #[cfg(feature = "integrations")]
+    let app = {
+        let mut app = app;
+        app.integrations = integrations::IntegrationBroker::from_env();
+        app
+    };
+    Ok(app)
+}
+
+/// Serve the coordinator until a shutdown signal: the HTTP API, the app
+/// gRPC surface, and every background driver. [`build_state`] builds the
+/// state.
+///
+/// `in_proc_local` is the `--mode=all` in-process host. Its backend is
+/// wrapped in a `LocalHostClient` that shares the AppState's `HarnessHub`,
+/// so harness ops routed through `services.host` land on the same hub that
+/// `set_harness_sink` plumbs vsock dials into.
 pub async fn run_with_registry_and_local(
     cfg: CoordinatorConfig,
     services: Services,
     host_registry: Arc<HostRegistry>,
+    credentials: SessionCredentials,
     in_proc_local: Option<(
         engram_core::HostId,
         Arc<dyn engram_core::traits::SandboxBackend>,
     )>,
-    // ADR 0056: configured provider integrations (the GitHub App, etc), or
-    // empty. Set onto `AppState.integrations` for the in-session forge endpoints.
-    integrations: crate::integrations::IntegrationBroker,
 ) -> Result<(), CoordinatorError> {
-    let meta_for_listener = services.meta.clone();
-    let mut app = AppState::new_with_registry(cfg.clone(), services, host_registry);
-    app.integrations = integrations;
-    let state = Arc::new(app);
-    crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
-    crate::oauth_refresh::spawn_connector_refresh(state.oauth.clone(), state.subscribe_shutdown());
+    let state = Arc::new(build_state(
+        cfg.clone(),
+        services,
+        host_registry,
+        credentials,
+    )?);
+    #[cfg(feature = "oauth")]
+    {
+        crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
+        crate::oauth_refresh::spawn_connector_refresh(
+            state.oauth.clone(),
+            state.subscribe_shutdown(),
+        );
+    }
     if let Some((host_id, backend)) = in_proc_local {
         state.register_local_host(host_id, backend);
     }
@@ -191,18 +256,8 @@ pub async fn run_with_registry_and_local(
     // any replica wins the dead-host race. Drops the JoinHandle —
     // the task lives for the coordinator's lifetime and exits when
     // axum::serve returns (process shutdown).
-    let _pg_listener = pg_listener::spawn(
-        cfg.database_url.clone(),
-        meta_for_listener.clone(),
-        state.events.clone(),
-        state.host_registry.clone(),
-        state.integrations.clone(),
-        state.boot_bundles.clone(),
-        queue_wake.clone(),
-        state.outbox_wake.clone(),
-        state.session_ops_wake.clone(),
-        state.op_finished.clone(),
-    );
+    let _pg_listener =
+        pg_listener::spawn(cfg.database_url.clone(), state.clone(), queue_wake.clone());
 
     // Phase 3d follow-up: dead-host auto-detector. Fully trait-driven
     // (ADR 0098 D4): cross-replica mutual exclusion is a MetadataStore
@@ -350,6 +405,7 @@ pub async fn run_with_registry_and_local(
     // served by the coord's GitForge (Firecracker path). ProcessBackend's
     // default no-op is fine — its in-guest helper hits the HTTP forge
     // endpoint on loopback.
+    #[cfg(feature = "integrations")]
     {
         let forge_state = state.clone();
         let sink: engram_core::traits::ForgeSink = std::sync::Arc::new(move |stream| {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use clap::Parser;
 use engram_coordinator::{
     config::{RunMode, SandboxBackendChoice},
-    CoordinatorConfig, CoordinatorError, HostRegistry, Services,
+    CoordinatorConfig, CoordinatorError, HostRegistry, Services, SessionCredentials,
 };
 use engram_core::traits::{HostClient, MetadataStore, SandboxBackend, SecretStore};
 use engram_core::HostId;
@@ -141,22 +141,25 @@ struct Cli {
     #[arg(long, env = "ENGRAM_GCP_PROJECT_ID")]
     gcp_project_id: Option<String>,
 
-    /// Git forge provider for the in-session forge seam (ADR 0023).
-    /// `none` (default) disables it; `github` enables the GitHub App
-    /// backend (requires `--github-app-id` + a private key).
-    #[arg(long, env = "ENGRAM_GIT_FORGE", default_value = "none")]
-    git_forge: String,
+    /// Git forge for the in-session git credential helper: `none` (the
+    /// default) or, in a build with the `integrations` feature, `github`
+    /// (a GitHub App, from `--github-app-id` and a private key).
+    #[arg(long, env = "ENGRAM_GIT_FORGE", value_parser = parse_git_forge, default_value = "none")]
+    git_forge: GitForge,
 
     /// GitHub App ID (numeric, as a string) for `--git-forge=github`.
+    #[cfg(feature = "integrations")]
     #[arg(long, env = "ENGRAM_GITHUB_APP_ID")]
     github_app_id: Option<String>,
 
     /// Path to the GitHub App private-key PEM for `--git-forge=github`.
+    #[cfg(feature = "integrations")]
     #[arg(long, env = "ENGRAM_GITHUB_APP_PRIVATE_KEY_PATH")]
     github_app_private_key_path: Option<PathBuf>,
 
     /// GitHub App private-key PEM inline (e.g. piped from a secret
     /// manager). Takes precedence over `--github-app-private-key-path`.
+    #[cfg(feature = "integrations")]
     #[arg(long, env = "ENGRAM_GITHUB_APP_PRIVATE_KEY")]
     github_app_private_key: Option<String>,
 
@@ -203,22 +206,54 @@ fn parse_secrets_choice(s: &str) -> Result<SecretsChoice, String> {
     }
 }
 
-/// ADR 0057 C2: the boot-env GitHub App credential, surfaced as a **fallback
-/// secret layer** (canonical `github_app.*` names) behind the org-secret store
-/// rather than an eagerly-built engine. Returns `None` for `--git-forge=none`.
-///
-/// The mint engine is built lazily by [`IntegrationBroker::resolve`] from the
-/// composed `SecretStore`: an admin-entered org secret (`github_app.app_id` /
-/// `github_app.private_key_pem`) wins; otherwise these boot-env values keep
-/// minting working unchanged. Dropping the boot env (`ENGRAM_GITHUB_APP_*`) is
-/// the deliberate post-C4 cutover once the key is entered via the UI. The PEM is
-/// validated here so a bad key still fails boot (as before).
-fn github_boot_fallback(
-    cli: &Cli,
-) -> Result<Option<std::collections::HashMap<String, String>>, CoordinatorError> {
-    match cli.git_forge.as_str() {
-        "none" => Ok(None),
-        "github" => {
+/// The git forge behind the in-session git credential helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitForge {
+    None,
+    #[cfg(feature = "integrations")]
+    GitHub,
+}
+
+impl GitForge {
+    const ALL: &[GitForge] = &[
+        GitForge::None,
+        #[cfg(feature = "integrations")]
+        GitForge::GitHub,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            #[cfg(feature = "integrations")]
+            Self::GitHub => "github",
+        }
+    }
+}
+
+fn parse_git_forge(s: &str) -> Result<GitForge, String> {
+    GitForge::ALL
+        .iter()
+        .copied()
+        .find(|forge| forge.name() == s)
+        .ok_or_else(|| {
+            let expected: Vec<&str> = GitForge::ALL.iter().map(|f| f.name()).collect();
+            let mut message = format!(
+                "unknown git forge `{s}` (this build accepts {})",
+                expected.join(" | ")
+            );
+            if !engram_coordinator::feature::Feature::Integrations.enabled() {
+                message.push_str("; a git forge needs the `integrations` feature");
+            }
+            message
+        })
+}
+
+/// The session credential sources the flags configure.
+fn session_credentials(cli: &Cli) -> Result<SessionCredentials, CoordinatorError> {
+    match cli.git_forge {
+        GitForge::None => Ok(SessionCredentials::default()),
+        #[cfg(feature = "integrations")]
+        GitForge::GitHub => {
             let app_id = cli.github_app_id.clone().ok_or_else(|| {
                 CoordinatorError::Config("--git-forge=github requires --github-app-id".into())
             })?;
@@ -238,17 +273,12 @@ fn github_boot_fallback(
                     ))
                 }
             };
-            // Fail fast on a malformed key (preserves the old eager-build check).
-            engram_git_github::GitHubApp::new(app_id.clone(), &pem)
-                .map_err(|e| CoordinatorError::Config(format!("github integration: {e}")))?;
-            Ok(Some(std::collections::HashMap::from([
-                ("github_app.app_id".to_string(), app_id),
-                ("github_app.private_key_pem".to_string(), pem),
-            ])))
+            Ok(SessionCredentials {
+                github_app: Some(engram_coordinator::org_secrets::GitHubAppKey::new(
+                    app_id, pem,
+                )?),
+            })
         }
-        other => Err(CoordinatorError::Config(format!(
-            "invalid --git-forge `{other}` (expected none | github)"
-        ))),
     }
 }
 
@@ -346,6 +376,9 @@ async fn main() -> Result<(), CoordinatorError> {
     let entropy: Arc<dyn engram_core::traits::Entropy> = Arc::new(engram_core::traits::OsEntropy);
 
     let cli = Cli::parse();
+    // Before migrations or any other side effect.
+    engram_coordinator::feature::check_env(|name| std::env::var(name).ok())
+        .map_err(CoordinatorError::Config)?;
 
     // Bring up the metrics exporter early so any later init step
     // (postgres connect, KEK load, etc.) can record startup
@@ -708,37 +741,7 @@ async fn main() -> Result<(), CoordinatorError> {
         ),
     };
 
-    // ADR 0057: layer the admin-managed org-secret store ahead of the
-    // deployment backend. An admin-entered org secret (profile secret,
-    // integration inject cred, GitHub App mint key) resolves first; anything it
-    // doesn't hold falls through to the deployment backend (image/manifest env
-    // secrets, ops-provisioned refs). Resolution stays coordinator-side and
-    // PG-authoritative (ADR 0047) — resume re-resolves with no orchestrator hop.
-    let org_secret_backend =
-        engram_coordinator::org_secrets::OrgSecretBackend::new(meta_arc.clone(), kek.clone());
-    let mut secret_backends: Vec<Arc<dyn SecretStore>> =
-        vec![Arc::new(org_secret_backend) as Arc<dyn SecretStore>];
-    // ADR 0057 C2: the boot-env GitHub App key (if `--git-forge=github`) rides as a
-    // `StaticSecretStore` under canonical `github_app.*` names, layered AHEAD of the
-    // deployment backend. The order is load-bearing: the deployment backend (GCP SM)
-    // can't resolve the synthetic mint-key name — an empty repo + a `.` build an invalid
-    // Secret Manager id, which it maps to a `400`/`Err` that `LayeredSecretStore`
-    // PROPAGATES before reaching a later layer. A fallback placed *after* it would never
-    // be consulted and git minting would break on the coord roll. Placed first, the
-    // `github_app.*` names resolve here and never touch the deployment backend. The org
-    // store (layered first of all) still wins, so an admin-entered key takes precedence;
-    // dropping the boot env is the post-C4 cutover. The static layer holds ONLY
-    // `github_app.*`, so it can't shadow any real image/profile secret (those fall
-    // through to the deployment backend below).
-    if let Some(fallback) = github_boot_fallback(&cli)? {
-        secret_backends.push(
-            Arc::new(engram_core::traits::StaticSecretStore::new(fallback)) as Arc<dyn SecretStore>,
-        );
-    }
-    secret_backends.push(deployment_secrets);
-    let secrets: Arc<dyn SecretStore> = Arc::new(engram_core::traits::LayeredSecretStore::new(
-        secret_backends,
-    ));
+    let credentials = session_credentials(&cli)?;
 
     // KEK + meta_arc + blob were constructed up-front so the OCI
     // auth resolver / chunk store could reference them. They flow
@@ -761,7 +764,7 @@ async fn main() -> Result<(), CoordinatorError> {
         meta: meta_arc.clone(),
         host: host_registry.clone() as Arc<dyn HostClient>,
         host_pool,
-        secrets,
+        secrets: deployment_secrets,
         kek,
         oci: oci_client,
         auth_resolver,
@@ -772,12 +775,6 @@ async fn main() -> Result<(), CoordinatorError> {
         entropy,
     };
 
-    // ADR 0057 C2: the broker carries the static mint-kind registry; engines are
-    // built lazily from `services.secrets` (org store → deployment → the boot-env
-    // fallback layered above), so no eager GitHub App build at boot.
-    let integrations = engram_coordinator::integrations::IntegrationBroker::new()
-        .with_remote(engram_coordinator::integrations::RemoteConnectionBroker::from_env());
-
     // ADR 0051: the coordinator no longer assembles a human auth runtime.
     // The orchestrator owns auth/authz; the coordinator authenticates only
     // machine callers (the deployment bearer on the internal HTTP routes and
@@ -787,8 +784,8 @@ async fn main() -> Result<(), CoordinatorError> {
         cfg,
         services,
         host_registry,
+        credentials,
         in_proc_local_backend.map(|b| (in_proc_host, b)),
-        integrations,
     )
     .await
 }
@@ -799,6 +796,20 @@ mod tests {
     use engram_core::traits::Clock;
     use engram_core::types::host::{HostCapacity, HostRecord, HostStatus};
     use engram_core::types::sandbox::AuxBundleRef;
+
+    #[test]
+    fn the_git_forge_flag_accepts_exactly_the_built_forges() {
+        assert_eq!(parse_git_forge("none"), Ok(GitForge::None));
+        let github = parse_git_forge("github");
+        if engram_coordinator::feature::Feature::Integrations.enabled() {
+            assert!(github.is_ok(), "{github:?}");
+        } else {
+            let err = github.expect_err("a build without integrations has no forge");
+            assert!(err.contains("`integrations`"), "{err}");
+        }
+        let err = parse_git_forge("gitlab").expect_err("not a forge");
+        assert!(err.contains("accepts none"), "{err}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn in_process_heartbeat_publishes_scheduling_catalogs() {

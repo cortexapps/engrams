@@ -3,6 +3,8 @@
 //! bundle shape, and the re-grant that serves an expired token through the
 //! resolution seam. No real provider is contacted.
 
+#![cfg(feature = "oauth")]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

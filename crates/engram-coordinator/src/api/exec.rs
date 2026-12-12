@@ -85,7 +85,7 @@ async fn session_exec_env(
     };
     let mut env = HashMap::new();
     if bundle.is_some() {
-        if let Err(e) = crate::api::sessions::inject_forge_env(state, id, &mut env).await {
+        if let Err(e) = crate::api::forge::inject_env(state, id, &mut env).await {
             tracing::warn!(session_id = %id, error = %e, "exec forge environment unavailable");
         }
     }
@@ -184,6 +184,7 @@ pub async fn exec_stream_core(
     ),
     ApiError,
 > {
+    crate::feature::check_stored_by_id(state, id).await?;
     let (base_env, default_workdir) = session_exec_env(state, id).await;
     let wake = req.wake.unwrap_or(true);
     let caller_supplied_exec_id = req.exec_id.is_some();
@@ -799,6 +800,10 @@ mod tests {
         assert_eq!(neither.workdir, None);
     }
 
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn exec_started_is_persisted_only_for_zero_offset_attaches() {
         for (stdout_offset, stderr_offset, expected_started) in [
@@ -830,6 +835,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn zero_byte_reattach_deduplicates_exec_started_by_exec_id() {
         let (state, meta, _clock) = exec_test_state([
@@ -855,6 +864,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn backend_end_without_exit_yields_retryable_error_and_no_completion() {
         let (state, meta, _clock) =
@@ -888,6 +901,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn genuine_exit_persists_exactly_one_completion() {
         let (state, meta, _clock) = exec_test_state([vec![ExecEvent::Exit(Some(7))]]);
@@ -918,6 +935,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn refusal_cannot_poison_later_genuine_completion_for_same_exec_id() {
         let (state, meta, _clock) = exec_test_state([
@@ -978,6 +999,10 @@ mod tests {
     /// `exec_stream_core` call. `exec_completed` must land exactly once and
     /// `wall_ms` must span from the logged `exec_started`, not just the
     /// attach segment that happened to deliver the Exit.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn completed_journal_replay_deduplicates_exec_completed_with_true_wall() {
         let (state, meta, clock) = exec_test_state([
@@ -1054,6 +1079,10 @@ mod tests {
     /// stamped with the ATTACH time, not the first-frame delivery time, or
     /// `wall_ms` collapses to ~0 for exactly the exec shape ADR 0103 exists
     /// to make durable.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn silent_exec_wall_spans_from_attach_not_first_frame() {
         let (state, meta, clock) = exec_test_state([vec![ExecEvent::Exit(Some(0))]]);
@@ -1090,6 +1119,10 @@ mod tests {
     /// not be recorded twice — and a chunk straddling the recorded
     /// high-water mark is trimmed at the RAW byte boundary, so the rows
     /// reconstruct the output exactly once with exact range stamps.
+    #[cfg_attr(
+        not(feature = "harness"),
+        ignore = "an agent session needs the `harness` feature"
+    )]
     #[tokio::test]
     async fn zero_offset_replay_records_output_rows_exactly_once() {
         let (state, meta, _clock) = exec_test_state([

@@ -1223,18 +1223,8 @@ async fn scanner_wakes_on_notify_and_places_within_the_wake_not_the_fallback() {
         ..QueueScannerConfig::default()
     };
     let _scanner = queue_scanner::spawn(cfg, state.clone(), wake.clone());
-    let _listener = engram_coordinator::pg_listener::spawn(
-        database_url.clone(),
-        meta.clone(),
-        state.events.clone(),
-        state.host_registry.clone(),
-        state.integrations.clone(),
-        state.boot_bundles.clone(),
-        wake,
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-        state.op_finished.clone(),
-    );
+    let _listener =
+        engram_coordinator::pg_listener::spawn(database_url.clone(), state.clone(), wake);
     // Let both tasks reach their first `select!` / `LISTEN` before we
     // fire the freeing event.
     tokio::time::sleep(Duration::from_millis(300)).await;

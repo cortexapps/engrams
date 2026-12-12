@@ -3,6 +3,8 @@
 //! array `scope`, PKCE derivation, the durable-flow CSRF fence, and stale-
 //! attempt supersession. No real provider is contacted.
 
+#![cfg(feature = "oauth")]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

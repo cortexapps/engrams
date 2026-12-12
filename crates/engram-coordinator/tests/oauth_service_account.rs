@@ -1,5 +1,7 @@
 //! Service-account grants against a fake provider that verifies each JWT.
 
+#![cfg(feature = "oauth")]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

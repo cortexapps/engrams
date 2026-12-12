@@ -165,17 +165,15 @@ async fn resolve_oauth_token(
     state: &SharedState,
     provider: &str,
     connection_id: &str,
-) -> Result<crate::oauth_refresh::ResolvedConnectorToken, String> {
+) -> Result<crate::credential_mint::OAuthToken, String> {
     let key = engram_core::types::oauth::OAuthCredentialKey {
         subject_kind: engram_core::types::oauth::OAuthSubjectKind::Connector,
         subject_id: connection_id.to_string(),
         provider: provider.to_string(),
     };
-    state
-        .oauth
-        .resolve_connector_token(&key)
+    crate::credential_mint::resolve_oauth_token(state, &key)
         .await
-        .map_err(|e| format!("connector OAuth credential unavailable: {}", e.code()))
+        .map_err(|code| format!("connector OAuth credential unavailable: {code}"))
 }
 
 /// Attach the resolved credential to an outbound request builder. For inject,

@@ -100,6 +100,7 @@ use engram_core::SessionId;
 use tokio::sync::Notify;
 
 use crate::api::snapshot::ResumeFit;
+use crate::error::ApiError;
 use crate::state::{SessionEvent, SharedState};
 
 #[derive(Clone, Debug)]
@@ -322,6 +323,9 @@ pub async fn run_once(
                             // Skip this one; don't starve the rest on a transient.
                             continue;
                         }
+                        // Not FIFO: this build never places the head, so
+                        // younger sessions may place ahead of it.
+                        PlaceOutcome::FeatureDisabled => continue,
                         PlaceOutcome::ImageGone => {
                             // `place_create` already terminally failed the
                             // session (review finding 3) — just release and
@@ -416,11 +420,27 @@ enum PlaceOutcome {
     /// terminally failed the session (image-shaped, not a queue timeout);
     /// the caller just drops the lease and moves on.
     ImageGone,
+    /// The session needs a feature this build does not include. It stays
+    /// queued for a build that has the feature.
+    FeatureDisabled,
 }
 
 /// Re-attempt placement for a create-origin queued session: rank
 /// candidates, then atomically flip `queued → pending` on a fitting host.
 async fn place_create(state: &SharedState, q: &QueuedSession) -> PlaceOutcome {
+    match crate::feature::check_stored(state, &q.session).await {
+        Ok(()) => {}
+        Err(ApiError::FeatureDisabled(reason)) => {
+            tracing::warn!(session_id = %q.session.id, %reason,
+                "queue-scanner: not placing a queued create this build cannot serve");
+            return PlaceOutcome::FeatureDisabled;
+        }
+        Err(e) => {
+            tracing::warn!(session_id = %q.session.id, error = %e,
+                "queue-scanner: feature check failed; not placing this tick");
+            return PlaceOutcome::Error;
+        }
+    }
     let (repo, tag) = engram_core::types::session::split_image_ref(&q.session.image);
     // ADR 0036 amendment (issue #538): same digest gate the live create
     // path applies (`api/sessions.rs::boot_prepared`) — a queued create is

@@ -11,7 +11,7 @@ use chrono::Utc;
 use engram_coordinator::{api, AppState, CoordinatorConfig, Services};
 use engram_core::traits::MetadataStore;
 use engram_core::types::{HostRecord, HostStatus};
-use engram_core::{HostId, SessionId};
+use engram_core::HostId;
 use engram_sandbox_process::ProcessBackend;
 use engram_secrets_dev::InMemorySecretStore;
 use engram_sim::{SimEntropy, SimMetadataStore};
@@ -80,9 +80,10 @@ fn build_app_with_tokens(meta: Arc<SimMetadataStore>, tokens: Vec<String>) -> ax
 /// seeded session whose credential-broker token is `broker-tok-123`.
 /// Returns the router, the session id, and the forge handle (so tests
 /// can assert recorded change requests).
+#[cfg(feature = "integrations")]
 async fn build_forge_app() -> (
     axum::Router,
-    SessionId,
+    engram_core::SessionId,
     Arc<engram_git_dev::StaticGitHubIntegration>,
 ) {
     let meta = sim_meta();
@@ -137,6 +138,7 @@ async fn build_forge_app() -> (
     (api::router(state), session_id, forge)
 }
 
+#[cfg(feature = "integrations")]
 #[tokio::test]
 async fn forge_git_credential_gated_by_broker_token() {
     let (app, sid, _forge) = build_forge_app().await;
@@ -179,6 +181,7 @@ async fn forge_git_credential_gated_by_broker_token() {
     assert_eq!(v["password"], "ghs_test_xyz");
 }
 
+#[cfg(feature = "integrations")]
 #[tokio::test]
 async fn forge_forward_runs_the_core_for_split_hosts() {
     // ADR 0023 split-mode forwarding: an FC host can't run the forge sink

@@ -107,6 +107,9 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::SendPromptRequest>,
     ) -> Result<Response<app::SendPromptResponse>, Status> {
         self.auth.check(&req)?;
+        crate::feature::Feature::Harness
+            .require("a prompt")
+            .map_err(into_status)?;
         let span = tracing::info_span!(
             "coord.send_prompt",
             session_id = %req.get_ref().session_id,
@@ -140,6 +143,9 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::EditQueuedPromptRequest>,
     ) -> Result<Response<app::EditQueuedPromptResponse>, Status> {
         self.auth.check(&req)?;
+        crate::feature::Feature::Harness
+            .require("a queued prompt")
+            .map_err(into_status)?;
         let r = req.into_inner();
         let id = parse_session_id(&r.session_id)?;
         let note =
@@ -157,6 +163,9 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::DequeueQueuedPromptRequest>,
     ) -> Result<Response<app::DequeueQueuedPromptResponse>, Status> {
         self.auth.check(&req)?;
+        crate::feature::Feature::Harness
+            .require("a queued prompt")
+            .map_err(into_status)?;
         let r = req.into_inner();
         let id = parse_session_id(&r.session_id)?;
         let note = crate::api::prompt::dequeue_queued_prompt_core(&self.state, id, r.prompt_id)
@@ -173,6 +182,9 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::CompleteToolCallRequest>,
     ) -> Result<Response<app::CompleteToolCallResponse>, Status> {
         self.auth.check(&req)?;
+        crate::feature::Feature::Harness
+            .require("a tool call result")
+            .map_err(into_status)?;
         let r = req.into_inner();
         let id = parse_session_id(&r.session_id)?;
         let note = crate::api::prompt::complete_tool_call_core(
@@ -194,6 +206,9 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::InterruptRequest>,
     ) -> Result<Response<app::InterruptResponse>, Status> {
         self.auth.check(&req)?;
+        crate::feature::Feature::Harness
+            .require("a harness interrupt")
+            .map_err(into_status)?;
         let r = req.into_inner();
         let id = parse_session_id(&r.session_id)?;
         let note = crate::api::interrupt::interrupt_core(&self.state, id, &r.source)

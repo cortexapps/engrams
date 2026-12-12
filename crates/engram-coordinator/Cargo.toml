@@ -16,15 +16,43 @@ path = "src/lib.rs"
 name = "engram-coordinator"
 path = "src/main.rs"
 
+[features]
+default = ["catalog", "harness", "integrations", "oauth"]
+# Agent sessions: create in agent mode, a harness selection, an initial prompt,
+# selected skills, and the prompt-delivery RPCs. Without it, the coordinator
+# refuses each of these, and a stored agent-mode session, with
+# `FeatureDisabled`; dev-VM sessions work. The feature only refuses: the agent
+# code paths stay compiled.
+harness = []
+# Registration of custom harnesses and uploaded skills: the harness-catalog and
+# mount-catalog app services, the skill-archive unpacker, and the squashfs
+# packer. Without it, sessions still boot the built-in harnesses and the
+# catalog rows that exist. Registered harnesses serve only agent sessions, so
+# it needs `harness`.
+catalog = [
+    "harness",
+    "dep:engram-mount-manifest",
+    "dep:tar",
+    "dep:flate2",
+    "dep:zip",
+]
+# Connector credentials for sessions: minted inject credentials, the in-session
+# git forge, org secrets, and the mint and integration-op app services.
+integrations = ["dep:engram-git-github", "dep:reqwest"]
+# The sealed OAuth credential store, its grant flows and refresh loops, and the
+# OAuth credential app service. OAuth credentials reach a session through the
+# integrations plane, so this feature needs it.
+oauth = ["integrations", "dep:jsonwebtoken", "dep:hmac"]
+
 [dependencies]
 engram-heap-profile.workspace = true
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, optional = true }
 engram-tls.workspace = true
 engram-core.workspace = true
 engram-protocol.workspace = true
 engram-postgres.workspace = true
 # ADR 0055 P2: the shared mount.json schema, generated for an uploaded skill.
-engram-mount-manifest.workspace = true
+engram-mount-manifest = { workspace = true, optional = true }
 engram-chunk-store.workspace = true
 engram-host-agent.workspace = true
 # ADR 0023: ProcessBackend is now an operator-selectable (guarded) backend,
@@ -35,7 +63,7 @@ engram-secrets-dev.workspace = true
 engram-secrets-gcp.workspace = true
 engram-secrets-aws.workspace = true
 # ADR 0023: GitHub App forge for the in-session credential + PR seam.
-engram-git-github.workspace = true
+engram-git-github = { workspace = true, optional = true }
 engram-egress-proxy.workspace = true
 engram-crypto.workspace = true
 engram-kms-aws.workspace = true
@@ -57,16 +85,16 @@ parking_lot.workspace = true
 serde.workspace = true
 sha2.workspace = true
 hex.workspace = true
-hmac.workspace = true
+hmac = { workspace = true, optional = true }
 serde_json.workspace = true
 # ADR 0055 P2: unpack an uploaded skill archive (tar/tar.gz/zip, magic-sniffed,
 # budgeted against decompression bombs) for the squashfs pack.
-tar.workspace = true
-flate2.workspace = true
-zip.workspace = true
+tar = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 sqlx.workspace = true
-# Outbound HTTP for the connector "test connection" probe (MintService.RunConnectorTest).
-reqwest.workspace = true
+# Outbound HTTP for credential minting and integration ops.
+reqwest = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
@@ -87,6 +115,10 @@ tempfile = "3"
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+# `enable_reuse_live_pg` builds image layers. The crate depends on these
+# only with `catalog`.
+flate2.workspace = true
+tar.workspace = true
 rsa.workspace = true
 rand_core06.workspace = true
 # ADR 0099 H3: the event-stream ordering property. Example tests all
