@@ -53,7 +53,7 @@ jobs:
       KERNEL_REV: ${{ github.event.inputs.kernel_rev || '2' }}
       ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install kernel build deps
         run: |

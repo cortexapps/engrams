@@ -51,25 +51,25 @@ jobs:
       group: build-cli-${{ github.workflow }}-${{ matrix.name }}-${{ github.ref }}
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Set up Rust (stable + target)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
       # engram-app-client/build.rs runs protoc over the app protos. Pin an
       # exact tag — the action's default semver range hits the GitHub
       # releases API, which flakes on the shared Blacksmith IP pool.
-      - uses: arduino/setup-protoc@v3
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
         with:
           version: "25.9"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cache cargo build state
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: cli-tools-${{ matrix.name }}
 
@@ -103,7 +103,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cli-tools-${{ matrix.name }}
           path: dist/${{ matrix.name }}

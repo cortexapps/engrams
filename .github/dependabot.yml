@@ -14,16 +14,11 @@ version: 2
 
 updates:
   # GitHub Actions ----------------------------------------------------------
-  # Floating tags (`@v4`) are convenient but invisible — when a major
-  # version ships a breaking change we want a PR with the diff, not
-  # silent drift.
+  # Actions use full commit SHAs. The trailing ref comments let Dependabot
+  # update each SHA and its version comment together.
   - package-ecosystem: "github-actions"
-    # `directory: "/"` scans only `.github/workflows/*`. Local composite
-    # actions under `.github/actions/**` are a separate directory as far as
-    # Dependabot is concerned (dependabot-core #4178, #6704, #7495), so a
-    # bare "/" left `fc-setup/action.yml` pinned to setup-oras@v1 and
-    # actions/cache@v4 while the workflows moved to v2/v6 — a silent skew in
-    # the `oras pull` path that fc-setup and bake-images.yml share.
+    # Scan both workflows and local composite actions to keep their
+    # dependencies in sync.
     directories:
       - "/"
       - "/.github/actions/*"

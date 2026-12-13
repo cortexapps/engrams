@@ -111,7 +111,7 @@ jobs:
       SHA: ${{ github.sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Full history: the plan walks main back to the commit that each
           # artifact was built from.
@@ -149,16 +149,16 @@ jobs:
           cat "$RUNNER_TEMP/changelog.md" >> "$GITHUB_STEP_SUMMARY"
 
       # detect-rebake-lanes.py reads the cargo dependency graph.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - uses: oras-project/setup-oras@v2
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2
 
       - name: Select the build of each artifact
         run: |
