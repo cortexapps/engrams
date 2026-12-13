@@ -1712,9 +1712,9 @@ pub async fn refresh_inject(
             &req.purpose,
         )
         .await?
-        .ok_or_else(|| {
+        .map_err(|reason| {
             ApiError::Internal(format!(
-                "inject refresh for {:?} on session {session_id} could not be minted",
+                "inject refresh for {:?} on session {session_id} could not be minted: {reason}",
                 req.mint_source
             ))
         })?;

@@ -873,6 +873,9 @@ pub(crate) async fn resolve_inject_entries(
         .map(|inj| (inj, CredentialPurpose::api()))
         .chain(derived.iter().map(|inj| (inj, CredentialPurpose::git())));
     let mut out = Vec::with_capacity(stored.len() + derived.len());
+    // One mint per source in one build: every API entry of a source shares
+    // the result, a failure included.
+    let mut minted: Vec<(&CredentialMintSource, Option<MintedHeader>)> = Vec::new();
     for (inj, purpose) in entries {
         let entry = |secret: String,
                      header_name: String,
@@ -913,7 +916,18 @@ pub(crate) async fn resolve_inject_entries(
                     state.services.clock.now_utc(),
                 )
             } else {
-                match mint_inject_header(state, session_id, mint_source, &purpose, &caps).await {
+                let result = match minted.iter().find(|(source, _)| *source == mint_source) {
+                    Some((_, result)) => result.clone(),
+                    None => {
+                        let result =
+                            mint_inject_header(state, session_id, mint_source, &purpose, &caps)
+                                .await
+                                .ok();
+                        minted.push((mint_source, result.clone()));
+                        result
+                    }
+                };
+                match result {
                     Some(minted) => minted,
                     // Logged inside `mint_inject_header`.
                     None => continue,
@@ -1096,6 +1110,16 @@ pub(crate) fn policy_holds_source(
         .any(|held| held == source)
 }
 
+/// A minted credential: the header (or the raw token, with an empty name) and
+/// when the proxy mints it again.
+type MintedHeader = (
+    engram_core::traits::InjectHeader,
+    chrono::DateTime<chrono::Utc>,
+);
+
+/// The reason a broker mint failed; the broker client logs the details.
+const BROKER_MINT_FAILED: &str = "the connection broker could not mint the credential";
+
 /// Mint the credential of one inject entry. A local engine mints a credential
 /// scoped to the session's caps. For the API purpose it renders the credential
 /// into a header (`Integration::inject_header`, e.g. github → `Bearer`); for
@@ -1103,19 +1127,16 @@ pub(crate) fn policy_holds_source(
 /// renders. The orchestrator mints every other source; the OAuth and
 /// `Federated` sources give the raw token with an empty header name. The
 /// credential never enters the guest. The `expires_at` lets the egress proxy
-/// mint again before the token goes stale. `None` (logged) when the provider
-/// isn't resolvable, minting fails, the credential isn't header-injectable
-/// (e.g. AWS SigV4), or the purpose does not apply to the source.
+/// mint again before the token goes stale. The error says why the provider
+/// isn't resolvable, minting failed, or the credential isn't
+/// header-injectable (e.g. AWS SigV4).
 async fn mint_inject_header(
     state: &SharedState,
     session_id: SessionId,
     source: &CredentialMintSource,
     purpose: &CredentialPurpose,
     caps: &[engram_core::types::Capability],
-) -> Option<(
-    engram_core::traits::InjectHeader,
-    chrono::DateTime<chrono::Utc>,
-)> {
+) -> Result<MintedHeader, String> {
     let git = *purpose == CredentialPurpose::git();
     let (connection_id, provider) = match source {
         CredentialMintSource::Connection {
@@ -1135,7 +1156,7 @@ async fn mint_inject_header(
                 provider: provider.clone(),
             };
             return match state.oauth.resolve_connector_token(&key).await {
-                Ok(token) => Some((
+                Ok(token) => Ok((
                     engram_core::traits::InjectHeader {
                         name: String::new(),
                         value: token.secret,
@@ -1153,7 +1174,10 @@ async fn mint_inject_header(
                         code = error.code(),
                         "connector OAuth token could not be resolved for inject"
                     );
-                    None
+                    Err(format!(
+                        "the connector OAuth token could not be resolved ({})",
+                        error.code()
+                    ))
                 }
             };
         }
@@ -1171,7 +1195,7 @@ async fn mint_inject_header(
                 provider: provider.clone(),
             };
             return match state.oauth.resolve_connector_token(&key).await {
-                Ok(token) => Some((
+                Ok(token) => Ok((
                     engram_core::traits::InjectHeader {
                         name: String::new(),
                         value: token.secret,
@@ -1191,7 +1215,10 @@ async fn mint_inject_header(
                         code = error.code(),
                         "user connector credential could not be resolved for inject"
                     );
-                    None
+                    Err(format!(
+                        "the user's connector credential could not be resolved ({})",
+                        error.code()
+                    ))
                 }
             };
         }
@@ -1202,8 +1229,9 @@ async fn mint_inject_header(
                 connection_id,
                 engram_core::types::integration::CredentialPurpose::api(),
             )
-            .await?;
-            return Some((
+            .await
+            .ok_or(BROKER_MINT_FAILED)?;
+            return Ok((
                 engram_core::traits::InjectHeader {
                     name: String::new(),
                     value: token,
@@ -1223,8 +1251,9 @@ async fn mint_inject_header(
                 connection_id,
                 CredentialPurpose::api(),
             )
-            .await?;
-            return Some((
+            .await
+            .ok_or(BROKER_MINT_FAILED)?;
+            return Ok((
                 engram_core::traits::InjectHeader {
                     name: String::new(),
                     value: token,
@@ -1232,12 +1261,15 @@ async fn mint_inject_header(
                 expires_at,
             ));
         }
-        return mint_remote_connection_inject_header(state, session_id, connection_id).await;
+        return mint_remote_connection_inject_header(state, session_id, connection_id)
+            .await
+            .ok_or_else(|| BROKER_MINT_FAILED.to_string());
     }
     let engine = state
         .integrations
         .resolve(provider, &state.services.secrets)
-        .await?;
+        .await
+        .ok_or_else(|| format!("the {provider} credentials are not configured"))?;
     // Scope the mint to this provider's caps; owner from a cap's `@owner/repo`.
     let scoped: Vec<engram_core::types::Capability> = caps
         .iter()
@@ -1253,7 +1285,7 @@ async fn mint_inject_header(
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(provider, error = %e, "mint inject: minting failed; skipping injection");
-            return None;
+            return Err(format!("minting failed: {e}"));
         }
     };
     let expires_at = cred.expires_at();
@@ -1266,10 +1298,10 @@ async fn mint_inject_header(
                     provider,
                     "mint inject: credential has no raw token; skipping"
                 );
-                return None;
+                return Err("the credential has no raw token".into());
             }
         };
-        return Some((
+        return Ok((
             engram_core::traits::InjectHeader {
                 name: String::new(),
                 value: raw,
@@ -1278,13 +1310,13 @@ async fn mint_inject_header(
         ));
     }
     match engine.inject_header(&cred) {
-        Some(h) => Some((h, expires_at)),
+        Some(h) => Ok((h, expires_at)),
         None => {
             tracing::warn!(
                 provider,
                 "mint inject: credential is not header-injectable (e.g. SigV4); skipping"
             );
-            None
+            Err("the credential is not header-injectable".into())
         }
     }
 }
@@ -1430,13 +1462,7 @@ pub(crate) async fn refresh_inject_header(
     session_id: SessionId,
     source: &CredentialMintSource,
     purpose: &CredentialPurpose,
-) -> Result<
-    Option<(
-        engram_core::traits::InjectHeader,
-        chrono::DateTime<chrono::Utc>,
-    )>,
-    ApiError,
-> {
+) -> Result<Result<MintedHeader, String>, ApiError> {
     let caps = state
         .services
         .meta
@@ -1595,6 +1621,7 @@ mod credential_tests {
             .unwrap();
         refresh_inject_header(&state, session, &source, &CredentialPurpose::api())
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(forge.recorded_mint_caps(), vec![vec![], vec![]]);
     }
@@ -1900,7 +1927,7 @@ mod credential_tests {
             refresh_inject_header(&state, session, &source, &CredentialPurpose::api())
                 .await
                 .unwrap()
-                .is_none()
+                .is_err()
         );
         assert!(broker.requests().is_empty());
     }
@@ -1931,7 +1958,7 @@ mod credential_tests {
                 refresh_inject_header(&state, session, &source, &CredentialPurpose::api())
                     .await
                     .unwrap()
-                    .is_none()
+                    .is_err()
             );
         }
     }
@@ -2085,6 +2112,29 @@ mod credential_tests {
         let twins = git_twins(&broker(), Some(&two));
         assert_eq!(twins.len(), 1);
         assert_eq!(twins[0].mint_source, Some(github_connection()));
+    }
+
+    /// Every API entry of one source shares one mint in one build.
+    #[tokio::test]
+    async fn one_build_mints_each_source_once() {
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github("ghs_test"));
+        let mut integrations = broker();
+        integrations.register(forge.clone());
+        let state = state_with(integrations);
+        let session = SessionId::from(uuid::Uuid::from_u128(SESSION));
+        let mut graphql = api_entry(Some(github_connection()), "");
+        graphql.graphql_operation = "query".into();
+        graphql.graphql_field = "viewer".into();
+        let policy = reaching_github(vec![
+            api_entry(Some(github_connection()), ""),
+            graphql,
+            api_entry(Some(github_connection()), ""),
+        ]);
+        let entries = resolve_inject_entries(&state, session, Some(&policy), "test/image:v1")
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 4, "three API entries and the git host entry");
+        assert_eq!(forge.recorded_mint_caps().len(), 1);
     }
 
     /// The twin starts with no credential and already stale, so boot and
