@@ -23,6 +23,7 @@ use crate::disk::{
 /// Counts the chunk GETs a stage makes; manifest reads do not count.
 pub(crate) struct CountingBlob {
     inner: LocalBlobStorage,
+    puts: AtomicU64,
     gets: AtomicU64,
 }
 
@@ -30,8 +31,13 @@ impl CountingBlob {
     pub(crate) fn new(inner: LocalBlobStorage) -> Self {
         Self {
             inner,
+            puts: AtomicU64::new(0),
             gets: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn puts(&self) -> u64 {
+        self.puts.load(Ordering::Relaxed)
     }
 
     pub(crate) fn gets(&self) -> u64 {
@@ -42,6 +48,7 @@ impl CountingBlob {
 #[async_trait::async_trait]
 impl BlobStorage for CountingBlob {
     async fn put_streaming(&self, key: &str, body: ByteStream) -> Result<u64, BlobError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
         self.inner.put_streaming(key, body).await
     }
     async fn get_streaming(&self, key: &str) -> Result<ByteStream, BlobError> {

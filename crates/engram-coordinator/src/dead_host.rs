@@ -77,6 +77,7 @@ use engram_core::types::BindingDisposition;
 use engram_core::types::SessionState;
 use engram_core::{HostId, MetaError};
 
+use crate::lifecycle::{Lifecycle, SessionLifecycle};
 use crate::state::{IndexedEvent, SessionEvent, SessionEventBus, SharedState};
 use engram_core::SessionId;
 
@@ -391,35 +392,16 @@ pub async fn process_sandbox_tombstones(
     }
 }
 
-/// THE HostLost stage-2 settle (ADR 0116 A4 consolidation of the three
-/// duplicate drivers: the dead-host bulk's per-session loop, the
-/// straggler sweep's tail, and reconcile's flip_missing tail).
-/// Resolves recoverability and moves the row `HostLost -> Idle | Dead`
-/// via [`recovery_target`] — THE predicate.
-///
-/// Error posture, deliberately uniform: any read error leaves the row
-/// at HostLost for a later sweep cycle (never route to `Dead` on a PG
-/// blip — the pre-A4 reconcile copy did, a latent honest-Dead
-/// violation); a transition `Conflict` is swallowed (a competing
-/// replica settled first — the desired outcome); a settle increments
-/// `HOST_LOST_STRAGGLERS_SETTLED_TOTAL` and logs the predicate inputs.
+/// A read failure leaves HostLost for the next sweep. A competing replica may settle first.
 pub(crate) async fn settle_host_lost(
     meta: &dyn MetadataStore,
     events: &SessionEventBus,
     session_id: SessionId,
     now: DateTime<Utc>,
 ) {
-    let snapshot = match meta.latest_snapshot_for_session(session_id).await {
-        Ok(opt) => opt,
-        Err(e) => {
-            tracing::warn!(error = %e, %session_id,
-                "settle_host_lost: snapshot lookup failed; leaving session at HostLost");
-            return;
-        }
+    let Some(target) = Lifecycle::host_loss_target(meta, session_id).await else {
+        return;
     };
-    let has_recoverable_snapshot = snapshot.as_ref().is_some_and(|s| s.recoverable);
-    let target = recovery_target(has_recoverable_snapshot);
-    note_unrecoverable_if_dead(target, snapshot.as_ref(), session_id);
     match meta
         .transition_session(session_id, target, BindingDisposition::RequireUnbound)
         .await
@@ -430,7 +412,6 @@ pub(crate) async fn settle_host_lost(
             tracing::info!(
                 %session_id,
                 ?target,
-                has_recoverable_snapshot,
                 "HostLost settled",
             );
         }
@@ -456,42 +437,6 @@ pub(crate) async fn settle_host_lost(
 /// probe with, returns `false` so eviction proceeds as before.
 async fn host_responds(client: &Arc<dyn engram_core::traits::HostClient>) -> bool {
     client.ping().await.is_ok()
-}
-
-/// THE HostLost stage-2 routing predicate, shared by every settle site.
-/// A session rests at `Idle` for a lazy `/resume` iff its latest snapshot
-/// is `recoverable` (the BlobStorage HEAD result at capture time, not the
-/// mere presence of a row); otherwise `Dead`, never an `Idle` that lies
-/// about resumability. Proactive relocation is operator drain only, so
-/// nothing routes here into `Evacuating`.
-pub(crate) fn recovery_target(has_recoverable_snapshot: bool) -> SessionState {
-    if has_recoverable_snapshot {
-        SessionState::Idle
-    } else {
-        SessionState::Dead
-    }
-}
-
-/// The "snapshot rows exist but none is recoverable" signal (issue #777,
-/// ADR 0098 Phase 3 honest-Dead). When stage 2 routes a session to `Dead`
-/// while a snapshot row DID exist, the snapshot was un-recoverable (its
-/// BlobStorage HEAD failed at take-time). Emit a distinct warn + counter so a bad-capture
-/// pipeline stays visible instead of hiding behind a generic Dead — a
-/// no-op when the target is `Idle` (recoverable) or when there was no
-/// snapshot at all (a genuinely never-checkpointed session).
-pub(crate) fn note_unrecoverable_if_dead(
-    target: SessionState,
-    latest_snapshot: Option<&engram_core::types::snapshot::SnapshotRecord>,
-    session_id: SessionId,
-) {
-    if target == SessionState::Dead && latest_snapshot.is_some() {
-        ::metrics::counter!(crate::metrics::HOST_LOST_UNRECOVERABLE_SNAPSHOT_TOTAL).increment(1);
-        tracing::warn!(
-            session_id = %session_id,
-            "HostLost stage 2: snapshot row(s) exist but none is recoverable; routing to \
-             Dead. Check snapshot durability (BlobStorage HEAD at capture time)",
-        );
-    }
 }
 
 async fn evict_host(
@@ -707,8 +652,10 @@ mod tests {
     // only the no-recoverable-state case is terminal. The first arg is
     // the snapshot's `recoverable` FLAG, not mere row presence — an
     // un-recoverable snapshot alone is NOT resumable.
+    #[cfg(feature = "durability")]
     #[test]
     fn recovery_target_routes_recoverable_to_idle_never_evacuating() {
+        use crate::durability::recovery_target;
         assert_eq!(recovery_target(true), SessionState::Idle);
         assert_eq!(recovery_target(false), SessionState::Dead);
         // The reactive auto-evac target is gone: no input routes a dead

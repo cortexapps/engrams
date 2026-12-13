@@ -1,3 +1,4 @@
+#![cfg(feature = "integrations")]
 //! Service-account grants against a fake provider that verifies each JWT.
 
 use std::collections::BTreeMap;

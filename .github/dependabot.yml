@@ -85,7 +85,7 @@ updates:
       #
       #   sha2 0.11 + hmac 0.12 -> error[E0599]: `new_from_slice` exists for
       #     `CoreWrapper<HmacCore<Sha256>>` but its trait bounds were not
-      #     satisfied  (crates/engram-coordinator/src/oauth_redirect.rs)
+      #     satisfied  (crates/engram-coordinator/src/providers/oauth_redirect.rs)
       #
       # So neither #10 (sha2 0.11) nor #1031 (hmac 0.13) can EVER go green
       # on its own — the pair is the smallest buildable review unit, exactly

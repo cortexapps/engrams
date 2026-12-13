@@ -1,67 +1,74 @@
-//! HTTP API + scheduler for Engram.
-//!
-//! Phase 1 surface: `POST /sessions`, `POST /sessions/:id/exec`,
-//! `DELETE /sessions/:id`, plus snapshot/restore stubs and a healthz.
-//! Multiple coordinator replicas are supported by virtue of all state
-//! living in Postgres; this binary itself is stateless.
+//! Stateless session coordination over Postgres and the host fleet.
 
 use std::sync::Arc;
 
 use engram_core::traits::{BlobStorage, HostClient, MetadataStore, SecretStore};
 
+mod admission;
+#[cfg(feature = "harness")]
+mod agent;
 pub mod api;
 mod auth;
+mod availability;
 pub mod base_snapshot_retention;
 pub mod boot_bundle;
 pub mod boot_materializer;
-pub mod builtin_harness;
 pub mod bundle_gc;
-pub mod checkpoint_retention;
 pub mod chunk_gc;
 pub mod config;
 pub mod dead_host;
+#[cfg(feature = "durability")]
+pub mod durability;
+mod egress;
 pub mod enable_scanner;
+pub mod ephemeral;
+mod lifecycle;
+#[cfg(feature = "integrations")]
+mod providers;
+pub use lifecycle::Lifecycle;
+use lifecycle::SessionLifecycle;
 pub mod error;
 pub mod grpc_app;
-pub mod harness_catalog;
-pub mod harness_desync;
+mod session_secrets;
+pub mod snapshot_artifacts;
+mod workload;
+#[cfg(feature = "harness")]
+pub(crate) use session_verbs::delivery::ATTACH_GRACE;
 pub mod harness_paths;
 pub mod host_registry;
-pub mod idle_detector;
-pub mod idle_evictor;
-pub mod integration_ops;
-pub mod integrations;
 pub mod metrics;
-pub mod oauth;
-pub mod oauth_client_credentials;
-pub mod oauth_redirect;
-pub mod oauth_refresh;
-pub mod oauth_service_account;
-pub mod org_secrets;
-pub mod outbox_delivery;
 pub mod pg_listener;
 pub mod placement;
 pub mod queue_scanner;
 pub mod reconcile;
+mod retirement;
 pub mod scheduler;
 pub mod session_boot;
 pub mod session_credentials;
 pub mod session_ops;
 pub mod session_shell_pin;
 pub mod session_verbs;
-pub mod skill_pack;
 pub mod snapshot_blob_gc;
 #[cfg(test)]
 mod span_parenting_tests;
-pub mod squashfs;
 pub mod state;
-pub mod teleport;
 #[cfg(test)]
 mod test_support;
 
+#[cfg(feature = "harness")]
+pub use agent::{
+    builtin_harness, harness_catalog, harness_desync, outbox_delivery, skill_pack, squashfs,
+};
 pub use config::CoordinatorConfig;
+#[cfg(feature = "durability")]
+pub use durability::{checkpoint_retention, idle_detector, idle_evictor, teleport};
 pub use error::ApiError;
 pub use host_registry::HostRegistry;
+#[cfg(feature = "integrations")]
+pub use providers::{
+    integration_ops, integrations, oauth, oauth_client_credentials, oauth_redirect, oauth_refresh,
+    oauth_service_account, org_secrets,
+};
 pub use state::AppState;
 
 /// Container for the wired-up dependencies. Built once at startup;
@@ -124,333 +131,237 @@ pub struct Services {
     pub entropy: Arc<dyn engram_core::traits::Entropy>,
 }
 
-/// Variant of [`run_with_registry`] that also accepts a local VMM
-/// backend to register as an in-process host. Used by `--mode=all`:
-/// the backend is wrapped in a `LocalHostClient` that shares the
-/// AppState's `HarnessHub`, so harness ops routed through
-/// `services.host` land on the same hub that `lib.rs::set_harness_sink`
-/// plumbs vsock dials into. Without this, in-process harness routing
-/// would target a different hub than the FC backend's sink writes to.
-pub async fn run_with_registry_and_local(
-    cfg: CoordinatorConfig,
-    services: Services,
-    host_registry: Arc<HostRegistry>,
-    in_proc_local: Option<(
+/// Resources assembled by the coordinator binary before workers start.
+pub struct Coordinator {
+    pub cfg: CoordinatorConfig,
+    pub services: Services,
+    pub host_registry: Arc<HostRegistry>,
+    pub lifecycle: Lifecycle,
+    #[cfg(feature = "embedded-host")]
+    pub local: Option<(
         engram_core::HostId,
         Arc<dyn engram_core::traits::SandboxBackend>,
     )>,
-    // ADR 0056: configured provider integrations (the GitHub App, etc), or
-    // empty. Set onto `AppState.integrations` for the in-session forge endpoints.
-    integrations: crate::integrations::IntegrationBroker,
-) -> Result<(), CoordinatorError> {
-    let meta_for_listener = services.meta.clone();
-    let mut app = AppState::new_with_registry(cfg.clone(), services, host_registry);
-    app.integrations = integrations;
-    let state = Arc::new(app);
-    crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
-    crate::oauth_refresh::spawn_connector_refresh(state.oauth.clone(), state.subscribe_shutdown());
-    let local_host_id = in_proc_local.as_ref().map(|(host_id, _)| *host_id);
-    if let Some((host_id, backend)) = in_proc_local {
-        state.register_local_host(host_id, backend);
-    }
+    #[cfg(feature = "integrations")]
+    pub remote_broker: Option<integrations::RemoteConnectionBroker>,
+}
 
-    // Phase 3 follow-up: rebuild in-memory routing maps from
-    // sessions persisted in Postgres. After a coordinator restart
-    // the SandboxRegistry (session_id → sandbox_id) and
-    // HostRegistry.sandbox_owner (sandbox_id → host_id) are empty,
-    // so any existing Active session would get "no live sandbox"
-    // until reseed. Best-effort — failure here just means existing
-    // sessions need /resume after a restart, which they would
-    // anyway in some failure modes.
-    if let Err(e) = repopulate_routing(&state).await {
-        tracing::warn!(error = %e, "routing-map repopulate at startup failed");
-    }
+impl Coordinator {
+    pub const DRAIN_POLICY: engram_upgrade_drain::DrainPolicy =
+        engram_upgrade_drain::DrainPolicy::for_durability(Lifecycle::DURABLE);
 
-    // ADR 0013: hydrate the in-memory `HostRegistry` + `GrpcHostPool`
-    // from the `hosts` rows persisted in Postgres. Closes the gap
-    // between coord pod boot and the first heartbeat from each host
-    // (~5s otherwise). Without this, a session-create that lands on
-    // a freshly-booted pod within that window errors with "no hosts
-    // connected to the coordinator". Heartbeats then self-heal on
-    // their own tick (see the ADR 0013 path in
-    // `api/host_http::heartbeat`), but the startup hydrate cuts the
-    // first-request failure window to zero. Best-effort.
-    if let Err(e) = prewarm_host_registry(&state).await {
-        tracing::warn!(error = %e, "startup host-registry prewarm failed");
-    }
+    pub async fn run(self) -> Result<(), CoordinatorError> {
+        let cfg = self.cfg;
+        let app = AppState::new_with_registry(cfg.clone(), self.services, self.host_registry);
+        #[cfg(feature = "integrations")]
+        let app = {
+            let mut app = app;
+            app.providers.integrations = app.providers.integrations.with_remote(self.remote_broker);
+            app
+        };
+        let state = Arc::new(app);
+        admission::check_stored(&state)
+            .await
+            .map_err(|e| CoordinatorError::Config(format!("cannot adopt stored sessions: {e}")))?;
+        #[cfg(feature = "integrations")]
+        state.providers.start_workers(state.subscribe_shutdown());
+        #[cfg(feature = "embedded-host")]
+        let local_host_id = self.local.as_ref().map(|(host_id, _)| *host_id);
+        #[cfg(feature = "embedded-host")]
+        if let Some((host_id, backend)) = self.local {
+            state.register_local_host(host_id, backend);
+        }
 
-    // ADR 0048 (queue fairness): shared wake handle between the pg
-    // listener (fires it on `placement_changed` NOTIFYs) and the queue
-    // scanner (parks on it instead of a pure poll). One per coord
-    // replica — see the `queue_scanner` module doc.
-    let queue_wake = Arc::new(tokio::sync::Notify::new());
+        // Rebuild local ownership before the first request after restart.
+        if let Err(e) = repopulate_routing(&state).await {
+            tracing::warn!(error = %e, "routing-map repopulate at startup failed");
+        }
 
-    // Phase 3c HA: every replica subscribes to the shared
-    // `session_events` channel so SSE clients connected to any one
-    // replica see events emitted via any other. The same listener
-    // also handles `host_dead` notifications (Phase 3d follow-up) so
-    // every replica drops its in-memory `HostRegistry` entry when
-    // any replica wins the dead-host race. Drops the JoinHandle —
-    // the task lives for the coordinator's lifetime and exits when
-    // axum::serve returns (process shutdown).
-    let _pg_listener = pg_listener::spawn(
-        cfg.database_url.clone(),
-        meta_for_listener.clone(),
-        state.events.clone(),
-        state.host_registry.clone(),
-        state.integrations.clone(),
-        state.boot_bundles.clone(),
-        queue_wake.clone(),
-        state.outbox_wake.clone(),
-        state.session_ops_wake.clone(),
-        state.op_finished.clone(),
-    );
+        // A failed prewarm heals on the next host heartbeat.
+        if let Err(e) = prewarm_host_registry(&state).await {
+            tracing::warn!(error = %e, "startup host-registry prewarm failed");
+        }
 
-    // Phase 3d follow-up: dead-host auto-detector. Fully trait-driven
-    // (ADR 0098 D4): cross-replica mutual exclusion is a MetadataStore
-    // leasing row (`dead_host_inflight`), not an advisory lock on a
-    // private PgPool — so it works against any store, including the
-    // simulator. An expired binding lease (ADR 0116 A-D4) triggers
-    // eviction within ~host_lease_ttl + poll_interval.
-    let _dead_host = dead_host::spawn(dead_host::DeadHostConfig::default(), state.clone());
-    let _teleport = teleport::spawn(teleport::TeleportConfig::default(), state.clone());
+        // One wake per replica connects placement notifications to the queue scanner.
+        let queue_wake = Arc::new(tokio::sync::Notify::new());
+        let _pg_listener =
+            pg_listener::spawn(cfg.database_url.clone(), state.clone(), queue_wake.clone());
 
-    // ADR 0048: the session queue scanner. Drives `queued` sessions to
-    // placement (best-fit, per-fit-class FIFO) as capacity frees / the
-    // fleet scales up, or times them out. Lease-guarded → replica-safe.
-    // Without it, a session enqueued on no-capacity sits forever.
-    // Push-driven via `queue_wake` (see above); polling is the fallback.
-    // ADR 0073 phase 2: the outbox delivery driver — resume-behind-
-    // enqueue + at-least-once forward + redelivery-until-acked.
-    let _outbox_delivery = outbox_delivery::spawn(state.clone(), state.outbox_wake.clone());
-    // ADR 0079: the session-op executor — the lifecycle kernel.
-    let _session_ops = session_ops::spawn(state.clone(), state.session_ops_wake.clone());
-    let _queue_scanner = queue_scanner::spawn(
-        queue_scanner::QueueScannerConfig::default(),
-        state.clone(),
-        queue_wake,
-    );
+        let _dead_host = dead_host::spawn(dead_host::DeadHostConfig::default(), state.clone());
+        self.lifecycle.start_retirement(&state);
 
-    // ADR 0028 Fix A: prune aged-out per-session checkpoint rows
-    // (latest-per-session always kept; the window doubles as the
-    // forkable history). Without it, periodic checkpoints grow
-    // `snapshots` one row per session per cadence interval forever.
-    let _checkpoint_retention = checkpoint_retention::spawn(
-        checkpoint_retention::CheckpointRetentionConfig::default(),
-        state.clone(),
-    );
-
-    // Orphaned base-snapshot reaper: image refresh swaps
-    // `enabled_images.base_snapshot_id` to a fresh capture and leaves the
-    // prior base row dangling (session_id NULL, no pointer). Nothing else
-    // deletes it, and it keeps pinning its own chunks via pin-set sources
-    // #3/#4 — so without this every refresh leaks a base snapshot's chunks
-    // (20–32 GB for the heavy images). Complements checkpoint_retention,
-    // which is `session_id IS NOT NULL` only.
-    let _base_snapshot_retention = base_snapshot_retention::spawn(
-        base_snapshot_retention::BaseSnapshotRetentionConfig::default(),
-        state.clone(),
-    );
-
-    // ADR 0036: the enable-job scanner drives async image enables
-    // (pending → materializing → capturing → ready) recorded by
-    // POST /api/enabled-images. Lease-claimed per job, so multiple
-    // coord pods cooperate instead of duplicating pipelines.
-    let _enable_scanner = enable_scanner::spawn(
-        enable_scanner::EnableScannerConfig::from_env(),
-        state.clone(),
-    );
-
-    // ADR 0079: the session-lease reaper is GONE — the op executor's
-    // reclaim sweep (session_ops.rs) is the fence-then-resume successor
-    // for any lifecycle holder that dies mid-pipeline.
-
-    // ADR 0013 + ADR 0011 #2: the idle-eviction *detection driver*
-    // runs on each host-agent (its local HarnessHub is authoritative
-    // for "is this sandbox idle?"). The host POSTs candidates to
-    // `/api/hosts/:id/idle-eviction-candidates`.
-    //
-    // ADR 0034: the receiving handler only flips Active → Evicting;
-    // this scanner sweeps `status='evicting'` and runs the snapshot
-    // pipeline detached from any request lifetime (the pre-0034
-    // inline pipeline died by cancellation at the host's POST
-    // timeout). Its first tick after startup also recovers rows
-    // wedged across a coord deploy.
-    let _eviction_scanner = idle_evictor::spawn_eviction_scanner(
-        idle_evictor::EvictionScannerConfig::default(),
-        state.clone(),
-    );
-
-    // ADR 0034 L3: PG-derived idle-detection backstop. Catches
-    // Active sessions whose harness the host has gone blind to
-    // (vsock detach wipes the hub's tracking; `idle_sandboxes` only
-    // nominates attached harnesses) by reading the durable activity
-    // record — session_events — instead. Hard-TTL only; nominates
-    // into the same Evicting lane the host path uses.
-    // ADR 0073 phase 4: THE idle detector (the host detection plane +
-    // the L3 backstop are unified here — see idle_detector.rs).
-    let _idle_detector =
-        idle_detector::spawn(idle_detector::IdleDetectorConfig::from_env(), state.clone());
-
-    // ADR 0009 §1-§3: in-process reconcile driver. In `--mode=all`
-    // (single-process coord+host) and `--mode=host` test fixtures
-    // there's no WS heartbeat path — the reconcile hook in
-    // `api/hosts.rs::handle_connection` only fires for hosts that
-    // dialed `/api/hosts/connect`. Without this background task the
-    // in-proc host's stuck-sandbox sessions would sit `active`
-    // forever (the exact bug ADR 0009 is meant to close).
-    //
-    // In `--mode=coordinator` the WS path already drives reconcile
-    // for every connected host, and `host_registry.host_ids()` is
-    // empty at startup (hosts dial in later, each WS connection
-    // calls reconcile directly), so this task is harmless even when
-    // it runs — but we skip it in coordinator-only mode to keep the
-    // wire path the single source of truth.
-    let _reconcile_driver = if matches!(state.cfg.mode, crate::config::RunMode::All) {
-        Some(reconcile::spawn_in_proc(
+        #[cfg(feature = "harness")]
+        state.agent.start_delivery(&state);
+        // ADR 0079: the session-op executor — the lifecycle kernel.
+        let _session_ops = session_ops::spawn(state.clone(), state.session_ops_wake.clone());
+        let _queue_scanner = queue_scanner::spawn(
+            queue_scanner::QueueScannerConfig::default(),
             state.clone(),
-            reconcile::DEFAULT_TICK_INTERVAL,
-        ))
-    } else {
-        None
-    };
+            queue_wake,
+        );
 
-    // Chunk-store GC: the pin set is `engram_chunk_store::gc`'s; the 24h
-    // grace period in `chunk_gc_candidates` absorbs straggling races. Gated by
-    // `ENGRAM_CHUNK_GC_ENABLED` (default ON; the grace window is
-    // the real safety net in active-development posture).
-    let _gc_sweeps = {
-        let cfg = chunk_gc::ChunkGcConfig::from_env();
-        chunk_gc::spawn_gc_loops(state.clone(), cfg)
-    };
+        #[cfg(feature = "durability")]
+        durability::start_retention(&state);
 
-    // Demo wiring: bind the harness-channel TCP listener so
-    // `SandboxSpec::agent`-spawned harnesses (today: the dev
-    // `engram-harness-noop`) can dial the hub. Off the critical
-    // path for sessions that don't declare an agent.
-    let (harness_addr, _harness_listener) = engram_host_agent::harness::spawn_tcp_listener(
-        (*state.harness_hub).clone(),
-        cfg.harness_listen_addr,
-    )
-    .await
-    .map_err(CoordinatorError::Io)?;
-    *state.harness_listen_addr.lock() = Some(harness_addr);
+        // Orphaned base-snapshot reaper: image refresh swaps
+        // `enabled_images.base_snapshot_id` to a fresh capture and leaves the
+        // prior base row dangling (session_id NULL, no pointer). Nothing else
+        // deletes it, and it keeps pinning its own chunks via pin-set sources
+        // #3/#4 — so without this every refresh leaks a base snapshot's chunks
+        // (20–32 GB for the heavy images). Complements checkpoint_retention,
+        // which is `session_id IS NOT NULL` only.
+        let _base_snapshot_retention = base_snapshot_retention::spawn(
+            base_snapshot_retention::BaseSnapshotRetentionConfig::default(),
+            state.clone(),
+        );
 
-    // Firecracker path: register a HarnessSink on the sandbox
-    // backend so per-VM vsock UDS accepts feed the same HarnessHub
-    // as the TCP listener above. ProcessBackend's default no-op
-    // is fine — its harness binary dials TCP loopback directly.
-    {
-        let hub = state.harness_hub.clone();
-        let sink: engram_core::traits::HarnessSink = std::sync::Arc::new(move |stream| {
-            hub.accept_via_session_lookup(stream);
-        });
-        state.services.host.set_harness_sink(sink);
-    }
+        // ADR 0036: the enable-job scanner drives async image enables
+        // (pending → materializing → capturing → ready) recorded by
+        // POST /api/enabled-images. Lease-claimed per job, so multiple
+        // coord pods cooperate instead of duplicating pipelines.
+        let _enable_scanner = enable_scanner::spawn(
+            enable_scanner::EnableScannerConfig::from_env(),
+            state.clone(),
+        );
 
-    // ADR 0023 / 0026: the in-process host's guest channels (credential
-    // control, artifact upload) are served by the coord. Each dial carries
-    // the calling sandbox, and the request acts for that VM's session.
-    // Remote hosts relay these themselves (host-agent → /api/hosts/...).
-    if let Some(host_id) = local_host_id {
-        let forge_state = state.clone();
-        let forge: engram_core::traits::ForgeSink =
-            std::sync::Arc::new(move |sandbox_id, stream| {
-                let st = forge_state.clone();
-                tokio::spawn(crate::api::forge::handle_vsock_connection(
-                    st, host_id, sandbox_id, stream,
-                ));
-            });
-        state.services.host.set_forge_sink(forge);
-        let upload_state = state.clone();
-        let upload: engram_core::traits::UploadSink =
-            std::sync::Arc::new(move |sandbox_id, stream| {
-                let st = upload_state.clone();
-                tokio::spawn(crate::api::upload::handle_vsock_connection(
-                    st, host_id, sandbox_id, stream,
-                ));
-            });
-        state.services.host.set_upload_sink(upload);
-    }
+        #[cfg(feature = "durability")]
+        durability::start_idle_workers(&state);
 
-    // ADR 0051 B: the orchestrator-facing app gRPC surface, served
-    // BESIDE the axum API (additive — no REST route changes). Spawned so
-    // a runtime serve crash doesn't take the web surface down with it
-    // (the task just logs). Awaits the same `shutdown_signal()` future
-    // the axum side uses below — tokio signal listeners are
-    // multi-subscriber, so one SIGTERM/ctrl-c gracefully closes both
-    // servers — and the JoinHandle is awaited after axum returns so
-    // shutdown drains BOTH servers before the process exits.
-    let app_grpc = {
-        let grpc_listener = tokio::net::TcpListener::bind(cfg.app_grpc_addr)
+        // In-process hosts have no remote heartbeat to drive reconciliation.
+        #[cfg(feature = "embedded-host")]
+        let _reconcile_driver = if matches!(state.cfg.mode, crate::config::RunMode::All) {
+            Some(reconcile::spawn_in_proc(
+                state.clone(),
+                reconcile::DEFAULT_TICK_INTERVAL,
+            ))
+        } else {
+            None
+        };
+
+        // Chunk-store GC: the pin set is `engram_chunk_store::gc`'s; the 24h
+        // grace period in `chunk_gc_candidates` absorbs straggling races. Gated by
+        // `ENGRAM_CHUNK_GC_ENABLED` (default ON; the grace window is
+        // the real safety net in active-development posture).
+        let _gc_sweeps = {
+            let cfg = chunk_gc::ChunkGcConfig::from_env();
+            chunk_gc::spawn_gc_loops(state.clone(), cfg)
+        };
+
+        #[cfg(feature = "harness")]
+        let _harness_listener = state
+            .agent
+            .listen(state.cfg.harness_listen_addr, state.services.host.as_ref())
             .await
             .map_err(CoordinatorError::Io)?;
-        // tonic 0.14: `from_listener(listener, nodelay, keepalive)` became an
-        // infallible `From` + builder setters. Same settings as before:
-        // nodelay on, keepalive at the default (None).
-        let incoming =
-            tonic::transport::server::TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
-        tracing::info!(addr = %cfg.app_grpc_addr, "app gRPC server listening");
-        let serve = grpc_app::server(state.clone())
-            .serve_with_incoming_shutdown(incoming, shutdown_signal());
-        tokio::spawn(async move {
-            if let Err(e) = serve.await {
-                tracing::error!(error = %e, "app gRPC server exited");
+
+        // ADR 0023 / 0026: the in-process host's guest channels (credential
+        // control, artifact upload) are served by the coord. Each dial carries
+        // the calling sandbox, and the request acts for that VM's session.
+        // Remote hosts relay these themselves (host-agent → /api/hosts/...).
+        #[cfg(feature = "embedded-host")]
+        if let Some(host_id) = local_host_id {
+            #[cfg(feature = "integrations")]
+            {
+                let forge_state = state.clone();
+                let forge: engram_core::traits::ForgeSink =
+                    std::sync::Arc::new(move |sandbox_id, stream| {
+                        let st = forge_state.clone();
+                        tokio::spawn(crate::api::forge::handle_vsock_connection(
+                            st, host_id, sandbox_id, stream,
+                        ));
+                    });
+                state.services.host.set_forge_sink(forge);
             }
-        })
-    };
+            let upload_state = state.clone();
+            let upload: engram_core::traits::UploadSink =
+                std::sync::Arc::new(move |sandbox_id, stream| {
+                    let st = upload_state.clone();
+                    tokio::spawn(crate::api::upload::handle_vsock_connection(
+                        st, host_id, sandbox_id, stream,
+                    ));
+                });
+            state.services.host.set_upload_sink(upload);
+        }
 
-    let app = api::router(state.clone());
-    let listener = tokio::net::TcpListener::bind(cfg.bind_addr.as_str())
-        .await
-        .map_err(CoordinatorError::Io)?;
-    tracing::info!(addr = %cfg.bind_addr, "coordinator listening");
+        // ADR 0051 B: the orchestrator-facing app gRPC surface, served
+        // BESIDE the axum API (additive — no REST route changes). Spawned so
+        // a runtime serve crash doesn't take the web surface down with it
+        // (the task just logs). Awaits the same `shutdown_signal()` future
+        // the axum side uses below — tokio signal listeners are
+        // multi-subscriber, so one SIGTERM/ctrl-c gracefully closes both
+        // servers — and the JoinHandle is awaited after axum returns so
+        // shutdown drains BOTH servers before the process exits.
+        let app_grpc = {
+            let grpc_listener = tokio::net::TcpListener::bind(cfg.app_grpc_addr)
+                .await
+                .map_err(CoordinatorError::Io)?;
+            // tonic 0.14: `from_listener(listener, nodelay, keepalive)` became an
+            // infallible `From` + builder setters. Same settings as before:
+            // nodelay on, keepalive at the default (None).
+            let incoming =
+                tonic::transport::server::TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
+            tracing::info!(addr = %cfg.app_grpc_addr, "app gRPC server listening");
+            let serve = grpc_app::server(state.clone())
+                .serve_with_incoming_shutdown(incoming, shutdown_signal());
+            tokio::spawn(async move {
+                if let Err(e) = serve.await {
+                    tracing::error!(error = %e, "app gRPC server exited");
+                }
+            })
+        };
 
-    // ADR 0050 B: graceful shutdown that doesn't hang on long-lived
-    // streams. The graceful future waits for SIGTERM/ctrl-c, then
-    // `trigger_shutdown()` flips the watch so SSE `/events` +
-    // `/exec/stream` handlers end their streams (tokio-rs/axum#2673:
-    // hyper otherwise waits for those connections to close on their own,
-    // which they never do → SIGKILL at the grace period). Only then does
-    // axum begin draining; the now-finite connections drain fast.
-    let shutdown_state = state.clone();
-    let graceful = async move {
-        shutdown_signal().await;
-        shutdown_state.trigger_shutdown();
-    };
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind(cfg.bind_addr.as_str())
+            .await
+            .map_err(CoordinatorError::Io)?;
+        tracing::info!(addr = %cfg.bind_addr, "coordinator listening");
 
-    // Force-exit backstop: if the drain somehow exceeds the budget
-    // (a stuck non-streaming request), exit(0) cleanly BEFORE the
-    // kubelet's SIGKILL so we never abandon connections uncleanly.
-    // `terminationGracePeriodSeconds` (chart) must exceed
-    // preStop drain + this budget.
-    {
-        let mut rx = state.subscribe_shutdown();
-        let budget = shutdown_drain_budget();
-        tokio::spawn(async move {
-            let _ = rx.wait_for(|shutting_down| *shutting_down).await;
-            tokio::time::sleep(budget).await;
-            tracing::warn!(
-                budget_secs = budget.as_secs(),
-                "graceful drain exceeded budget; forcing clean exit before SIGKILL",
-            );
-            std::process::exit(0);
-        });
+        // ADR 0050 B: graceful shutdown that doesn't hang on long-lived
+        // streams. The graceful future waits for SIGTERM/ctrl-c, then
+        // `trigger_shutdown()` flips the watch so SSE `/events` +
+        // `/exec/stream` handlers end their streams (tokio-rs/axum#2673:
+        // hyper otherwise waits for those connections to close on their own,
+        // which they never do → SIGKILL at the grace period). Only then does
+        // axum begin draining; the now-finite connections drain fast.
+        let shutdown_state = state.clone();
+        let graceful = async move {
+            shutdown_signal().await;
+            shutdown_state.trigger_shutdown();
+        };
+
+        // Force-exit backstop: if the drain somehow exceeds the budget
+        // (a stuck non-streaming request), exit(0) cleanly BEFORE the
+        // kubelet's SIGKILL so we never abandon connections uncleanly.
+        // `terminationGracePeriodSeconds` (chart) must exceed
+        // preStop drain + this budget.
+        {
+            let mut rx = state.subscribe_shutdown();
+            let budget = shutdown_drain_budget();
+            tokio::spawn(async move {
+                let _ = rx.wait_for(|shutting_down| *shutting_down).await;
+                tokio::time::sleep(budget).await;
+                tracing::warn!(
+                    budget_secs = budget.as_secs(),
+                    "graceful drain exceeded budget; forcing clean exit before SIGKILL",
+                );
+                std::process::exit(0);
+            });
+        }
+
+        axum::serve(listener, app)
+            .with_graceful_shutdown(graceful)
+            .await
+            .map_err(CoordinatorError::Io)?;
+
+        // Graceful shutdown drains both servers: axum has returned, now
+        // wait for the app gRPC serve loop to finish its own drain. A
+        // JoinError here means the spawned task panicked — log it rather
+        // than turning a clean web-side shutdown into a process error.
+        if let Err(e) = app_grpc.await {
+            tracing::error!(error = %e, "app gRPC server task panicked");
+        }
+        Ok(())
     }
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(graceful)
-        .await
-        .map_err(CoordinatorError::Io)?;
-
-    // Graceful shutdown drains both servers: axum has returned, now
-    // wait for the app gRPC serve loop to finish its own drain. A
-    // JoinError here means the spawned task panicked — log it rather
-    // than turning a clean web-side shutdown into a process error.
-    if let Err(e) = app_grpc.await {
-        tracing::error!(error = %e, "app gRPC server task panicked");
-    }
-    Ok(())
 }
 
 /// ADR 0050 B: how long after shutdown begins to wait for connections to

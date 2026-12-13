@@ -1,21 +1,5 @@
-//! `LocalHostClient` — the in-process composition of a
-//! [`SandboxBackend`] and a [`HarnessHub`] that together satisfy the
-//! [`HostClient`] trait.
-//!
-//! Used in two places:
-//!
-//! - In `--mode=all` the coord constructs one of these (with a local
-//!   `PooledBackend` + a `HarnessHub` whose `EventSink` writes to
-//!   `state.emit`) and registers it in `HostRegistry`.
-//! - Inside the host-agent itself, this is what
-//!   `engram-protocol::server` serves over the WS — so the coord on
-//!   the other end of a `RemoteHostClient` is talking to one of these.
-//!
-//! All sandbox methods are pure delegation to the inner `SandboxBackend`.
-//! The harness methods (`bind_session`, `unbind_session`,
-//! `send_prompt`) delegate to the `HarnessHub`, mapping its
-//! `HarnessError` into `SandboxError` so the trait surface stays
-//! uniform.
+//! Embedded and standalone hosts share the binding store and sandbox backend.
+//! A harness hub handles agent commands only when the deployment enables it.
 
 use std::sync::Arc;
 
@@ -31,7 +15,10 @@ use engram_core::types::sandbox::{
 use engram_core::types::snapshot::SnapshotMetadata;
 use engram_core::types::{SandboxId, SessionId};
 
-use crate::harness::{HarnessError, HarnessHub};
+#[cfg(feature = "harness")]
+use crate::harness::HarnessHub;
+mod agent;
+use agent::AgentOperations;
 
 /// What the idle-eviction capture ([`HostClient::snapshot_begin`]) does
 /// with the in-guest harness.
@@ -74,11 +61,13 @@ impl std::str::FromStr for IdleEvictionHarness {
 #[derive(Clone)]
 pub struct LocalHostClient {
     sandbox: Arc<dyn SandboxBackend>,
-    harness_hub: Arc<HarnessHub>,
+    bindings: crate::bindings::BindingStore,
+    agent: Option<Arc<dyn AgentOperations>>,
     idle_eviction_harness: IdleEvictionHarness,
 }
 
 impl LocalHostClient {
+    #[cfg(feature = "harness")]
     pub fn new(
         sandbox: Arc<dyn SandboxBackend>,
         harness_hub: Arc<HarnessHub>,
@@ -86,15 +75,29 @@ impl LocalHostClient {
     ) -> Self {
         Self {
             sandbox,
-            harness_hub,
+            bindings: harness_hub.bindings().clone(),
+            agent: Some(harness_hub),
             idle_eviction_harness,
         }
     }
 
-    /// Convenience constructor for callers that don't need to route
-    /// harness events through a shared hub (tests, in-process glue
-    /// where the harness path isn't exercised). Builds a `HarnessHub`
-    /// with a no-op `EventSink` so the trait surface is satisfied.
+    /// Plain guests still need persistent binding fences.
+    pub fn plain(
+        sandbox: Arc<dyn SandboxBackend>,
+        bindings: crate::bindings::BindingStore,
+    ) -> Self {
+        Self {
+            sandbox,
+            bindings,
+            agent: None,
+            idle_eviction_harness: IdleEvictionHarness::Keep,
+        }
+    }
+
+    fn agent(&self) -> Result<&dyn AgentOperations, SandboxError> {
+        self.agent.as_deref().ok_or_else(agent_unavailable)
+    }
+
     pub fn with_noop_hub(sandbox: Arc<dyn SandboxBackend>) -> Self {
         // Ephemeral bindings dir: callers of this constructor never
         // exercise the attach path (tests / in-process glue), and an
@@ -106,11 +109,18 @@ impl LocalHostClient {
         ));
         let bindings = crate::bindings::BindingStore::open(dir)
             .expect("open ephemeral binding store for noop hub");
-        let hub = Arc::new(HarnessHub::new(
-            crate::harness::event_sink_to(|_, _, _, _| async { Ok(()) }),
-            bindings,
-        ));
-        Self::new(sandbox, hub, IdleEvictionHarness::default())
+        #[cfg(not(feature = "harness"))]
+        {
+            Self::plain(sandbox, bindings)
+        }
+        #[cfg(feature = "harness")]
+        {
+            let hub = Arc::new(HarnessHub::new(
+                crate::harness::event_sink_to(|_, _, _, _| async { Ok(()) }),
+                bindings,
+            ));
+            Self::new(sandbox, hub, IdleEvictionHarness::default())
+        }
     }
 }
 
@@ -200,10 +210,7 @@ impl HostClient for LocalHostClient {
         // stays attached past the grace is captured live and reattached on
         // resume, so an eviction never waits on a stuck agent.
         if self.idle_eviction_harness == IdleEvictionHarness::Drain
-            && !self
-                .harness_hub
-                .drain(id, crate::harness::IDLE_DRAIN_GRACE_SECS)
-                .await
+            && !self.agent()?.drain_for_eviction(id).await
         {
             tracing::warn!(
                 sandbox_id = %id,
@@ -346,14 +353,17 @@ impl HostClient for LocalHostClient {
         policy: SessionEgressPolicy,
         _fence: SessionFence,
     ) -> Result<(), SandboxError> {
+        if !agent.argv.is_empty() {
+            self.agent()?;
+        }
         // ADR 0073: persist the binding record BEFORE the harness can
         // dial (the spawn below), so the first attach validates instead
         // of bouncing UnknownBinding. Monotonic: a stale caller's bind
         // is refused, which is the fence working as designed.
         if agent.binding_epoch > 0 && !agent.argv.is_empty() {
-            if let Err(e) =
-                self.harness_hub
-                    .bind_session(policy.session_id, id, agent.binding_epoch)
+            if let Err(e) = self
+                .bindings
+                .bind(policy.session_id, id, agent.binding_epoch)
             {
                 tracing::warn!(
                     session_id = %policy.session_id,
@@ -378,8 +388,8 @@ impl HostClient for LocalHostClient {
         // involvement. A persist failure fails the start loudly — an
         // ack whose policy would not survive a roll is the dishonest
         // contract this record exists to remove.
-        self.harness_hub
-            .persist_egress_policy(&policy)
+        self.bindings
+            .store_policy(&policy)
             .map_err(|e| SandboxError::InvalidSpec(format!("persist egress policy: {e}")))?;
         self.sandbox.start_agent(id, agent).await
     }
@@ -397,13 +407,16 @@ impl HostClient for LocalHostClient {
         sandbox_id: SandboxId,
         binding_epoch: u64,
     ) -> Result<(), engram_core::SandboxError> {
-        self.harness_hub
-            .bind_session(session_id, sandbox_id, binding_epoch)
+        self.bindings
+            .bind(session_id, sandbox_id, binding_epoch)
+            .map(|_| ())
             .map_err(|e| engram_core::SandboxError::Vm(format!("bind session: {e}").into()))
     }
 
     async fn unbind_session(&self, session_id: SessionId) {
-        self.harness_hub.unbind_session(session_id);
+        if let Err(error) = self.bindings.unbind(session_id) {
+            tracing::warn!(%error,%session_id,"binding cleanup failed");
+        }
     }
 
     async fn send_prompt(
@@ -413,10 +426,9 @@ impl HostClient for LocalHostClient {
         text: String,
         mode: Option<String>,
     ) -> Result<(), SandboxError> {
-        self.harness_hub
+        self.agent()?
             .send_prompt(sandbox_id, prompt_id, text, mode)
             .await
-            .map_err(harness_err_to_sandbox)
     }
 
     async fn edit_queued_prompt(
@@ -425,10 +437,9 @@ impl HostClient for LocalHostClient {
         prompt_id: String,
         text: String,
     ) -> Result<(), SandboxError> {
-        self.harness_hub
+        self.agent()?
             .edit_queued_prompt(sandbox_id, prompt_id, text)
             .await
-            .map_err(harness_err_to_sandbox)
     }
 
     async fn dequeue_queued_prompt(
@@ -436,10 +447,9 @@ impl HostClient for LocalHostClient {
         sandbox_id: SandboxId,
         prompt_id: String,
     ) -> Result<(), SandboxError> {
-        self.harness_hub
+        self.agent()?
             .dequeue_queued_prompt(sandbox_id, prompt_id)
             .await
-            .map_err(harness_err_to_sandbox)
     }
 
     async fn tool_result(
@@ -448,17 +458,13 @@ impl HostClient for LocalHostClient {
         tool_call_id: String,
         result_json: String,
     ) -> Result<(), SandboxError> {
-        self.harness_hub
+        self.agent()?
             .tool_result(sandbox_id, tool_call_id, result_json)
             .await
-            .map_err(harness_err_to_sandbox)
     }
 
     async fn interrupt(&self, sandbox_id: SandboxId) -> Result<(), SandboxError> {
-        self.harness_hub
-            .interrupt(sandbox_id)
-            .await
-            .map_err(harness_err_to_sandbox)
+        self.agent()?.interrupt(sandbox_id).await
     }
 
     // ADR 0045 Phase F: freeze/unfreeze the microVM in place — pure
@@ -605,20 +611,11 @@ impl HostClient for LocalHostClient {
     }
 }
 
-fn harness_err_to_sandbox(e: HarnessError) -> SandboxError {
-    match e {
-        HarnessError::NotAttached => SandboxError::NotFound,
-        HarnessError::Io(io) => SandboxError::Io(io),
-        HarnessError::SessionMismatch { .. } => SandboxError::InvalidSpec(format!("{e}")),
-        HarnessError::Sink(_)
-        | HarnessError::FrameEpochAboveAttach { .. }
-        | HarnessError::CheckpointAlreadyInFlight
-        | HarnessError::CommandTimeout
-        | HarnessError::WriterClosed => SandboxError::Vm(format!("{e}").into()),
-    }
+fn agent_unavailable() -> SandboxError {
+    SandboxError::InvalidSpec("agent execution is unavailable".into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "harness"))]
 mod tests {
     // tests drive a live system; wall clock/OS entropy here is input, not a decision source (ADR 0098 D1)
     #![allow(clippy::disallowed_methods)]
@@ -715,5 +712,48 @@ mod tests {
             assert_eq!(mode.to_string().parse::<IdleEvictionHarness>(), Ok(mode));
         }
         assert!("off".parse::<IdleEvictionHarness>().is_err());
+    }
+}
+
+#[cfg(all(test, not(feature = "harness")))]
+mod plain_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn binding_fences_survive_rejected_agent_commands() {
+        let work = tempfile::tempdir().unwrap();
+        let store = crate::bindings::BindingStore::open(work.path().join("bindings")).unwrap();
+        let backend = Arc::new(engram_sandbox_process::ProcessBackend::new(
+            work.path().join("guests"),
+        ));
+        let client = LocalHostClient::plain(backend.clone(), store);
+        let session = SessionId::new();
+        let sandbox = SandboxId::new();
+        client.bind_session(session, sandbox, 2).await.unwrap();
+        for result in [
+            client
+                .send_prompt(sandbox, "p".into(), "text".into(), None)
+                .await,
+            client
+                .edit_queued_prompt(sandbox, "p".into(), "edit".into())
+                .await,
+            client.dequeue_queued_prompt(sandbox, "p".into()).await,
+            client
+                .tool_result(sandbox, "call".into(), "{}".into())
+                .await,
+            client.interrupt(sandbox).await,
+        ] {
+            assert!(
+                matches!(result, Err(SandboxError::InvalidSpec(message)) if message == "agent execution is unavailable")
+            );
+        }
+        drop(client);
+        let store = crate::bindings::BindingStore::open(work.path().join("bindings")).unwrap();
+        assert_eq!(store.read(session).unwrap().unwrap().sandbox_id, sandbox);
+        let client = LocalHostClient::plain(backend, store.clone());
+        assert!(client.bind_session(session, sandbox, 1).await.is_err());
+        assert_eq!(store.read(session).unwrap().unwrap().binding_epoch, 2);
+        client.unbind_session(session).await;
+        assert!(store.read(session).unwrap().is_none());
     }
 }

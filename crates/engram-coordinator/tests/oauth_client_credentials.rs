@@ -1,3 +1,4 @@
+#![cfg(feature = "integrations")]
 //! The client-credentials grant family against a fake provider: the JSON
 //! grant body Vanta takes, the form body the RFC describes, the sealed
 //! bundle shape, and the re-grant that serves an expired token through the

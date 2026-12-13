@@ -152,7 +152,7 @@ pub(crate) async fn seal(
     session_id: SessionId,
     values: &CredentialValues,
 ) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
-    crate::api::sessions::seal_session_json(
+    crate::session_secrets::seal_session_json(
         state,
         session_id,
         values,
@@ -174,7 +174,7 @@ pub(crate) async fn load(
         .await?
     {
         Some(row) => Ok(Some(
-            crate::api::sessions::open_session_json(
+            crate::session_secrets::open_session_json(
                 state,
                 row,
                 &sealed_row_binding(session_id),

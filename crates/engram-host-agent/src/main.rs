@@ -105,15 +105,11 @@ struct Cli {
     #[arg(long, env = "ENGRAM_GRPC_ADVERTISE_ADDR")]
     grpc_advertise_addr: Option<String>,
 
-    /// ADR 0045 C2: bind address for the post-copy page-server
-    /// listener. The DEST sandbox's uffd-handler dials it during a
-    /// live migration; per-export token auth keeps it inert
-    /// otherwise. `0.0.0.0:9102` by default; empty string or
-    /// `disabled` skips it.
+    /// Address of the live migration page server. Set to "disabled" to skip it.
     #[arg(
         long,
         env = "ENGRAM_MIGRATE_PEER_LISTEN_ADDR",
-        default_value = "0.0.0.0:9102"
+        default_value = if cfg!(feature = "durability") { "0.0.0.0:9102" } else { "disabled" }
     )]
     migrate_peer_listen_addr: String,
 
@@ -407,9 +403,10 @@ async fn main() -> Result<(), HostAgentError> {
             // pause). Tied to the same env knob as the checkpoint driver —
             // tracking has a steady-state write-protect cost that's only
             // worth paying when diffs are actually taken.
-            fc_cfg.track_dirty_pages = engram_host_agent::checkpoint::CheckpointConfig::from_env()
-                .interval
-                .is_some();
+            fc_cfg.track_dirty_pages = cfg!(feature = "durability")
+                && engram_host_agent::checkpoint::CheckpointConfig::from_env()
+                    .interval
+                    .is_some();
             // ADR 0019: a guest-reachable OTLP collector endpoint (e.g. the
             // TAP gateway IP : the collector's port). When set, cold-boot
             // boot_args carry `engram_otel=<this>` so the in-guest agentd

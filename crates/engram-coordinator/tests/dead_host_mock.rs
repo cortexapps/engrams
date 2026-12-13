@@ -44,6 +44,8 @@ impl MetadataStore for MiniMeta {
                 mode: spec.mode,
                 last_active_at: Utc::now(),
                 last_event_at: None,
+                first_active_at: None,
+                terminated_at: None,
                 park_rung: 0,
                 parked_at: None,
                 suggested_title: None,

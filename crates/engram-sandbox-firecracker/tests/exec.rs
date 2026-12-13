@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use engram_agentd::exec_journal::ExecJournal;
-use engram_agentd::{serve_connection_with_journal, HarnessSupervisor};
+use engram_agentd::{serve_connection_with_journal, GuestSession};
 use engram_core::types::ids::SandboxId;
 use engram_core::types::sandbox::{ExecRequest, SessionFileSpec, SessionFileStream};
 use engram_sandbox_firecracker::FirecrackerBackend;
@@ -40,7 +40,7 @@ async fn spawn_test_agent(socket: PathBuf) -> JoinHandle<()> {
     // One supervisor + one CA-cert installer across all accepted
     // connections — mirrors the real agent's main.rs shape (ADR
     // 0021 P1.1 added the cacerts installer arg).
-    let supervisor = HarnessSupervisor::new();
+    let supervisor = GuestSession::new();
     let cacerts = std::sync::Arc::new(engram_agentd::CaCertInstaller::for_tests());
     // These in-process tests run from a Rust test harness binary, not the
     // `engram-agentd` binary that implements the hidden durable wrapper mode.

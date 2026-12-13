@@ -23,7 +23,6 @@
 //! O(dirty set); manifests stay full-image chunk lists, so every
 //! checkpoint restores with no chain replay.
 
-use engram_core::traits::SandboxBackend as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -611,29 +610,7 @@ pub async fn run_checkpoint_pass(
                 // `min_interval` below the probe's ~6s lifetime would
                 // otherwise stack overlapping probes against exactly the
                 // guests least able to answer.
-                if backend.try_begin_dead_probe(sandbox_id) {
-                    let backend = Arc::clone(backend);
-                    tokio::spawn(async move {
-                        let mut dead_probes = 0u32;
-                        for _ in 0..3 {
-                            match backend.probe_sandbox(sandbox_id).await {
-                                Ok(p) if p.control_alive == Some(false) => dead_probes += 1,
-                                _ => break,
-                            }
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        }
-                        if dead_probes == 3 {
-                            tracing::error!(
-                                %sandbox_id,
-                                %session_id,
-                                "guest control plane is dead (3/3 socket probes refused); \
-                                 advertising unreachable (ADR 0091)",
-                            );
-                            backend.mark_guest_unreachable(sandbox_id, session_id);
-                        }
-                        backend.end_dead_probe(sandbox_id);
-                    });
-                }
+                crate::health::confirm_failure(backend, sandbox_id, session_id);
             }
         }
     }

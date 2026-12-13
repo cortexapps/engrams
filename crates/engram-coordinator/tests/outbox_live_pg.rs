@@ -1,10 +1,7 @@
 //! Live-Postgres tests for the ADR 0073 phase-2 `session_outbox` store
 //! layer: idempotent enqueue, due-scan, per-session oldest-first order,
 //! delivered/ack/defer transitions, the edit/dequeue-of-undelivered
-//! arms, and the binding-epoch mint (0083). This pins the SQL the
-//! outbox delivery driver stands on — the driver's control flow is
-//! thin over these operations plus `ensure_active`, which the e2e
-//! stack exercises end to end.
+//! arms, and the binding-epoch mint. The end-to-end suite covers delivery.
 //!
 //! Coverage note (investigate-never-delete): the retired host-side
 //! replay-buffer test (`harness_command_redelivery.rs`) asserted that a
@@ -245,10 +242,7 @@ async fn delivered_row_rearms_after_ack_timeout() {
         .expect("defer");
     assert!(meta.outbox_next_due(sid).await.unwrap().is_none());
 
-    // Defers count as attempts too — `failure_backoff(attempts)` only
-    // grows if a row failing BEFORE the forward (ensure_active error,
-    // NotFound) bumps the counter; it used to sit at the floor backoff
-    // forever and read as attempts=0 in every investigation.
+    // A deferred attempt must advance the backoff even before forwarding.
     meta.outbox_defer(&row.prompt_id, Duration::ZERO)
         .await
         .expect("re-defer to now");

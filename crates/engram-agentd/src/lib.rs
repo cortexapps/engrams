@@ -20,13 +20,15 @@ pub mod clock;
 pub mod exec_journal;
 pub mod file_transfer;
 pub mod handler;
-pub mod harness_supervisor;
+#[cfg(feature = "harness")]
+mod harness_supervisor;
 pub mod ide;
 pub mod port_relay;
 pub mod proto;
 pub mod reaper;
 pub mod refresh;
 pub mod remount;
+mod session;
 pub mod share;
 pub mod shell;
 pub mod swap;
@@ -39,9 +41,9 @@ pub mod time_source;
 
 pub use cacerts::{CaCertInstaller, CaCertPaths};
 pub use handler::{serve_connection, serve_connection_with_journal};
-pub use harness_supervisor::HarnessSupervisor;
 pub use proto::{
     read_msg, write_msg, AgentReady, SpawnHarnessRequest, WireDownloadResponse, WireExecEvent,
     WireExecRequest, WireHandshake, WireHandshakeAck, WireRequest, WireResponse, WireStatResponse,
     ENGRAM_AGENTD_READY_PORT, MAX_MSG_BYTES,
 };
+pub use session::GuestSession;

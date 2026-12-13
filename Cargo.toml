@@ -139,7 +139,7 @@ engram-harness-sdk = { path = "crates/engram-harness-sdk" }
 engram-migrate-proto = { path = "crates/engram-migrate-proto" }
 engram-substrate-proto = { path = "crates/engram-substrate-proto" }
 engram-transport = { path = "crates/engram-transport" }
-engram-host-agent = { path = "crates/engram-host-agent" }
+engram-host-agent = { path = "crates/engram-host-agent", default-features = false }
 engram-host-core = { path = "crates/engram-host-core" }
 engram-disk-thin = { path = "crates/engram-disk-thin" }
 engram-sandbox-process = { path = "crates/engram-sandbox-process" }
@@ -151,11 +151,11 @@ engram-secrets-aws = { path = "crates/engram-secrets-aws" }
 engram-git-dev = { path = "crates/engram-git-dev" }
 engram-git-github = { path = "crates/engram-git-github" }
 engram-rootfs-materializer = { path = "crates/engram-rootfs-materializer" }
-engram-agentd = { path = "crates/engram-agentd" }
+engram-agentd = { path = "crates/engram-agentd", default-features = false }
 engram-uffd-handler = { path = "crates/engram-uffd-handler" }
 engram-egress-proxy = { path = "crates/engram-egress-proxy" }
 engram-egress-proto = { path = "crates/engram-egress-proto" }
-engram-egress-proxyd = { path = "crates/engram-egress-proxyd" }
+engram-egress-proxyd = { path = "crates/engram-egress-proxyd", default-features = false }
 engram-crypto = { path = "crates/engram-crypto" }
 engram-tls = { path = "crates/engram-tls" }
 engram-aws = { path = "crates/engram-aws" }

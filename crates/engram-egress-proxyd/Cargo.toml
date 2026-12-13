@@ -17,6 +17,10 @@ path = "src/lib.rs"
 name = "engram-egress-proxyd"
 path = "src/main.rs"
 
+[features]
+default = ["integrations"]
+integrations = []
+
 [dependencies]
 engram-core.workspace = true
 engram-egress-proxy.workspace = true

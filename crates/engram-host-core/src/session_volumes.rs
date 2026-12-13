@@ -10,11 +10,9 @@
 //! sb-<sandbox>-<role>-base-<manifest>-v<N>   what the destination was snapshotted from; holds that manifest
 //! ```
 //!
-//! A checkpoint volume is named after a manifest the chunk store holds,
-//! so the name is written last: a crash leaves a `tmp-` volume, never a
-//! name that lies. The manifest id in the name is the session's lineage
-//! and the next checkpoint publishes under it, so no caller tracks a
-//! manifest ref between calls.
+//! A durable checkpoint takes its manifest name only after publication.
+//! Ephemeral checkpoints have local IDs. A hydrating destination always
+//! names a published manifest so reattach can reconstruct the source.
 //!
 //! A role whose manifest is not on the host starts on a hydrating
 //! device: the live volume reads the base's blocks and a source the
@@ -254,6 +252,13 @@ pub enum Source {
     Empty { size_bytes: u64 },
 }
 
+/// Image captures publish manifests even on a fleet with ephemeral sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lineage {
+    Published,
+    Local,
+}
+
 impl Source {
     fn kind(&self) -> &'static str {
         match self {
@@ -338,6 +343,8 @@ struct Base {
 /// chunks the guest read first on the last hydrating restore.
 struct Wanted<'a> {
     manifest: &'a Manifest,
+    // Reattach reads this manifest. A local lineage has no entry in the store.
+    hydration_manifest: ManifestRef,
     lineage: ManifestRef,
     base: Option<Base>,
     first_touch: &'a [u32],
@@ -352,6 +359,7 @@ pub struct SessionVolumes {
     /// first. A sandbox `reconcile` finds with no live volume joins at
     /// the front: its age is unknown, so it goes first.
     kept: Mutex<VecDeque<SandboxId>>,
+    pending_purges: Mutex<HashSet<SandboxId>>,
     /// Serves the sources hydrating volumes copy from; without it every
     /// volume is written in full before its guest starts.
     sources: Option<Arc<dyn SourceServer>>,
@@ -369,6 +377,7 @@ impl SessionVolumes {
             disk,
             fill,
             kept: Mutex::new(VecDeque::new()),
+            pending_purges: Mutex::default(),
             sources: None,
             serving: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashMap::new()),
@@ -408,7 +417,8 @@ impl SessionVolumes {
         root: Source,
         swap: Option<Source>,
     ) -> io::Result<Provisioned> {
-        self.provision_with_peer(sandbox, root, swap, None).await
+        self.provision_with_peer(sandbox, root, swap, None, Lineage::Published)
+            .await
     }
 
     /// [`Self::provision`], with each chunk a stage fetches asked of
@@ -419,6 +429,7 @@ impl SessionVolumes {
         root: Source,
         swap: Option<Source>,
         peer: Option<Arc<dyn PeerSource>>,
+        lineage: Lineage,
     ) -> io::Result<Provisioned> {
         let fill = match peer {
             Some(peer) => self.fill.with_peer(peer),
@@ -433,14 +444,14 @@ impl SessionVolumes {
         let swap = async {
             match swap {
                 Some(source) => self
-                    .provision_role(&fill, sandbox, DiskRole::Swap, source)
+                    .provision_role(&fill, sandbox, DiskRole::Swap, source, lineage)
                     .await
                     .map(|(path, manifest, stage)| (Some(path), Some(manifest), Some(stage))),
                 None => Ok((None, None, None)),
             }
         };
         match tokio::join!(
-            self.provision_role(&fill, sandbox, DiskRole::Root, root),
+            self.provision_role(&fill, sandbox, DiskRole::Root, root, lineage),
             swap
         ) {
             (Ok((root, root_manifest, root_stage)), Ok((swap, swap_manifest, swap_stage))) => {
@@ -475,6 +486,7 @@ impl SessionVolumes {
         sandbox: SandboxId,
         role: DiskRole,
         source: Source,
+        publication: Lineage,
     ) -> io::Result<(PathBuf, ManifestRef, StagePath)> {
         let tmp = transient_name(sandbox, role);
         self.delete_if_present(&tmp).await?;
@@ -485,13 +497,13 @@ impl SessionVolumes {
                     .fork(manifest, &tmp)
                     .instrument(tracing::info_span!("disk.image_fork"))
                     .await?;
-                let lineage = self.new_lineage(&wanted).await?;
+                let lineage = self.new_lineage(&wanted, publication).await?;
                 let live = self.commit_live(&tmp, sandbox, role, lineage).await?;
                 (live, lineage, StagePath::ImageFork)
             }
             Source::Fork { manifest } => {
                 let wanted = self.manifest(manifest).await?;
-                let lineage = self.new_lineage(&wanted).await?;
+                let lineage = self.new_lineage(&wanted, publication).await?;
                 match self.staged(manifest).await {
                     Some((origin, _)) => {
                         self.disk.snapshot(&origin, &tmp).await?;
@@ -507,6 +519,10 @@ impl SessionVolumes {
                                 role,
                                 Wanted {
                                     manifest: &wanted,
+                                    hydration_manifest: match publication {
+                                        Lineage::Local => manifest,
+                                        Lineage::Published => lineage,
+                                    },
                                     lineage,
                                     base,
                                     first_touch: &[],
@@ -536,6 +552,7 @@ impl SessionVolumes {
                             role,
                             Wanted {
                                 manifest: &wanted,
+                                hydration_manifest: manifest,
                                 lineage: manifest,
                                 base,
                                 first_touch: &first_touch,
@@ -551,7 +568,7 @@ impl SessionVolumes {
                     chunk_size: ChunkSize::bytes(volume.chunk_size),
                     ..Manifest::empty(ManifestKind::Disk, size_bytes)
                 };
-                let lineage = self.new_lineage(&manifest).await?;
+                let lineage = self.new_lineage(&manifest, publication).await?;
                 let live = self.commit_live(&tmp, sandbox, role, lineage).await?;
                 (live, lineage, StagePath::Empty)
             }
@@ -568,9 +585,16 @@ impl SessionVolumes {
             .map_err(store_err)
     }
 
-    /// Start a lineage that holds `manifest`.
-    async fn new_lineage(&self, manifest: &Manifest) -> io::Result<ManifestRef> {
+    /// Local IDs keep volume names unique across reattach without uploading a seed.
+    async fn new_lineage(
+        &self,
+        manifest: &Manifest,
+        publication: Lineage,
+    ) -> io::Result<ManifestRef> {
         let lineage = ManifestRef::new();
+        if publication == Lineage::Local {
+            return Ok(lineage);
+        }
         self.fill
             .store()
             .put_manifest(lineage, manifest)
@@ -697,7 +721,8 @@ impl SessionVolumes {
     ) -> io::Result<Volume> {
         let Wanted {
             manifest: wanted,
-            lineage,
+            hydration_manifest,
+            lineage: _,
             base,
             first_touch,
         } = wanted;
@@ -738,7 +763,7 @@ impl SessionVolumes {
         };
         let dest = self
             .disk
-            .snapshot(&base_volume, &dest_name(sandbox, role, lineage))
+            .snapshot(&base_volume, &dest_name(sandbox, role, hydration_manifest))
             .await?;
         drop(base_volume);
         shape_matches(&dest, wanted)?;
@@ -1386,19 +1411,70 @@ impl SessionVolumes {
         Ok(())
     }
 
-    /// Delete every volume of the sandbox. A volume a process holds
-    /// open stays and is reported as failed.
-    pub async fn purge(&self, sandbox: SandboxId) -> io::Result<Report> {
+    /// Only startup knows the complete live set. Later retries must never
+    /// sweep a volume that a concurrent restore has just provisioned.
+    pub async fn reconcile_ephemeral(&self, live: &[SandboxId]) -> io::Result<Report> {
+        let report = self.purge_matching(|id| !live.contains(&id)).await?;
+        self.record_failed_purges(&report);
+        Ok(report)
+    }
+
+    pub async fn release_ephemeral(&self, sandbox: SandboxId) -> io::Result<()> {
+        let result =
+            self.purge(sandbox)
+                .await
+                .and_then(|report| match report.failed.into_iter().next() {
+                    Some((_, error)) => Err(error),
+                    None => Ok(()),
+                });
+        if result.is_err() {
+            self.pending_purges.lock().unwrap().insert(sandbox);
+        }
+        result
+    }
+
+    pub async fn retry_purges(&self) -> io::Result<Report> {
+        let retired = self.pending_purges.lock().unwrap().clone();
+        if retired.is_empty() {
+            return Ok(Report::default());
+        }
+        let report = self.purge_matching(|id| retired.contains(&id)).await?;
+        self.pending_purges
+            .lock()
+            .unwrap()
+            .retain(|id| !retired.contains(id));
+        self.record_failed_purges(&report);
+        Ok(report)
+    }
+
+    async fn purge_matching(&self, select: impl Fn(SandboxId) -> bool) -> io::Result<Report> {
         let mut report = Report::default();
-        let names: Vec<(VolumeName, Parsed)> = self
+        let names = self
             .disk
             .list()
             .await?
             .into_iter()
             .filter_map(|name| parse(&name).map(|p| (name, p)))
-            .filter(|(_, p)| p.sandbox == sandbox)
+            .filter(|(_, p)| select(p.sandbox))
             .collect();
         self.delete_all(names, &mut report).await;
+        Ok(report)
+    }
+
+    fn record_failed_purges(&self, report: &Report) {
+        self.pending_purges.lock().unwrap().extend(
+            report
+                .failed
+                .iter()
+                .filter_map(|(name, _)| parse(name))
+                .map(|p| p.sandbox),
+        );
+    }
+
+    /// Delete every volume of the sandbox. A volume a process holds
+    /// open stays and is reported as failed.
+    pub async fn purge(&self, sandbox: SandboxId) -> io::Result<Report> {
+        let report = self.purge_matching(|id| id == sandbox).await?;
         if report.failed.is_empty() {
             self.kept.lock().unwrap().retain(|s| *s != sandbox);
         }
@@ -1727,8 +1803,8 @@ mod tests {
     }
 
     /// Publish an image whose chunk `i` holds byte `pattern[i]` (0 is a
-    /// hole) and stage its volume.
-    async fn staged_image(r: &Rig, pattern: &[u8]) -> ManifestRef {
+    /// hole).
+    async fn publish_image(r: &Rig, pattern: &[u8]) -> ManifestRef {
         let image = ManifestRef::new();
         let scratch = VolumeName::new("scratch").unwrap();
         let v = r
@@ -1750,6 +1826,11 @@ mod tests {
         r.store.put_manifest(image, &manifest).await.unwrap();
         r.disk.delete(&scratch).await.unwrap();
         r.disk.delete(&snap).await.unwrap();
+        image
+    }
+
+    async fn staged_image(r: &Rig, pattern: &[u8]) -> ManifestRef {
+        let image = publish_image(r, pattern).await;
         r.volumes.images().reconcile(&[image]).await.unwrap();
         image
     }
@@ -1913,6 +1994,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_restore_writes_no_root_or_swap_manifests() {
+        let r = rig();
+        let image = staged_image(&r, &[1, 0, 3]).await;
+        let before = r.blob.puts();
+        let sandbox = SandboxId::new();
+        let p = r
+            .volumes
+            .provision_with_peer(
+                sandbox,
+                Source::Fork { manifest: image },
+                Some(Source::Empty { size_bytes: CHUNK }),
+                None,
+                Lineage::Local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes_at(&p.root).await, vec![1, 0, 3]);
+        assert_eq!(bytes_at(&p.swap.unwrap()).await, vec![0]);
+        let live = SandboxId::new();
+        r.volumes
+            .provision_with_peer(live, fork(image), None, None, Lineage::Local)
+            .await
+            .unwrap();
+        let report = r.volumes.reconcile_ephemeral(&[live]).await.unwrap();
+        assert!(report.failed.is_empty());
+        assert!(checkpoints_of(&r, sandbox, DiskRole::Root).await.is_empty());
+        assert!(!r.volumes.roles(live).await.unwrap().is_empty());
+        r.volumes.release_ephemeral(live).await.unwrap();
+        assert!(r.volumes.roles(live).await.unwrap().is_empty());
+        assert!(r.volumes.roles(sandbox).await.unwrap().is_empty());
+        assert_eq!(r.blob.puts(), before);
+    }
+
+    #[tokio::test]
     async fn provision_from_an_image_snapshots_it_and_starts_a_lineage() {
         let r = rig();
         let image = staged_image(&r, &[1, 0, 3]).await;
@@ -2046,6 +2161,7 @@ mod tests {
                 },
                 None,
                 Some(Arc::new(peer)),
+                Lineage::Published,
             )
             .await
             .unwrap();
@@ -3051,10 +3167,7 @@ mod tests {
         out
     }
 
-    /// A release during the window deletes the device before its
-    /// source; the source refuses the other order.
-    #[tokio::test]
-    async fn a_release_during_hydration_ends_the_device_then_its_source() {
+    async fn hydrating_guest() -> (Rig, ManifestRef, SandboxId, Provisioned) {
         let r = lazy_rig();
         let image = staged_image(&r, &[1, 2]).await;
         let sandbox = SandboxId::new();
@@ -3075,6 +3188,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(p.root_stage, StagePath::Lazy);
+        (r, image, sandbox, p)
+    }
+
+    #[tokio::test]
+    async fn local_unstaged_fork_reattaches_without_publishing_a_seed() {
+        let r = lazy_rig();
+        let image = publish_image(&r, &[7, 0, 2]).await;
+        let before = r.blob.puts();
+        let sandbox = SandboxId::new();
+        let p = r
+            .volumes
+            .provision_with_peer(sandbox, fork(image), None, None, Lineage::Local)
+            .await
+            .unwrap();
+        assert_eq!(p.root_stage, StagePath::Lazy);
+        let restarted = SessionVolumes::new(
+            r.disk.clone(),
+            engram_fill::FillEngine::new(r.store.clone(), engram_fill::Config::default()),
+        )
+        .with_sources(r.sources.clone().unwrap());
+        assert_eq!(
+            restarted.reattach(sandbox).await.unwrap(),
+            vec![DiskRole::Root]
+        );
+        for _ in 0..100 {
+            if restarted.settle(sandbox, DiskRole::Root).await.unwrap() == Hydration::Settled {
+                break;
+            }
+        }
+        assert_eq!(
+            restarted.settle(sandbox, DiskRole::Root).await.unwrap(),
+            Hydration::Settled
+        );
+        assert_eq!(bytes_at(&p.root).await, vec![7, 0, 2]);
+        restarted.release_ephemeral(sandbox).await.unwrap();
+        assert!(names(&r).await.is_empty());
+        assert_eq!(r.blob.puts(), before);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_purge_retries_after_the_source_reattaches() {
+        let (r, image, sandbox, _) = hydrating_guest().await;
+        let restarted = SessionVolumes::new(
+            r.disk.clone(),
+            engram_fill::FillEngine::new(r.store.clone(), engram_fill::Config::default()),
+        )
+        .with_sources(r.sources.clone().unwrap());
+        let error = restarted.release_ephemeral(sandbox).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ResourceBusy);
+        restarted.reattach(sandbox).await.unwrap();
+        let report = restarted.retry_purges().await.unwrap();
+        assert!(report.failed.is_empty());
+        assert_eq!(
+            names(&r).await,
+            vec![image_volumes::volume_name(image).to_string()]
+        );
+        assert!(restarted.retry_purges().await.unwrap().deleted.is_empty());
+    }
+
+    /// A release during the window deletes the device before its
+    /// source; the source refuses the other order.
+    #[tokio::test]
+    async fn a_release_during_hydration_ends_the_device_then_its_source() {
+        let (r, image, sandbox, _) = hydrating_guest().await;
         assert_eq!(
             r.volumes.hydrating(sandbox).await.unwrap(),
             vec![DiskRole::Root]
@@ -3094,26 +3271,7 @@ mod tests {
     /// before it serves the source again, then settles the volume.
     #[tokio::test]
     async fn a_restart_serves_a_hydrating_volume_again() {
-        let r = lazy_rig();
-        let image = staged_image(&r, &[1, 2]).await;
-        let sandbox = SandboxId::new();
-        let mut newer = r.store.get_manifest(image).await.unwrap();
-        newer.chunks[0].hash = r.store.put_chunk(&vec![7u8; CHUNK as usize]).await.unwrap();
-        let next = ManifestRef::new();
-        r.store.put_manifest(next, &newer).await.unwrap();
-        let p = r
-            .volumes
-            .provision(
-                sandbox,
-                Source::Continue {
-                    manifest: next,
-                    first_touch: vec![],
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(p.root_stage, StagePath::Lazy);
+        let (r, _, sandbox, p) = hydrating_guest().await;
 
         let sources = r.sources.clone().unwrap();
         let restarted = SessionVolumes::new(

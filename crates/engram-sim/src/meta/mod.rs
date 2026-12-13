@@ -255,6 +255,7 @@ pub struct SimDb {
     /// first_seen_at. The lost-destroy debounce.
     pub sandbox_unbound_sightings:
         std::collections::BTreeMap<(HostId, engram_core::SandboxId), DateTime<Utc>>,
+    pub session_harnesses: std::collections::BTreeMap<SessionId, String>,
     pub runtime_specs:
         std::collections::BTreeMap<SessionId, engram_core::types::runtime_spec::RuntimeSpec>,
     pub session_capabilities:
@@ -290,7 +291,11 @@ impl SimDb {
     /// sealed credential values under the same lock, as PG's
     /// `session_status_written` does in the same transaction.
     pub(crate) fn log_transition(&mut self, entry: TransitionLogEntry) {
-        self.status_written(entry.session, entry.to);
+        self.status_written(
+            entry.session,
+            entry.to,
+            self.sessions[&entry.session].session.last_active_at,
+        );
         self.transition_log.push(entry);
     }
 
@@ -299,8 +304,18 @@ impl SimDb {
         &mut self,
         session: SessionId,
         to: engram_core::types::session::SessionState,
+        now: chrono::DateTime<chrono::Utc>,
     ) {
+        let row = &mut self
+            .sessions
+            .get_mut(&session)
+            .expect("status written to existing session")
+            .session;
+        if to == engram_core::types::SessionState::Active {
+            row.first_active_at.get_or_insert(now);
+        }
         if to.is_terminal() {
+            row.terminated_at.get_or_insert(now);
             self.session_credential_values.remove(&session);
         }
     }

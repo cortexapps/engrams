@@ -18,8 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use engram_agentd::exec_journal::{ExecJournal, ExitRecord, JournalEntry, RequestRecord};
 use engram_agentd::{
-    read_msg, serve_connection_with_journal, write_msg, CaCertInstaller, CaCertPaths,
-    HarnessSupervisor, WireRequest, WireResponse,
+    read_msg, serve_connection_with_journal, write_msg, CaCertInstaller, CaCertPaths, GuestSession,
+    WireRequest, WireResponse,
 };
 
 /// A long-lived child that is its own process-group leader, so a
@@ -73,7 +73,7 @@ async fn cancel_with_traversal_exec_id_is_refused_and_kills_nothing() {
     let server_task = tokio::spawn(serve_connection_with_journal(
         server,
         None,
-        HarnessSupervisor::new(),
+        GuestSession::new(),
         Arc::new(ca),
         Arc::new(ExecJournal::new(&journal_root)),
     ));

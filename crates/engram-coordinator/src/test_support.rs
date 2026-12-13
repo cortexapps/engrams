@@ -9,7 +9,7 @@ use crate::{
 use std::sync::Arc;
 
 pub(crate) fn sim_state(
-    meta: Arc<engram_sim::SimMetadataStore>,
+    meta: Arc<dyn engram_core::traits::MetadataStore>,
     clock: Arc<engram_sim::ManualClock>,
 ) -> SharedState {
     let blob = Arc::new(engram_sim::MemBlobStorage::new());
@@ -36,20 +36,25 @@ pub(crate) fn sim_state(
 
 /// A loopback stand-in for the orchestrator's connection credential broker.
 /// It records each request and answers `tok-1`, `tok-2`, ...
+#[cfg(feature = "integrations")]
 pub(crate) struct FakeConnectionBroker {
     url: String,
     requests: Arc<parking_lot::Mutex<Vec<FakeBrokerRequest>>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(feature = "integrations")]
 pub(crate) struct FakeBrokerRequest {
     pub authorization: String,
     pub body: serde_json::Value,
 }
 
+#[cfg(feature = "integrations")]
 pub(crate) const FAKE_BROKER_BEARER: &str = "broker-secret";
+#[cfg(feature = "integrations")]
 pub(crate) const FAKE_BROKER_EXPIRY: &str = "2030-01-01T00:00:00Z";
 
+#[cfg(feature = "integrations")]
 impl FakeConnectionBroker {
     pub(crate) async fn start() -> Self {
         let requests: Arc<parking_lot::Mutex<Vec<FakeBrokerRequest>>> = Arc::default();
@@ -86,6 +91,7 @@ impl FakeConnectionBroker {
     }
 
     /// An integration broker with the built-in mint kinds and this remote.
+    #[cfg(feature = "integrations")]
     pub(crate) fn integrations(&self) -> crate::integrations::IntegrationBroker {
         crate::integrations::IntegrationBroker::new().with_remote(Some(
             crate::integrations::RemoteConnectionBroker::new(&self.url, FAKE_BROKER_BEARER),

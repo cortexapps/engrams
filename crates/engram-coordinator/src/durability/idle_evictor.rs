@@ -71,7 +71,7 @@ pub enum EvictOutcome {
 /// is doing. The natural path enters already `Evicting` (nominated); the
 /// admin `EvictIdle` path enters `Active`, and returning `ParkedPaused`
 /// without a transition used to leave an ACTIVE session over a frozen VM
-/// — `park_rung == 2` uniformly means `Evicting` now. (The `ensure_active`
+/// — `park_rung == 2` uniformly means `Evicting` now. (The `wake_session`
 /// Active-arm un-park stays as the backstop for the crash window between
 /// the pause and this transition.)
 async fn park_paused_bookkeeping(
@@ -644,7 +644,7 @@ pub(crate) async fn run_evict_pipeline(
         // ADR 0009 Phase 2: HEAD-verify the chunked manifests so
         // reconcile flips this session to Idle (not Dead) on a
         // future sandbox-loss event.
-        recoverable: crate::api::snapshot::verify_snapshot_recoverable(
+        recoverable: crate::snapshot_artifacts::verify_snapshot_recoverable(
             state.services.blob.as_ref(),
             metadata.disk_manifest.as_ref(),
             metadata.memory_manifest.as_ref(),
@@ -695,7 +695,7 @@ pub(crate) async fn run_evict_pipeline(
     // only at `/resume`, which then fails (→ `Dead` via the #782 honest
     // predicate) after the user already tried to come back. Gate the
     // terminal transition on the SAME honest predicate the dead-host
-    // stage-2 ladder uses (`dead_host::recovery_target`): a capture with
+    // stage-2 ladder uses (`durability::recovery_target`): a capture with
     // no recoverable snapshot is not a safe basis for `Idle`.
     //
     // Scope is exactly the transient-blip class — `manifests_present &&
@@ -750,7 +750,7 @@ pub(crate) async fn run_evict_pipeline(
     // tick deletes state.bin/sidecar while PG still advertises the
     // snapshot as recoverable — the resume is bricked. Best-effort: a genuine host RPC failure
     // here is rare and backstopped by resume-time blob verification
-    // (see `api::snapshot::resume_from_idle`).
+    // (see `durability::resume_from_idle`).
     if let Err(e) = state
         .services
         .host
@@ -1714,6 +1714,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -1770,6 +1772,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -1935,6 +1939,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -2064,6 +2070,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -2268,6 +2276,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -2494,6 +2504,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -2713,6 +2725,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -2832,6 +2846,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -3039,6 +3055,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -3159,6 +3177,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -3188,6 +3208,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -3659,7 +3681,7 @@ mod tests {
         // Ascent: the user comes back → un-pause + flip Active. Wait for
         // the park op's lane to free first (prod retries this).
         wait_for_op_lane_free(&meta, session_id).await;
-        let cancelled = crate::api::snapshot::try_cancel_nominated_eviction(&state, session_id)
+        let cancelled = crate::durability::try_cancel_nominated_eviction(&state, session_id)
             .await
             .unwrap();
         assert!(cancelled, "parked-paused session is cancellable");
@@ -4134,7 +4156,7 @@ mod tests {
             std::time::Duration::from_secs(3600),
             "test: park the nomination as a queued row",
         ));
-        let ascended = crate::api::snapshot::try_cancel_nominated_eviction(&state, session_id)
+        let ascended = crate::durability::try_cancel_nominated_eviction(&state, session_id)
             .await
             .expect("ascent (live VM)");
         assert!(
@@ -4166,7 +4188,7 @@ mod tests {
 
         wait_for_op_lane_free(&meta, session_id).await;
         // The wire-path ascent (what a resume racing the settle runs).
-        let ascended = crate::api::snapshot::try_cancel_nominated_eviction(&state, session_id)
+        let ascended = crate::durability::try_cancel_nominated_eviction(&state, session_id)
             .await
             .expect("ascent probe");
         assert!(

@@ -122,7 +122,10 @@ fn required_env(name: &str) -> Result<String, OperatorError> {
 /// The host-fleet `pre-upgrade` hook: the drain, then, with
 /// `ENGRAM_UPGRADE_MARKER` set, a record that it drained.
 async fn upgrade_drain() -> Result<(), OperatorError> {
-    let outcome = engram_upgrade_drain::run_from_env().await?;
+    let outcome = engram_upgrade_drain::run_from_env(
+        engram_upgrade_drain::DrainPolicy::for_durability(cfg!(feature = "durability")),
+    )
+    .await?;
     if let (engram_upgrade_drain::DrainOutcome::Drained { .. }, Ok(marker)) =
         (outcome, std::env::var("ENGRAM_UPGRADE_MARKER"))
     {

@@ -4227,6 +4227,16 @@ async fn read_tail(path: &Path, max: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// A host-side resource failure gives no evidence about the VMM.
+fn control_socket_status(result: std::io::Result<tokio::net::UnixStream>) -> Option<bool> {
+    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset, NotFound};
+    match result {
+        Ok(_) => Some(true),
+        Err(e) if matches!(e.kind(), ConnectionRefused | ConnectionReset | NotFound) => Some(false),
+        Err(_) => None,
+    }
+}
+
 #[async_trait]
 impl SandboxBackend for FirecrackerBackend {
     /// Every capture writes `state.bin` and the guest memory.
@@ -4804,17 +4814,12 @@ impl SandboxBackend for FirecrackerBackend {
             // verify against; fall back to the in-memory signal.
             Err(_) => known_to_backend,
         };
-        // ADR 0091: the control-plane leg — a connect() against the VMM
-        // API socket. Refused/missing with the process alive is the
-        // zombie-guest class (2026-07-11 campaign C1: a dead FC read
-        // `active` for 16+ min). Only probed when we know the socket
-        // path (in-memory entry); a reattach-window miss reads `None`,
-        // never `Some(false)`.
+        // A missing registry entry during reattach leaves the socket path unknown.
         let control_alive = match self.sandboxes.get(&id) {
             Some(entry) => {
                 let sock = entry.state.firecracker_socket.clone();
                 drop(entry);
-                Some(tokio::net::UnixStream::connect(&sock).await.is_ok())
+                control_socket_status(tokio::net::UnixStream::connect(&sock).await)
             }
             None => None,
         };
@@ -6414,6 +6419,30 @@ mod tests {
     use engram_core::types::sandbox::ExecEvent;
     use std::collections::HashMap;
     use std::io;
+
+    #[tokio::test]
+    async fn only_definitive_socket_failures_count_against_the_vm() {
+        let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+        assert_eq!(control_socket_status(Ok(socket)), Some(true));
+        for errno in [libc::ECONNREFUSED, libc::ECONNRESET, libc::ENOENT] {
+            assert_eq!(
+                control_socket_status(Err(io::Error::from_raw_os_error(errno))),
+                Some(false)
+            );
+        }
+        for errno in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EACCES,
+            libc::ETIMEDOUT,
+            libc::EAGAIN,
+        ] {
+            assert_eq!(
+                control_socket_status(Err(io::Error::from_raw_os_error(errno))),
+                None
+            );
+        }
+    }
 
     #[tokio::test]
     async fn epoch_severed_stream_idle_read_returns_eof_after_epoch_bump() {

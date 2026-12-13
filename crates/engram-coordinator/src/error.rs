@@ -216,6 +216,7 @@ impl From<SandboxError> for ApiError {
 /// classification. Stringifying an [`EvictError`] into `Internal` turned
 /// the wire-skew arm above into an opaque, non-retryable 500 exactly when
 /// a rolling deploy made "retry shortly" the correct answer.
+#[cfg(feature = "durability")]
 impl From<crate::idle_evictor::EvictError> for ApiError {
     fn from(e: crate::idle_evictor::EvictError) -> Self {
         use crate::idle_evictor::EvictError;
@@ -346,6 +347,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "durability")]
     fn evict_error_keeps_the_sandbox_classification() {
         use crate::idle_evictor::EvictError;
         // Issue #1012: `engrams host evacuate` against a wire-skewed source

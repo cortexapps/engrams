@@ -33,8 +33,8 @@ pub struct SandboxProbe {
     /// independently of `known_to_backend`.
     pub process_alive: bool,
     /// ADR 0091: is the guest's CONTROL PLANE answering — for FC, a
-    /// connect() against the VMM API socket. `None` = not probed /
-    /// backend has no such concept. A process can be alive with a dead
+    /// connect() against the VMM API socket. `None` means the probe is
+    /// unavailable or inconclusive. A process can be alive with a dead
     /// control socket (the zombie-session class): `process_alive` says
     /// "don't reap me", `control_alive == Some(false)` says "don't
     /// route work into me".

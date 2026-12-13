@@ -16,6 +16,10 @@ name = "engram_agentd"
 name = "engram-agentd"
 path = "src/main.rs"
 
+[features]
+default = ["harness"]
+harness = []
+
 [dependencies]
 bincode.workspace = true
 bytes.workspace = true

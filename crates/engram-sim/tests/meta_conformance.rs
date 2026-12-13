@@ -1002,14 +1002,58 @@ async fn session_credential_values(ctx: &Ctx) {
         .await
         .unwrap();
     assert!(!held(with).await, "failed");
+    let failed = meta.get_session(with).await.unwrap();
+    assert_eq!(failed.first_active_at, None);
+    assert_eq!(failed.terminated_at, Some(ctx.clock.now_utc()));
 
     // `fenced_transition_session`: host loss ends in dead.
     let dead = create(2, true).await;
+    let sandbox = meta.get_session(dead).await.unwrap().sandbox_id.unwrap();
+    assert!(meta
+        .fenced_transition_session(dead, 1, SessionState::Dead, BindingDisposition::Detach)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!meta
+        .sandbox_tombstones_for_host(host)
+        .await
+        .unwrap()
+        .contains(&sandbox));
+    let started = ctx.clock.now_utc();
+    assert!(!meta
+        .sessions_due_for_teardown(started - chrono::Duration::seconds(1))
+        .await
+        .unwrap()
+        .contains(&dead));
+    assert!(meta
+        .sessions_due_for_teardown(started)
+        .await
+        .unwrap()
+        .contains(&dead));
+    ctx.clock.advance(Duration::from_secs(3));
+    let ended = ctx.clock.now_utc();
     meta.fenced_transition_session(dead, 0, SessionState::Dead, BindingDisposition::Detach)
         .await
         .unwrap()
         .expect("fence holds");
     assert!(!held(dead).await, "dead");
+    assert!(meta
+        .sandbox_tombstones_for_host(host)
+        .await
+        .unwrap()
+        .contains(&sandbox));
+    ctx.clock.advance(Duration::from_secs(1));
+    meta.fenced_assign_sandbox(dead, 0, None, None)
+        .await
+        .unwrap();
+    let after = meta.get_session(dead).await.unwrap();
+    assert_eq!(after.first_active_at, Some(started));
+    assert_eq!(after.terminated_at, Some(ended));
+    assert!(!meta
+        .sessions_due_for_teardown(ended)
+        .await
+        .unwrap()
+        .contains(&dead));
 
     // `fenced_transition_session_with_events`: the destroy op's completed.
     let completed = create(3, true).await;
@@ -1105,6 +1149,42 @@ async fn session_lifecycle(ctx: &Ctx) {
         .await
         .unwrap_err();
     assert!(matches!(err, MetaError::Conflict(_)));
+
+    let id = meta.create_session(spec("conf:unreachable")).await.unwrap();
+    meta.transition_session_created(id, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    let started = ctx.clock.now_utc();
+    let cutoff = started - chrono::Duration::hours(1);
+    assert!(!meta
+        .sessions_due_for_teardown(cutoff)
+        .await
+        .unwrap()
+        .contains(&id));
+    meta.transition_session(id, SessionState::Unreachable, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert!(meta
+        .sessions_due_for_teardown(cutoff)
+        .await
+        .unwrap()
+        .contains(&id));
+    ctx.clock.advance(Duration::from_secs(1));
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert_eq!(
+        meta.get_session(id).await.unwrap().first_active_at,
+        Some(started)
+    );
+    assert!(!meta
+        .sessions_due_for_teardown(cutoff)
+        .await
+        .unwrap()
+        .contains(&id));
 
     // Missing row.
     let err = meta
@@ -1375,14 +1455,30 @@ async fn queue_fifo(ctx: &Ctx) {
     };
     // No candidate hosts: both dispositions are Queued.
     let a = SessionId::new();
+    assert_eq!(meta.get_session_workload(a).await.unwrap(), (None, None));
+    let mut write = enqueue(a);
+    write.runtime_spec.selected_harness = Some("example".into());
+    write.runtime_spec.selected_skills.push("docs".into());
+    let expected = write.runtime_spec.clone();
     let d = meta
-        .reserve_and_persist_create(enqueue(a), &[], 0)
+        .reserve_and_persist_create(write, &[], 0)
         .await
         .unwrap();
     assert!(matches!(
         d,
         engram_core::traits::metadata::CreateDisposition::Queued
     ));
+    assert_eq!(
+        meta.get_session_workload(a).await.unwrap(),
+        (Some(expected), Some("example".into()))
+    );
+    // Updating a runtime spec does not change the harness pinned at create.
+    let updated = enqueue(a).runtime_spec;
+    meta.put_session_runtime_spec(a, &updated).await.unwrap();
+    assert_eq!(
+        meta.get_session_workload(a).await.unwrap(),
+        (Some(updated), Some("example".into()))
+    );
     ctx.clock.advance(Duration::from_secs(5));
     let b = SessionId::new();
     let d = meta

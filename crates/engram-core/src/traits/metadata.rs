@@ -399,6 +399,20 @@ pub trait MetadataStore: Send + Sync {
             .await
     }
 
+    /// Ephemeral sessions that exceeded the lifetime or lost guest control.
+    async fn sessions_due_for_teardown(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<SessionId>, MetaError> {
+        Ok(self
+            .list_active_sessions()
+            .await?
+            .into_iter()
+            .filter(|s| s.due_for_teardown(cutoff))
+            .map(|s| s.id)
+            .collect())
+    }
+
     /// The [`Self::list_active_sessions`] set, narrowed to sessions whose
     /// labels hold every key=value pair of `selector`. An empty selector
     /// returns the whole set.
@@ -1965,6 +1979,23 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<(), MetaError> {
         let _ = (session_id, spec);
         Ok(())
+    }
+
+    /// The harness column remains authoritative, including for sessions without a runtime spec.
+    async fn get_session_workload(
+        &self,
+        session_id: SessionId,
+    ) -> Result<
+        (
+            Option<crate::types::runtime_spec::RuntimeSpec>,
+            Option<String>,
+        ),
+        MetaError,
+    > {
+        Ok((
+            self.get_session_runtime_spec(session_id).await?,
+            self.get_session_harness(session_id).await?,
+        ))
     }
 
     /// ADR 0077 phase 3: read a session's persisted RuntimeSpec. `None` =

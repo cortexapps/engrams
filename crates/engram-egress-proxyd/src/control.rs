@@ -463,7 +463,7 @@ mod tests {
     }
 
     /// A capture-shaped policy (ADR 0080: assembled coordinator-side —
-    /// see `session_boot::assemble_capture_egress_policy`, where the
+    /// see `egress::assemble_capture_egress_policy`, where the
     /// posture-mapping tests live) with a scoped allowlist must
     /// translate + register cleanly. Moved from `pooled_backend.rs`
     /// with the translation itself (ADR 0121).

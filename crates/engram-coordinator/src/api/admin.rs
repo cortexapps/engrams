@@ -1,143 +1,11 @@
-//! Admin endpoints — explicit triggers for primitives whose
-//! production driver is implicit (cron, background sweeps).
-//! "Explicit triggers for testability": every detector that fires
-//! on a schedule also has a hand-callable endpoint here so
-//! integration tests can drive the same primitive without waiting
-//! for the timer.
-//!
-//! All endpoints sit behind the same bearer-auth middleware as the
-//! other protected routes.
+//! Authenticated administrative operations for the fleet and sessions.
 
-use axum::extract::{Path, State};
+#[cfg(feature = "durability")]
+pub use crate::durability::admin::*;
+use crate::{error::ApiError, state::SharedState};
 use axum::Json;
-use serde::Serialize;
-
-use engram_core::traits::SessionFence;
 use engram_core::SessionId;
-
-use crate::error::ApiError;
-use crate::state::SharedState;
-
-// Administrative eviction and durable drain planning.
-
-#[derive(Serialize)]
-pub struct EvictIdleResponse {
-    pub session_id: SessionId,
-    pub status: &'static str,
-}
-
-pub(crate) async fn evict_idle_core(
-    state: &SharedState,
-    session_id: SessionId,
-) -> Result<EvictIdleResponse, ApiError> {
-    let session = state.services.meta.get_session(session_id).await?;
-    if !matches!(session.status, engram_core::types::SessionState::Active) {
-        return Err(ApiError::Conflict(format!(
-            "evict-idle only supported for Active sessions (got {})",
-            session.status.as_str(),
-        )));
-    }
-    let Some(sandbox_id) = session.sandbox_id else {
-        return Err(ApiError::Conflict(format!(
-            "session {session_id} has no bound sandbox",
-        )));
-    };
-
-    // ADR 0079: enqueue the evict verb (parking allowed — this is the
-    // faithful stand-in for "the session went idle") and observe the op.
-    let observed = crate::api::snapshot::enqueue_and_observe_evict(state, session_id, true).await?;
-    let status = match observed {
-        crate::api::snapshot::ObservedEvict::ParkedPaused => "parked (paused in place)",
-        crate::api::snapshot::ObservedEvict::EvictedSettling => {
-            "evicting (capture landed; settling to idle via the heartbeat reconcile)"
-        }
-        crate::api::snapshot::ObservedEvict::Idle => "idle",
-    };
-    tracing::info!(
-        %session_id,
-        %sandbox_id,
-        ?observed,
-        "admin evict-idle: evict op completed",
-    );
-
-    Ok(EvictIdleResponse { session_id, status })
-}
-
-// Pause and resume freeze or unfreeze the guest in place. Session state does not change.
-// The HTTP adapters serve orchestrators that do not call the app-gRPC methods.
-// Remove them only after no deployed or rollback-target orchestrator calls them.
-
-#[derive(Serialize)]
-pub struct PauseResumeResponse {
-    pub session_id: SessionId,
-    pub note: &'static str,
-}
-
-/// HTTP compatibility adapter for in-place pause.
-pub async fn pause_session(
-    State(state): State<SharedState>,
-    Path(session_id): Path<SessionId>,
-) -> Result<Json<PauseResumeResponse>, ApiError> {
-    pause_session_core(&state, session_id).await.map(Json)
-}
-
-pub(crate) async fn pause_session_core(
-    state: &SharedState,
-    session_id: SessionId,
-) -> Result<PauseResumeResponse, ApiError> {
-    let sandbox_id = state.resolve_sandbox(session_id).await.ok_or_else(|| {
-        ApiError::Conflict(
-            "session has no live sandbox to pause — it is idle or not yet started".into(),
-        )
-    })?;
-    // ADR 0079: epoch threaded by the op executor; 0 until the verb migrates.
-    state
-        .services
-        .host
-        .pause(sandbox_id, SessionFence::unfenced())
-        .await
-        .map_err(|e| ApiError::Internal(format!("pause sandbox: {e}")))?;
-    tracing::info!(%session_id, %sandbox_id, "admin: froze microVM in place");
-    Ok(PauseResumeResponse {
-        session_id,
-        note: "paused",
-    })
-}
-
-/// HTTP compatibility adapter for in-place resume.
-pub async fn resume_session(
-    State(state): State<SharedState>,
-    Path(session_id): Path<SessionId>,
-) -> Result<Json<PauseResumeResponse>, ApiError> {
-    resume_session_core(&state, session_id).await.map(Json)
-}
-
-pub(crate) async fn resume_session_core(
-    state: &SharedState,
-    session_id: SessionId,
-) -> Result<PauseResumeResponse, ApiError> {
-    let sandbox_id = state.resolve_sandbox(session_id).await.ok_or_else(|| {
-        ApiError::Conflict(
-            "session has no live sandbox to resume in place — it is idle or not yet started".into(),
-        )
-    })?;
-    // ADR 0079: epoch threaded by the op executor; 0 until the verb migrates.
-    state
-        .services
-        .host
-        .resume(sandbox_id, SessionFence::unfenced())
-        .await
-        .map_err(|e| ApiError::Internal(format!("resume sandbox: {e}")))?;
-    tracing::info!(%session_id, %sandbox_id, "admin: unfroze microVM in place");
-    Ok(PauseResumeResponse {
-        session_id,
-        note: "resumed",
-    })
-}
-
-// ---------------------------------------------------------------------
-// ADR 0018 commit 12e — host cordon / uncordon / drain
-// ---------------------------------------------------------------------
+use serde::Serialize;
 
 #[derive(Serialize)]
 pub struct CordonResponse {
@@ -289,7 +157,7 @@ pub(crate) async fn request_host_retirement_core(
     host_id: engram_core::HostId,
     owner: engram_core::types::host::CordonOwner,
     reason: engram_core::types::teleport::TeleportReason,
-) -> Result<crate::teleport::PlanReport, ApiError> {
+) -> Result<crate::retirement::PlanReport, ApiError> {
     let meta = &state.services.meta;
     let now = state.services.clock.now_utc();
     let requested = meta
@@ -310,7 +178,15 @@ pub(crate) async fn request_host_retirement_core(
             return Err(ApiError::Conflict(why));
         }
     }
-    Ok(crate::teleport::plan_host_teleports(state, host_id, reason).await)
+    #[cfg(feature = "durability")]
+    {
+        Ok(crate::teleport::plan_host_teleports(state, host_id, reason).await)
+    }
+    #[cfg(not(feature = "durability"))]
+    {
+        tracing::info!(%host_id, "no migration planned; retirement waits for resident sessions to end");
+        Ok(crate::retirement::PlanReport::default())
+    }
 }
 
 /// `AdminDrainHost` is the retirement request with `owner = admin`. The
