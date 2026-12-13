@@ -1,14 +1,4 @@
-//! Per-host daemon. Wraps a [`SandboxBackend`], composes the
-//! chunked-OCI image cache / session volumes / egress proxy, runs the
-//! snapshot manager and resource governor, and heartbeats the
-//! coordinator with capacity + local-snapshot state.
-//!
-//! Phase 1 wires create/exec/destroy through the SandboxBackend trait —
-//! currently `engram-sandbox-process` for fast dev loops, with
-//! `engram-sandbox-firecracker` filling in the production path. Phase 2
-//! lights up the snapshot manager. Phase 3 turns heartbeats into a real
-//! gRPC channel; today they go through an in-process trait object so
-//! the `--mode=all` single-binary path works.
+//! Host daemon for VM reattachment, capacity reporting and sandbox operations.
 
 use std::sync::Arc;
 
@@ -55,6 +45,8 @@ pub mod checkpoint;
 pub mod config;
 pub mod coord_client;
 pub mod dirty_map;
+#[cfg(feature = "durability")]
+mod durability;
 pub mod durable_envelope;
 pub mod durable_record;
 pub mod egress;
@@ -339,37 +331,12 @@ impl HostAgent {
                     p = p.with_oci_client(ic.oci_client());
                     p = p.with_image_cache(ic);
                 }
-                // ADR 0028 Fix A: checkpoint chains (rolling memory
-                // images + durable records) live under the work dir.
-                // Gated on (a) a chunk store being wired — nothing
-                // durable to chain without it — AND (b) the backend
-                // actually producing coherent memory checkpoints (FC
-                // with dirty tracking). The latter keeps a split-mode
-                // VZ / Process host (which the Tilt local setup runs)
-                // from ever engaging the chain or the periodic driver
-                // below — VZ has no guest-memory snapshot, so a
-                // checkpoint there is just a wasteful VM pause.
                 #[cfg(feature = "durability")]
-                let checkpoints_supported = self.sandbox.supports_diff_checkpoints();
-                #[cfg(feature = "durability")]
-                if self.chunk_store.is_some() && checkpoints_supported {
-                    p = p.with_checkpoint_dir(self.cfg.work_dir.join("checkpoints"));
-                }
+                let p = durability::configure(p, &self);
                 let arc = Arc::new(p);
-                // Issue #529: must run before anything spawns a finalize
-                // job against this backend (the checkpoint driver, an
-                // incoming snapshot_begin, or resume_pending_finalizes
-                // below all rely on it for the terminal destroy call).
+                // Finalizers need the backend reference before any job can start.
                 arc.set_self_ref(&arc);
-                // Re-seed checkpoint chains for pidfd-reattached
-                // survivors from their durable chain-head records (and
-                // GC records for sandboxes that didn't survive). Must
-                // run before the checkpoint driver, the eviction
-                // redrive, and coordinator registration — the first
-                // post-roll capture of every survivor rides the diff
-                // path instead of a FULL multi-GiB memory re-chunk
-                // (2026-07-13 incident: a survivor's evict capture ran
-                // 40+ minutes).
+                // Survivors need their chain heads before a checkpoint or eviction can run.
                 #[cfg(feature = "durability")]
                 arc.rehydrate_chain_heads().await;
                 arc.reconcile_volumes().await;
@@ -403,81 +370,15 @@ impl HostAgent {
                 fc_snapshot_version,
             );
             capture_jobs.rehydrate().await;
-            // ADR 0045: the migration export TTL sweep — the
-            // dumb-host rule. An export past EXPORT_TTL means the
-            // coordinator never sent commit/abort (it died mid-move):
-            // ask it who owns the sandbox now and abort-in-place /
-            // destroy / stay-paused per `migration::ttl_verdict`.
             #[cfg(feature = "durability")]
-            {
-                let pooled_for_ttl = pooled.clone();
-                let coord_for_ttl: Arc<dyn CoordControlPlane> =
-                    Arc::new(coord_client::HttpCoordClient::new(
-                        coord_url.clone(),
-                        self.cfg.coordinator_token.clone(),
-                    ));
-                let host_id_for_ttl = host_id;
-                tokio::spawn(async move {
-                    let mut tick = engram_core::periodic(std::time::Duration::from_secs(30));
-                    loop {
-                        tick.tick().await;
-                        for (sandbox_id, session, export_id) in
-                            pooled_for_ttl.expired_migration_exports()
-                        {
-                            // Panic containment for the TTL safety net: a
-                            // panic anywhere in a single export's verdict
-                            // execution must NOT propagate and abort this
-                            // spawned task — that would silently kill the
-                            // dumb-host sweep for the rest of the process
-                            // lifetime, leaking every later abandoned
-                            // export. Wrap each per-export iteration in
-                            // `catch_unwind` so one poisoned export is
-                            // logged at error! and the loop keeps ticking.
-                            use futures::future::FutureExt as _;
-                            let pooled_iter = pooled_for_ttl.clone();
-                            let coord_iter = &coord_for_ttl;
-                            let export_id_iter = export_id.clone();
-                            let outcome = std::panic::AssertUnwindSafe(async move {
-                                let ownership = match session {
-                                    Some(session_id) => coord_iter
-                                        .sandbox_ownership(host_id_for_ttl, session_id, sandbox_id)
-                                        .await
-                                        .ok(),
-                                    None => None,
-                                };
-                                let state_served = pooled_iter.migration_state_served(sandbox_id);
-                                let verdict = migration::ttl_verdict(
-                                    session.is_some(),
-                                    ownership,
-                                    state_served,
-                                );
-                                tracing::warn!(
-                                    %sandbox_id,
-                                    ?session,
-                                    ?verdict,
-                                    "migration export exceeded TTL with no commit/abort",
-                                );
-                                if let Err(e) = pooled_iter
-                                    .run_export_ttl_verdict(sandbox_id, &export_id_iter, verdict)
-                                    .await
-                                {
-                                    tracing::warn!(%sandbox_id, error = %e,
-                                        "export TTL verdict failed");
-                                }
-                            })
-                            .catch_unwind()
-                            .await;
-                            if outcome.is_err() {
-                                tracing::error!(
-                                    %sandbox_id,
-                                    "migration TTL sweep iteration panicked; \
-                                     contained — sweep continues",
-                                );
-                            }
-                        }
-                    }
-                });
-            }
+            durability::spawn_export_sweep(
+                pooled.clone(),
+                host_id,
+                coord_client::HttpCoordClient::new(
+                    coord_url.clone(),
+                    self.cfg.coordinator_token.clone(),
+                ),
+            );
 
             // ADR 0050 E: host-local teardown reconcile. The coordinator
             // drives every destroy as a best-effort RPC; when that RPC
@@ -626,33 +527,9 @@ impl HostAgent {
             }
 
             #[cfg(feature = "durability")]
-            // ADR 0028 Fix A: the periodic checkpoint driver. No-ops
-            // when ENGRAM_CHECKPOINT_INTERVAL_SECS=0, the backend has
-            // no checkpoint dir, or the backend can't do diff
-            // checkpoints (VZ / Process — never pauses their VMs).
-            let _checkpoint_driver = if self.sandbox.supports_diff_checkpoints() {
-                checkpoint::spawn_checkpoint_driver(
-                    pooled.clone(),
-                    checkpoint::CheckpointConfig::from_env(),
-                )
-            } else {
-                None
-            };
-
+            durability::start_workers(pooled.clone(), self.sandbox.as_ref());
             #[cfg(not(feature = "durability"))]
             let _health = health::spawn(pooled.clone());
-            #[cfg(feature = "durability")]
-            // Issue #529: re-drive every un-acked eviction finalize
-            // record left on disk by a prior host-agent process (crash /
-            // OOM / rolling update mid-upload) — the crash-recovery half
-            // of the host-durable finalize redesign. No-ops when there
-            // are none (the common case).
-            {
-                let pooled_for_finalize_redrive = pooled.clone();
-                tokio::spawn(async move {
-                    pooled_for_finalize_redrive.resume_pending_finalizes().await;
-                });
-            }
             let bindings = crate::bindings::BindingStore::open(self.cfg.work_dir.join("bindings"))
                 .expect("open binding store under work_dir (ADR 0073)");
             #[cfg(feature = "harness")]
@@ -1952,8 +1829,8 @@ impl From<std::io::Error> for HostAgentError {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, feature = "harness"))]
+mod harness_tests {
     use super::*;
     use engram_core::SessionId;
 
@@ -1964,12 +1841,7 @@ mod tests {
         )
     }
 
-    /// ADR 0073 replacement for the retired `rebind_survivor_sessions`
-    /// coverage (#447): a host-agent restart must
-    /// accept a survivor harness's re-dial with ZERO rebuild pass. The
-    /// binding record on disk IS the routing — a hub constructed fresh
-    /// over a pre-populated bindings dir (what a restarted process
-    /// sees) resolves the survivor immediately.
+    /// A restarted hub accepts survivor connections before any coordinator calls.
     #[test]
     fn fresh_hub_over_surviving_bindings_dir_routes_survivors() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1991,15 +1863,17 @@ mod tests {
         );
     }
 
-    /// An empty bindings dir routes nothing — parity with the old
-    /// empty-list no-op behavior.
     #[test]
     fn fresh_hub_over_empty_bindings_dir_routes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = noop_hub_over(dir.path());
         assert!(hub.bound_sandbox(SessionId::new()).is_none());
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
     /// The image-prefetch supervisor only spawns (and this host only
     /// reports `stages_images: true`) when BOTH a chunk_store and a
     /// chunk_cache are configured — a dev `Process` backend missing

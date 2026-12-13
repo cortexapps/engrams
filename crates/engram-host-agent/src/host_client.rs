@@ -726,7 +726,7 @@ mod plain_tests {
         let backend = Arc::new(engram_sandbox_process::ProcessBackend::new(
             work.path().join("guests"),
         ));
-        let client = LocalHostClient::plain(backend, store.clone());
+        let client = LocalHostClient::plain(backend.clone(), store);
         let session = SessionId::new();
         let sandbox = SandboxId::new();
         client.bind_session(session, sandbox, 2).await.unwrap();
@@ -744,9 +744,13 @@ mod plain_tests {
             client.interrupt(sandbox).await,
         ] {
             assert!(
-                matches!(result,Err(SandboxError::InvalidSpec(message)) if message=="agent execution is unavailable")
+                matches!(result, Err(SandboxError::InvalidSpec(message)) if message == "agent execution is unavailable")
             );
         }
+        drop(client);
+        let store = crate::bindings::BindingStore::open(work.path().join("bindings")).unwrap();
+        assert_eq!(store.read(session).unwrap().unwrap().sandbox_id, sandbox);
+        let client = LocalHostClient::plain(backend, store.clone());
         assert!(client.bind_session(session, sandbox, 1).await.is_err());
         assert_eq!(store.read(session).unwrap().unwrap().binding_epoch, 2);
         client.unbind_session(session).await;

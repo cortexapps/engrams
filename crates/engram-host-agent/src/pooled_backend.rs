@@ -1277,15 +1277,30 @@ fn parse_hot_hint(bytes: &[u8]) -> Option<Vec<[u8; 32]>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RestorePurpose {
     Resume,
+    PostCopy,
     NewSession,
     WarmImage,
 }
 
 impl RestorePurpose {
+    #[cfg(feature = "durability")]
+    fn chain_seed(
+        self,
+        manifest: engram_core::types::manifest::ManifestRef,
+    ) -> Option<ChainSeed<'static>> {
+        match self {
+            // A shared base must never get two writers for its next version.
+            Self::NewSession | Self::WarmImage => Some(ChainSeed::Fork(manifest)),
+            Self::Resume => Some(ChainSeed::Manifest(manifest)),
+            // The peer can change pages until the destination drains.
+            Self::PostCopy => None,
+        }
+    }
+
     fn lineage(self) -> Lineage {
         match self {
             Self::NewSession => session_disks::NEW_LINEAGE,
-            Self::WarmImage | Self::Resume => Lineage::Published,
+            Self::WarmImage | Self::Resume | Self::PostCopy => Lineage::Published,
         }
     }
 }
@@ -1298,6 +1313,19 @@ fn image_lineage_is_always_published() {
         RestorePurpose::NewSession.lineage() == Lineage::Published,
         cfg!(feature = "durability")
     );
+}
+
+#[cfg(all(test, feature = "durability"))]
+#[test]
+fn restore_seeds_only_the_correct_lineage() {
+    let base = engram_core::types::manifest::ManifestRef::new();
+    for purpose in [RestorePurpose::NewSession, RestorePurpose::WarmImage] {
+        assert!(matches!(purpose.chain_seed(base), Some(ChainSeed::Fork(id)) if id == base));
+    }
+    assert!(
+        matches!(RestorePurpose::Resume.chain_seed(base), Some(ChainSeed::Manifest(id)) if id == base)
+    );
+    assert!(RestorePurpose::PostCopy.chain_seed(base).is_none());
 }
 
 impl PooledBackend {
@@ -1817,6 +1845,10 @@ impl PooledBackend {
         purpose: RestorePurpose,
         selected_mounts: Vec<engram_core::types::sandbox::AuxRoDrive>,
     ) -> Result<(), SandboxError> {
+        #[cfg(feature = "durability")]
+        let seed = metadata
+            .memory_manifest
+            .and_then(|manifest| purpose.chain_seed(manifest));
         let fresh = purpose == RestorePurpose::NewSession;
         let new_id = id;
         let post_copy_dest = self.postcopy_dests.contains_key(&metadata.id)
@@ -1961,7 +1993,7 @@ impl PooledBackend {
         } else {
             None
         };
-        let restore = async {
+        let restore: Result<(), SandboxError> = async {
             // A staged post-copy destination arms its fetch poller as soon
             // as its disks exist: the poller writes the source's sealed
             // chunks into the live volumes, then lands `state.bin` (the FC
@@ -2077,7 +2109,13 @@ impl PooledBackend {
             (Ok(()), Some(_)) => self.settle_disks(id),
             (Ok(()), None) => {}
         }
-        restore
+        restore?;
+        // Seed before any guest refresh or session writes dirty the restored pages.
+        #[cfg(feature = "durability")]
+        if let Some(seed) = seed {
+            let _ = self.finisher().seed_chain(id, seed).await;
+        }
+        Ok(())
     }
 
     /// Drive the sandbox's hydrating disks to settled volumes in the
@@ -2138,7 +2176,10 @@ impl PooledBackend {
             SandboxError::MemoryImageUnusable("snapshot has no disk manifest".into())
         })?;
         let fresh = purpose == RestorePurpose::NewSession;
-        let root = if purpose != RestorePurpose::Resume {
+        let root = if matches!(
+            purpose,
+            RestorePurpose::NewSession | RestorePurpose::WarmImage
+        ) {
             Source::Fork { manifest }
         } else {
             let first_touch = match (read_trace_lineage(src).await, self.chunk_store.as_ref()) {
@@ -6023,12 +6064,6 @@ impl SandboxBackend for PooledBackend {
         metadata: SnapshotMetadata,
         _disks: Option<engram_core::types::sandbox::SessionDisks>,
     ) -> Result<(), SandboxError> {
-        // ADR 0038 B2: capture the source's memory manifest before
-        // `metadata` is moved, then seed the chain sparse after the VM
-        // is up — so the first post-resume periodic checkpoint is a
-        // cheap diff, not a Full re-read of guest RAM (the UFFD fault
-        // storm). Fresh creates seed the same way now (ADR 0045
-        // seed-at-create) — see `restore_fresh` / `restore_base_for_session`.
         let mut metadata = metadata;
         let migration = metadata.migration_source.take();
         if let Some(mig) = &migration {
@@ -6046,23 +6081,12 @@ impl SandboxBackend for PooledBackend {
             // parks at the page server for the SEAL.
             self.postcopy_stage(&metadata, mig).await?;
         }
-        #[cfg(feature = "durability")]
-        let memory_ref = metadata.memory_manifest;
-        // Resume keeps the snapshot's pinned mounts — no per-session selection.
-        self.restore_with(id, metadata, RestorePurpose::Resume, Vec::new())
-            .await?;
-        // Peer pages differ from the source chain, so a post-copy
-        // destination seeds after its drain (`postcopy_finish`).
-        if migration.is_none() {
-            #[cfg(feature = "durability")]
-            if let Some(memory_ref) = memory_ref {
-                let _ = self
-                    .finisher()
-                    .seed_chain(id, ChainSeed::Manifest(memory_ref))
-                    .await;
-            }
-        }
-        Ok(())
+        let purpose = if migration.is_some() {
+            RestorePurpose::PostCopy
+        } else {
+            RestorePurpose::Resume
+        };
+        self.restore_with(id, metadata, purpose, Vec::new()).await
     }
 
     async fn restore_fresh(
@@ -6072,26 +6096,8 @@ impl SandboxBackend for PooledBackend {
         _disks: Option<engram_core::types::sandbox::SessionDisks>,
         selected_mounts: Vec<engram_core::types::sandbox::AuxRoDrive>,
     ) -> Result<(), SandboxError> {
-        // ADR 0045 seed-at-create: guest RAM right after a fresh restore
-        // is byte-identical to the base snapshot's memory manifest, and
-        // FC dirty-page tracking runs from the restore — exactly the
-        // resume-seeding argument. Seeding here makes the session's
-        // FIRST capture a diff (pages it actually dirtied) instead of a
-        // Full dump+re-chunk of all guest RAM. FORKED seed: the source
-        // manifest is shared across sessions, so the chain must own a
-        // fresh lineage (`ChainSeed::Fork`).
-        #[cfg(feature = "durability")]
-        let memory_ref = metadata.memory_manifest;
         self.restore_with(id, metadata, RestorePurpose::NewSession, selected_mounts)
-            .await?;
-        #[cfg(feature = "durability")]
-        if let Some(memory_ref) = memory_ref {
-            let _ = self
-                .finisher()
-                .seed_chain(id, ChainSeed::Fork(memory_ref))
-                .await;
-        }
-        Ok(())
+            .await
     }
 
     async fn destroy(&self, id: SandboxId) -> Result<(), SandboxError> {
@@ -6309,10 +6315,6 @@ impl SandboxBackend for PooledBackend {
         // call happens to run.
         let id = match &cold_base_plan {
             ColdBasePlan::Hit { snapshot, .. } => {
-                #[cfg(feature = "durability")]
-                let memory_ref = snapshot.memory_manifest;
-                // Each warm capture forks both lineages. Two writers on the
-                // shared cold base would publish the same manifest version.
                 let id = SandboxId::new();
                 self.restore_with(
                     id,
@@ -6321,13 +6323,6 @@ impl SandboxBackend for PooledBackend {
                     Vec::new(),
                 )
                 .await?;
-                #[cfg(feature = "durability")]
-                if let Some(memory_ref) = memory_ref {
-                    let _ = self
-                        .finisher()
-                        .seed_chain(id, ChainSeed::Fork(memory_ref))
-                        .await;
-                }
                 // ADR 0088 addendum: a balloon-era cold base was dumped
                 // with the balloon INFLATED — the deflate happens inside
                 // the teardown-covered capture block below (so a deflate
@@ -6800,24 +6795,8 @@ impl SandboxBackend for PooledBackend {
         //    harness baked into the rootfs at /opt/engram/harness/.
         //    Fresh flavor (ADR 0035 §3): aux bundles swap to the host's
         //    current generation so new sessions run the latest skills.
-        #[cfg(feature = "durability")]
-        let memory_ref = metadata.memory_manifest;
         self.restore_with(id, metadata, RestorePurpose::NewSession, selected_mounts)
             .await?;
-        // ADR 0045 seed-at-create: the session's RAM == the base
-        // manifest at this instant (see `restore_fresh`); seed the
-        // chain so the first eviction diffs instead of Full-dumping.
-        // FORKED: the base manifest is shared across every session of
-        // the image — each chain must own its own lineage. The env
-        // merge below dirties pages AFTER tracking started, so the
-        // diff stays correct.
-        #[cfg(feature = "durability")]
-        if let Some(memory_ref) = memory_ref {
-            let _ = self
-                .finisher()
-                .seed_chain(id, ChainSeed::Fork(memory_ref))
-                .await;
-        }
 
         // ADR 0080: let the captured agentd adopt the agentd bundle
         // generation the fresh flavor just patched into its slot —
