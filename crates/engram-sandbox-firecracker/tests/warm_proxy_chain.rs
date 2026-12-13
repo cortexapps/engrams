@@ -178,6 +178,8 @@ async fn warm_path_redirects_through_proxy_with_correct_source_lookup() {
     // ---- 1. Proxy + Registry + StaticResolver + fake upstream ----
     let proxy_dir = tempfile::tempdir().unwrap();
     let ca = Arc::new(engram_egress_proxy::Ca::load_or_generate(proxy_dir.path()).unwrap());
+    // ring is the workspace's only provider (ADR 0122).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let registry = Arc::new(engram_egress_proxy::Registry::new());
     let mint = Arc::new(engram_egress_proxy::CertMint::new(ca.clone()));

@@ -107,7 +107,10 @@ pub async fn run(args: DaemonArgs) -> i32 {
 
     // One rustls provider per process. `install_default` errors when a
     // co-resident caller already set it (the in-process test harness);
-    // that is fine.
+    // that is fine. ring is the workspace's only provider (ADR 0122);
+    // rustls 0.23.48 deprecated the constructor with no non-deprecated
+    // ring replacement.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Port 0 would bind an ephemeral port while iptables REDIRECTs the

@@ -309,6 +309,8 @@ async fn bake_harness_rootfs(
 /// upstream). Returns the proxy port + the CA PEM (so the bake can
 /// inject it).
 async fn spawn_real_proxy() -> (u16, String, Arc<engram_egress_proxy::Registry>) {
+    // ring is the workspace's only provider (ADR 0122).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let proxy_dir = tempfile::tempdir().expect("proxy dir");
     let proxy_dir_path = proxy_dir.path().to_path_buf();

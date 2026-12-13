@@ -56,6 +56,12 @@
 /// built by an SDK we do not control and so cannot be routed through this
 /// crate.
 pub fn install_provider() {
+    // rustls 0.23.48 deprecated the ring provider ("no support for
+    // post-quantum algorithms") and offers no non-deprecated ring
+    // constructor: the replacement is aws-lc-rs, which this workspace
+    // forbids (ADR 0122). ring stays the only compiled provider, so keep
+    // the deprecated call scoped.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

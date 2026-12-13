@@ -104,6 +104,9 @@ struct PendingQuery {
     question: Query,
 }
 
+// ring is the workspace's only provider (ADR 0122); rustls 0.23.48
+// deprecated the constructor with no non-deprecated ring replacement.
+#[allow(deprecated)]
 static SECURE_RANDOM: LazyLock<&'static dyn rustls::crypto::SecureRandom> =
     LazyLock::new(|| rustls::crypto::ring::default_provider().secure_random);
 

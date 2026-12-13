@@ -324,6 +324,8 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     // ---- 1. Generate the engram CA + start the proxy ----
     let proxy_dir = tempfile::tempdir().unwrap();
     let ca = Arc::new(engram_egress_proxy::Ca::load_or_generate(proxy_dir.path()).unwrap());
+    // ring is the workspace's only provider (ADR 0122).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let registry = Arc::new(engram_egress_proxy::Registry::new());
     let mint = Arc::new(engram_egress_proxy::CertMint::new(ca.clone()));

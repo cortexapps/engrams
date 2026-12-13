@@ -41,6 +41,9 @@ pub fn client_config(
 ) -> Result<ClientConfig, Error> {
     let ca_der = pem_to_der(server_ca_pem, "server CA certificate")?;
     let client_chain = vec![pem_to_der(client_cert_pem, "ephemeral client certificate")?];
+    // ring is the workspace's only provider (ADR 0122); rustls 0.23.48
+    // deprecated this constructor with no non-deprecated ring replacement.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     let builder = ClientConfig::builder_with_provider(provider.clone())

@@ -90,6 +90,8 @@ const APP_HOST: &str = "api-tidy-swift-otters.preview.example.com";
 
 #[tokio::test]
 async fn splices_a_tls_call_to_the_sibling_guest_port() {
+    // ring is the workspace's only provider (ADR 0122).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let ca = ca();
 
@@ -160,6 +162,8 @@ async fn a_dead_sibling_port_answers_with_a_readable_502() {
     // We own this hostname and mint a leaf the guest trusts, so the handshake
     // MUST complete and the failure MUST arrive as an HTTP response naming the
     // dead port.
+    // ring is the workspace's only provider (ADR 0122).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let ca = ca();
     let (client_side, proxy_side) = tokio::io::duplex(64 * 1024);
@@ -217,6 +221,8 @@ async fn the_502_survives_a_client_whose_request_is_still_in_flight() {
     // duplex buffer, so a proxy that never reads leaves the client's write
     // blocked forever on backpressure — the timeout below is what catches a
     // regression, instead of CI hanging.
+    // ring is the workspace's only provider (ADR 0122).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let ca = ca();
     let (client_side, proxy_side) = tokio::io::duplex(16 * 1024);

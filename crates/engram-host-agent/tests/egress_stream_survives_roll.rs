@@ -237,6 +237,7 @@ async fn established_guest_stream_survives_a_host_agent_roll() {
 
     // Provider install once for the ClientHello craft (the in-process
     // daemon's own install then no-ops).
+    #[allow(deprecated)] // ring is the workspace's only provider (ADR 0122)
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // ---- 1. Upstream + daemon ----
