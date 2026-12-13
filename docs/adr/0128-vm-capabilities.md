@@ -29,7 +29,8 @@ require a live VM for either setting.
 
 An empty command binds a plain VM. The guest installs the proxy CA before it
 reports readiness. Its exec journal can replay a command after a stream
-disconnect for as long as that VM lives.
+disconnect for as long as that VM lives. All builds record exec commands,
+output and completion in the session event log.
 
 The host owns the session binding and its egress policy. A replacement host
 process needs both to reattach a VM even if the VM has no agent. The
@@ -43,7 +44,7 @@ session's VM from a checkpoint.
 
 ## Build and deployment
 
-The default build enables all five features. Build the minimal artifacts
+The default build enables all four features. Build the minimal artifacts
 together or use the same feature selection for each target.
 
 ```sh
@@ -58,7 +59,6 @@ cargo build --release --no-default-features \
 | harness | coordinator, host-agent, agentd | Agent selection, launch, prompts and events |
 | integrations | coordinator, host-agent, egress-proxyd | External credentials, refresh and guest services |
 | embedded-host | coordinator | In-process backend composition |
-| exec-history | coordinator | Persistent exec records and output |
 
 Use separate databases, host fleets and image bundles for different profiles.
 Keep the guest and proxy binaries in sync with the host. The coordinator and

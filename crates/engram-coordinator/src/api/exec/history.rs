@@ -2,7 +2,7 @@
 use super::*;
 use crate::state::SessionEvent;
 use chrono::{DateTime, Utc};
-use engram_core::traits::ExecLifecycleEventKind;
+use engram_core::traits::{ExecLifecycleEventKind, ExecOutputStream};
 
 #[derive(Default)]
 struct Cursor {
@@ -70,27 +70,23 @@ impl Recording {
 
         let started_at = state.services.clock.now_mono();
         let at = state.services.clock.now_utc();
-        let stdout_high_water = state
-        .services
-        .meta
-        .session_exec_output_high_water(id, exec_id, engram_core::traits::ExecOutputStream::Stdout)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "stdout high-water lookup failed; recording at-least-once");
-            0
-        });
-        let stderr_high_water = state
-        .services
-        .meta
-        .session_exec_output_high_water(id, exec_id, engram_core::traits::ExecOutputStream::Stderr)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "stderr high-water lookup failed; recording at-least-once");
-            0
-        });
-
-        self.stdout.recorded = stdout_high_water;
-        self.stderr.recorded = stderr_high_water;
+        for (cursor, stream) in [
+            (&mut self.stdout, ExecOutputStream::Stdout),
+            (&mut self.stderr, ExecOutputStream::Stderr),
+        ] {
+            cursor.recorded = state
+                .services
+                .meta
+                .session_exec_output_high_water(id, exec_id, stream)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        %error, ?stream,
+                        "output high-water lookup failed; recording at-least-once"
+                    );
+                    0
+                });
+        }
         Ok(History {
             state: state.clone(),
             id,

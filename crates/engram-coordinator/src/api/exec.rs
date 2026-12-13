@@ -2,13 +2,12 @@
 //! stream and ADR 0103's deterministic co-simulator.
 //!
 //! A disconnect before the exit frame permits reattachment with the same ticket.
-//! Recording the stream is optional and independent of guest replay.
+//! The session log records output independently of guest replay.
 
 use crate::availability::{acquire_live_sandbox, WakePolicy, EXEC_UNBOUND};
 use std::collections::HashMap;
 use std::time::Duration;
 
-#[cfg(feature = "exec-history")]
 mod history;
 use engram_core::types::{ExecEvent, ExecRequest as SandboxExecRequest, ExecRusage};
 use engram_core::SessionId;
@@ -147,7 +146,6 @@ pub async fn exec_stream_core(
         .exec_id
         .clone()
         .unwrap_or_else(|| format!("exec:{}", state.services.entropy.uuid().simple()));
-    #[cfg(feature = "exec-history")]
     let recording = history::Recording::new(&sandbox_req);
     sandbox_req.exec_id = Some(requested_exec_id.clone());
 
@@ -170,29 +168,17 @@ pub async fn exec_stream_core(
         )));
     }
 
-    #[cfg(feature = "exec-history")]
     let mut history = recording.attach(state, id, &exec_id).await?;
-    #[cfg(not(feature = "exec-history"))]
-    let clock = state.services.clock.clone();
-    #[cfg(not(feature = "exec-history"))]
-    let start = clock.now_mono();
     let ticket = exec_id.clone();
     let body = async_stream::stream! {
         let mut events = backend_stream.events;
         while let Some(ev) = events.next().await {
-            #[cfg(feature = "exec-history")]
             history.record(&ev).await;
             match ev {
                 ExecEvent::Stdout(bytes) => yield Ok(ExecStreamEvent::Stdout(bytes.to_vec())),
                 ExecEvent::Stderr(bytes) => yield Ok(ExecStreamEvent::Stderr(bytes.to_vec())),
                 ExecEvent::Exit(exit_status) => {
-                    #[cfg(feature = "exec-history")]
                     let rusage = history.finish(exit_status).await;
-                    #[cfg(not(feature = "exec-history"))]
-                    let rusage = ExecRusage {
-                        wall_ms: clock.now_mono().saturating_sub(start).as_millis() as u64,
-                        ..ExecRusage::default()
-                    };
                     yield Ok(ExecStreamEvent::Exit { exit_status, rusage });
                     return;
                 }
@@ -426,7 +412,6 @@ mod tests {
         })
     }
 
-    #[cfg(feature = "exec-history")]
     fn exec_started_ids(meta: &SimMetadataStore, session_id: SessionId) -> Vec<String> {
         meta.with_db(|db| {
             db.session_events
@@ -445,7 +430,6 @@ mod tests {
         })
     }
 
-    #[cfg(feature = "exec-history")]
     fn exec_completed_statuses(meta: &SimMetadataStore, session_id: SessionId) -> Vec<Option<i64>> {
         meta.with_db(|db| {
             db.session_events
@@ -536,7 +520,6 @@ mod tests {
         assert_eq!(neither.workdir, None);
     }
 
-    #[cfg(feature = "exec-history")]
     #[tokio::test]
     async fn exec_started_is_persisted_only_for_zero_offset_attaches() {
         for (stdout_offset, stderr_offset, expected_started) in [
@@ -568,7 +551,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "exec-history")]
     #[tokio::test]
     async fn zero_byte_reattach_deduplicates_exec_started_by_exec_id() {
         let (state, meta, _clock) = exec_test_state([
@@ -627,7 +609,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "exec-history")]
     #[tokio::test]
     async fn genuine_exit_persists_exactly_one_completion() {
         let (state, meta, _clock) = exec_test_state([vec![ExecEvent::Exit(Some(7))]]);
@@ -658,7 +639,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "exec-history")]
     #[tokio::test]
     async fn refusal_cannot_poison_later_genuine_completion_for_same_exec_id() {
         let (state, meta, _clock) = exec_test_state([
@@ -719,7 +699,6 @@ mod tests {
     /// `exec_stream_core` call. `exec_completed` must land exactly once and
     /// `wall_ms` must span from the logged `exec_started`, not just the
     /// attach segment that happened to deliver the Exit.
-    #[cfg(feature = "exec-history")]
     #[tokio::test]
     async fn completed_journal_replay_deduplicates_exec_completed_with_true_wall() {
         let (state, meta, clock) = exec_test_state([
@@ -796,7 +775,6 @@ mod tests {
     /// stamped with the ATTACH time, not the first-frame delivery time, or
     /// `wall_ms` collapses to ~0 for exactly the exec shape ADR 0103 exists
     /// to make durable.
-    #[cfg(feature = "exec-history")]
     #[tokio::test]
     async fn silent_exec_wall_spans_from_attach_not_first_frame() {
         let (state, meta, clock) = exec_test_state([vec![ExecEvent::Exit(Some(0))]]);
@@ -833,7 +811,6 @@ mod tests {
     /// not be recorded twice — and a chunk straddling the recorded
     /// high-water mark is trimmed at the RAW byte boundary, so the rows
     /// reconstruct the output exactly once with exact range stamps.
-    #[cfg(feature = "exec-history")]
     #[tokio::test]
     async fn zero_offset_replay_records_output_rows_exactly_once() {
         let (state, meta, _clock) = exec_test_state([
@@ -913,9 +890,8 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "exec-history"))]
     #[tokio::test]
-    async fn stream_without_recording() {
+    async fn stream_records_both_channels_and_exit() {
         let (state, meta, _) = exec_test_state([vec![
             ExecEvent::Stdout(Bytes::from_static(b"out")),
             ExecEvent::Stderr(Bytes::from_static(b"err")),
@@ -935,6 +911,9 @@ mod tests {
                 ..
             }))
         ));
-        assert_eq!(before, event_kinds(&meta, id));
+        assert_eq!(
+            &event_kinds(&meta, id)[before.len()..],
+            &["exec_started", "stdout", "stderr", "exec_completed"]
+        );
     }
 }

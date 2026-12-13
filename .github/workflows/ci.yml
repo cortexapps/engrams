@@ -526,7 +526,7 @@ jobs:
                     -p engram-egress-proxyd -p engram-host-operator -p engram-upgrade-drain)
           cargo check "${packages[@]}" --no-default-features --bins
           cargo nextest run "${packages[@]}" --no-default-features --lib
-          for feature in durability harness integrations embedded-host exec-history; do
+          for feature in durability harness integrations embedded-host; do
             cargo check -p engram-coordinator --no-default-features --features "$feature"
             cargo nextest run -p engram-coordinator --lib --no-default-features --features "$feature"
           done

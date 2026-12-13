@@ -17,12 +17,18 @@ name = "engram-coordinator"
 path = "src/main.rs"
 
 [features]
-durability = ["engram-host-agent?/durability","engram-upgrade-drain/durability"]
-default = ["durability","exec-history","integrations","harness","embedded-host"]
-integrations = ["engram-host-agent?/integrations","dep:engram-git-github","dep:reqwest"]
-harness = ["engram-host-agent?/harness","engram-host-core/harness","dep:engram-mount-manifest","dep:tar","dep:flate2","dep:zip"]
-embedded-host = ["dep:engram-host-agent","dep:engram-sandbox-process"]
-exec-history = []
+default = ["durability", "integrations", "harness", "embedded-host"]
+durability = ["engram-host-agent?/durability", "engram-upgrade-drain/durability"]
+integrations = ["engram-host-agent?/integrations", "dep:engram-git-github", "dep:reqwest"]
+harness = [
+    "engram-host-agent?/harness",
+    "engram-host-core/harness",
+    "dep:engram-mount-manifest",
+    "dep:tar",
+    "dep:flate2",
+    "dep:zip",
+]
+embedded-host = ["dep:engram-host-agent", "dep:engram-sandbox-process"]
 
 [dependencies]
 engram-heap-profile.workspace = true
