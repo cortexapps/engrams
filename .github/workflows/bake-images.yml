@@ -83,9 +83,11 @@ jobs:
       # binaries (host_binaries -> thin bake); an OS-layer change rebakes the
       # base (host_base -> base bake, which then re-triggers a thin bake).
       # Level-triggered image lanes (#1281): resolve each container image's
-      # newest published GHCR SHA tag as its BASELINE, so the detector can
-      # evaluate the lane against the registry↔HEAD divergence instead of
-      # only this push's range. A cancelled or failed predecessor's bake
+      # newest published GHCR SHA tag of a main commit that is an ancestor or a
+      # descendant of HEAD as its BASELINE (a run started by hand on a branch
+      # publishes that branch's SHA too, and a branch build is not a build of
+      # HEAD), so the detector can evaluate the lane against the
+      # registry↔HEAD divergence instead of only this push's range. A cancelled or failed predecessor's bake
       # then self-heals on the NEXT push of any kind, and a re-run of an old
       # run no-ops instead of republishing stale content as newest. A failed
       # lookup falls back to the push range for that image, loudly — never
@@ -93,19 +95,34 @@ jobs:
       - id: baselines
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           args=""
+          # A tag of a main commit on HEAD's line: an ancestor of HEAD, or a
+          # descendant (the registry is at-or-ahead, so the detector skips).
+          on_heads_line() {
+            git merge-base --is-ancestor "$1" origin/main 2>/dev/null \
+              && { git merge-base --is-ancestor "$1" "$HEAD_SHA" 2>/dev/null \
+                   || git merge-base --is-ancestor "$HEAD_SHA" "$1" 2>/dev/null; }
+          }
           for image in coordinator host-agent host-operator web orchestrator; do
             versions="/orgs/${{ github.repository_owner }}/packages/container/engrams%2F$image/versions?per_page=100"
-            sha=$(gh api "$versions" \
-              --jq 'first(.[] | .metadata.container.tags[]? | select(test("^[0-9a-f]{40}$")))' \
-              2>/dev/null) || sha=""
+            tags=$(gh api "$versions" \
+              --jq '.[] | .metadata.container.tags[]? | select(test("^[0-9a-f]{40}$"))' \
+              2>/dev/null) || tags=""
+            sha=""
+            for tag in $tags; do
+              if on_heads_line "$tag"; then
+                sha="$tag"
+                break
+              fi
+            done
             if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
               args="$args --image-baseline $image=$sha"
               echo "$image baseline: $sha"
             else
-              echo "::warning::no GHCR baseline for $image (lookup failed or no SHA tag); its lane falls back to the push range"
+              echo "::warning::no GHCR baseline for $image (lookup failed or no SHA tag of a main commit on HEAD's line); its lane falls back to the push range"
             fi
           done
           echo "args=$args" >> "$GITHUB_OUTPUT"
