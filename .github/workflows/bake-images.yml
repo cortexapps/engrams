@@ -10,11 +10,10 @@ name: Bake container images
 on:
   push:
     branches: [main]
+  # A run started by hand builds the commit it is started on. It has no ref
+  # input: every artifact is tagged with github.sha, so it must build that
+  # commit.
   workflow_dispatch:
-    inputs:
-      ref:
-        description: 'Override ref to build (defaults to the dispatching ref).'
-        required: false
 
 permissions:
   contents: read
@@ -143,7 +142,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Log in to GHCR
         uses: docker/login-action@v4
@@ -216,7 +215,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Set up Rust (stable + musl target)
         uses: dtolnay/rust-toolchain@stable
@@ -351,7 +350,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
           # The forked FC source lives in the submodule; fetch it. (Only THIS job
           # checks out submodules — every other job stays on a bare checkout so it
           # never pays the FC clone.) The fork is public, so the fetch needs no
@@ -503,7 +502,7 @@ jobs:
     permissions:
       contents: read
     with:
-      ref: ${{ inputs.ref || github.sha }}
+      ref: ${{ github.sha }}
 
   publish-cli-tools:
     needs: [detect, build-cli-tools]
@@ -614,7 +613,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
 
       # GHCR login first: node-assets-fetch.sh oras-pulls the bundle-*:main
       # artifacts below, and the buildx push needs it too.
@@ -701,7 +700,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Install squashfs-tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq squashfs-tools
