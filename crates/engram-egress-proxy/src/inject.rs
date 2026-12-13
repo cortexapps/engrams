@@ -8,6 +8,7 @@
 //! shape matches no entry is rejected by the caller.)
 
 use crate::registry::InjectEntry;
+use engram_core::types::integration::CredentialPurpose;
 
 /// The longest header name [`check_static_header_name`] accepts.
 const MAX_STATIC_HEADER_NAME_BYTES: usize = 128;
@@ -155,8 +156,8 @@ pub fn request_line(prefix: &[u8]) -> Option<(String, String)> {
     Some((method.to_string(), path.to_string()))
 }
 
-/// Add each entry's `header_name: <template with {} → secret>` line after
-/// the request line. HTTP/1.1: headers follow the request line, so
+/// Add each entry's `header_name: <rendered template>` line after the request
+/// line. HTTP/1.1: headers follow the request line, so
 /// inserting right after the first CRLF is always valid and leaves
 /// `Content-Length` / the body untouched. Entries are assumed already
 /// gated by the caller (their `RequestPolicy` allowed this request).
@@ -198,6 +199,28 @@ pub fn inject_headers(
     Ok(out)
 }
 
+/// The entries that apply to one request: a git host entry (the git purpose,
+/// derived from the session's API credential) yields to another matched entry
+/// that sets the same header. The other entry is the session's own, more
+/// specific choice, and two values would refuse the request.
+pub fn without_yielding_git_entries(matched: Vec<&InjectEntry>) -> Vec<&InjectEntry> {
+    let git = CredentialPurpose::git();
+    let own_headers: Vec<&str> = matched
+        .iter()
+        .filter(|entry| entry.purpose != git)
+        .map(|entry| entry.header_name.as_str())
+        .collect();
+    matched
+        .into_iter()
+        .filter(|entry| {
+            entry.purpose != git
+                || !own_headers
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&entry.header_name))
+        })
+        .collect()
+}
+
 /// Render and coalesce the host-side headers for one authorized request. Both
 /// HTTP adapters use this function so conflict handling cannot drift by
 /// protocol.
@@ -206,7 +229,7 @@ pub fn rendered_headers(
 ) -> Result<Vec<(String, String)>, InjectHeaderError> {
     let mut rendered: Vec<(&InjectEntry, String)> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let value = entry.header_template.replace("{}", &entry.secret());
+        let value = entry.rendered_value();
         if let Some((existing_entry, existing_value)) = rendered.iter().find(|(existing, _)| {
             existing
                 .header_name
@@ -328,8 +351,36 @@ mod tests {
             allow: HostList::from_manifest(&["api.datadoghq.com".into()], &[]).unwrap(),
             policy: RequestPolicy::default(),
             mint_source: None,
+            purpose: Default::default(),
             cred: crate::registry::RefreshableCred::new(secret.into(), None),
         }
+    }
+
+    /// A git host entry yields to the session's own entry for the same
+    /// header on a request both match, so the request carries one value.
+    #[test]
+    fn a_git_entry_yields_to_an_own_entry_for_the_same_header() {
+        let git = InjectEntry {
+            purpose: CredentialPurpose::git(),
+            ..entry("Authorization", "Basic {basic:x-access-token}", "ghs_t")
+        };
+        let own = entry("authorization", "{}", "Bearer own");
+        let other = entry("X-Trace", "{}", "t");
+        let names = |kept: Vec<&InjectEntry>| -> Vec<String> {
+            kept.iter().map(|e| e.header_template.clone()).collect()
+        };
+        assert_eq!(
+            names(without_yielding_git_entries(vec![&git, &own])),
+            ["{}"]
+        );
+        assert_eq!(
+            names(without_yielding_git_entries(vec![&git, &other])),
+            ["Basic {basic:x-access-token}", "{}"]
+        );
+        assert_eq!(
+            rendered_headers(&without_yielding_git_entries(vec![&git, &own])).unwrap(),
+            [("authorization".to_string(), "Bearer own".to_string())]
+        );
     }
 
     #[test]
@@ -385,6 +436,27 @@ mod tests {
         assert!(std::str::from_utf8(&out)
             .unwrap()
             .contains("Authorization: Bearer tok123\r\n"));
+    }
+
+    /// git smart-HTTP accepts only the Basic form of an installation token.
+    #[test]
+    fn renders_basic_from_the_raw_secret_and_replaces_the_guest_header() {
+        let req = b"GET /octo/repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+                    Host: github.com\r\nAuthorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\n\r\n"
+            .to_vec();
+        let e = InjectEntry {
+            purpose: CredentialPurpose::git(),
+            ..entry(
+                "Authorization",
+                "Basic {basic:x-access-token}",
+                "ghs_example",
+            )
+        };
+        let out = inject_headers(req, &[&e]).unwrap();
+        let s = std::str::from_utf8(&out).unwrap();
+        assert_eq!(s.to_ascii_lowercase().matches("authorization:").count(), 1);
+        assert!(s.contains("Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hzX2V4YW1wbGU=\r\n"));
+        assert!(!s.contains("Z3Vlc3Q6Z3Vlc3Q="));
     }
 
     #[test]

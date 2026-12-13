@@ -275,7 +275,7 @@ A successful model turn can suspend on deferred calls. The harness records their
 exact call IDs atomically with completion; this does not grant access. The fence
 still requires the same current run and unresolved request. Ordinary or failed
 completion, interruption, a newer run, and invalid associations remain stale.
-Ordinary coordinator/host traffic uses wire version 39 and its exact policy
+Ordinary coordinator/host traffic uses wire version 40 and its exact policy
 payload shape. The ordinary conversion rejects every managed deny value; it
 never drops authority to reach an older peer. Dedicated managed RPCs require
 the exact managed protocol 43 marker and pinned mTLS before payload decoding or

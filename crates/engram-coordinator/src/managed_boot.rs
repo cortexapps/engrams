@@ -112,7 +112,6 @@ pub(crate) async fn finalize(
         mode,
     )?;
     let mut agent = resolved.agent;
-    crate::api::sessions::inject_harness_env(state, sid, &mut agent.env).await?;
     bind_agent_target(&mut agent, &input.key)?;
     agent.session_env.remove("ENGRAM_TOOLS");
     agent.env.insert(

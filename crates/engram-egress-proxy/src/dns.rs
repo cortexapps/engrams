@@ -834,6 +834,7 @@ mod tests {
             allow: HostList::from_manifest(&["compute.googleapis.com".into()], &[]).unwrap(),
             policy: crate::registry::RequestPolicy::default(),
             mint_source: None,
+            purpose: Default::default(),
             cred: crate::registry::RefreshableCred::new("token".into(), None),
         };
         let state = SessionState {

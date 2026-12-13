@@ -420,8 +420,8 @@ impl SandboxBackend for ProcessBackend {
         // HOME=<cwd>/root so the harness resolves ~/.claude/skills there.
         // Run BEFORE the readiness-probe early return (like agentd) so a
         // dev_vm session's /exec + shell also see the skills. Gate on the
-        // union of session_env + the per-spawn agent.env, because the forge
-        // broker token rides agent.env, not session_env.
+        // union of session_env + the per-spawn agent.env, because a
+        // per-spawn key rides agent.env, not session_env.
         let mut gate_env = state.spec.env.clone();
         gate_env.extend(agent.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         let report = engram_session_bundles::activate(&state.cwd, &gate_env);
@@ -1148,7 +1148,7 @@ async fn spawn_agent(
     // bundle-activated skills. In the guest HOME=/root and the skill
     // wrappers live on /usr/local/bin; here both are rooted under the
     // sandbox cwd. Default HOME (don't clobber an explicit one) and
-    // prepend the cwd-local bin dir so `engram-share`/`git-askpass` resolve.
+    // prepend the cwd-local bin dir so `engram-share` resolves.
     env.entry("HOME".into())
         .or_insert_with(|| cwd.join("root").to_string_lossy().into_owned());
     // A harness derives its whole per-session state (sockets, generated agent

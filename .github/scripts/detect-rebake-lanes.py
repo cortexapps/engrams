@@ -62,13 +62,15 @@ lost: prod ran a stale image for hours with every run green.
 
 For the container images the ground truth of "done" is GHCR, so their lanes
 are LEVEL-triggered instead: bake-images.yml resolves each image's newest
-SHA-tagged GHCR version and passes it as `--image-baseline NAME=SHA`; the
-image's lane is then evaluated against `git diff <baseline> <head>` — the
-divergence between what is published and what HEAD needs. This converges
-regardless of cancelled or failed predecessors (any later push re-trips the
-lane until an image actually lands) and no-ops when the registry is already
-at-or-ahead (baseline contains head), which also stops a re-run of an OLD
-run from rebaking stale content over a newer image.
+GHCR SHA tag of a main commit that is an ancestor or a descendant of head (a
+build of a branch commit is not a build of head) and passes it as
+`--image-baseline NAME=SHA`; the image's lane is then evaluated against
+`git diff <baseline> <head>` — the divergence between what is published and
+what HEAD needs. This converges regardless of cancelled or failed
+predecessors (any later push re-trips the lane until an image actually
+lands) and no-ops when the registry is already at-or-ahead (baseline
+contains head), which also stops a re-run of an OLD run from rebaking stale
+content over a newer image.
 
 An image without a usable baseline (no published SHA tag yet, registry
 lookup failed, baseline commit unknown locally) falls back to the push
@@ -417,9 +419,9 @@ def main():
     ap.add_argument("--stdin", action="store_true", help="read changed paths from stdin (testing)")
     ap.add_argument(
         "--image-baseline", action="append", default=[], metavar="IMAGE=SHA",
-        help="newest published GHCR SHA for IMAGE; switches that image's lane "
-             "to a level-triggered registry diff (bake-images.yml only). "
-             "Ignored with --stdin.",
+        help="newest published GHCR SHA of a main commit on head's line, "
+             "for IMAGE; switches that image's lane to a level-triggered "
+             "registry diff (bake-images.yml only). Ignored with --stdin.",
     )
     args = ap.parse_args()
 

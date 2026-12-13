@@ -36,12 +36,11 @@ fn write_exec(path: &Path, body: &str) {
 /// Build fake skills + browser bundle trees mirroring `deploy/bundles/*`.
 fn stage_fake_bundles(skills: &Path, browser: &Path, harness: &Path) {
     write_exec(&skills.join("bin/engram-share"), "#!/bin/sh\n");
-    write_exec(&skills.join("bin/git-askpass"), "#!/bin/sh\n");
     std::fs::create_dir_all(skills.join("skills/share-file")).unwrap();
     std::fs::write(skills.join("skills/share-file/SKILL.md"), "---\n").unwrap();
     std::fs::write(
         skills.join("mount.json"),
-        r#"{"kind":"skill","skills":[{"name":"share-file","bins":["bin/engram-share"]}],"provides_askpass":"bin/git-askpass"}"#,
+        r#"{"kind":"skill","skills":[{"name":"share-file","bins":["bin/engram-share"]}]}"#,
     )
     .unwrap();
 
@@ -148,13 +147,13 @@ async fn generated_session_has_skills_and_browser_tooling() {
         .await
         .expect("restore directory-backed Process image");
 
-    // A forge-bound session: the broker token rides AgentSpec.env (per-spawn),
-    // which is exactly where the activation gate must look for it.
+    // A per-spawn env key rides AgentSpec.env, which is exactly where the
+    // activation gate must look for it.
     let agent = AgentSpec {
         binding_epoch: 1,
         argv: vec!["/opt/engram/dyn/0/harness".into()],
         env: HashMap::from_iter([
-            ("ENGRAM_FORGE_TOKEN".into(), "tok".into()),
+            ("ENGRAM_USER_EMAIL".into(), "ada@example.com".into()),
             ("ENGRAM_HARNESS_CWD".into(), "/workspace".into()),
         ]),
         session_env: HashMap::new(),
@@ -206,14 +205,13 @@ async fn generated_session_has_skills_and_browser_tooling() {
         "browser skill not wired despite browser bundle present",
     );
 
-    // Wrappers on PATH + git wiring. The forge token still wires the askpass +
-    // gitconfig (git push stays brokered); ADR 0058 retired the baked PR skill —
-    // PRs open via `gh` from the integrations-cli bundle now.
+    // Wrappers on PATH + the git identity. git credentials never come from
+    // gitconfig: the egress proxy injects them.
     assert!(cwd.join("usr/local/bin/engram-share").is_symlink());
     let gitconfig = std::fs::read_to_string(cwd.join("etc/gitconfig")).expect("gitconfig written");
     assert!(
-        gitconfig.contains("git-askpass"),
-        "gitconfig must point core.askPass at the bundle git-askpass; got {gitconfig:?}",
+        gitconfig.contains("email = ada@example.com") && !gitconfig.contains("askPass"),
+        "gitconfig must carry the user block and no credential wiring; got {gitconfig:?}",
     );
 
     // The browser CLI wrapper is on PATH; the capability's local image tool

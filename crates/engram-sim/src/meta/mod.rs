@@ -224,10 +224,6 @@ pub struct SimDb {
     /// PG: `session_credential_values`, PK `session_id`, ON DELETE CASCADE. No
     /// entry for a terminal session (see [`SimDb::log_transition`]).
     pub session_credential_values: std::collections::BTreeMap<SessionId, SessionSecrets>,
-    /// ADR 0023 in-guest forge broker tokens, keyed by session (PG:
-    /// `session_broker_tokens`, PK `session_id`).
-    pub broker_tokens:
-        std::collections::BTreeMap<SessionId, engram_core::types::registry::SessionBrokerToken>,
     pub org_secret_purposes: std::collections::BTreeMap<
         String,
         Option<engram_core::types::org_secret::McpSecretReservation>,

@@ -28,9 +28,7 @@ pub enum ApiError {
     /// `Internal` (genuinely broken).
     Unavailable(String),
     /// 401 — the caller's credential is missing or invalid. Used by the
-    /// ADR 0023 in-session forge endpoints, authenticated by the
-    /// per-session credential-broker token, and by the ADR 0031 principal
-    /// layer when no verifier authenticates the request.
+    /// ADR 0031 principal layer when no verifier authenticates the request.
     Unauthorized(String),
     /// 403 — the caller is authenticated but lacks the role for this
     /// operation. ADR 0031: a `member` hitting an admin-only route.

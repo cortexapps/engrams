@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// Ordinary coordinator-to-host payload contract. Version 39 adds the
-/// federated mint source. Managed RPCs also require their own marker.
-pub const WIRE_VERSION: u32 = 39;
+/// Ordinary coordinator-to-host payload contract. Version 40 appends the
+/// credential purpose to each inject. Managed RPCs also require their own marker.
+pub const WIRE_VERSION: u32 = 40;
 
 /// Exact contract for the additive managed host RPCs.
 pub const MANAGED_PROTOCOL_VERSION: u32 = 43;
@@ -26,8 +26,10 @@ pub const MANAGED_PROTOCOL_METADATA_KEY: &str = "x-engram-managed-protocol";
 /// the hot-set fields, a snapshot create always sends `defer_sync`, and a
 /// migration item always carries its hash. 3: a session disk hydrates
 /// behind the running guest from a ublk device the host-agent serves,
-/// which an earlier build cannot serve again after a restart.
-pub const REATTACH_GENERATION: u32 = 3;
+/// which an earlier build cannot serve again after a restart. 4: a
+/// session's git credential is injected at the host proxy; a VM from an
+/// earlier build holds a policy with no git-host entries.
+pub const REATTACH_GENERATION: u32 = 4;
 
 /// Ordinary wire version on coordinator-to-host requests. Ordinary HTTP/2
 /// tolerates an absent header; authenticated managed requests require it.

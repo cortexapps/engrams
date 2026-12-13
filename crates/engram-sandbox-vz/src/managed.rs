@@ -123,16 +123,14 @@ impl PreparedManagedVz {
         self.vm.start().await?;
         let dir = engram_core::socket::short_socket_dir();
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!(
-            "{}.managed",
-            self.receipt.prepared.request.sandbox_id
-        ));
+        let sandbox_id = self.receipt.prepared.request.sandbox_id;
+        let path = dir.join(format!("{sandbox_id}.managed"));
         let (bridge, connector) = crate::vsock_bridge::VsockBridge::start(
             self.vm.raw_clone(),
             self.vm.queue_clone(),
             path,
             Some(sink),
-            Some(forge),
+            Some(std::sync::Arc::new(move |stream| forge(sandbox_id, stream))),
             None,
         )
         .await

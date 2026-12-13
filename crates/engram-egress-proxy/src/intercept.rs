@@ -115,6 +115,11 @@ pub enum InterceptError {
         method: String,
         path: String,
     },
+    /// A minted credential that covers the request could not be minted. The
+    /// request is refused, not sent without the header.
+    CredentialUnavailable {
+        header_name: String,
+    },
 }
 
 impl std::fmt::Display for InterceptError {
@@ -158,6 +163,13 @@ impl std::fmt::Display for InterceptError {
                 write!(
                     f,
                     "credential-producing Google API request rejected: {method} {path}"
+                )
+            }
+            Self::CredentialUnavailable { header_name } => {
+                write!(
+                    f,
+                    "the `{header_name}` credential for this host is not available; \
+                     the request was not sent"
                 )
             }
         }
@@ -582,10 +594,14 @@ where
 /// of host memory on one connection.
 const H2_MAX_CONCURRENT_STREAMS: u32 = 64;
 
-/// Flow-control windows. The connection window is the aggregate bound on data
-/// in flight; the stream window bounds any single stream.
-const H2_STREAM_WINDOW: u32 = 256 * 1024;
-const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
+/// Flow-control windows, advertised to the guest and to the upstream. One
+/// stream moves at most a window per round trip, so the stream window must
+/// cover the bandwidth-delay product of the upstream link (8 MiB: about
+/// 320 MiB/s at a 25 ms round trip). The connection window is the aggregate
+/// bound on data in flight, so it is also the most one connection buffers
+/// while its reader stalls.
+const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+const H2_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 
 /// Forward one HTTP/2 connection. A denied stream gets its own response. Other
 /// streams continue, and slow streams do not block new policy decisions.
@@ -771,7 +787,12 @@ async fn process_h2_stream(
     }
     inject_h2_headers(&mut parts.headers, &matched)?;
     if !response_redactions.is_empty() || !firing.is_empty() {
-        parts.headers.remove(http::header::ACCEPT_ENCODING);
+        // The proxy reads the response, so it asks for it unencoded; with no
+        // `accept-encoding` an upstream may choose any encoding.
+        parts.headers.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("identity"),
+        );
         parts.headers.remove("grpc-accept-encoding");
     }
     if context
@@ -997,16 +1018,23 @@ async fn evaluate_stream<'a>(
         }
         matched
     };
+    let matched = crate::inject::without_yielding_git_entries(matched);
 
     // WS4: re-mint any near-expiry minted credential BEFORE injecting it, so a
     // long-lived session never sends a stale (expired ~1h post-boot)
     // installation token — the campaign's reads-401/writes-succeed asymmetry.
-    // Single-flighted per entry; on refresh failure the stale secret is kept
-    // (see `InjectEntry::refresh_if_stale`). Static entries are a no-op.
+    // Single-flighted per entry; see `InjectEntry::refresh_if_stale` and
+    // `InjectEntry::credential_unavailable` for a failed refresh. Static
+    // entries are a no-op.
     if let Some(refresher) = context.refresher {
         for entry in &matched {
             entry.refresh_if_stale(context.session_id, refresher).await;
         }
+    }
+    if let Some(entry) = matched.iter().find(|entry| entry.credential_unavailable()) {
+        return Err(InterceptError::CredentialUnavailable {
+            header_name: entry.header_name.clone(),
+        });
     }
 
     // ADR 0056 (Phase 4) / 0059: observe the response for any observe spec whose
@@ -1071,13 +1099,14 @@ async fn evaluate_stream<'a>(
 
 /// The status a policy denial answers with, or `None` for an error that only
 /// closes the connection (a malformed or smuggling-shaped request). A denial is
-/// always a 4xx REFUSAL, never a synthesized success, so a client cannot read
-/// it as a 2xx.
+/// a 4xx refusal, or a 503 when the host-side credential is unavailable, never
+/// a synthesized success, so a client cannot read it as a 2xx.
 fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
     match error {
         InterceptError::RequestRejected { .. }
         | InterceptError::CredentialRequestRejected { .. } => Some(http::StatusCode::FORBIDDEN),
         InterceptError::GraphqlRejected { .. } => Some(http::StatusCode::BAD_REQUEST),
+        InterceptError::CredentialUnavailable { .. } => Some(http::StatusCode::SERVICE_UNAVAILABLE),
         _ => None,
     }
 }
@@ -1085,19 +1114,21 @@ fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
 /// What the guest reads when the policy refuses a request. Only a request the
 /// grants do not cover can be fixed by granting a power.
 fn denial_message(error: &InterceptError) -> String {
-    let grantable = match error {
-        InterceptError::RequestRejected { .. } => true,
-        InterceptError::GraphqlRejected { reason } => *reason == GRAPHQL_NOT_PERMITTED,
-        _ => false,
-    };
-    if grantable {
-        format!(
-            "{error}. This session's integration grants do not permit this request; \
-             an administrator can grant the matching power on the session's profile."
-        )
-    } else {
-        format!("{error}. No integration grant permits this request.")
+    match error {
+        InterceptError::RequestRejected { .. } => grantable_denial(error),
+        InterceptError::GraphqlRejected { reason } if *reason == GRAPHQL_NOT_PERMITTED => {
+            grantable_denial(error)
+        }
+        InterceptError::CredentialUnavailable { .. } => format!("{error}."),
+        _ => format!("{error}. No integration grant permits this request."),
     }
+}
+
+fn grantable_denial(error: &InterceptError) -> String {
+    format!(
+        "{error}. This session's integration grants do not permit this request; \
+         an administrator can grant the matching power on the session's profile."
+    )
 }
 
 /// The denial body. Its shape suits the common API clients: Slack clients read
@@ -1316,7 +1347,12 @@ fn response_redactions(
         .iter()
         .filter(|entry| entry.allow.matches(sni))
         .map(|entry| entry.real_value.as_bytes().to_vec())
-        .chain(injects.iter().map(|entry| entry.secret().into_bytes()))
+        .chain(
+            injects
+                .iter()
+                .flat_map(|entry| entry.secret_forms())
+                .map(String::into_bytes),
+        )
         .filter(|value| !value.is_empty())
         .collect();
     values.sort_unstable();
@@ -2088,8 +2124,9 @@ struct Http1ResponseRedactor {
     keep: usize,
     /// Wire bytes buffered but not yet released to the guest.
     pending: Vec<u8>,
-    /// Offsets into `pending` that carry scannable text, in wire order.
-    scannable: Vec<usize>,
+    /// The ranges of `pending` that carry scannable text, in wire order, as
+    /// `(start, length)`.
+    scannable: Vec<(usize, usize)>,
 }
 
 impl Http1ResponseRedactor {
@@ -2118,13 +2155,22 @@ impl Http1ResponseRedactor {
         let base = self.pending.len();
         self.pending.extend_from_slice(input);
         for (start, length) in ranges {
-            self.scannable.extend(base + start..base + start + length);
+            push_range(&mut self.scannable, base + start, length);
         }
 
-        let mut joined: Vec<u8> = self.scannable.iter().map(|at| self.pending[*at]).collect();
-        redact_bytes(&mut joined, &self.needles);
-        for (index, at) in self.scannable.iter().enumerate() {
-            self.pending[*at] = joined[index];
+        let scannable_len: usize = self.scannable.iter().map(|(_, length)| length).sum();
+        if !self.needles.is_empty() {
+            let mut joined = Vec::with_capacity(scannable_len);
+            for &(start, length) in &self.scannable {
+                joined.extend_from_slice(&self.pending[start..start + length]);
+            }
+            redact_bytes(&mut joined, &self.needles);
+            let mut offset = 0;
+            for &(start, length) in &self.scannable {
+                self.pending[start..start + length]
+                    .copy_from_slice(&joined[offset..offset + length]);
+                offset += length;
+            }
         }
 
         // Hold back the last `keep` scannable bytes so a credential that
@@ -2133,19 +2179,32 @@ impl Http1ResponseRedactor {
         // between the held bytes — is released now.
         let release_at = if final_chunk || self.keep == 0 {
             self.pending.len()
-        } else if self.scannable.len() > self.keep {
-            self.scannable[self.scannable.len() - self.keep]
+        } else if scannable_len > self.keep {
+            let mut skip = scannable_len - self.keep;
+            let mut at = self.pending.len();
+            for &(start, length) in &self.scannable {
+                if skip < length {
+                    at = start + skip;
+                    break;
+                }
+                skip -= length;
+            }
+            at
         } else {
             self.scannable
                 .first()
-                .copied()
-                .unwrap_or(self.pending.len())
+                .map_or(self.pending.len(), |(start, _)| *start)
         };
         let released: Vec<u8> = self.pending.drain(..release_at).collect();
-        self.scannable.retain(|at| *at >= release_at);
-        for at in &mut self.scannable {
-            *at -= release_at;
-        }
+        self.scannable = self
+            .scannable
+            .iter()
+            .filter_map(|&(start, length)| {
+                let end = start + length;
+                let start = start.max(release_at);
+                (end > start).then(|| (start - release_at, end - start))
+            })
+            .collect();
         released
     }
 }
@@ -2178,14 +2237,9 @@ impl ByteRedactor {
 
 fn redact_bytes(value: &mut [u8], needles: &[Vec<u8>]) {
     for needle in needles.iter().filter(|needle| !needle.is_empty()) {
+        let finder = memchr::memmem::Finder::new(needle);
         let mut start = 0;
-        while start + needle.len() <= value.len() {
-            let Some(relative) = value[start..]
-                .windows(needle.len())
-                .position(|candidate| candidate == needle)
-            else {
-                break;
-            };
+        while let Some(relative) = finder.find(&value[start..]) {
             let found = start + relative;
             value[found..found + needle.len()].fill(b'*');
             start = found + needle.len();
@@ -2264,7 +2318,9 @@ where
     if !first.is_empty() {
         writer.write_all(&first).await?;
     }
-    let mut buffer = [0_u8; 8192];
+    // Large reads keep the per-read redaction and TLS-record work small
+    // against the bytes moved.
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let read = match reader.read(&mut buffer).await {
             Ok(read) => read,
@@ -2906,6 +2962,7 @@ mod hardening_tests {
                 ..RequestPolicy::default()
             },
             mint_source: None,
+            purpose: Default::default(),
             cred: RefreshableCred::new("test-token".into(), None),
         };
         let gated = StreamContext {
@@ -3101,6 +3158,7 @@ mod hardening_tests {
                     graphql: None,
                 },
                 mint_source: None,
+                purpose: Default::default(),
                 cred: RefreshableCred::new("host-token".into(), None),
             };
             run_h2(
@@ -3256,6 +3314,7 @@ mod hardening_tests {
                 policy: RequestPolicy::default(),
                 mint_source: None,
                 cred: RefreshableCred::new(VALUE.into(), None),
+                purpose: Default::default(),
             };
             run_h2(
                 proxy_guest_io,

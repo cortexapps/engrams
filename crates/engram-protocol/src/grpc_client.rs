@@ -2113,7 +2113,7 @@ mod grpc_err_tests {
                 .metadata()
                 .get(crate::wire::WIRE_VERSION_METADATA_KEY)
                 .unwrap(),
-            "39"
+            "40"
         );
         assert_eq!(
             request

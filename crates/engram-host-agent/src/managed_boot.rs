@@ -2992,7 +2992,7 @@ mod tests {
                 ordinary,
                 egress,
                 hub,
-                Arc::new(|_| {}),
+                Arc::new(|_, _| {}),
                 engram_fill::FillEngine::new(chunks, engram_fill::Config::default()),
             )
             .unwrap(),

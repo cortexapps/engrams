@@ -241,6 +241,7 @@ async fn managed_host_requires_pinned_mutual_tls() {
         (wire, Some("043")),
         (wire, Some("invalid")),
         ("38", Some("43")),
+        ("39", Some("43")),
     ] {
         let mut raw =
             engram_protocol::grpc::host_service_client::HostServiceClient::new(connect(&client));

@@ -3,9 +3,8 @@
 //! Invoked as a subcommand of the baked `engram-agentd` binary — the
 //! dogfood image's `engram-share` wrapper runs `engram-agentd
 //! share-file --file <path> [--caption "..."]`. We dial the host on
-//! `UPLOAD_VSOCK_PORT`, send one [`UploadRequest`] header frame
-//! authenticated by the per-session broker token (`ENGRAM_UPLOAD_TOKEN`),
-//! stream the raw file body, then read one [`UploadResponse`] and print
+//! `UPLOAD_VSOCK_PORT`, send one [`UploadRequest`] header frame (the host
+//! authorizes it as this VM's session), stream the raw file body, then read one [`UploadResponse`] and print
 //! the result. The shared artifact surfaces in the session's
 //! conversation history (the web UI renders it inline).
 //!
@@ -52,8 +51,6 @@ pub fn run(rest: Vec<String>) -> ExitCode {
 
 async fn run_inner(rest: &[String]) -> Result<String, String> {
     let session_id = env_session_id()?;
-    let broker_token = std::env::var("ENGRAM_UPLOAD_TOKEN")
-        .map_err(|_| "ENGRAM_UPLOAD_TOKEN not set in the guest env".to_string())?;
     let path = req_flag(rest, "--file")?;
     let caption = flag(rest, "--caption").filter(|s| !s.is_empty());
 
@@ -86,7 +83,7 @@ async fn run_inner(rest: &[String]) -> Result<String, String> {
 
     let req = UploadRequest {
         session_id,
-        broker_token,
+        broker_token: String::new(),
         op: UploadOp::ShareFileNamed {
             ext,
             file_name,

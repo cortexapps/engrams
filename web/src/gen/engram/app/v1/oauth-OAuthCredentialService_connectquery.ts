@@ -83,17 +83,3 @@ export const grantClientCredentials = OAuthCredentialService.method.grantClientC
  * @generated from rpc engram.app.v1.OAuthCredentialService.GrantServiceAccount
  */
 export const grantServiceAccount = OAuthCredentialService.method.grantServiceAccount;
-
-/**
- * Internal credential-control operations. Callers must additionally present
- * the session's broker token; the coordinator derives subject/provider from
- * the session binding and never accepts them from the harness.
- *
- * @generated from rpc engram.app.v1.OAuthCredentialService.FetchSessionCredential
- */
-export const fetchSessionCredential = OAuthCredentialService.method.fetchSessionCredential;
-
-/**
- * @generated from rpc engram.app.v1.OAuthCredentialService.UpdateSessionCredential
- */
-export const updateSessionCredential = OAuthCredentialService.method.updateSessionCredential;

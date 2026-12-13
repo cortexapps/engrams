@@ -60,10 +60,13 @@ pub struct ParsedResponse {
     pub body: Vec<u8>,
 }
 
-/// Strip `Accept-Encoding` (force identity bodies) and any `Connection` header,
-/// then add `Connection: close` (force a single response + prompt upstream EOF
-/// so the observation completes without keep-alive bookkeeping). Operates on the
-/// HTTP/1.1 header block; the body + `Content-Length` are untouched. ADR §5.
+/// Replace `Accept-Encoding` with `Accept-Encoding: identity` and any
+/// `Connection` header with `Connection: close` (a single response + prompt
+/// upstream EOF, so the observation completes without keep-alive bookkeeping).
+/// The proxy reads the response body, so it asks for it unencoded: with no
+/// `Accept-Encoding` an upstream may choose any encoding (RFC 9110 12.5.3).
+/// Operates on the HTTP/1.1 header block; the body + `Content-Length` are
+/// untouched. ADR §5.
 pub fn prepare_observed_request(prefix: Vec<u8>) -> Vec<u8> {
     rewrite_request_headers(prefix, true)
 }
@@ -125,6 +128,9 @@ fn rewrite_request_headers(prefix: Vec<u8>, strip_accept_encoding: bool) -> Vec<
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"Connection: close\r\n");
+    if strip_accept_encoding {
+        out.extend_from_slice(b"Accept-Encoding: identity\r\n");
+    }
     // Re-attach the terminator + body (everything from headers_end onward,
     // which begins with the final CRLF of the header block when present).
     out.extend_from_slice(&prefix[headers_end..]);
@@ -638,11 +644,12 @@ mod tests {
     }
 
     #[test]
-    fn prepare_strips_accept_encoding_and_forces_close() {
+    fn prepare_asks_for_an_identity_body_and_forces_close() {
         let req = b"POST /repos/x/issues HTTP/1.1\r\nHost: api.github.com\r\nAccept-Encoding: gzip, br\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\n{}".to_vec();
         let out = prepare_observed_request(req);
         let s = String::from_utf8(out).unwrap();
-        assert!(!s.to_ascii_lowercase().contains("accept-encoding"));
+        assert_eq!(s.to_ascii_lowercase().matches("accept-encoding").count(), 1);
+        assert!(s.contains("Accept-Encoding: identity\r\n"));
         assert!(!s.contains("keep-alive"));
         assert!(s.contains("Connection: close\r\n"));
         assert!(s.starts_with("POST /repos/x/issues HTTP/1.1\r\n"));

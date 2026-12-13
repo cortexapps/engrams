@@ -1,4 +1,4 @@
-//! Real HTTP/2 exchange with the strict ordinary wire 39 source contract.
+//! Real HTTP/2 exchange with the strict ordinary wire 40 source contract.
 use engram_core::{traits::SessionFence, types::egress::SessionEgressPolicy};
 use engram_protocol::{grpc, grpc_client::GrpcHostClient};
 use std::{
@@ -10,9 +10,9 @@ use std::{
 };
 use tonic::{Request, Response, Status};
 
-const POLICY: &[u8] = include_bytes!("golden/ordinary_v38/session_egress_policy_minted.bin");
-const AGENT: &[u8] = include_bytes!("golden/ordinary_v38/agent_spec.bin");
-const SNAPSHOT: &[u8] = include_bytes!("golden/ordinary_v38/snapshot_metadata.bin");
+const POLICY: &[u8] = include_bytes!("golden/ordinary_v40/session_egress_policy_minted.bin");
+const AGENT: &[u8] = include_bytes!("golden/ordinary_v40/agent_spec.bin");
+const SNAPSHOT: &[u8] = include_bytes!("golden/ordinary_v40/snapshot_metadata.bin");
 type Reply<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response<T>, Status>> + Send>>;
 
@@ -71,9 +71,9 @@ impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> f
                 .headers()
                 .get("x-engram-wire-version")
                 .and_then(|v| v.to_str().ok())
-                != Some("39")
+                != Some("40")
             {
-                return Ok(Status::failed_precondition("ordinary wire 39 required").into_http());
+                return Ok(Status::failed_precondition("ordinary wire 40 required").into_http());
             }
             assert!(!request.headers().contains_key("x-engram-managed-protocol"));
             match request.uri().path() {

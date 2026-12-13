@@ -79,7 +79,9 @@ use engram_core::types::egress::{
     EgressInjectEntry, EgressObserveEntry, EgressSecretEntry, SessionEgressPolicy,
 };
 use engram_core::types::image::SecretMode;
-use engram_core::types::integration::{CredentialMintSource, GuestService, ObserveUrlFallback};
+use engram_core::types::integration::{
+    CredentialMintSource, CredentialPurpose, GuestService, ObserveUrlFallback,
+};
 use engram_core::{SandboxId, SessionId};
 
 /// Every shape a `CredentialMintSource` can take.
@@ -193,6 +195,7 @@ fn egress_inject_entry() -> impl Strategy<Value = EgressInjectEntry> {
         (
             proptest::option::of(credential_mint_source()),
             proptest::option::of(timestamp()),
+            s(),
         ),
     )
         .prop_map(
@@ -201,7 +204,7 @@ fn egress_inject_entry() -> impl Strategy<Value = EgressInjectEntry> {
                 (allow_hosts, allow_host_patterns),
                 (methods, path_globs),
                 (graphql_operation, graphql_field),
-                (mint_source, expires_at),
+                (mint_source, expires_at, purpose),
             )| EgressInjectEntry {
                 secret,
                 header_name,
@@ -214,6 +217,7 @@ fn egress_inject_entry() -> impl Strategy<Value = EgressInjectEntry> {
                 graphql_field,
                 mint_source,
                 expires_at,
+                purpose: CredentialPurpose::new(purpose),
             },
         )
 }

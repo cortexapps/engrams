@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use engram_core::traits::{CredentialHint, ScopedCredential, SecretContext};
-use engram_core::types::SecretSchema;
+use engram_core::types::{Capability, SecretSchema};
 use engram_protocol::app;
 
 use crate::state::SharedState;
@@ -23,6 +23,26 @@ use crate::state::SharedState;
 /// Response-body cap: an integration op returns control-plane-sized JSON, not a
 /// stream. Anything larger is truncated and flagged.
 const MAX_BODY: usize = 1024 * 1024;
+
+/// What a sessionless mint may do: an orchestrator action (for example a pull
+/// request review or comment) writes contents and pull requests; the connect
+/// sheet's Test only reads metadata. No session capability scopes these mints,
+/// so this is the one place that does.
+fn sessionless_capabilities(provider: &str, probe: bool) -> Vec<Capability> {
+    let actions: &[&str] = if probe {
+        &["metadata:read"]
+    } else {
+        &["contents:write", "pulls:write"]
+    };
+    actions
+        .iter()
+        .map(|action| Capability {
+            provider: provider.to_string(),
+            action: (*action).to_string(),
+            resource: None,
+        })
+        .collect()
+}
 
 /// Make one authenticated request against the connector's host and return the
 /// upstream status + (capped) body. Redirects are NOT followed — a cross-host 30x
@@ -124,7 +144,7 @@ pub async fn resolve_integration_credential(
     }
 
     if spec.source == "mint" {
-        let scoped = mint_scoped(state, &spec.mint_provider).await?;
+        let scoped = mint_scoped(state, &spec.mint_provider, spec.probe).await?;
         return Ok(scoped_to_resolved(scoped));
     }
 
@@ -205,7 +225,14 @@ async fn apply_credential(
         } else {
             template
         };
-        return Ok(builder.header(header_name, template.replace("{}", &token.secret)));
+        return Ok(builder.header(
+            header_name,
+            engram_core::types::header_template::render(
+                template,
+                &token.secret,
+                &engram_core::types::integration::CredentialPurpose::api(),
+            ),
+        ));
     }
     if spec.source == "mint" {
         // Draft fields (the connect sheet's pre-save "Test") build a one-shot
@@ -224,12 +251,10 @@ async fn apply_credential(
                 .await
                 .ok_or_else(|| "mint credentials are not configured".to_string())?
         };
-        let hint = CredentialHint {
-            served_host: None,
-            owner: None,
-        };
+        let hint = CredentialHint { owner: None };
+        let caps = sessionless_capabilities(&spec.mint_provider, spec.probe);
         let scoped = engine
-            .mint_credential(&[], &hint)
+            .mint_credential(&caps, &hint)
             .await
             .map_err(|e| format!("could not mint a token: {e}"))?;
         let header = engine.inject_header(&scoped).ok_or_else(|| {
@@ -257,25 +282,33 @@ async fn apply_credential(
         } else {
             inj.template.as_str()
         };
-        b = b.header(header_name, template.replace("{}", &value));
+        b = b.header(
+            header_name,
+            engram_core::types::header_template::render(
+                template,
+                &value,
+                &engram_core::types::integration::CredentialPurpose::api(),
+            ),
+        );
     }
     Ok(b)
 }
 
-/// Mint a default-scoped credential for a mint provider (empty caps, like the
-/// connector-test probe — a sessionless op carries no session capabilities).
-async fn mint_scoped(state: &SharedState, provider: &str) -> Result<ScopedCredential, String> {
+/// Mint a credential for a sessionless op, scoped by
+/// [`sessionless_capabilities`].
+async fn mint_scoped(
+    state: &SharedState,
+    provider: &str,
+    probe: bool,
+) -> Result<ScopedCredential, String> {
     let engine = state
         .integrations
         .resolve(provider, &state.services.secrets)
         .await
         .ok_or_else(|| "mint credentials are not configured".to_string())?;
-    let hint = CredentialHint {
-        served_host: None,
-        owner: None,
-    };
+    let hint = CredentialHint { owner: None };
     engine
-        .mint_credential(&[], &hint)
+        .mint_credential(&sessionless_capabilities(provider, probe), &hint)
         .await
         .map_err(|e| format!("could not mint a token: {e}"))
 }
@@ -339,6 +372,78 @@ fn scoped_to_resolved(s: ScopedCredential) -> app::ResolvedCredential {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use std::sync::Arc;
+
+    fn state_with_github(forge: Arc<engram_git_dev::StaticGitHubIntegration>) -> SharedState {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let mut state = crate::test_support::sim_state(meta, clock);
+        let mut integrations = crate::integrations::IntegrationBroker::new();
+        integrations.register(forge);
+        Arc::get_mut(&mut state).unwrap().integrations = integrations;
+        state
+    }
+
+    fn mint_spec(probe: bool) -> app::CredentialSpec {
+        app::CredentialSpec {
+            source: "mint".into(),
+            mint_provider: "github".into(),
+            probe,
+            ..Default::default()
+        }
+    }
+
+    fn actions(caps: &[Capability]) -> Vec<&str> {
+        caps.iter().map(|c| c.action.as_str()).collect()
+    }
+
+    /// An orchestrator action (Mode A) mints write access to contents and
+    /// pull requests; the connect sheet's Test mints only metadata read.
+    #[tokio::test]
+    async fn an_integration_op_mints_the_action_or_probe_scope() {
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github("ghs_t"));
+        let state = state_with_github(forge.clone());
+        for probe in [false, true] {
+            let builder = reqwest::Client::new().get("https://api.github.com/");
+            let request = apply_credential(&state, "github", &mint_spec(probe), builder)
+                .await
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(request.headers().contains_key("authorization"));
+        }
+        let minted = forge.recorded_mint_caps();
+        assert_eq!(actions(&minted[0]), ["contents:write", "pulls:write"]);
+        assert_eq!(actions(&minted[1]), ["metadata:read"]);
+        assert!(minted
+            .iter()
+            .flatten()
+            .all(|c| c.provider == "github" && c.resource.is_none()));
+    }
+
+    /// A credential handed to the orchestrator (Mode B) mints the action scope.
+    #[tokio::test]
+    async fn a_resolved_credential_mints_the_action_scope() {
+        let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github("ghs_t"));
+        let state = state_with_github(forge.clone());
+        let resolved = resolve_integration_credential(
+            &state,
+            app::ResolveIntegrationCredentialRequest {
+                provider: "github".into(),
+                credential: Some(mint_spec(false)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resolved.cred.is_some());
+        assert_eq!(
+            actions(&forge.recorded_mint_caps()[0]),
+            ["contents:write", "pulls:write"]
+        );
+    }
 
     fn fixed_exp() -> chrono::DateTime<chrono::Utc> {
         chrono::Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap()

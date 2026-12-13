@@ -63,9 +63,12 @@ struct Prepared {
 fn start_listeners(
     streams: &mut tokio::task::JoinSet<()>,
     vsock: &std::path::Path,
+    sandbox_id: engram_core::SandboxId,
     harness: engram_core::traits::HarnessSink,
     forge: engram_core::traits::ForgeSink,
 ) -> Result<(), SandboxError> {
+    let bound_forge: engram_core::traits::HarnessSink =
+        std::sync::Arc::new(move |stream| forge(sandbox_id, stream));
     let listeners = [
         (
             tokio::net::UnixListener::bind(crate::harness_uds_for(vsock))?,
@@ -73,7 +76,7 @@ fn start_listeners(
         ),
         (
             tokio::net::UnixListener::bind(crate::forge_uds_for(vsock))?,
-            forge,
+            bound_forge,
         ),
     ];
     for (listener, sink) in listeners {
@@ -224,12 +227,10 @@ impl PreparedManagedFc {
         let vsock = self.inner.files.path.join("guest.vsock");
         // Drain the cold-boot hint before agentd starts serving RPCs. This
         // listener has no authority over the private network's release state.
-        let _agent_ready = crate::FirecrackerBackend::spawn_agent_ready_listener(
-            self.inner.receipt.prepared.request.sandbox_id,
-            &vsock,
-        )
-        .await?;
-        start_listeners(&mut self.inner.streams, &vsock, sink, forge)?;
+        let sandbox_id = self.inner.receipt.prepared.request.sandbox_id;
+        let _agent_ready =
+            crate::FirecrackerBackend::spawn_agent_ready_listener(sandbox_id, &vsock).await?;
+        start_listeners(&mut self.inner.streams, &vsock, sandbox_id, sink, forge)?;
         self.inner
             .api
             .put_action(crate::client::ActionType::InstanceStart)
@@ -578,26 +579,36 @@ mod tests {
         let sockets = tempfile::tempdir_in("/tmp").unwrap();
         let vsock = sockets.path().join("guest.vsock");
         let session_id = engram_core::SessionId::new();
-        let sink: engram_core::traits::ForgeSink = std::sync::Arc::new(move |mut stream| {
-            tokio::spawn(async move {
-                let request: ForgeRequest = read_msg(&mut stream).await.unwrap();
-                assert_eq!(request.session_id, session_id);
-                assert_eq!(request.broker_token, "session-broker");
-                assert!(matches!(request.op, ForgeOp::FetchOAuthCredential));
-                write_msg(
-                    &mut stream,
-                    &ForgeResponse::OAuthCredential {
-                        provider: "openai-codex".into(),
-                        version: 1,
-                        opaque_bundle: b"fixture-bundle".to_vec(),
-                    },
-                )
-                .await
-                .unwrap();
+        let sandbox_id = engram_core::SandboxId::new();
+        let sink: engram_core::traits::ForgeSink =
+            std::sync::Arc::new(move |caller, mut stream| {
+                assert_eq!(caller, sandbox_id);
+                tokio::spawn(async move {
+                    let request: ForgeRequest = read_msg(&mut stream).await.unwrap();
+                    assert_eq!(request.session_id, session_id);
+                    assert!(request.broker_token.is_empty());
+                    assert!(matches!(request.op, ForgeOp::FetchOAuthCredential));
+                    write_msg(
+                        &mut stream,
+                        &ForgeResponse::OAuthCredential {
+                            provider: "openai-codex".into(),
+                            version: 1,
+                            opaque_bundle: b"fixture-bundle".to_vec(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                });
             });
-        });
         let mut streams = tokio::task::JoinSet::new();
-        super::start_listeners(&mut streams, &vsock, std::sync::Arc::new(|_| {}), sink).unwrap();
+        super::start_listeners(
+            &mut streams,
+            &vsock,
+            sandbox_id,
+            std::sync::Arc::new(|_| {}),
+            sink,
+        )
+        .unwrap();
         let mut guest = tokio::net::UnixStream::connect(sockets.path().join("guest.vsock_1028"))
             .await
             .expect("managed startup must install the credential broker listener");
@@ -605,7 +616,7 @@ mod tests {
             &mut guest,
             &ForgeRequest {
                 session_id,
-                broker_token: "session-broker".into(),
+                broker_token: String::new(),
                 op: ForgeOp::FetchOAuthCredential,
             },
         )
@@ -640,8 +651,9 @@ mod tests {
         assert!(super::start_listeners(
             &mut streams,
             &vsock,
+            engram_core::SandboxId::new(),
             std::sync::Arc::new(|_| {}),
-            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(|_, _| {}),
         )
         .is_err());
         assert!(streams.is_empty());

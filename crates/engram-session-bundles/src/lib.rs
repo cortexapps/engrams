@@ -16,9 +16,8 @@
 //!   is present;
 //! - `/etc/gitconfig` gets a `[user]` block whenever an identity is known —
 //!   the human initiator (ADR 0031 §7 attribution) or, failing that, the
-//!   deployment's app committer (the coordinator's `GIT_COMMITTER_*` stamp) —
-//!   and the askpass + credential blocks only for a forge-bound session whose
-//!   mounted skills shipped an askpass (`provides_askpass`).
+//!   deployment's app committer (the coordinator's `GIT_COMMITTER_*` stamp).
+//!   git needs no credential configuration: the egress proxy injects it.
 //!
 //! **Best-effort.** A missing/garbled bundle (or a failed symlink) is recorded
 //! as a warning and skipped — it must NEVER fail the session.
@@ -29,11 +28,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-/// Env var whose presence marks a `[git]`-bound (forge) session — the
-/// per-request broker token agentd's forge bridge mints. Set by coord in
-/// `AgentSpec.env`/`session_env` only for git-configured images.
-const FORGE_TOKEN_ENV: &str = "ENGRAM_FORGE_TOKEN";
 
 /// What `activate` wired up, for logging + tests.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -87,7 +81,7 @@ pub fn activate(root: &Path, session_env: &HashMap<String, String>) -> Activatio
     // out of its bundle slot to tmpfs (`/run/engram/engram-agentd`) and execs
     // the copy as PID 1 — so nothing puts `engram-agentd` on PATH any more,
     // which broke every wrapper that resolves it there (the skills bundle's
-    // `git-askpass` / `engram-share` both `exec engram-agentd <subcommand>`).
+    // `engram-share` runs `exec engram-agentd share-file`).
     // Restore the contract by linking the tmpfs copy onto /usr/local/bin.
     // Gated on the copy existing: the dev ProcessBackend runs agentd as a
     // plain host process with no /run/engram staging, and must never touch
@@ -129,9 +123,7 @@ pub fn activate(root: &Path, session_env: &HashMap<String, String>) -> Activatio
 
     // ADR 0031 + 0027: `/etc/gitconfig`. The `[user]` block applies to EVERY
     // session with a known identity — including a plain image with no skill
-    // bundles, so it's written before the no-bundles early return. The askpass
-    // + credential blocks only apply to a forge-bound session whose mounted
-    // skills shipped an askpass (`provides_askpass`).
+    // bundles, so it's written before the no-bundles early return.
     //
     // `[user]` is the human initiator when the orchestrator supplied one
     // (ADR 0031 §7 attribution), else the deployment's app committer identity
@@ -147,12 +139,8 @@ pub fn activate(root: &Path, session_env: &HashMap<String, String>) -> Activatio
         ),
         None => (committer_email, committer_name),
     };
-    let askpass = bundles
-        .iter()
-        .find_map(|(slot, m)| m.provides_askpass.as_ref().map(|rel| slot.join(rel)))
-        .filter(|_| session_env.contains_key(FORGE_TOKEN_ENV));
-    if user_email.is_some() || askpass.is_some() {
-        let gitconfig = render_gitconfig(askpass.as_deref(), user_email, user_name);
+    if let Some(user_email) = user_email {
+        let gitconfig = render_gitconfig(user_email, user_name);
         if let Err(e) = write_file(&layout.etc_gitconfig, &gitconfig) {
             report
                 .warnings
@@ -282,36 +270,13 @@ fn wire_bins(layout: &Layout, slot: &Path, bins: &[String], report: &mut Activat
     }
 }
 
-/// Render `/etc/gitconfig`. The user block (ADR 0031 committer attribution) is
-/// emitted whenever `user_email` is set. The askpass + credential-helper
-/// blocks (ADR 0027 forge credential wiring) are emitted only when `askpass`
-/// is supplied (a forge-bound session whose mounted skills shipped an askpass).
-fn render_gitconfig(
-    askpass: Option<&Path>,
-    user_email: Option<&str>,
-    user_name: Option<&str>,
-) -> String {
-    let mut s = String::from("# Wired by engram-agentd at session bind (ADR 0027/0031).\n");
-    if let Some(email) = user_email {
-        s.push_str("[user]\n");
-        s.push_str(&format!("\temail = {email}\n"));
-        if let Some(name) = user_name {
-            s.push_str(&format!("\tname = {name}\n"));
-        }
-    }
-    if let Some(askpass) = askpass {
-        // git consults the askpass for the password; the username is the
-        // GitHub App x-access-token convention; the empty credential.helper
-        // forces the askpass on every operation.
-        s.push_str(&format!(
-            "[core]\n\
-             \taskPass = {}\n\
-             [credential \"https://github.com\"]\n\
-             \tusername = x-access-token\n\
-             [credential]\n\
-             \thelper =\n",
-            askpass.display()
-        ));
+/// Render `/etc/gitconfig`: the user block (ADR 0031 committer attribution).
+fn render_gitconfig(user_email: &str, user_name: Option<&str>) -> String {
+    let mut s = String::from("# Wired by engram-agentd at session bind (ADR 0031).\n");
+    s.push_str("[user]\n");
+    s.push_str(&format!("\temail = {user_email}\n"));
+    if let Some(name) = user_name {
+        s.push_str(&format!("\tname = {name}\n"));
     }
     s
 }
@@ -348,9 +313,7 @@ mod tests {
     fn stage_skills_slot(root: &Path, n: usize) {
         let b = root.join(format!("opt/engram/dyn/{n}"));
         std::fs::create_dir_all(b.join("bin")).unwrap();
-        for bin in ["engram-share", "git-askpass"] {
-            std::fs::write(b.join("bin").join(bin), "#!/bin/sh\n").unwrap();
-        }
+        std::fs::write(b.join("bin/engram-share"), "#!/bin/sh\n").unwrap();
         std::fs::create_dir_all(b.join("skills/share-file")).unwrap();
         std::fs::write(b.join("skills/share-file/SKILL.md"), "---\n").unwrap();
         std::fs::write(
@@ -358,8 +321,7 @@ mod tests {
             r#"{"kind":"skill",
                 "skills":[
                   {"name":"share-file","bins":["bin/engram-share"]}
-                ],
-                "provides_askpass":"bin/git-askpass"}"#,
+                ]}"#,
         )
         .unwrap();
     }
@@ -407,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn skills_only_wires_share_file_not_forge() {
+    fn skills_only_wires_share_file_and_no_gitconfig() {
         let dir = tempfile::tempdir().unwrap();
         stage_skills_slot(dir.path(), 0);
         stage_sentinel_slot(dir.path(), 1);
@@ -421,22 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn forge_token_wires_gitconfig_askpass() {
-        let dir = tempfile::tempdir().unwrap();
-        stage_skills_slot(dir.path(), 0);
-        let report = activate(dir.path(), &env(&[("ENGRAM_FORGE_TOKEN", "tok")]));
-        // ADR 0058: the baked PR skill is retired. Git push stays brokered via
-        // the skills bundle's askpass + gitconfig (gated on ENGRAM_FORGE_TOKEN);
-        // PRs now open via `gh` from the integrations-cli bundle, not a skill.
-        assert!(report.activated.contains(&"gitconfig".to_string()));
-        let l = Layout::under(dir.path());
-        let gc = std::fs::read_to_string(&l.etc_gitconfig).unwrap();
-        assert!(gc.contains("bin/git-askpass"));
-        assert!(gc.contains("x-access-token"));
-    }
-
-    #[test]
-    fn user_email_writes_gitconfig_user_block_without_forge() {
+    fn user_email_writes_the_gitconfig_user_block() {
         let dir = tempfile::tempdir().unwrap();
         stage_skills_slot(dir.path(), 0);
         let report = activate(
@@ -452,9 +399,9 @@ mod tests {
         assert!(gc.contains("[user]"));
         assert!(gc.contains("email = ada@example.com"));
         assert!(gc.contains("name = Ada Lovelace"));
-        // No forge token → no askpass / credential wiring.
+        // git credentials come from the egress proxy, never from gitconfig.
         assert!(!gc.contains("askPass"));
-        assert!(!gc.contains("x-access-token"));
+        assert!(!gc.contains("[credential"));
     }
 
     #[test]
@@ -475,8 +422,7 @@ mod tests {
         let l = Layout::under(dir.path());
         let gc = std::fs::read_to_string(&l.etc_gitconfig).unwrap();
         assert!(gc.contains("email = ada@example.com"));
-        // No bundles → no askpass wiring, and the skills warning still lands.
-        assert!(!gc.contains("askPass"));
+        // The skills warning still lands.
         assert!(report
             .warnings
             .iter()
@@ -534,25 +480,6 @@ mod tests {
     }
 
     #[test]
-    fn forge_and_user_writes_both_blocks() {
-        let dir = tempfile::tempdir().unwrap();
-        stage_skills_slot(dir.path(), 0);
-        let report = activate(
-            dir.path(),
-            &env(&[
-                ("ENGRAM_FORGE_TOKEN", "tok"),
-                ("ENGRAM_USER_EMAIL", "ada@example.com"),
-                ("ENGRAM_USER_NAME", "Ada"),
-            ]),
-        );
-        assert!(report.activated.contains(&"gitconfig".to_string()));
-        let l = Layout::under(dir.path());
-        let gc = std::fs::read_to_string(&l.etc_gitconfig).unwrap();
-        assert!(gc.contains("[user]") && gc.contains("ada@example.com"));
-        assert!(gc.contains("git-askpass") && gc.contains("x-access-token"));
-    }
-
-    #[test]
     fn browser_slot_wires_one_skill_and_playwright_cli() {
         let dir = tempfile::tempdir().unwrap();
         stage_skills_slot(dir.path(), 0);
@@ -567,24 +494,12 @@ mod tests {
     }
 
     #[test]
-    fn browser_only_with_forge_token_still_wires_browser() {
-        // A profile that selected only the browser skill (not the skills
-        // bundle) + a forge token: no `provides_askpass` bundle is mounted, so
-        // there's nothing forge-gated to wire — browser still works, no
-        // failure. (The retired PR skill used to be the forge-gated entry here.)
-        let dir = tempfile::tempdir().unwrap();
-        stage_browser_slot(dir.path(), 0);
-        let report = activate(dir.path(), &env(&[("ENGRAM_FORGE_TOKEN", "tok")]));
-        assert!(report.activated.contains(&"browser".to_string()));
-    }
-
-    #[test]
     fn sentinel_only_slots_are_skipped_with_a_warning() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..12 {
             stage_sentinel_slot(dir.path(), i);
         }
-        let report = activate(dir.path(), &env(&[("ENGRAM_FORGE_TOKEN", "tok")]));
+        let report = activate(dir.path(), &env(&[]));
         assert!(report.activated.is_empty());
         assert!(report
             .warnings
@@ -639,8 +554,7 @@ mod tests {
 
     #[test]
     fn agentd_tmpfs_copy_is_linked_onto_path() {
-        // ADR 0080 regression: `git-askpass`/`engram-share` exec
-        // `engram-agentd` via PATH, but the binary now lives only at the
+        // ADR 0080 regression: `engram-share` execs `engram-agentd` via PATH, but the binary now lives only at the
         // tmpfs copy init exec'd. activate() must restore the PATH contract.
         let dir = tempfile::tempdir().unwrap();
         stage_run_agentd(dir.path());
@@ -688,7 +602,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         stage_skills_slot(dir.path(), 0);
         stage_browser_slot(dir.path(), 1);
-        let e = env(&[("ENGRAM_FORGE_TOKEN", "tok")]);
+        let e = env(&[("ENGRAM_USER_EMAIL", "ada@example.com")]);
         let first = activate(dir.path(), &e);
         let second = activate(dir.path(), &e);
         assert_eq!(first.activated, second.activated);

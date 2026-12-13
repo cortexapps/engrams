@@ -1647,8 +1647,9 @@ pub struct RefreshInjectResponse {
     /// The header the credential renders into (unchanged across a refresh, but
     /// returned so the proxy needn't assume the scheme).
     pub header_name: String,
-    /// The freshly rendered header value (e.g. `Bearer ghs_…`) — the proxy
-    /// substitutes it verbatim. Host-side only; never reaches the guest.
+    /// The fresh secret the proxy's entry renders: a rendered header value
+    /// (e.g. `Bearer ghs_…`) for an API-purpose `Connection` mint, else the raw
+    /// token. Host-side only; never reaches the guest.
     pub secret: String,
     /// When the new credential expires (drives the proxy's next refresh).
     pub expires_at: DateTime<Utc>,
@@ -1674,6 +1675,17 @@ pub async fn refresh_inject(
             session.status.as_str()
         )));
     }
+    let policy = crate::api::sessions::load_session_policy(&state, session_id).await?;
+    if !crate::session_boot::policy_holds_source(
+        &state.integrations,
+        policy.as_ref(),
+        &req.mint_source,
+        &req.purpose,
+    ) {
+        return Err(ApiError::Forbidden(format!(
+            "session {session_id} holds no such credential source"
+        )));
+    }
     // A host-only purpose exists only for a source the orchestrator mints.
     let remote_connection = {
         use engram_core::types::integration::CredentialMintSource as Source;
@@ -1688,16 +1700,24 @@ pub async fn refresh_inject(
             | Source::OauthUser { .. } => None,
         }
     };
-    let (header_name, secret, expires_at) = if req.purpose.as_str() == "api" {
-        let (header, expires_at) =
-            crate::session_boot::refresh_inject_header(&state, session_id, &req.mint_source)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::Internal(format!(
-                        "inject refresh for {:?} on session {session_id} could not be minted",
-                        req.mint_source
-                    ))
-                })?;
+    let inject_purpose = {
+        use engram_core::types::integration::CredentialPurpose as Purpose;
+        req.purpose == Purpose::api() || req.purpose == Purpose::git()
+    };
+    let (header_name, secret, expires_at) = if inject_purpose {
+        let (header, expires_at) = crate::session_boot::refresh_inject_header(
+            &state,
+            session_id,
+            &req.mint_source,
+            &req.purpose,
+        )
+        .await?
+        .map_err(|reason| {
+            ApiError::Internal(format!(
+                "inject refresh for {:?} on session {session_id} could not be minted: {reason}",
+                req.mint_source
+            ))
+        })?;
         (header.name, header.value, expires_at)
     } else if let Some(connection_id) = remote_connection {
         let (token, expires_at) = crate::session_boot::mint_remote_connection_credential(
@@ -1861,6 +1881,28 @@ pub struct SandboxOwnerResponse {
     pub session_id: Option<SessionId>,
 }
 
+/// The session a guest request acts for: the non-terminal session bound to
+/// the calling sandbox on `host_id`. A guest channel request is authorized as
+/// that VM's session. It is refused when no session binds the sandbox, when
+/// the host's own binding names another session (`host_session`), or when
+/// the session the guest names (`claimed`) is another one.
+pub(crate) async fn guest_session(
+    state: &SharedState,
+    host_id: HostId,
+    sandbox_id: SandboxId,
+    host_session: Option<SessionId>,
+    claimed: SessionId,
+) -> Result<SessionId, &'static str> {
+    let owner = sandbox_owner_core(state, host_id, sandbox_id)
+        .await
+        .map_err(|_| "the calling sandbox's session could not be read")?
+        .ok_or("no session binds the calling sandbox")?;
+    if host_session.is_some_and(|s| s != owner) || claimed != owner {
+        return Err("the request names a session the calling sandbox does not serve");
+    }
+    Ok(owner)
+}
+
 #[cfg(test)]
 // tests drive a live system; wall clock/OS entropy here is input, not a decision source (ADR 0098 D1)
 #[allow(clippy::disallowed_methods)]
@@ -1874,6 +1916,35 @@ mod tests {
     use engram_core::traits::SandboxBackend;
 
     use crate::test_support::sim_state;
+
+    /// Store a session policy that holds `sources`: the refresh route mints
+    /// only a source the session's policy holds.
+    async fn hold_sources(
+        meta: &engram_sim::SimMetadataStore,
+        session: SessionId,
+        sources: &[engram_core::types::integration::CredentialMintSource],
+    ) {
+        let policy = engram_core::types::IntegrationPolicy {
+            injects: sources
+                .iter()
+                .map(|source| engram_core::types::IntegrationInject {
+                    hosts: vec!["api.example.com".into()],
+                    header_name: "Authorization".into(),
+                    header_template: "Bearer {}".into(),
+                    secret_ref: String::new(),
+                    mint_source: Some(source.clone()),
+                    session_value: None,
+                    methods: vec![],
+                    path_globs: vec![],
+                    graphql_operation: String::new(),
+                    graphql_field: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&policy).unwrap();
+        meta.with_db_mut(|db| db.session_integration_policy.insert(session, json));
+    }
 
     #[tokio::test]
     async fn refresh_requires_a_bound_nonterminal_session() {
@@ -1897,6 +1968,21 @@ mod tests {
             })
             .await
             .unwrap();
+        hold_sources(
+            &meta,
+            session,
+            &[
+                CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "github".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "test-connection".into(),
+                    provider: "gcp".into(),
+                },
+            ],
+        )
+        .await;
         let host = HostId::from(uuid::Uuid::from_u128(1));
         let other = HostId::from(uuid::Uuid::from_u128(2));
         let missing = SessionId::from(uuid::Uuid::from_u128(3));
@@ -2015,6 +2101,29 @@ mod tests {
             .unwrap();
         let host = HostId::from(uuid::Uuid::from_u128(1));
         meta.assign_session_host(session, Some(host)).await.unwrap();
+        hold_sources(
+            &meta,
+            session,
+            &[
+                CredentialMintSource::Federated {
+                    connection_id: "conn-new".into(),
+                    provider: "gcp".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "conn-old".into(),
+                    provider: "gcp".into(),
+                },
+                CredentialMintSource::OauthConnector {
+                    connection_id: "conn-linear".into(),
+                    provider: "linear".into(),
+                },
+                CredentialMintSource::Connection {
+                    connection_id: "conn-github".into(),
+                    provider: "github".into(),
+                },
+            ],
+        )
+        .await;
         let call = |mint_source| {
             refresh_inject(
                 State(state.clone()),
@@ -2074,6 +2183,15 @@ mod tests {
         ] {
             assert!(matches!(call(local).await, Err(ApiError::BadRequest(_))));
         }
+        // A source the session's policy does not hold is refused outright.
+        assert!(matches!(
+            call(CredentialMintSource::Federated {
+                connection_id: "conn-elsewhere".into(),
+                provider: "gcp".into(),
+            })
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
         assert_eq!(broker.requests().len(), 2);
     }
 

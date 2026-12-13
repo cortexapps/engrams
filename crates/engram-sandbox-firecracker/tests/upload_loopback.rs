@@ -1,5 +1,6 @@
 //! ADR 0026: end-to-end FC test for the in-guest artifact-upload vsock
-//! bridge.
+//! bridge, and for the per-VM credential-control listener (ADR 0023) on
+//! the same booted VM.
 //!
 //! Boots a real microVM with `engram-agentd` baked in, registers an
 //! `UploadSink` on the backend (mirroring what the coordinator wires in
@@ -18,8 +19,11 @@
 //! crossed the wire intact — including a payload LARGER than the 16 MiB
 //! single-frame cap, exercising the post-header streaming path.
 //!
+//! The sink also records the sandbox id the backend passes with each
+//! dial: the coordinator authorizes the upload as that VM's session.
+//!
 //! Heavy test (~30 s on the dev VM). Same preconditions as
-//! `forge_loopback`; canonical entry point is
+//! `baked_harness_loopback`; canonical entry point is
 //! `scripts/run-boot-test.sh upload_loopback`.
 
 #![cfg(target_os = "linux")]
@@ -35,7 +39,10 @@ use engram_core::traits::sandbox::SandboxBackend;
 use engram_core::types::ids::SandboxId;
 use engram_core::types::ids::SessionId;
 use engram_core::types::sandbox::{CpuLimit, DiskLimit, ExecRequest, MemoryLimit, SandboxSpec};
-use engram_harness_proto::{read_msg, write_msg, UploadOp, UploadRequest, UploadResponse};
+use engram_harness_proto::{
+    read_msg, write_msg, ForgeOp, ForgeRequest, ForgeResponse, UploadOp, UploadRequest,
+    UploadResponse,
+};
 use engram_rootfs_materializer::{InitInjection, Transport};
 use engram_sandbox_firecracker::{FirecrackerBackend, FirecrackerConfig, ENGRAM_AGENTD_PORT};
 use parking_lot::Mutex;
@@ -105,17 +112,17 @@ async fn share_file_round_trips_over_vsock() {
     cfg.default_boot_args = "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/engram-init".into();
     let backend = FirecrackerBackend::new(work.path(), cfg);
 
-    // Captured by the sink for post-run assertions: broker token, ext,
-    // advertised size, and the full streamed body.
+    // Captured by the sink for post-run assertions: the calling sandbox,
+    // ext, advertised size, and the full streamed body.
     struct Captured {
-        token: String,
+        caller: SandboxId,
         ext: String,
         size_bytes: u64,
         body: Vec<u8>,
     }
     let captured: Arc<Mutex<Option<Captured>>> = Arc::new(Mutex::new(None));
     let captured_sink = captured.clone();
-    let sink: engram_core::traits::UploadSink = Arc::new(move |stream| {
+    let sink: engram_core::traits::UploadSink = Arc::new(move |caller, stream| {
         let captured = captured_sink.clone();
         tokio::spawn(async move {
             let (mut read_half, mut write_half) = tokio::io::split(stream);
@@ -140,7 +147,7 @@ async fn share_file_round_trips_over_vsock() {
                 return;
             }
             *captured.lock() = Some(Captured {
-                token: header.broker_token.clone(),
+                caller,
                 ext,
                 size_bytes,
                 body,
@@ -154,6 +161,28 @@ async fn share_file_round_trips_over_vsock() {
         });
     });
     backend.set_upload_sink(sink);
+
+    // The credential-control listener (vsock 1028): the sink records the
+    // calling sandbox and each request it is handed, and answers it.
+    let forge_seen: Arc<Mutex<Vec<(SandboxId, ForgeOp)>>> = Arc::new(Mutex::new(Vec::new()));
+    let forge_seen_sink = forge_seen.clone();
+    let forge_sink: engram_core::traits::ForgeSink = Arc::new(move |caller, mut stream| {
+        let seen = forge_seen_sink.clone();
+        tokio::spawn(async move {
+            let Ok(req) = read_msg::<_, ForgeRequest>(&mut stream).await else {
+                return;
+            };
+            seen.lock().push((caller, req.op));
+            let _ = write_msg(
+                &mut stream,
+                &ForgeResponse::Error {
+                    message: "no credential bound".into(),
+                },
+            )
+            .await;
+        });
+    });
+    backend.set_forge_sink(forge_sink);
 
     let spec = SandboxSpec {
         image: "upload-loopback-test".into(),
@@ -185,7 +214,6 @@ async fn share_file_round_trips_over_vsock() {
     let session_id = SessionId::new();
     let mut exec_env = HashMap::new();
     exec_env.insert("ENGRAM_SESSION_ID".to_string(), session_id.to_string());
-    exec_env.insert("ENGRAM_UPLOAD_TOKEN".to_string(), "utok-xyz789".to_string());
     exec_env.insert("ENGRAM_TRANSPORT".to_string(), "vsock".to_string());
     // 20 MiB: PNG magic header + zero fill. `head -c` makes the size exact.
     let make_and_share = "set -e; \
@@ -224,8 +252,8 @@ async fn share_file_round_trips_over_vsock() {
 
     let got = captured.lock().take().expect("sink captured the upload");
     assert_eq!(
-        got.token, "utok-xyz789",
-        "broker token crossed the wire intact"
+        got.caller, sandbox_id,
+        "the sink is told which sandbox dialled"
     );
     assert_eq!(got.ext, "png");
     assert_eq!(
@@ -238,6 +266,34 @@ async fn share_file_round_trips_over_vsock() {
         "full body streamed past the 16 MiB frame cap"
     );
     assert_eq!(&got.body[..8], b"\x89PNG\r\n\x1a\n", "PNG magic preserved");
+
+    // Dial the VM's credential-control listener the way Firecracker hands
+    // it a guest connection, and send an OAuth cache fetch.
+    let manifest = engram_sandbox_firecracker::sandbox_manifest::read_manifest(
+        &engram_sandbox_firecracker::sandbox_manifest::manifest_path(work.path(), sandbox_id),
+    )
+    .expect("sandbox manifest");
+    let forge_uds = engram_sandbox_firecracker::forge_uds_for(&manifest.firecracker.vsock_uds_base);
+    let mut conn = tokio::net::UnixStream::connect(&forge_uds)
+        .await
+        .expect("dial the credential-control listener");
+    write_msg(
+        &mut conn,
+        &ForgeRequest {
+            session_id,
+            broker_token: String::new(),
+            op: ForgeOp::FetchOAuthCredential,
+        },
+    )
+    .await
+    .expect("send the request");
+    let reply: ForgeResponse = read_msg(&mut conn).await.expect("read the reply");
+    assert!(matches!(reply, ForgeResponse::Error { .. }), "{reply:?}");
+    assert_eq!(
+        *forge_seen.lock(),
+        vec![(sandbox_id, ForgeOp::FetchOAuthCredential)],
+        "the sink gets the VM the connection came from"
+    );
 
     backend.destroy(sandbox_id).await.expect("destroy sandbox");
 }

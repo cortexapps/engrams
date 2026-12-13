@@ -262,12 +262,12 @@ async fn dropping_stalled_file_response_drops_host_source() {
         .unwrap();
 }
 
-// These bytes come directly from ec526661, before managed authority was added.
-const OLD_POLICY: &[u8] = include_bytes!(
-    "../../engram-protocol/tests/golden/ordinary_v38/session_egress_policy_minted.bin"
+// The ordinary v40 payloads come from 06652536 without managed authority.
+const ORDINARY_POLICY: &[u8] = include_bytes!(
+    "../../engram-protocol/tests/golden/ordinary_v40/session_egress_policy_minted.bin"
 );
-const OLD_AGENT: &[u8] =
-    include_bytes!("../../engram-protocol/tests/golden/ordinary_v38/agent_spec.bin");
+const ORDINARY_AGENT: &[u8] =
+    include_bytes!("../../engram-protocol/tests/golden/ordinary_v40/agent_spec.bin");
 
 #[tokio::test]
 async fn current_wire_preserves_existing_policy_bytes_and_fence() {
@@ -283,8 +283,8 @@ async fn current_wire_preserves_existing_policy_bytes_and_fence() {
     .unwrap();
     let message = StartAgentRequest {
         sandbox_id: expected.sandbox_id.as_uuid().as_bytes().to_vec(),
-        agent_bincode: OLD_AGENT.to_vec(),
-        policy_bincode: OLD_POLICY.to_vec(),
+        agent_bincode: ORDINARY_AGENT.to_vec(),
+        policy_bincode: ORDINARY_POLICY.to_vec(),
         session_id: expected.session_id.as_uuid().as_bytes().to_vec(),
         fencing_epoch: 7,
     };
@@ -305,11 +305,14 @@ async fn current_wire_preserves_existing_policy_bytes_and_fence() {
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0].sandbox, expected.sandbox_id);
         assert_eq!(starts[0].policy, expected);
-        assert_eq!(bincode::serialize(&starts[0].agent).unwrap(), OLD_AGENT);
+        assert_eq!(
+            bincode::serialize(&starts[0].agent).unwrap(),
+            ORDINARY_AGENT
+        );
         assert_eq!(starts[0].fence.session_id, expected.session_id);
         assert_eq!(starts[0].fence.epoch, 7);
     }
-    for version in ["0", "38", "43", "unknown"] {
+    for version in ["0", "38", "39", "43", "unknown"] {
         assert_eq!(
             client
                 .start_agent(request(message.clone(), version))
@@ -320,8 +323,8 @@ async fn current_wire_preserves_existing_policy_bytes_and_fence() {
         );
     }
     for bad_bytes in [
-        OLD_POLICY[..OLD_POLICY.len() - 1].to_vec(),
-        [OLD_POLICY, &[0]].concat(),
+        ORDINARY_POLICY[..ORDINARY_POLICY.len() - 1].to_vec(),
+        [ORDINARY_POLICY, &[0]].concat(),
         include_bytes!("../../engram-protocol/tests/golden/session_egress_policy_managed.bin")
             .to_vec(),
     ] {
