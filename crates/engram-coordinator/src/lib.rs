@@ -147,6 +147,9 @@ pub struct Coordinator {
 }
 
 impl Coordinator {
+    pub const DRAIN_POLICY: engram_upgrade_drain::DrainPolicy =
+        engram_upgrade_drain::DrainPolicy::for_durability(Lifecycle::DURABLE);
+
     pub async fn run(self) -> Result<(), CoordinatorError> {
         let cfg = self.cfg;
         let app = AppState::new_with_registry(cfg.clone(), self.services, self.host_registry);

@@ -122,7 +122,7 @@ schemars = "1.2"
 engram-core = { path = "crates/engram-core" }
 engram-ids = { path = "crates/engram-ids" }
 engram-protocol = { path = "crates/engram-protocol" }
-engram-upgrade-drain = { path = "crates/engram-upgrade-drain", default-features = false }
+engram-upgrade-drain = { path = "crates/engram-upgrade-drain" }
 engram-postgres = { path = "crates/engram-postgres" }
 engram-coordinator = { path = "crates/engram-coordinator" }
 engram-sim = { path = "crates/engram-sim" }

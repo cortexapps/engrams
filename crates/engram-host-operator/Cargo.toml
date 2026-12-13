@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [features]
 default = ["durability"]
-durability = ["engram-upgrade-drain/durability"]
+durability = []
 
 [dependencies]
 engram-core.workspace = true

@@ -9,10 +9,6 @@ description = "The drain before an upgrade whose host agents cannot adopt the ru
 [lints]
 workspace = true
 
-[features]
-default = ["durability"]
-durability = []
-
 [dependencies]
 engram-core.workspace = true
 engram-protocol.workspace = true

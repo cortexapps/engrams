@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [features]
 default = ["durability", "integrations", "harness", "embedded-host"]
-durability = ["engram-host-agent?/durability", "engram-upgrade-drain/durability"]
+durability = ["engram-host-agent?/durability"]
 integrations = ["engram-host-agent?/integrations", "dep:engram-git-github", "dep:reqwest"]
 harness = [
     "engram-host-agent?/harness",

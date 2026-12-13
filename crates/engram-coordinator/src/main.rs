@@ -291,7 +291,7 @@ async fn main() -> Result<(), CoordinatorError> {
 
     // The chart's pre-upgrade hook runs this image with `upgrade-drain`.
     if std::env::args().nth(1).as_deref() == Some("upgrade-drain") {
-        engram_upgrade_drain::run_from_env().await?;
+        engram_upgrade_drain::run_from_env(engram_coordinator::Coordinator::DRAIN_POLICY).await?;
         return Ok(());
     }
 
