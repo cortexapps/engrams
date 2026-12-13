@@ -11,11 +11,11 @@ use engram_core::types::sandbox::SessionFileSpec;
 use engram_protocol::app;
 use futures::StreamExt as _;
 use tonic::{Request, Response, Status};
-#[cfg(feature = "harness")]
-use tracing::Instrument as _;
 
 use super::{auth, into_status, parse_session_id, BoxStream};
 use crate::state::SharedState;
+
+use super::{session_agent as agent, session_persistence as persistence};
 
 /// Chunk size for `GetArtifact` body frames — 64 KiB keeps messages well
 /// under the default 4 MiB tonic limit while staying efficient.
@@ -109,39 +109,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::SendPromptRequest>,
     ) -> Result<Response<app::SendPromptResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "harness"))]
-        {
-            Err(Status::unimplemented("agent execution is unavailable"))
-        }
-        #[cfg(feature = "harness")]
-        {
-            let span = tracing::info_span!(
-                "coord.send_prompt",
-                session_id = %req.get_ref().session_id,
-                prompt_id = %req.get_ref().prompt_id,
-            );
-            engram_protocol::grpc_client::link_remote_parent(&span, &req);
-            async move {
-                let r = req.into_inner();
-                let id = parse_session_id(&r.session_id)?;
-                let note = crate::api::prompt::send_prompt_core(
-                    &self.state,
-                    id,
-                    r.prompt_id,
-                    r.text,
-                    r.harness_mode,
-                    crate::api::prompt::PromptDelivery::Enqueue,
-                )
-                .await
-                .map_err(into_status)?;
-                Ok(Response::new(app::SendPromptResponse {
-                    session_id: id.to_string(),
-                    note: note.to_string(),
-                }))
-            }
-            .instrument(span)
-            .await
-        }
+        agent::send_prompt(&self.state, req).await
     }
 
     async fn edit_queued_prompt(
@@ -149,23 +117,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::EditQueuedPromptRequest>,
     ) -> Result<Response<app::EditQueuedPromptResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "harness"))]
-        {
-            Err(Status::unimplemented("agent execution is unavailable"))
-        }
-        #[cfg(feature = "harness")]
-        {
-            let r = req.into_inner();
-            let id = parse_session_id(&r.session_id)?;
-            let note =
-                crate::api::prompt::edit_queued_prompt_core(&self.state, id, r.prompt_id, r.text)
-                    .await
-                    .map_err(into_status)?;
-            Ok(Response::new(app::EditQueuedPromptResponse {
-                session_id: id.to_string(),
-                note: note.to_string(),
-            }))
-        }
+        agent::edit_queued_prompt(&self.state, req).await
     }
 
     async fn dequeue_queued_prompt(
@@ -173,22 +125,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::DequeueQueuedPromptRequest>,
     ) -> Result<Response<app::DequeueQueuedPromptResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "harness"))]
-        {
-            Err(Status::unimplemented("agent execution is unavailable"))
-        }
-        #[cfg(feature = "harness")]
-        {
-            let r = req.into_inner();
-            let id = parse_session_id(&r.session_id)?;
-            let note = crate::api::prompt::dequeue_queued_prompt_core(&self.state, id, r.prompt_id)
-                .await
-                .map_err(into_status)?;
-            Ok(Response::new(app::DequeueQueuedPromptResponse {
-                session_id: id.to_string(),
-                note: note.to_string(),
-            }))
-        }
+        agent::dequeue_queued_prompt(&self.state, req).await
     }
 
     async fn complete_tool_call(
@@ -196,27 +133,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::CompleteToolCallRequest>,
     ) -> Result<Response<app::CompleteToolCallResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "harness"))]
-        {
-            Err(Status::unimplemented("agent execution is unavailable"))
-        }
-        #[cfg(feature = "harness")]
-        {
-            let r = req.into_inner();
-            let id = parse_session_id(&r.session_id)?;
-            let note = crate::api::prompt::complete_tool_call_core(
-                &self.state,
-                id,
-                r.tool_call_id,
-                r.result_json,
-            )
-            .await
-            .map_err(into_status)?;
-            Ok(Response::new(app::CompleteToolCallResponse {
-                session_id: id.to_string(),
-                note: note.to_string(),
-            }))
-        }
+        agent::complete_tool_call(&self.state, req).await
     }
 
     async fn interrupt(
@@ -224,22 +141,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::InterruptRequest>,
     ) -> Result<Response<app::InterruptResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "harness"))]
-        {
-            Err(Status::unimplemented("agent execution is unavailable"))
-        }
-        #[cfg(feature = "harness")]
-        {
-            let r = req.into_inner();
-            let id = parse_session_id(&r.session_id)?;
-            let note = crate::api::interrupt::interrupt_core(&self.state, id, &r.source)
-                .await
-                .map_err(into_status)?;
-            Ok(Response::new(app::InterruptResponse {
-                session_id: id.to_string(),
-                note: note.to_string(),
-            }))
-        }
+        agent::interrupt(&self.state, req).await
     }
 
     type StreamEventsStream = BoxStream<app::SessionEvent>;
@@ -616,23 +518,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::SnapshotRequest>,
     ) -> Result<Response<app::SnapshotResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "durability"))]
-        {
-            Err(Status::unimplemented("session persistence is unavailable"))
-        }
-        #[cfg(feature = "durability")]
-        {
-            let id = parse_session_id(&req.get_ref().session_id)?;
-            let resp = crate::durability::snapshot_core(&self.state, id)
-                .await
-                .map_err(into_status)?;
-            Ok(Response::new(app::SnapshotResponse {
-                session_id: id.to_string(),
-                snapshot_id: resp.snapshot_id,
-                size_bytes: resp.size_bytes,
-                note: resp.note.to_string(),
-            }))
-        }
+        persistence::snapshot(&self.state, req).await
     }
 
     /// ADR 0065: ensure the ephemeral in-guest browser stack is up and return
@@ -713,23 +599,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::ResumeRequest>,
     ) -> Result<Response<app::ResumeResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "durability"))]
-        {
-            Err(Status::unimplemented("session persistence is unavailable"))
-        }
-        #[cfg(feature = "durability")]
-        {
-            let id = parse_session_id(&req.get_ref().session_id)?;
-            let resp = crate::api::snapshot::resume_core(&self.state, id)
-                .await
-                .map_err(into_status)?;
-            Ok(Response::new(app::ResumeResponse {
-                session_id: id.to_string(),
-                snapshot_id: resp.snapshot_id,
-                size_bytes: resp.size_bytes,
-                note: resp.note.to_string(),
-            }))
-        }
+        persistence::resume(&self.state, req).await
     }
 
     async fn pause_session(
@@ -737,21 +607,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::PauseSessionRequest>,
     ) -> Result<Response<app::PauseSessionResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "durability"))]
-        {
-            Err(Status::unimplemented("session persistence is unavailable"))
-        }
-        #[cfg(feature = "durability")]
-        {
-            let id = parse_session_id(&req.get_ref().session_id)?;
-            let result = crate::api::admin::pause_session_core(&self.state, id)
-                .await
-                .map_err(into_status)?;
-            Ok(Response::new(app::PauseSessionResponse {
-                session_id: result.session_id.to_string(),
-                note: result.note.to_string(),
-            }))
-        }
+        persistence::pause_session(&self.state, req).await
     }
 
     async fn resume_session(
@@ -759,21 +615,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::ResumeSessionRequest>,
     ) -> Result<Response<app::ResumeSessionResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "durability"))]
-        {
-            Err(Status::unimplemented("session persistence is unavailable"))
-        }
-        #[cfg(feature = "durability")]
-        {
-            let id = parse_session_id(&req.get_ref().session_id)?;
-            let result = crate::api::admin::resume_session_core(&self.state, id)
-                .await
-                .map_err(into_status)?;
-            Ok(Response::new(app::ResumeSessionResponse {
-                session_id: result.session_id.to_string(),
-                note: result.note.to_string(),
-            }))
-        }
+        persistence::resume_session(&self.state, req).await
     }
 
     async fn evict_local(
@@ -781,18 +623,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::EvictLocalRequest>,
     ) -> Result<Response<app::EvictLocalResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "durability"))]
-        {
-            Err(Status::unimplemented("session persistence is unavailable"))
-        }
-        #[cfg(feature = "durability")]
-        {
-            let id = parse_session_id(&req.get_ref().session_id)?;
-            crate::api::snapshot::evict_local_core(&self.state, id)
-                .await
-                .map_err(into_status)?;
-            Ok(Response::new(app::EvictLocalResponse {}))
-        }
+        persistence::evict_local(&self.state, req).await
     }
 
     async fn evict_idle(
@@ -800,21 +631,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::EvictIdleRequest>,
     ) -> Result<Response<app::EvictIdleResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "durability"))]
-        {
-            Err(Status::unimplemented("session persistence is unavailable"))
-        }
-        #[cfg(feature = "durability")]
-        {
-            let id = parse_session_id(&req.get_ref().session_id)?;
-            let result = crate::api::admin::evict_idle_core(&self.state, id)
-                .await
-                .map_err(into_status)?;
-            Ok(Response::new(app::EvictIdleResponse {
-                session_id: result.session_id.to_string(),
-                status: result.status.to_string(),
-            }))
-        }
+        persistence::evict_idle(&self.state, req).await
     }
 
     async fn list_checkpoints(
@@ -822,25 +639,7 @@ impl app::session_service_server::SessionService for AppSessionService {
         req: Request<app::ListCheckpointsRequest>,
     ) -> Result<Response<app::ListCheckpointsResponse>, Status> {
         self.auth.check(&req)?;
-        #[cfg(not(feature = "durability"))]
-        {
-            Err(Status::unimplemented("session persistence is unavailable"))
-        }
-        #[cfg(feature = "durability")]
-        {
-            let id = parse_session_id(&req.get_ref().session_id)?;
-            let summaries = crate::api::sessions_inspect::checkpoints_core(&self.state, id)
-                .await
-                .map_err(into_status)?;
-            let proto_checkpoints = summaries
-                .into_iter()
-                .map(super::convert::checkpoint_summary_to_proto)
-                .collect();
-            Ok(Response::new(app::ListCheckpointsResponse {
-                session_id: id.to_string(),
-                checkpoints: proto_checkpoints,
-            }))
-        }
+        persistence::list_checkpoints(&self.state, req).await
     }
 
     type GetArtifactStream = BoxStream<app::GetArtifactResponse>;

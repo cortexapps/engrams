@@ -1,14 +1,4 @@
-//! Orchestrator-facing app gRPC surface (ADR 0051 §2.3). Lives beside
-//! the axum API during the migration; the axum web routes retire in
-//! Phase 5.
-//!
-//! Task 8 scaffold: every RPC answers `Code::Unimplemented`. Tasks
-//! 10-13 replace the stubs service-by-service with extract-and-delegate
-//! implementations over the same `AppState` the axum handlers use.
-//! The caller is a single trusted service (the orchestrator),
-//! authenticated per-RPC by a static bearer ([`auth::BearerAuth`],
-//! ADR 0051 §5 — fail closed when no tokens are configured); per-user
-//! authz lives over there, not here.
+//! Each app RPC authenticates the calling service before it decodes or dispatches work.
 
 pub mod auth;
 mod convert;
@@ -28,6 +18,16 @@ mod oauth;
 mod org_secret;
 mod port_relay;
 mod session;
+#[cfg(feature = "harness")]
+mod session_agent;
+#[cfg(not(feature = "harness"))]
+use session_unavailable::session_agent;
+#[cfg(feature = "durability")]
+mod session_persistence;
+#[cfg(not(feature = "durability"))]
+use session_unavailable::session_persistence;
+#[cfg(not(all(feature = "harness", feature = "durability")))]
+mod session_unavailable;
 mod shell_relay;
 
 use std::pin::Pin;
@@ -427,34 +427,9 @@ mod into_status_tests {
 
 #[cfg(test)]
 mod convention {
-    //! Source-scan guard for the fail-closed auth convention (ADR 0051
-    //! §5): EVERY app-gRPC RPC body must begin with `self.auth.check(&req)?`
-    //! before it does anything else. The service impls hand-roll
-    //! that line in each method (no tower layer — see `auth::BearerAuth`),
-    //! so nothing structural stops a future RPC from silently skipping it.
-    //! This test counts, in the source, one auth check per `async fn` and
-    //! fails loudly if they ever diverge.
-    //!
-    //! A second test enumerates every `.rs` file under `src/grpc_app/` at
-    //! runtime and asserts each is either in `SOURCES` (scanned for auth)
-    //! or in `NON_RPC_HELPERS` (explicitly allowlisted non-RPC files). The
-    //! allowlisted files are additionally checked to contain no `_server::`
-    //! token — a service-impl token in a helper file defeats the point of
-    //! the allowlist.
-    //!
-    //! ==========================================================
-    //! IMPLEMENTERS, READ THIS — Tasks 10-13 rewrite all 43 stub
-    //! bodies and WILL split the services into per-file modules.
-    //! When you add a new file under `src/grpc_app/` that holds RPC
-    //! `async fn`s, ADD IT to `SOURCES` below (one `include_str!`
-    //! line per file). The scan only sees files listed here; a new
-    //! service file that isn't listed is invisible to this guard and
-    //! its missing auth checks will NOT be caught.
-    //! ==========================================================
+    //! Every service method checks the bearer before dispatch. The inventory
+    //! also rejects service implementations in files marked as helpers.
 
-    /// Every grpc_app source file that contains RPC `async fn`s. Each
-    /// entry is `include_str!`'d and scanned. Append new per-service
-    /// files here as Tasks 10-13 split them out of `mod.rs`.
     const SOURCES: &[(&str, &str)] = &[
         ("mod.rs", include_str!("mod.rs")),
         ("session.rs", include_str!("session.rs")),
@@ -476,7 +451,13 @@ mod convention {
     /// test below enforces this. Files here are additionally checked to
     /// contain no `_server::` token (a service-impl token in a helper
     /// file would defeat the allowlist).
-    const NON_RPC_HELPERS: &[&str] = &["convert.rs", "auth.rs"];
+    const NON_RPC_HELPERS: &[&str] = &[
+        "convert.rs",
+        "auth.rs",
+        "session_agent.rs",
+        "session_persistence.rs",
+        "session_unavailable.rs",
+    ];
 
     /// The auth line that must open every RPC body. The trailing `;` is
     /// load-bearing: it distinguishes a real call site from the prose
@@ -582,5 +563,60 @@ mod convention {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, not(all(feature = "harness", feature = "durability"))))]
+mod unavailable_tests {
+    use super::{auth::BearerAuth, AppSessionService};
+    use engram_protocol::app::session_service_server::SessionService;
+    use std::sync::Arc;
+    use tonic::{Code, Request};
+
+    #[tokio::test]
+    async fn optional_methods_authenticate_before_rejecting_an_empty_request() {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let service = AppSessionService {
+            auth: Arc::new(BearerAuth::new(vec!["machine".into()])),
+            state: crate::test_support::sim_state(meta, clock),
+        };
+        macro_rules! rejects {
+            ($message:literal, $($method:ident),+ $(,)?) => {
+                $(
+                    let unauthenticated = service.$method(Request::new(Default::default()))
+                        .await.unwrap_err();
+                    assert_eq!(unauthenticated.code(), Code::Unauthenticated);
+                    let mut req = Request::new(Default::default());
+                    req.metadata_mut().insert("authorization", "Bearer machine".parse().unwrap());
+                    let status = service.$method(req).await.unwrap_err();
+                    assert_eq!(status.code(), Code::Unimplemented);
+                    assert_eq!(status.message(), $message);
+                )+
+            }
+        }
+        #[cfg(not(feature = "harness"))]
+        rejects!(
+            "agent execution is unavailable",
+            send_prompt,
+            edit_queued_prompt,
+            dequeue_queued_prompt,
+            complete_tool_call,
+            interrupt
+        );
+        #[cfg(not(feature = "durability"))]
+        rejects!(
+            "session persistence is unavailable",
+            snapshot,
+            resume,
+            pause_session,
+            resume_session,
+            evict_local,
+            evict_idle,
+            list_checkpoints
+        );
     }
 }
