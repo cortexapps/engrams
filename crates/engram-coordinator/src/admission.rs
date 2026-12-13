@@ -163,3 +163,176 @@ mod tests {
         assert!(validate_policy(Some(&policy)).is_err());
     }
 }
+
+#[cfg(test)]
+#[cfg(not(any(feature = "durability", feature = "harness", feature = "integrations")))]
+mod stored_tests {
+    use super::*;
+    use engram_core::{session::SessionMode, BindingDisposition, SandboxId, SessionSpec};
+    use std::sync::Arc;
+
+    async fn check_adoption(state: SharedState) {
+        let meta = &state.services.meta;
+        let create = |mode| {
+            meta.create_session(SessionSpec {
+                image: "test:v1".into(),
+                mode,
+            })
+        };
+        let id = create(SessionMode::DevVm).await.unwrap();
+        meta.transition_session_created(id, SandboxId::from(state.services.entropy.uuid()))
+            .await
+            .unwrap();
+        meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+            .await
+            .unwrap();
+        check_stored(&state).await.unwrap();
+
+        let agent = create(SessionMode::Agent).await.unwrap();
+        assert!(
+            matches!(check_stored(&state).await, Err(ApiError::Conflict(message)) if message.contains("agent execution"))
+        );
+        meta.transition_session(agent, SessionState::Failed, BindingDisposition::Detach)
+            .await
+            .unwrap();
+        check_stored(&state).await.unwrap();
+
+        meta.transition_session(id, SessionState::Idle, BindingDisposition::Detach)
+            .await
+            .unwrap();
+        assert!(
+            matches!(check_stored(&state).await, Err(ApiError::Conflict(message)) if message.contains("durability"))
+        );
+        assert_eq!(
+            meta.get_session(id).await.unwrap().status,
+            SessionState::Idle
+        );
+    }
+
+    #[tokio::test]
+    async fn check_stored_sim() {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        check_adoption(crate::test_support::sim_state(meta, clock)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ENGRAM_TEST_DATABASE_URL"]
+    async fn check_stored_postgres() {
+        let db = engram_testkit::pg::fresh_db().await.expect("test database");
+        let clock = engram_sim::ManualClock::new();
+        let store = db
+            .store
+            .with_clock(clock.clone())
+            .with_entropy(Arc::new(engram_sim::SimEntropy::seeded(1)));
+        check_adoption(crate::test_support::sim_state(Arc::new(store), clock)).await;
+    }
+
+    fn minimal_coordinator(url: &str, path: &std::path::Path) -> tokio::process::Command {
+        let binary =
+            std::env::var("ENGRAM_TEST_COORDINATOR_BIN").expect("minimal coordinator path");
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.kill_on_drop(true)
+            .env_clear()
+            .env("DATABASE_URL", url)
+            .env("ENGRAM_LOCAL_PATH", path)
+            .env("ENGRAM_MAX_LIFETIME_SECS", "60")
+            .env(
+                "ENGRAM_KEK_MASTER_KEY",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )
+            .env("ENGRAM_AUTH_TOKENS", "test")
+            .env("ENGRAM_APP_GRPC_TOKENS", "test")
+            .env("ENGRAM_METRICS_ADDR", "127.0.0.1:0")
+            .env("ENGRAM_APP_GRPC_ADDR", "127.0.0.1:0")
+            .env("ENGRAM_BIND_ADDR", "127.0.0.1:0");
+        cmd
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ENGRAM_TEST_DATABASE_URL and a standalone minimal coordinator"]
+    async fn minimal_binary_rejects_an_agent_database() {
+        let db = engram_testkit::pg::fresh_db().await.expect("test database");
+        use engram_core::traits::MetadataStore;
+        let id = db
+            .store
+            .create_session(SessionSpec {
+                image: "test:v1".into(),
+                mode: SessionMode::Agent,
+            })
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = minimal_coordinator(&db.url, dir.path());
+        let output = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+            .await
+            .expect("admission must finish during startup")
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            error.contains("stored session requires agent execution"),
+            "{error}"
+        );
+        assert_eq!(
+            db.store.get_session(id).await.unwrap().status,
+            SessionState::Pending
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ENGRAM_TEST_DATABASE_URL and a standalone minimal coordinator"]
+    async fn minimal_binary_expires_a_session_after_restart() {
+        use engram_core::traits::MetadataStore;
+        let db = engram_testkit::pg::fresh_db().await.expect("test database");
+        let store = db
+            .store
+            .with_clock(engram_sim::SimClock::at(chrono::DateTime::UNIX_EPOCH));
+        let id = store
+            .create_session(SessionSpec {
+                image: "test:v1".into(),
+                mode: SessionMode::DevVm,
+            })
+            .await
+            .unwrap();
+        store
+            .transition_session_created(id, SandboxId::new())
+            .await
+            .unwrap();
+        store
+            .transition_session(id, SessionState::Active, BindingDisposition::Retain)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let started = store
+            .get_session(id)
+            .await
+            .unwrap()
+            .first_active_at
+            .unwrap();
+        let mut child = minimal_coordinator(&db.url, dir.path()).spawn().unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let row = store.get_session(id).await.unwrap();
+                if row.status.is_terminal() {
+                    return row;
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "coordinator exited before expiry"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("session did not expire");
+        child.kill().await.unwrap();
+        assert_eq!(ended.status, SessionState::Completed);
+        assert_eq!(ended.first_active_at, Some(started));
+        assert!(ended.terminated_at.is_some());
+        assert!(ended.sandbox_id.is_none());
+    }
+}

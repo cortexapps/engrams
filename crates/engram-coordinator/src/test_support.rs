@@ -9,7 +9,7 @@ use crate::{
 use std::sync::Arc;
 
 pub(crate) fn sim_state(
-    meta: Arc<engram_sim::SimMetadataStore>,
+    meta: Arc<dyn engram_core::traits::MetadataStore>,
     clock: Arc<engram_sim::ManualClock>,
 ) -> SharedState {
     let blob = Arc::new(engram_sim::MemBlobStorage::new());

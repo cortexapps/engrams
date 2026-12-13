@@ -439,6 +439,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       # Install protoc via apt: arduino/setup-protoc@v3 with a pinned
       # version *still* called the GH releases API to validate and
       # 401'd with "Bad credentials" on a not-rare-enough fraction
@@ -524,12 +526,20 @@ jobs:
         run: |
           packages=(-p engram-coordinator -p engram-host-agent -p engram-agentd
                     -p engram-egress-proxyd -p engram-host-operator -p engram-upgrade-drain)
-          cargo check "${packages[@]}" --no-default-features --bins
+          cargo clippy "${packages[@]}" --no-default-features --bins --lib -- -D warnings
           cargo nextest run "${packages[@]}" --no-default-features --lib
-          for feature in durability harness integrations embedded-host; do
-            cargo check -p engram-coordinator --no-default-features --features "$feature"
+          # Build without the test-only local host and process backend.
+          cargo build -p engram-coordinator --bin engram-coordinator --no-default-features
+          ENGRAM_TEST_COORDINATOR_BIN="$PWD/target/debug/engram-coordinator" \
+            cargo nextest run -p engram-coordinator --no-default-features --lib \
+              --run-ignored ignored-only admission::stored_tests
+          # Cover all six feature pairs in three mixed builds.
+          for feature in durability harness integrations embedded-host \
+              durability,harness,integrations embedded-host,harness,integrations embedded-host,durability; do
+            cargo clippy -p engram-coordinator --no-default-features --features "$feature" --bins --lib -- -D warnings
             cargo nextest run -p engram-coordinator --lib --no-default-features --features "$feature"
           done
+          echo "VM capability checks took ${SECONDS}s." >> "$GITHUB_STEP_SUMMARY"
 
       # Default (non-ignored) tests across the entire workspace. Mirrors
       # `just check`'s nextest pass — same speedup, same coverage. The
