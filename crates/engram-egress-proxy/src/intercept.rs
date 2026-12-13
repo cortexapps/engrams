@@ -168,7 +168,7 @@ impl std::fmt::Display for InterceptError {
             Self::CredentialUnavailable { header_name } => {
                 write!(
                     f,
-                    "the `{header_name}` credential for this host is unavailable; \
+                    "the `{header_name}` credential for this host is not available; \
                      the request was not sent"
                 )
             }
@@ -1063,7 +1063,7 @@ fn denial_message(error: &InterceptError) -> String {
         InterceptError::GraphqlRejected { reason } if *reason == GRAPHQL_NOT_PERMITTED => {
             grantable_denial(error)
         }
-        InterceptError::CredentialUnavailable { .. } => format!("{error}. Try again later."),
+        InterceptError::CredentialUnavailable { .. } => format!("{error}."),
         _ => format!("{error}. No integration grant permits this request."),
     }
 }
