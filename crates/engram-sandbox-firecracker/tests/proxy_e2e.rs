@@ -180,15 +180,21 @@ async fn fake_platform_metadata(hits: Arc<AtomicUsize>) -> SocketAddr {
     addr
 }
 
-/// Install a competing metadata rule before `host_startup`. The real GKE rule
-/// matches all non-eth0 bridge traffic; this test narrows it to the cold-path
-/// TAP so unrelated CI traffic cannot affect the assertion.
-fn install_platform_metadata_rule(port: u16) {
-    let output = std::process::Command::new("iptables")
+/// Comment on the competing metadata rule. Not an owned name, so
+/// `host_startup` keeps it.
+const PLATFORM_METADATA_COMMENT: &str = "test-platform-metadata";
+
+/// Install (`-A`) or check (`-C`) a competing metadata rule.
+/// The real GKE rule matches all non-eth0 bridge traffic; this test narrows
+/// it to the cold-path TAP so unrelated CI traffic cannot affect the
+/// assertion. Its comment is not an owned name, so `host_startup` keeps it,
+/// as it keeps the platform's own rule.
+fn platform_metadata_rule(action: &str, port: u16) -> std::process::Output {
+    std::process::Command::new("iptables")
         .args([
             "-t",
             "nat",
-            "-A",
+            action,
             "PREROUTING",
             "-i",
             "tap-engr-+",
@@ -205,10 +211,15 @@ fn install_platform_metadata_rule(port: u16) {
             "-m",
             "comment",
             "--comment",
-            "engram-test-platform-metadata",
+            PLATFORM_METADATA_COMMENT,
         ])
         .output()
-        .expect("install competing metadata rule");
+        .expect("iptables")
+}
+
+/// Install the competing metadata rule before `host_startup`.
+fn install_platform_metadata_rule(port: u16) {
+    let output = platform_metadata_rule("-A", port);
     assert!(
         output.status.success(),
         "install competing metadata rule: {}",
@@ -238,7 +249,8 @@ fn delete_stale_taps() {
     }
 }
 
-/// Cleanup any iptables rules left from a prior failed run.
+/// Cleanup any iptables rules left from a prior failed run: the
+/// host-agent's own (`engram-`) and this test's competing metadata rule.
 fn iptables_cleanup() {
     let saved = String::from_utf8(
         std::process::Command::new("iptables-save")
@@ -253,7 +265,7 @@ fn iptables_cleanup() {
             current_table = t.trim().to_string();
             continue;
         }
-        if !line.contains("engram-") {
+        if !line.contains("engram-") && !line.contains(PLATFORM_METADATA_COMMENT) {
             continue;
         }
         let Some(rest) = line.strip_prefix("-A ") else {
@@ -568,6 +580,10 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         }
     }
 
+    // Zero hits below mean something only while the competing rule is
+    // still in place: Engrams' redirect won by its position, not by
+    // removing it. Checked before the cleanup removes it.
+    let present = platform_metadata_rule("-C", platform_metadata_addr.port());
     let _ = backend.destroy(sandbox_id).await;
     delete_stale_taps();
     iptables_cleanup();
@@ -608,5 +624,9 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         platform_metadata_hits.load(Ordering::Relaxed),
         0,
         "the pre-existing platform metadata rule must not intercept Engrams VM traffic",
+    );
+    assert!(
+        present.status.success(),
+        "host_startup must keep another component's metadata rule"
     );
 }
