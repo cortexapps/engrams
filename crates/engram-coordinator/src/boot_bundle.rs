@@ -209,12 +209,11 @@ impl BootBundleCache {
 }
 
 #[cfg(test)]
-// tests drive a live system; wall clock/OS entropy here is input, not a decision source (ADR 0098 D1)
-#[allow(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use async_trait::async_trait;
+    use engram_core::traits::Entropy;
     use engram_core::types::{HostRecord, HostStatus};
     use engram_core::{HostId, MetaError};
 
@@ -223,11 +222,25 @@ pub(crate) mod tests {
     /// A `MetadataStore` that counts `get_enabled_image_any` / `get_snapshot`
     /// / `list_active_hosts` calls, so the cache-fill tests can assert a warm
     /// cache does zero I/O.
-    #[derive(Default)]
     struct CountingMeta {
+        clock: Arc<engram_sim::ManualClock>,
+        entropy: engram_sim::SimEntropy,
         enabled_image_calls: AtomicU32,
         snapshot_calls: AtomicU32,
         list_hosts_calls: AtomicU32,
+    }
+
+    fn fixture() -> (CountingMeta, BootBundleCache) {
+        let clock = engram_sim::ManualClock::new();
+        let cache = BootBundleCache::new(clock.clone());
+        let meta = CountingMeta {
+            clock,
+            entropy: engram_sim::SimEntropy::seeded(1),
+            enabled_image_calls: AtomicU32::new(0),
+            snapshot_calls: AtomicU32::new(0),
+            list_hosts_calls: AtomicU32::new(0),
+        };
+        (meta, cache)
     }
 
     fn test_image_config() -> ImageConfig {
@@ -237,9 +250,13 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    pub(crate) fn test_enabled_image(snapshot_id: engram_core::types::SnapshotId) -> EnabledImage {
+    pub(crate) fn test_enabled_image(
+        clock: &dyn Clock,
+        entropy: &dyn Entropy,
+        snapshot_id: engram_core::types::SnapshotId,
+    ) -> EnabledImage {
         EnabledImage {
-            id: uuid::Uuid::new_v4(),
+            id: entropy.uuid(),
             image_uri: "localhost:5001/demo:test".into(),
             image_config: test_image_config(),
             oci_defaults: Default::default(),
@@ -248,22 +265,25 @@ pub(crate) mod tests {
             base_snapshot_id: Some(snapshot_id),
             base_snapshot_disk_manifest: None,
             base_snapshot_memory_manifest: None,
-            last_refreshed_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            last_refreshed_at: clock.now_utc(),
+            created_at: clock.now_utc(),
             updated_at: None,
             soft_deleted_at: None,
         }
     }
 
-    pub(crate) fn test_snapshot(id: engram_core::types::SnapshotId) -> SnapshotRecord {
+    pub(crate) fn test_snapshot(
+        clock: &dyn Clock,
+        id: engram_core::types::SnapshotId,
+    ) -> SnapshotRecord {
         SnapshotRecord {
             id,
             session_id: None,
             host_id: None,
             image_version: "test".into(),
             size_bytes: 1024,
-            created_at: chrono::Utc::now(),
-            last_accessed_at: chrono::Utc::now(),
+            created_at: clock.now_utc(),
+            last_accessed_at: clock.now_utc(),
             swap_manifest: None,
             disk_manifest: None,
             memory_manifest: None,
@@ -478,8 +498,8 @@ pub(crate) mod tests {
             image_uri: &str,
         ) -> Result<Option<EnabledImage>, MetaError> {
             self.enabled_image_calls.fetch_add(1, Ordering::SeqCst);
-            let snapshot_id = engram_core::types::SnapshotId::new();
-            let mut img = test_enabled_image(snapshot_id);
+            let snapshot_id = engram_core::types::SnapshotId::from(self.entropy.uuid());
+            let mut img = test_enabled_image(self.clock.as_ref(), &self.entropy, snapshot_id);
             img.image_uri = image_uri.to_string();
             Ok(Some(img))
         }
@@ -488,15 +508,15 @@ pub(crate) mod tests {
             id: engram_core::types::SnapshotId,
         ) -> Result<Option<SnapshotRecord>, MetaError> {
             self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(test_snapshot(id)))
+            Ok(Some(test_snapshot(self.clock.as_ref(), id)))
         }
         async fn list_active_hosts(&self) -> Result<Vec<HostRecord>, MetaError> {
             self.list_hosts_calls.fetch_add(1, Ordering::SeqCst);
-            let fresh_at = chrono::Utc::now();
+            let fresh_at = self.clock.now_utc();
             let host = |hostname: &str,
                         last_heartbeat_at: chrono::DateTime<chrono::Utc>,
                         sha256: &str| HostRecord {
-                id: HostId::new(),
+                id: HostId::from(self.entropy.uuid()),
                 hostname: hostname.into(),
                 cloud_metadata: Default::default(),
                 capacity: engram_core::types::HostCapacity {
@@ -542,8 +562,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn bundle_for_caches_across_calls() {
-        let meta = CountingMeta::default();
-        let cache = BootBundleCache::new(Arc::new(engram_core::traits::SystemClock::new()));
+        let (meta, cache) = fixture();
         let a = cache.bundle_for(&meta, "img:1").await.unwrap();
         let b = cache.bundle_for(&meta, "img:1").await.unwrap();
         assert_eq!(a.enabled.image_uri, b.enabled.image_uri);
@@ -553,8 +572,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn invalidate_image_forces_refill() {
-        let meta = CountingMeta::default();
-        let cache = BootBundleCache::new(Arc::new(engram_core::traits::SystemClock::new()));
+        let (meta, cache) = fixture();
         cache.bundle_for(&meta, "img:1").await.unwrap();
         cache.invalidate_image("img:1");
         cache.bundle_for(&meta, "img:1").await.unwrap();
@@ -563,8 +581,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn fleet_catalog_caches_across_calls() {
-        let meta = CountingMeta::default();
-        let cache = BootBundleCache::new(Arc::new(engram_core::traits::SystemClock::new()));
+        let (meta, cache) = fixture();
         let a = cache.fleet_catalog(&meta).await.unwrap();
         let b = cache.fleet_catalog(&meta).await.unwrap();
         assert_eq!(a, b);
@@ -574,8 +591,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn invalidate_fleet_catalog_forces_refill() {
-        let meta = CountingMeta::default();
-        let cache = BootBundleCache::new(Arc::new(engram_core::traits::SystemClock::new()));
+        let (meta, cache) = fixture();
         cache.fleet_catalog(&meta).await.unwrap();
         cache.invalidate_fleet_catalog();
         cache.fleet_catalog(&meta).await.unwrap();

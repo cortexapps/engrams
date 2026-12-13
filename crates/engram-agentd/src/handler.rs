@@ -2343,14 +2343,25 @@ with socket.socket() as listener:
     }
 
     #[tokio::test]
+    async fn readiness_reuses_the_installed_ca() {
+        assert_cached_ca(Vec::new()).await;
+    }
+
+    #[cfg(feature = "harness")]
+    #[tokio::test]
     async fn same_pem_resume_is_ca_changed_false() {
+        assert_cached_ca(vec!["/bin/sh".into(), "-c".into(), "exit 0".into()]).await;
+    }
+
+    async fn assert_cached_ca(argv: Vec<String>) {
+        let spawn = !argv.is_empty();
         let tmp = tempfile::tempdir().unwrap();
         let paths = temp_cacert_paths(&tmp);
         let cacerts = Arc::new(crate::cacerts::CaCertInstaller::new(paths));
         let pem = "-----BEGIN CERTIFICATE-----\nDDDD\n-----END CERTIFICATE-----".to_string();
         let req = || {
             WireRequest::SpawnHarness(crate::proto::SpawnHarnessRequest {
-                argv: vec![],
+                argv: argv.clone(),
                 env: HashMap::new(),
                 session_env: HashMap::new(),
                 host_ca_pem: Some(pem.clone()),
@@ -2362,14 +2373,15 @@ with socket.socket() as listener:
                 first,
                 WireResponse::HarnessSpawned {
                     ca_changed: Some(true),
-                    ..
-                }
+                    pid,
+                } if pid.is_some() == spawn
             ),
             "first install must report changed: {first:?}"
         );
         let second = round_trip_with_cacerts(req(), cacerts).await;
         match second {
-            WireResponse::HarnessSpawned { ca_changed, .. } => {
+            WireResponse::HarnessSpawned { ca_changed, pid } => {
+                assert_eq!(pid.is_some(), spawn);
                 assert_eq!(
                     ca_changed,
                     Some(false),

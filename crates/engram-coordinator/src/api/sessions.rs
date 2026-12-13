@@ -707,8 +707,8 @@ mod tests {
         );
         let state = crate::test_support::sim_state(meta.clone(), clock.clone());
         let base = SnapshotId::from(state.services.entropy.uuid());
-        let mut image = test_enabled_image(base);
-        let mut snapshot = test_snapshot(base);
+        let mut image = test_enabled_image(clock.as_ref(), state.services.entropy.as_ref(), base);
+        let mut snapshot = test_snapshot(clock.as_ref(), base);
         let manifest = || engram_core::types::manifest::ManifestRef {
             manifest_id: state.services.entropy.uuid(),
             version: 1,

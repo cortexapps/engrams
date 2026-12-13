@@ -34,7 +34,7 @@ async fn exec_runs_inside_baked_microvm() {
 }
 
 #[tokio::test]
-#[ignore = "requires KVM and a minimal musl guest"]
+#[ignore = "requires KVM, Docker and a minimal musl guest"]
 async fn plain_guest_replays_exec_without_dirty_tracking() {
     exercise_guest(false).await;
 }
