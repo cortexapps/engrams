@@ -12,6 +12,11 @@ mounts and egress requirements. The coordinator resolves injections
 while the host restores the image. It converts the guest configuration
 to the existing bind frame after the database assigns a binding epoch.
 
+The workload supplies an optional process, its arguments and its environment.
+The agent runtime owns prompt delivery and the event writer. The shared
+session RPC service checks authentication before it delegates to a capability
+or returns the existing unsupported-operation status.
+
 Queued boot loads the runtime spec and the session's harness column in
 one query. The column pins the selection even when the spec changes.
 Cold recovery restores mounts from the stored selection. A memory resume
@@ -41,6 +46,11 @@ Base images have their own lifecycle. Capture and restoration still need
 object storage. An ephemeral session uses local disk lineage IDs and does
 not publish a session seed. Only a durable deployment can replace a
 session's VM from a checkpoint.
+
+In a durable build the restore purpose selects the memory chain. A new
+session or warm image forks the shared manifest. A normal resume continues
+the saved chain. A post-copy destination waits for the peer drain before
+it seeds the chain.
 
 ## Build and deployment
 

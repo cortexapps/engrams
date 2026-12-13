@@ -1,26 +1,19 @@
-//! HTTP API + scheduler for Engram.
-//!
-//! Phase 1 surface: `POST /sessions`, `POST /sessions/:id/exec`,
-//! `DELETE /sessions/:id`, plus snapshot/restore stubs and a healthz.
-//! Multiple coordinator replicas are supported by virtue of all state
-//! living in Postgres; this binary itself is stateless.
+//! Stateless session coordination over Postgres and the host fleet.
 
 use std::sync::Arc;
 
 use engram_core::traits::{BlobStorage, HostClient, MetadataStore, SecretStore};
 
 mod admission;
+#[cfg(feature = "harness")]
+mod agent;
 pub mod api;
 mod auth;
 mod availability;
 pub mod base_snapshot_retention;
 pub mod boot_bundle;
 pub mod boot_materializer;
-#[cfg(feature = "harness")]
-pub mod builtin_harness;
 pub mod bundle_gc;
-#[cfg(feature = "durability")]
-pub mod checkpoint_retention;
 pub mod chunk_gc;
 pub mod config;
 pub mod dead_host;
@@ -30,16 +23,14 @@ mod egress;
 pub mod enable_scanner;
 #[cfg(not(feature = "durability"))]
 pub mod ephemeral;
+#[cfg(feature = "integrations")]
+mod providers;
 #[cfg(feature = "durability")]
 pub(crate) use durability as lifecycle;
 #[cfg(not(feature = "durability"))]
 pub(crate) use ephemeral as lifecycle;
 pub mod error;
 pub mod grpc_app;
-#[cfg(feature = "harness")]
-pub mod harness_catalog;
-#[cfg(feature = "harness")]
-pub mod harness_desync;
 mod session_secrets;
 pub mod snapshot_artifacts;
 mod workload;
@@ -47,29 +38,7 @@ mod workload;
 pub(crate) use session_verbs::delivery::ATTACH_GRACE;
 pub mod harness_paths;
 pub mod host_registry;
-#[cfg(feature = "durability")]
-pub mod idle_detector;
-#[cfg(feature = "durability")]
-pub mod idle_evictor;
-#[cfg(feature = "integrations")]
-pub mod integration_ops;
-#[cfg(feature = "integrations")]
-pub mod integrations;
 pub mod metrics;
-#[cfg(feature = "integrations")]
-pub mod oauth;
-#[cfg(feature = "integrations")]
-pub mod oauth_client_credentials;
-#[cfg(feature = "integrations")]
-pub mod oauth_redirect;
-#[cfg(feature = "integrations")]
-pub mod oauth_refresh;
-#[cfg(feature = "integrations")]
-pub mod oauth_service_account;
-#[cfg(feature = "integrations")]
-pub mod org_secrets;
-#[cfg(feature = "harness")]
-pub mod outbox_delivery;
 pub mod pg_listener;
 pub mod placement;
 pub mod queue_scanner;
@@ -81,22 +50,27 @@ pub mod session_credentials;
 pub mod session_ops;
 pub mod session_shell_pin;
 pub mod session_verbs;
-#[cfg(feature = "harness")]
-pub mod skill_pack;
 pub mod snapshot_blob_gc;
 #[cfg(test)]
 mod span_parenting_tests;
-#[cfg(feature = "harness")]
-pub mod squashfs;
 pub mod state;
-#[cfg(feature = "durability")]
-pub mod teleport;
 #[cfg(test)]
 mod test_support;
 
+#[cfg(feature = "harness")]
+pub use agent::{
+    builtin_harness, harness_catalog, harness_desync, outbox_delivery, skill_pack, squashfs,
+};
 pub use config::CoordinatorConfig;
+#[cfg(feature = "durability")]
+pub use durability::{checkpoint_retention, idle_detector, idle_evictor, teleport};
 pub use error::ApiError;
 pub use host_registry::HostRegistry;
+#[cfg(feature = "integrations")]
+pub use providers::{
+    integration_ops, integrations, oauth, oauth_client_credentials, oauth_redirect, oauth_refresh,
+    oauth_service_account, org_secrets,
+};
 pub use state::AppState;
 
 /// Container for the wired-up dependencies. Built once at startup;
@@ -159,13 +133,7 @@ pub struct Services {
     pub entropy: Arc<dyn engram_core::traits::Entropy>,
 }
 
-/// Variant of [`run_with_registry`] that also accepts a local VMM
-/// backend to register as an in-process host. Used by `--mode=all`:
-/// the backend is wrapped in a `LocalHostClient` that shares the
-/// AppState's `HarnessHub`, so harness ops routed through
-/// `services.host` land on the same hub that `lib.rs::set_harness_sink`
-/// plumbs vsock dials into. Without this, in-process harness routing
-/// would target a different hub than the FC backend's sink writes to.
+/// Start the coordinator. A local host shares the coordinator's bindings and agent hub.
 pub async fn run_with_registry_and_local(
     #[cfg(not(feature = "durability"))] lifetime: chrono::TimeDelta,
     cfg: CoordinatorConfig,
@@ -189,7 +157,7 @@ pub async fn run_with_registry_and_local(
         .await
         .map_err(|e| CoordinatorError::Config(format!("cannot adopt stored sessions: {e}")))?;
     #[cfg(feature = "integrations")]
-    state.providers.start_workers(&state);
+    state.providers.start_workers(state.subscribe_shutdown());
     #[cfg(feature = "embedded-host")]
     let local_host_id = in_proc_local.as_ref().map(|(host_id, _)| *host_id);
     #[cfg(feature = "embedded-host")]
@@ -197,45 +165,18 @@ pub async fn run_with_registry_and_local(
         state.register_local_host(host_id, backend);
     }
 
-    // Phase 3 follow-up: rebuild in-memory routing maps from
-    // sessions persisted in Postgres. After a coordinator restart
-    // the SandboxRegistry (session_id → sandbox_id) and
-    // HostRegistry.sandbox_owner (sandbox_id → host_id) are empty,
-    // so any existing Active session would get "no live sandbox"
-    // until reseed. Best-effort — failure here just means existing
-    // sessions need /resume after a restart, which they would
-    // anyway in some failure modes.
+    // Rebuild local ownership before the first request after restart.
     if let Err(e) = repopulate_routing(&state).await {
         tracing::warn!(error = %e, "routing-map repopulate at startup failed");
     }
 
-    // ADR 0013: hydrate the in-memory `HostRegistry` + `GrpcHostPool`
-    // from the `hosts` rows persisted in Postgres. Closes the gap
-    // between coord pod boot and the first heartbeat from each host
-    // (~5s otherwise). Without this, a session-create that lands on
-    // a freshly-booted pod within that window errors with "no hosts
-    // connected to the coordinator". Heartbeats then self-heal on
-    // their own tick (see the ADR 0013 path in
-    // `api/host_http::heartbeat`), but the startup hydrate cuts the
-    // first-request failure window to zero. Best-effort.
+    // A failed prewarm heals on the next host heartbeat.
     if let Err(e) = prewarm_host_registry(&state).await {
         tracing::warn!(error = %e, "startup host-registry prewarm failed");
     }
 
-    // ADR 0048 (queue fairness): shared wake handle between the pg
-    // listener (fires it on `placement_changed` NOTIFYs) and the queue
-    // scanner (parks on it instead of a pure poll). One per coord
-    // replica — see the `queue_scanner` module doc.
+    // One wake per replica connects placement notifications to the queue scanner.
     let queue_wake = Arc::new(tokio::sync::Notify::new());
-
-    // Phase 3c HA: every replica subscribes to the shared
-    // `session_events` channel so SSE clients connected to any one
-    // replica see events emitted via any other. The same listener
-    // also handles `host_dead` notifications (Phase 3d follow-up) so
-    // every replica drops its in-memory `HostRegistry` entry when
-    // any replica wins the dead-host race. Drops the JoinHandle —
-    // the task lives for the coordinator's lifetime and exits when
-    // axum::serve returns (process shutdown).
     let _pg_listener =
         pg_listener::spawn(cfg.database_url.clone(), state.clone(), queue_wake.clone());
 
@@ -246,22 +187,14 @@ pub async fn run_with_registry_and_local(
     // simulator. An expired binding lease (ADR 0116 A-D4) triggers
     // eviction within ~host_lease_ttl + poll_interval.
     let _dead_host = dead_host::spawn(dead_host::DeadHostConfig::default(), state.clone());
-    #[cfg(not(feature = "durability"))]
-    let _expiry = ephemeral::spawn(state.clone(), lifetime);
-    #[cfg(not(feature = "durability"))]
-    let _retire = ephemeral::spawn_retirement(state.clone());
-    #[cfg(feature = "durability")]
-    let _teleport = teleport::spawn(teleport::TeleportConfig::default(), state.clone());
+    lifecycle::start_retirement(
+        &state,
+        #[cfg(not(feature = "durability"))]
+        lifetime,
+    );
 
-    // ADR 0048: the session queue scanner. Drives `queued` sessions to
-    // placement (best-fit, per-fit-class FIFO) as capacity frees / the
-    // fleet scales up, or times them out. Lease-guarded → replica-safe.
-    // Without it, a session enqueued on no-capacity sits forever.
-    // Push-driven via `queue_wake` (see above); polling is the fallback.
-    // ADR 0073 phase 2: the outbox delivery driver — resume-behind-
-    // enqueue + at-least-once forward + redelivery-until-acked.
     #[cfg(feature = "harness")]
-    let _outbox_delivery = outbox_delivery::spawn(state.clone(), state.agent.outbox_wake.clone());
+    state.agent.start_delivery(&state);
     // ADR 0079: the session-op executor — the lifecycle kernel.
     let _session_ops = session_ops::spawn(state.clone(), state.session_ops_wake.clone());
     let _queue_scanner = queue_scanner::spawn(
@@ -270,15 +203,8 @@ pub async fn run_with_registry_and_local(
         queue_wake,
     );
 
-    // ADR 0028 Fix A: prune aged-out per-session checkpoint rows
-    // (latest-per-session always kept; the window doubles as the
-    // forkable history). Without it, periodic checkpoints grow
-    // `snapshots` one row per session per cadence interval forever.
     #[cfg(feature = "durability")]
-    let _checkpoint_retention = checkpoint_retention::spawn(
-        checkpoint_retention::CheckpointRetentionConfig::default(),
-        state.clone(),
-    );
+    durability::start_retention(&state);
 
     // Orphaned base-snapshot reaper: image refresh swaps
     // `enabled_images.base_snapshot_id` to a fresh capture and leaves the
@@ -302,29 +228,9 @@ pub async fn run_with_registry_and_local(
     );
 
     #[cfg(feature = "durability")]
-    let _eviction_scanner = idle_evictor::spawn_eviction_scanner(
-        idle_evictor::EvictionScannerConfig::default(),
-        state.clone(),
-    );
+    durability::start_idle_workers(&state);
 
-    #[cfg(feature = "durability")]
-    let _idle_detector =
-        idle_detector::spawn(idle_detector::IdleDetectorConfig::from_env(), state.clone());
-
-    // ADR 0009 §1-§3: in-process reconcile driver. In `--mode=all`
-    // (single-process coord+host) and `--mode=host` test fixtures
-    // there's no WS heartbeat path — the reconcile hook in
-    // `api/hosts.rs::handle_connection` only fires for hosts that
-    // dialed `/api/hosts/connect`. Without this background task the
-    // in-proc host's stuck-sandbox sessions would sit `active`
-    // forever (the exact bug ADR 0009 is meant to close).
-    //
-    // In `--mode=coordinator` the WS path already drives reconcile
-    // for every connected host, and `host_registry.host_ids()` is
-    // empty at startup (hosts dial in later, each WS connection
-    // calls reconcile directly), so this task is harmless even when
-    // it runs — but we skip it in coordinator-only mode to keep the
-    // wire path the single source of truth.
+    // In-process hosts have no remote heartbeat to drive reconciliation.
     #[cfg(feature = "embedded-host")]
     let _reconcile_driver = if matches!(state.cfg.mode, crate::config::RunMode::All) {
         Some(reconcile::spawn_in_proc(
@@ -347,7 +253,7 @@ pub async fn run_with_registry_and_local(
     #[cfg(feature = "harness")]
     let _harness_listener = state
         .agent
-        .listen(&state)
+        .listen(state.cfg.harness_listen_addr, state.services.host.as_ref())
         .await
         .map_err(CoordinatorError::Io)?;
 
@@ -629,6 +535,3 @@ impl From<engram_upgrade_drain::DrainError> for CoordinatorError {
         Self::UpgradeDrain(e)
     }
 }
-
-#[cfg(feature = "integrations")]
-mod providers;

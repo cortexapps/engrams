@@ -104,7 +104,6 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 [dev-dependencies]
 tar.workspace = true
 flate2.workspace = true
-engram-host-core = {workspace=true,features=["harness"]}
 engram-host-agent.workspace = true
 engram-sandbox-process.workspace = true
 rsa.workspace = true

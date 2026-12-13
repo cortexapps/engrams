@@ -237,7 +237,7 @@ pub(crate) async fn fleet_bundle_catalog(
 /// reserved slot (dyn_0..) carrying its staged content sha from `catalog` (the
 /// combined fleet ∪ upload-catalog view). Caps at `RESERVED_SLOTS`; a name in
 /// neither source is a 400.
-#[cfg(any(feature = "harness", test))]
+#[cfg(feature = "harness")]
 pub(crate) fn assign_skill_slots(
     catalog: &std::collections::HashMap<&str, &str>,
     names: &[String],

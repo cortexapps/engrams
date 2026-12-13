@@ -629,6 +629,7 @@ mod readiness_tests {
     /// ADR 0123 C5: a snapshot teleport keeps the harness process, and that
     /// process keeps running the same run under the new generation. Its own
     /// RunContinued advances the generation and must not settle the run.
+    #[cfg(feature = "harness")]
     #[tokio::test]
     async fn continued_run_survives_the_generation_advance() {
         use crate::state::{emit_harness_event, EventDelivery, RunInterruptCause, SessionEvent};
@@ -696,6 +697,7 @@ mod readiness_tests {
         }
     }
 
+    #[cfg(feature = "harness")]
     #[tokio::test]
     async fn delivery_settles_publishes_and_deduplicates() {
         use crate::state::{emit_harness_event, EventDelivery, RunInterruptCause, SessionEvent};

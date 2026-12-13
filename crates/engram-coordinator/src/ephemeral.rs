@@ -17,7 +17,12 @@ pub fn maximum_lifetime() -> Result<TimeDelta, CoordinatorError> {
         })
 }
 
-pub(crate) fn spawn(state: SharedState, limit: TimeDelta) -> tokio::task::JoinHandle<()> {
+pub(crate) fn start_retirement(state: &SharedState, limit: TimeDelta) {
+    spawn(state.clone(), limit);
+    spawn_retirement(state.clone());
+}
+
+fn spawn(state: SharedState, limit: TimeDelta) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut timer = engram_core::periodic(std::time::Duration::from_secs(5));
         loop {
@@ -84,7 +89,7 @@ async fn retire_once(state: &SharedState) -> Result<(), engram_core::MetaError> 
     Ok(())
 }
 
-pub(crate) fn spawn_retirement(state: SharedState) -> tokio::task::JoinHandle<()> {
+fn spawn_retirement(state: SharedState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut timer = engram_core::periodic(std::time::Duration::from_secs(10));
         loop {

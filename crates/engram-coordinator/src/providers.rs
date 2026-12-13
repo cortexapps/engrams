@@ -1,4 +1,12 @@
 //! Provider-backed credentials and their refresh policy.
+pub mod integration_ops;
+pub mod integrations;
+pub mod oauth;
+pub mod oauth_client_credentials;
+pub mod oauth_redirect;
+pub mod oauth_refresh;
+pub mod oauth_service_account;
+pub mod org_secrets;
 use crate::{egress::injections::ResolvedHeader, error::ApiError, state::SharedState};
 use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
 use engram_core::SessionId;
@@ -22,12 +30,9 @@ impl CredentialProviders {
         }
     }
 
-    pub(crate) fn start_workers(&self, state: &SharedState) {
-        crate::oauth::spawn_cleanup(self.oauth.clone(), state.subscribe_shutdown());
-        crate::oauth_refresh::spawn_connector_refresh(
-            self.oauth.clone(),
-            state.subscribe_shutdown(),
-        );
+    pub(crate) fn start_workers(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
+        oauth::spawn_cleanup(self.oauth.clone(), shutdown.clone());
+        oauth_refresh::spawn_connector_refresh(self.oauth.clone(), shutdown);
     }
 }
 

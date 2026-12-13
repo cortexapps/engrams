@@ -1374,7 +1374,7 @@ fn source_peer_hints(
 #[cfg(test)]
 use crate as coordinator;
 #[cfg(test)]
-#[path = "../tests/support/teleport_scenarios.rs"]
+#[path = "../../tests/support/teleport_scenarios.rs"]
 mod tests;
 
 #[cfg(test)]

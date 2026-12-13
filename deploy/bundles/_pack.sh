@@ -15,7 +15,7 @@
 # file's mtime to "now", which mksquashfs then embeds per inode. SOURCE_DATE_EPOCH
 # clamps BOTH (superblock + every file's timestamp) to a fixed value, so the digest
 # depends ONLY on the content — the reproducible-builds standard, matching the
-# server-side packer at crates/engram-coordinator/src/skill_pack.rs (which packs
+# server-side packer at crates/engram-coordinator/src/agent/skill_pack.rs (which packs
 # uploaded skills + the harness catalog the same way, so a bundle built by either
 # path content-addresses identically).
 

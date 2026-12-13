@@ -690,10 +690,8 @@ pub(crate) async fn delete_session_core(
 mod tests {
     use super::*;
     #[cfg(feature = "harness")]
-    use crate::workload::agent::validate_harness_mode;
-    use crate::workload::{
-        environment::stamp_committer_env, mounts::assign_skill_slots, prepare::prepare_from_row,
-    };
+    use crate::workload::{agent::validate_harness_mode, mounts::assign_skill_slots};
+    use crate::workload::{environment::stamp_committer_env, prepare::prepare_from_row};
     use engram_core::types::image::ImageConfig;
 
     #[tokio::test]
@@ -846,6 +844,7 @@ mod tests {
     /// reserved slot (dyn_0..) carrying its staged sha, caps at RESERVED_SLOTS,
     /// and rejects unknown names. The host-list → catalog half is exercised by
     /// the e2e stack; this covers the slot-assignment + validation logic.
+    #[cfg(feature = "harness")]
     #[test]
     fn assign_skill_slots_maps_caps_and_rejects() {
         use engram_core::types::sandbox::AuxRoDrive;

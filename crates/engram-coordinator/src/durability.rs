@@ -1,5 +1,10 @@
 //! Session checkpoint, eviction and resume operations.
+pub(crate) mod admin;
+pub mod checkpoint_retention;
+pub mod idle_detector;
+pub mod idle_evictor;
 pub(crate) mod queue;
+pub mod teleport;
 use crate::placement::ScheduleContext;
 use crate::snapshot_artifacts::{
     portable_blob_keys, snapshot_artifacts_present, verify_snapshot_recoverable,
@@ -18,6 +23,25 @@ use engram_core::{SandboxId, SessionId};
 use serde::Serialize;
 use std::time::Duration;
 use tracing::Instrument;
+
+pub(crate) fn start_retirement(state: &SharedState) {
+    teleport::spawn(teleport::TeleportConfig::default(), state.clone());
+}
+
+pub(crate) fn start_retention(state: &SharedState) {
+    checkpoint_retention::spawn(
+        checkpoint_retention::CheckpointRetentionConfig::default(),
+        state.clone(),
+    );
+}
+
+pub(crate) fn start_idle_workers(state: &SharedState) {
+    idle_evictor::spawn_eviction_scanner(
+        idle_evictor::EvictionScannerConfig::default(),
+        state.clone(),
+    );
+    idle_detector::spawn(idle_detector::IdleDetectorConfig::from_env(), state.clone());
+}
 
 pub(crate) async fn ensure_available(
     state: &SharedState,

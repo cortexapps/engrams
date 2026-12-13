@@ -14,8 +14,8 @@ use engram_core::types::harness::HarnessDescriptor;
 /// The committed Claude descriptor, embedded so the coordinator can resolve the
 /// built-in without a catalog row or an OCI pull. Single source of truth with the
 /// `harness.toml` shipped inside the harness-claude squashfs.
-const CLAUDE_HARNESS_TOML: &str = include_str!("../../../deploy/harness-claude/harness.toml");
-const CODEX_HARNESS_TOML: &str = include_str!("../../../deploy/harness-codex/harness.toml");
+const CLAUDE_HARNESS_TOML: &str = include_str!("../../../../deploy/harness-claude/harness.toml");
+const CODEX_HARNESS_TOML: &str = include_str!("../../../../deploy/harness-codex/harness.toml");
 
 /// A harness the platform ships built-in.
 pub struct BuiltinHarness {
