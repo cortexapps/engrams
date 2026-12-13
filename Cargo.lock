@@ -513,9 +513,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-autoscaling"
-version = "1.147.0"
+version = "1.148.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "857a60fae80a0c2db70e272dde144848aa05ab51da2f1a3734adc5f231c47ec3"
+checksum = "bcc2f16179a8c103fa950f452a37765bd043abd332c59fb700108ea28b3ec362"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -539,9 +539,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ec2"
-version = "1.287.0"
+version = "1.288.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69eb020f5656b3bc5334321ec8b3553f96b11e0ececf3794e2b773c9ab6713df"
+checksum = "a38137d643d86a54356b7619f0e78d5c9578ae614c77ee1b871e198d380409bf"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -565,9 +565,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ecr"
-version = "1.145.0"
+version = "1.146.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50dda981292590b5e9becb3fdfc754e1439a9edd9e29e952144daa9f3d857dfc"
+checksum = "9d110f37320e019e1b3897f3d28848bfbffa364cfc4803ee3acdd507b498ca88"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -588,9 +588,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-kms"
-version = "1.135.0"
+version = "1.136.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd46259dbc05945806691465712909bc9bf9ab08a4fbb39ccff4c32e99eb4283"
+checksum = "c3da39940501e1f595a44ea539ea8c4ea48b949aa6d1a4d4dc0c7d22504b9db6"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -611,9 +611,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-s3"
-version = "1.164.0"
+version = "1.165.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3de5da4a69e5e11fe26283ea9059d183abf8211e848ba3a22e8c17f7434868f9"
+checksum = "91d26dd3929e7ae497fdd189a29c64cfb7f55450fac26e4fc6863dbe1cb9299a"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -647,9 +647,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-secretsmanager"
-version = "1.131.0"
+version = "1.132.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b15b69ba7aa889a29d5c3ff8e680e707c24a0caaaa3b04a8e64855575129cb8"
+checksum = "c9ae81b880e1f7199e61e1118ef9c4d1ff7a77a119bf8a421102f0c9b430cfe4"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -9371,7 +9371,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
