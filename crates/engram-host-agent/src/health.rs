@@ -42,7 +42,7 @@ pub(crate) fn confirm_failure(
                 tracing::error!(
                     %sandbox_id,
                     %session_id,
-                    "guest control plane is dead (3/3 socket probes refused); \
+                    "guest control plane is dead (3/3 definitive socket failures); \
                      advertising unreachable (ADR 0091)",
                 );
                 backend.mark_guest_unreachable(sandbox_id, session_id);
