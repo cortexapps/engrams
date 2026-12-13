@@ -184,6 +184,7 @@ pub(crate) async fn request_host_retirement_core(
     }
     #[cfg(not(feature = "durability"))]
     {
+        tracing::info!(%host_id, "no migration planned; retirement waits for resident sessions to end");
         Ok(crate::retirement::PlanReport::default())
     }
 }

@@ -103,15 +103,19 @@ contention or an outage can delay teardown. The limit is a backstop.
 
 Cordon a retiring host. Wait for its residents to finish and for the store
 to grant retirement. A timeout blocks the drain. An operator can explicitly
-delete remaining sessions. Compatible host restarts can reattach live VMs.
+delete remaining sessions. Set the upgrade timeout to cover the longest
+remaining lifetime plus teardown time if the hook must finish in one run.
+The admin drain plan contains no moves for ephemeral hosts. Check retirement
+status for the remaining blockers. Compatible host restarts can reattach live VMs.
 
 ## Accounting and rollback
 
 The database stamps `first_active_at` at first activation and `terminated_at`
-on entry to a terminal state. Both fields are optional. Earlier rows have
-no synthetic start time. The end time records the logical end of the
-session. Physical cleanup can finish later. A tombstone keeps the cleanup
-target through a restart.
+on entry to a terminal state. Both fields are optional. Migration 0133 enables
+activation tracking for new rows only. Existing rows retain their recorded
+times, including unknown starts after resume. The end time records the
+logical end of the session. Physical cleanup can finish later. A tombstone
+keeps the cleanup target through a restart.
 
 An external meter retains the session ID and allocated vCPU count. After
 an outage, fetch the session again and recompute cumulative usage from
@@ -123,5 +127,5 @@ part of that interval idle.
 
 The schema and API changes are additive. Running older coordinators can
 continue to write status transitions. At startup, SQLx rejects a database
-with an unknown migration. A rollback build must include the lifetime
-migration. Keep the applied migration and its checksum intact.
+with an unknown migration. A rollback build must include migrations 0132 and
+0133. Keep applied migrations and their checksums intact.
