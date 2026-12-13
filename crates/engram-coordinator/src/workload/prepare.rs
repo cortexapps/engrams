@@ -130,7 +130,7 @@ pub(crate) async fn prepare_boot(
                 GuestConfig {
                     env,
                     workdir: config.workdir.clone(),
-                    agent: Some(resolved.agent),
+                    process: Some(resolved.process),
                 },
                 Some(slot),
                 policy,

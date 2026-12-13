@@ -1,10 +1,17 @@
 use crate::state::SharedState;
 use engram_core::{types::sandbox::AgentSpec, SessionId};
-pub(crate) struct PromptHandoff(Option<String>);
+pub(crate) struct PromptHandoff {
+    session_id: SessionId,
+    prompt_id: Option<String>,
+}
 impl PromptHandoff {
     /// Only a successful host call transfers delivery to the guest.
-    pub(crate) async fn accepted(self, state: &SharedState, session_id: SessionId) {
-        if let Some(prompt_id) = &self.0 {
+    pub(crate) async fn accepted(self, state: &SharedState) {
+        let Self {
+            session_id,
+            prompt_id,
+        } = self;
+        if let Some(prompt_id) = &prompt_id {
             if let Err(e) = state
                 .services
                 .meta
@@ -119,13 +126,19 @@ pub(crate) async fn prepare(
             }
         }
     }
-    (frame, PromptHandoff(prompt_id))
+    (
+        frame,
+        PromptHandoff {
+            session_id,
+            prompt_id,
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workload::{AgentLaunch, GuestConfig};
+    use crate::workload::{GuestConfig, ProcessLaunch};
     use engram_core::{
         types::outbox::{OutboxKind, OutboxRow},
         MetadataStore,
@@ -160,7 +173,7 @@ mod tests {
             GuestConfig {
                 env: Default::default(),
                 workdir: None,
-                agent: Some(AgentLaunch {
+                process: Some(ProcessLaunch {
                     executable: "/agent".into(),
                     args: vec![],
                     env: Default::default(),
@@ -172,7 +185,7 @@ mod tests {
         assert!(!oversized
             .env
             .contains_key(engram_harness_proto::INITIAL_PROMPT_ENV));
-        handoff.accepted(&state, id).await;
+        handoff.accepted(&state).await;
         assert!(meta
             .outbox_update_prompt_text(&key, "edited")
             .await
@@ -188,7 +201,7 @@ mod tests {
         );
         assert!(guest.session_env.is_empty());
         assert_eq!(meta.outbox_get(&key).await.unwrap().unwrap().attempts, 0);
-        handoff.accepted(&state, id).await;
+        handoff.accepted(&state).await;
         assert_eq!(meta.outbox_get(&key).await.unwrap().unwrap().attempts, 1);
         let (retry, _) = prepare(&state, id, frame()).await;
         assert!(!retry

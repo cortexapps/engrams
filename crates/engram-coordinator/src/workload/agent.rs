@@ -104,7 +104,7 @@ pub(crate) async fn resolve_harness(
     args.extend(descriptor.args);
 
     Ok(ResolvedHarness {
-        agent: crate::workload::AgentLaunch {
+        process: crate::workload::ProcessLaunch {
             executable: exec,
             args,
             env,
@@ -115,7 +115,7 @@ pub(crate) async fn resolve_harness(
 }
 
 pub(crate) struct ResolvedHarness {
-    pub agent: crate::workload::AgentLaunch,
+    pub process: crate::workload::ProcessLaunch,
     /// The `dyn_0` catalog mount. Consumed by the CREATE flavor's slot
     /// plan (and, via `resolve_harness_mount`, the cold-boot flavor).
     /// A snapshot RESUME structurally has no use for it: the eviction
@@ -132,7 +132,7 @@ pub(crate) struct ResolvedHarness {
 /// Resolve a harness name to its `dyn_0` mount + the in-guest exec path the
 /// agent argv points at, against the fleet stamp ∪ the harness catalog
 /// (built-ins win, so a custom row can never shadow one). Shared by the
-/// create path ([`resolve_harness`], which also builds the `AgentLaunch`) and
+/// create path ([`resolve_harness`], which also builds the `ProcessLaunch`) and
 /// the cold-boot materializer (ADR 0116, `crate::boot_materializer`), so
 /// the two can never disagree about what rides slot 0.
 pub(crate) async fn resolve_harness_mount(

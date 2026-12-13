@@ -36,15 +36,13 @@ impl GuestInitialization {
         policy: SessionEgressPolicy,
         fence: SessionFence,
     ) -> Result<(), SandboxError> {
-        #[cfg(feature = "harness")]
-        let id = policy.session_id;
         state
             .services
             .host
             .start_agent(sandbox, self.frame, policy, fence)
             .await?;
         #[cfg(feature = "harness")]
-        self.handoff.accepted(state, id).await;
+        self.handoff.accepted(state).await;
         Ok(())
     }
 }
@@ -57,12 +55,10 @@ pub(crate) struct Workload {
 pub(crate) struct GuestConfig {
     pub env: HashMap<String, String>,
     pub workdir: Option<String>,
-    #[cfg(feature = "harness")]
-    pub agent: Option<AgentLaunch>,
+    pub process: Option<ProcessLaunch>,
 }
 
-#[cfg(feature = "harness")]
-pub(crate) struct AgentLaunch {
+pub(crate) struct ProcessLaunch {
     pub executable: String,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
@@ -73,8 +69,7 @@ impl GuestConfig {
         Self {
             env,
             workdir: None,
-            #[cfg(feature = "harness")]
-            agent: None,
+            process: None,
         }
     }
 
@@ -110,11 +105,10 @@ impl GuestConfig {
                 .env
                 .insert(engram_harness_proto::HARNESS_CWD_ENV.into(), dir);
         }
-        #[cfg(feature = "harness")]
-        if let Some(agent) = self.agent {
-            frame.argv.push(agent.executable);
-            frame.argv.extend(agent.args);
-            frame.env.extend(agent.env);
+        if let Some(process) = self.process {
+            frame.argv.push(process.executable);
+            frame.argv.extend(process.args);
+            frame.env.extend(process.env);
         }
         frame
     }
@@ -135,12 +129,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "harness")]
     fn launch_preserves_argument_order_and_separate_environments() {
         let config = GuestConfig {
             env: HashMap::from([("KEY".into(), "shared".into())]),
             workdir: Some("/project".into()),
-            agent: Some(AgentLaunch {
+            process: Some(ProcessLaunch {
                 executable: "/agent".into(),
                 args: vec!["--session-id".into(), "s1".into()],
                 env: HashMap::from([("KEY".into(), "private".into())]),

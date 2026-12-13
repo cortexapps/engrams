@@ -54,7 +54,7 @@ pub(crate) async fn resolve_session_env(
     Ok(super::GuestConfig {
         env,
         workdir: config.workdir,
-        agent: None,
+        process: None,
     })
 }
 

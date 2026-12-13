@@ -35,7 +35,7 @@ pub(crate) async fn materialize_snapshot_resume(
         let mut guest = crate::workload::environment::resolve_session_env(state, session).await?;
         let name = crate::workload::agent::required_name(selected.as_deref())?;
         let resolved = crate::workload::agent::resolve_harness(state, name, id, None).await?;
-        guest.agent = Some(resolved.agent);
+        guest.process = Some(resolved.process);
         let agent = guest.into_bind_frame(binding_epoch);
         let policy =
             crate::egress::build_resume_egress_policy(state, id, sandbox_id, &session.image)
