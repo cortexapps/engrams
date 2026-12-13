@@ -1,5 +1,5 @@
 //! Provider-backed credentials and their refresh policy.
-use crate::{error::ApiError, state::SharedState};
+use crate::{egress::injections::ResolvedHeader, error::ApiError, state::SharedState};
 use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
 use engram_core::SessionId;
 
@@ -490,11 +490,15 @@ pub(crate) async fn refresh_inject_header(
     Ok(mint_inject_header(state, session_id, source, purpose, &caps).await)
 }
 
-pub(crate) struct ResolvedHeader {
-    pub value: String,
-    pub name: String,
-    pub template: String,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+pub(crate) async fn prepare_injections<'a>(
+    state: &'a SharedState,
+    session_id: SessionId,
+    policy: Option<&engram_core::types::IntegrationPolicy>,
+) -> Result<(Vec<engram_core::types::IntegrationInject>, MintBatch<'a>), ApiError> {
+    let stored = policy.map_or(&[][..], |p| p.injects.as_slice());
+    let batch = MintBatch::new(state, session_id, stored).await?;
+    let derived = git_twins(&state.providers.integrations, policy);
+    Ok((derived, batch))
 }
 
 /// Cache successful and failed API mints for one policy resolution.
@@ -505,7 +509,7 @@ pub(crate) struct MintBatch<'a> {
     minted: Vec<(&'a CredentialMintSource, Option<MintedHeader>)>,
 }
 impl<'a> MintBatch<'a> {
-    pub(crate) async fn new(
+    async fn new(
         state: &'a SharedState,
         session_id: SessionId,
         stored: &[engram_core::types::IntegrationInject],
@@ -588,7 +592,7 @@ impl<'a> MintBatch<'a> {
             value: header.value,
             name: header_name,
             template: header_template,
-            expires_at,
+            refresh: Some((mint_source.clone(), expires_at)),
         })
     }
 }

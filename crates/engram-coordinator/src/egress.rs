@@ -1,5 +1,7 @@
 //! Resolve session credentials independently of restoration, then bind the guest address.
+pub(crate) mod injections;
 mod policy_secrets;
+use injections::resolve_inject_entries;
 
 #[cfg(feature = "integrations")]
 pub(crate) use crate::providers::queued_policy;
@@ -28,9 +30,7 @@ use engram_core::types::{
         AppEndpoint, EgressInjectEntry, EgressObserveEntry, EgressSecretEntry, SessionEgressPolicy,
     },
     image::{NetworkPolicy, SecretMode},
-    integration::{
-        CredentialMintSource, CredentialPurpose, GuestService, IntegrationPolicy, SessionTunnel,
-    },
+    integration::{GuestService, IntegrationPolicy, SessionTunnel},
 };
 #[cfg(feature = "harness")]
 use engram_core::{traits::SecretContext, types::session::split_image_ref};
@@ -302,163 +302,6 @@ fn build_observe_entries(
         .collect()
 }
 
-/// Resolve the host-side inject entries: the stored policy's entries, then a
-/// git host twin of each forge API credential (derived on every build, never
-/// stored). Capability read errors and a session value the session does not
-/// hold stop the boot. Other invalid entries and unavailable credentials are
-/// logged and omitted.
-async fn resolve_inject_entries(
-    state: &SharedState,
-    session_id: SessionId,
-    integration_policy: Option<&engram_core::types::IntegrationPolicy>,
-    image: &str,
-) -> Result<Vec<engram_core::types::egress::EgressInjectEntry>, ApiError> {
-    let stored: &[engram_core::types::IntegrationInject] =
-        integration_policy.map_or(&[], |p| p.injects.as_slice());
-    let has_no_source = |i: &engram_core::types::IntegrationInject| {
-        i.mint_source.is_none() && i.session_value.is_none() && i.secret_ref.trim().is_empty()
-    };
-    let structurally_invalid = stored.iter().filter(|i| has_no_source(i)).count();
-    if structurally_invalid > 0 {
-        tracing::warn!(
-            %session_id,
-            entries = structurally_invalid,
-            "integration policy carries inject entries with no mint_source, \
-             session_value, or secret_ref; skipping them (policy-shape defect)",
-        );
-    }
-    // Opened only when an entry names one, so other sessions pay no KEK call.
-    let session_values = if stored.iter().any(|i| i.session_value.is_some()) {
-        Some(
-            crate::session_credentials::load(state, session_id)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::Internal(
-                        "session policy names header values the session does not hold".into(),
-                    )
-                })?,
-        )
-    } else {
-        None
-    };
-    let (repo, image_tag) = {
-        let (r, t) = engram_core::types::session::split_image_ref(image);
-        (r.to_string(), t.to_string())
-    };
-    let ctx = engram_core::traits::SecretContext {
-        repo: &repo,
-        image_tag: &image_tag,
-    };
-    #[cfg(feature = "integrations")]
-    let mut batch = crate::providers::MintBatch::new(state, session_id, stored).await?;
-    #[cfg(feature = "integrations")]
-    let derived = crate::providers::git_twins(&state.providers.integrations, integration_policy);
-    let entries = stored.iter().map(|inj| (inj, CredentialPurpose::api()));
-    #[cfg(feature = "integrations")]
-    let entries = entries.chain(derived.iter().map(|inj| (inj, CredentialPurpose::git())));
-    let mut out = Vec::with_capacity(stored.len());
-    for (inj, purpose) in entries {
-        let entry = |secret: String,
-                     header_name: String,
-                     header_template: String,
-                     mint_source: Option<CredentialMintSource>,
-                     expires_at: Option<chrono::DateTime<chrono::Utc>>| {
-            engram_core::types::egress::EgressInjectEntry {
-                secret,
-                header_name,
-                header_template,
-                allow_hosts: inj.hosts.clone(),
-                allow_host_patterns: Vec::new(),
-                methods: inj.methods.clone(),
-                path_globs: inj.path_globs.clone(),
-                // ADR 0059: GraphQL gating rides through for every source.
-                graphql_operation: inj.graphql_operation.clone(),
-                graphql_field: inj.graphql_field.clone(),
-                // WS4: a minted entry is refreshable — the proxy re-mints via
-                // its InjectRefresher near `expires_at`, for `purpose`.
-                mint_source,
-                expires_at,
-                purpose: purpose.clone(),
-            }
-        };
-        #[cfg(not(feature = "integrations"))]
-        if inj.mint_source.is_some() {
-            return Err(ApiError::BadRequest(
-                "credential providers are unavailable".into(),
-            ));
-        }
-        #[cfg(feature = "integrations")]
-        if let Some(mint_source) = &inj.mint_source {
-            let Some(header) = batch.resolve(inj, mint_source, &purpose).await else {
-                continue;
-            };
-            out.push(entry(
-                header.value,
-                header.name,
-                header.template,
-                Some(mint_source.clone()),
-                Some(header.expires_at),
-            ));
-            continue;
-        }
-        if let Some(key) = &inj.session_value {
-            // A value the API caller gave at create, from the sealed row.
-            let secret = session_values
-                .as_ref()
-                .and_then(|values| values.get(key))
-                .ok_or_else(|| {
-                    ApiError::Internal(format!(
-                        "session policy names header value `{key}`, which the session \
-                         does not hold"
-                    ))
-                })?;
-            out.push(entry(
-                secret.to_string(),
-                inj.header_name.clone(),
-                inj.header_template.clone(),
-                None,
-                None,
-            ));
-        } else if !inj.secret_ref.trim().is_empty() {
-            // Static secret: value from the SecretStore, header from the config.
-            let secret = match resolve_explicit_secret_ref(
-                state.services.secrets.as_ref(),
-                &ctx,
-                &inj.secret_ref,
-                false,
-            )
-            .await
-            {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    tracing::warn!(
-                        secret_ref = %inj.secret_ref,
-                        "integration inject secret_ref not resolvable; skipping injection",
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        secret_ref = %inj.secret_ref, error = %e,
-                        "integration inject secret_ref resolution failed; skipping injection",
-                    );
-                    continue;
-                }
-            };
-            out.push(entry(
-                secret,
-                inj.header_name.clone(),
-                inj.header_template.clone(),
-                None,
-                None,
-            ));
-        }
-        // Otherwise structurally invalid: aggregated warn above; never a store
-        // call (an empty ref can resolve to nothing).
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod capture_egress_tests {
     use engram_core::types::image::{NetworkDefault, NetworkPolicy, SecretMode};
@@ -556,6 +399,9 @@ mod capture_egress_tests {
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+    #[cfg(feature = "integrations")]
+    use engram_core::types::integration::CredentialMintSource;
+    use engram_core::types::integration::CredentialPurpose;
     use engram_core::types::integration::{IntegrationInject, IntegrationPolicy};
     use engram_core::MetadataStore;
     use std::sync::Arc;
