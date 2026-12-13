@@ -10,11 +10,9 @@
 //! sb-<sandbox>-<role>-base-<manifest>-v<N>   what the destination was snapshotted from; holds that manifest
 //! ```
 //!
-//! A checkpoint volume is named after a manifest the chunk store holds,
-//! so the name is written last: a crash leaves a `tmp-` volume, never a
-//! name that lies. The manifest id in the name is the session's lineage
-//! and the next checkpoint publishes under it, so no caller tracks a
-//! manifest ref between calls.
+//! A durable checkpoint takes its manifest name only after publication.
+//! Ephemeral checkpoints have local IDs. A hydrating destination always
+//! names a published manifest so reattach can reconstruct the source.
 //!
 //! A role whose manifest is not on the host starts on a hydrating
 //! device: the live volume reads the base's blocks and a source the
@@ -345,6 +343,8 @@ struct Base {
 /// chunks the guest read first on the last hydrating restore.
 struct Wanted<'a> {
     manifest: &'a Manifest,
+    // Reattach reads this manifest. A local lineage has no entry in the store.
+    hydration_manifest: ManifestRef,
     lineage: ManifestRef,
     base: Option<Base>,
     first_touch: &'a [u32],
@@ -519,6 +519,10 @@ impl SessionVolumes {
                                 role,
                                 Wanted {
                                     manifest: &wanted,
+                                    hydration_manifest: match publication {
+                                        Lineage::Local => manifest,
+                                        Lineage::Published => lineage,
+                                    },
                                     lineage,
                                     base,
                                     first_touch: &[],
@@ -548,6 +552,7 @@ impl SessionVolumes {
                             role,
                             Wanted {
                                 manifest: &wanted,
+                                hydration_manifest: manifest,
                                 lineage: manifest,
                                 base,
                                 first_touch: &first_touch,
@@ -716,7 +721,8 @@ impl SessionVolumes {
     ) -> io::Result<Volume> {
         let Wanted {
             manifest: wanted,
-            lineage,
+            hydration_manifest,
+            lineage: _,
             base,
             first_touch,
         } = wanted;
@@ -757,7 +763,7 @@ impl SessionVolumes {
         };
         let dest = self
             .disk
-            .snapshot(&base_volume, &dest_name(sandbox, role, lineage))
+            .snapshot(&base_volume, &dest_name(sandbox, role, hydration_manifest))
             .await?;
         drop(base_volume);
         shape_matches(&dest, wanted)?;
@@ -1797,8 +1803,8 @@ mod tests {
     }
 
     /// Publish an image whose chunk `i` holds byte `pattern[i]` (0 is a
-    /// hole) and stage its volume.
-    async fn staged_image(r: &Rig, pattern: &[u8]) -> ManifestRef {
+    /// hole).
+    async fn publish_image(r: &Rig, pattern: &[u8]) -> ManifestRef {
         let image = ManifestRef::new();
         let scratch = VolumeName::new("scratch").unwrap();
         let v = r
@@ -1820,6 +1826,11 @@ mod tests {
         r.store.put_manifest(image, &manifest).await.unwrap();
         r.disk.delete(&scratch).await.unwrap();
         r.disk.delete(&snap).await.unwrap();
+        image
+    }
+
+    async fn staged_image(r: &Rig, pattern: &[u8]) -> ManifestRef {
+        let image = publish_image(r, pattern).await;
         r.volumes.images().reconcile(&[image]).await.unwrap();
         image
     }
@@ -3178,6 +3189,42 @@ mod tests {
             .unwrap();
         assert_eq!(p.root_stage, StagePath::Lazy);
         (r, image, sandbox, p)
+    }
+
+    #[tokio::test]
+    async fn local_unstaged_fork_reattaches_without_publishing_a_seed() {
+        let r = lazy_rig();
+        let image = publish_image(&r, &[7, 0, 2]).await;
+        let before = r.blob.puts();
+        let sandbox = SandboxId::new();
+        let p = r
+            .volumes
+            .provision_with_peer(sandbox, fork(image), None, None, Lineage::Local)
+            .await
+            .unwrap();
+        assert_eq!(p.root_stage, StagePath::Lazy);
+        let restarted = SessionVolumes::new(
+            r.disk.clone(),
+            engram_fill::FillEngine::new(r.store.clone(), engram_fill::Config::default()),
+        )
+        .with_sources(r.sources.clone().unwrap());
+        assert_eq!(
+            restarted.reattach(sandbox).await.unwrap(),
+            vec![DiskRole::Root]
+        );
+        for _ in 0..100 {
+            if restarted.settle(sandbox, DiskRole::Root).await.unwrap() == Hydration::Settled {
+                break;
+            }
+        }
+        assert_eq!(
+            restarted.settle(sandbox, DiskRole::Root).await.unwrap(),
+            Hydration::Settled
+        );
+        assert_eq!(bytes_at(&p.root).await, vec![7, 0, 2]);
+        restarted.release_ephemeral(sandbox).await.unwrap();
+        assert!(names(&r).await.is_empty());
+        assert_eq!(r.blob.puts(), before);
     }
 
     #[tokio::test]
