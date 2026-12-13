@@ -28,12 +28,8 @@ async fn probe_pool(
     }
 }
 
-#[cfg(feature = "durability")]
-#[path = "durable_disks.rs"]
 mod session_disks;
-#[cfg(not(feature = "durability"))]
-#[path = "ephemeral_disks.rs"]
-mod session_disks;
+use session_disks::{Disks, SessionDiskPolicy};
 
 pub mod base_shm_gc;
 pub use engram_host_core::bindings;
@@ -1287,7 +1283,7 @@ impl HostAgent {
                     let mut utilization = util_probe.sample(&util_work_dir, &ram_snapshot);
                     let mut probe_inputs = probe_inputs_for_heartbeat.clone();
                     if let Some(volumes) = session_volumes_for_heartbeat.as_deref() {
-                        session_disks::maintain(volumes).await;
+                        Disks::maintain(volumes).await;
                     }
                     let (pool_state, pool) =
                         probe_pool(session_volumes_for_heartbeat.as_deref().map(|v| v.disk()))

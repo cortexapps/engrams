@@ -2,7 +2,7 @@
 //! sandbox: its session disks, the image cache, the chunk store, the
 //! checkpoint chain, and the optional egress proxy. The inner backend
 //! (VZ or FC) only attaches the devices this layer provisions.
-use crate::session_disks;
+use crate::session_disks::{Disks, SessionDiskPolicy};
 use engram_core::types::sandbox::SessionDisks;
 use engram_core::types::snapshot::{DiskRole, MIGRATION_DISK_BLOCK_BYTES};
 use engram_host_core::session_volumes::{Lineage, PendingCheckpoint, Source};
@@ -1297,9 +1297,9 @@ impl RestorePurpose {
         }
     }
 
-    fn lineage(self) -> Lineage {
+    fn lineage<P: SessionDiskPolicy>(self) -> Lineage {
         match self {
-            Self::NewSession => session_disks::NEW_LINEAGE,
+            Self::NewSession => P::NEW_LINEAGE,
             Self::WarmImage | Self::Resume | Self::PostCopy => Lineage::Published,
         }
     }
@@ -1307,12 +1307,20 @@ impl RestorePurpose {
 
 #[cfg(test)]
 #[test]
-fn image_lineage_is_always_published() {
-    assert_eq!(RestorePurpose::WarmImage.lineage(), Lineage::Published);
-    assert_eq!(
-        RestorePurpose::NewSession.lineage() == Lineage::Published,
-        cfg!(feature = "durability")
-    );
+fn only_new_sessions_use_the_deployment_lineage() {
+    fn check<P: SessionDiskPolicy>(expected: Lineage) {
+        assert_eq!(RestorePurpose::NewSession.lineage::<P>(), expected);
+        for purpose in [
+            RestorePurpose::WarmImage,
+            RestorePurpose::Resume,
+            RestorePurpose::PostCopy,
+        ] {
+            assert_eq!(purpose.lineage::<P>(), Lineage::Published);
+        }
+    }
+    check::<crate::session_disks::EphemeralDisks>(Lineage::Local);
+    #[cfg(feature = "durability")]
+    check::<crate::session_disks::DurableDisks>(Lineage::Published);
 }
 
 #[cfg(all(test, feature = "durability"))]
@@ -2101,7 +2109,7 @@ impl PooledBackend {
             (Err(_), _) => {
                 self.drop_failed_restore(id);
                 if let Some(volumes) = volumes {
-                    if let Err(error) = session_disks::release(volumes, id).await {
+                    if let Err(error) = Disks::release(volumes, id).await {
                         tracing::warn!(sandbox_id = %id, %error, "release after a failed restore failed");
                     }
                 }
@@ -2229,7 +2237,7 @@ impl PooledBackend {
                 root,
                 swap,
                 peer.clone().map(|p| p as Arc<dyn engram_fill::PeerSource>),
-                purpose.lineage(),
+                purpose.lineage::<Disks>(),
             )
             .await
             .map_err(|e| SandboxError::Vm(format!("provision session disks: {e}").into()));
@@ -2699,7 +2707,7 @@ impl PooledBackend {
         for id in live.iter().copied() {
             self.settle_disks(id);
         }
-        match session_disks::reconcile(self, volumes, live).await {
+        match Disks::reconcile(self, volumes, live).await {
             Ok(report) => {
                 if !report.deleted.is_empty() || !report.failed.is_empty() {
                     tracing::info!(
@@ -4923,7 +4931,7 @@ impl SandboxBackend for PooledBackend {
                 // A create from a manifest hydrates like a resume.
                 Ok(()) => self.settle_disks(id),
                 Err(_) => {
-                    if let Err(error) = session_disks::release(volumes, id).await {
+                    if let Err(error) = Disks::release(volumes, id).await {
                         tracing::warn!(sandbox_id = %id, %error, "release after a failed create failed");
                     }
                 }
@@ -6169,7 +6177,7 @@ impl SandboxBackend for PooledBackend {
                             }
                         }
                         if !pending_finalizes.contains_key(&id) {
-                            if let Err(error) = session_disks::release(volumes, id).await {
+                            if let Err(error) = Disks::release(volumes, id).await {
                                 tracing::warn!(sandbox_id = %id, %error, "release of the session disks failed");
                             }
                         }
