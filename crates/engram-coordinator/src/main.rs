@@ -303,8 +303,7 @@ async fn main() -> Result<(), CoordinatorError> {
     let entropy: Arc<dyn engram_core::traits::Entropy> = Arc::new(engram_core::traits::OsEntropy);
 
     let cli = Cli::parse();
-    #[cfg(not(feature = "durability"))]
-    let lifetime = engram_coordinator::ephemeral::maximum_lifetime()?;
+    let lifecycle = engram_coordinator::Lifecycle::from_env()?;
     if !cfg!(feature = "embedded-host") && matches!(cli.mode, RunMode::All) {
         return Err(CoordinatorError::Config(
             "mode all requires embedded host support".into(),
@@ -536,7 +535,7 @@ async fn main() -> Result<(), CoordinatorError> {
     // the same keyspace the GC sweeps.
     let chunk_store = engram_chunk_store::ChunkStore::new(blob.clone());
     // ADR 0013: per-pod gRPC pool. Empty at construction; populated
-    // on `/api/hosts/register` POSTs and (in `run_with_registry`) at
+    // on `/api/hosts/register` POSTs and (in `Coordinator::run`) at
     // startup from already-registered `hosts` rows.
     let host_pool = Arc::new(engram_protocol::grpc_pool::GrpcHostPool::new());
     // ADR 0047: let the registry dial hosts this replica has never
@@ -557,28 +556,16 @@ async fn main() -> Result<(), CoordinatorError> {
         entropy,
     };
 
-    // ADR 0057 C2: the broker carries the static mint-kind registry; engines are
-    // built lazily from `services.secrets` (org store → deployment → the boot-env
-    // fallback layered above), so no eager GitHub App build at boot.
-    #[cfg(feature = "integrations")]
-    let integrations = engram_coordinator::integrations::IntegrationBroker::new()
-        .with_remote(engram_coordinator::integrations::RemoteConnectionBroker::from_env());
-
-    // ADR 0051: the coordinator no longer assembles a human auth runtime.
-    // The orchestrator owns auth/authz; the coordinator authenticates only
-    // machine callers (the deployment bearer on the internal HTTP routes and
-    // the app-gRPC bearer on the gRPC surface).
-
-    engram_coordinator::run_with_registry_and_local(
-        #[cfg(not(feature = "durability"))]
-        lifetime,
+    engram_coordinator::Coordinator {
         cfg,
         services,
         host_registry,
+        lifecycle,
         #[cfg(feature = "embedded-host")]
         local,
         #[cfg(feature = "integrations")]
-        integrations,
-    )
+        remote_broker: engram_coordinator::integrations::RemoteConnectionBroker::from_env(),
+    }
+    .run()
     .await
 }

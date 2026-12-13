@@ -3,23 +3,25 @@ use crate::{state::SharedState, CoordinatorError};
 use chrono::TimeDelta;
 use engram_core::{types::session_op::OpKind, SessionId, SessionState};
 
-pub fn maximum_lifetime() -> Result<TimeDelta, CoordinatorError> {
-    std::env::var("ENGRAM_MAX_LIFETIME_SECS")
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .filter(|v| *v > 0)
-        .and_then(TimeDelta::try_seconds)
-        .ok_or_else(|| {
-            CoordinatorError::Config(
-                "ENGRAM_MAX_LIFETIME_SECS must be a positive duration for ephemeral sessions"
-                    .into(),
-            )
-        })
+pub struct EphemeralLifecycle {
+    maximum_lifetime: TimeDelta,
 }
 
-pub(crate) fn start_retirement(state: &SharedState, limit: TimeDelta) {
-    spawn(state.clone(), limit);
-    spawn_retirement(state.clone());
+impl EphemeralLifecycle {
+    pub fn from_env() -> Result<Self, CoordinatorError> {
+        std::env::var("ENGRAM_MAX_LIFETIME_SECS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .and_then(TimeDelta::try_seconds)
+            .map(|maximum_lifetime| Self { maximum_lifetime })
+            .ok_or_else(|| {
+                CoordinatorError::Config(
+                    "ENGRAM_MAX_LIFETIME_SECS must be a positive duration for ephemeral sessions"
+                        .into(),
+                )
+            })
+    }
 }
 
 fn spawn(state: SharedState, limit: TimeDelta) -> tokio::task::JoinHandle<()> {
@@ -60,25 +62,34 @@ async fn run_once(state: &SharedState, limit: TimeDelta) -> Result<(), engram_co
     Ok(())
 }
 
-pub(crate) async fn host_loss_target(
-    _: &dyn engram_core::traits::MetadataStore,
-    _: SessionId,
-) -> Option<SessionState> {
-    Some(SessionState::Dead)
-}
+impl crate::lifecycle::SessionLifecycle for EphemeralLifecycle {
+    const DURABLE: bool = false;
 
-pub(crate) async fn ensure_available(
-    state: &SharedState,
-    id: SessionId,
-    _: crate::availability::WakePolicy,
-) -> Result<(), crate::error::ApiError> {
-    let session = state.services.meta.get_session(id).await?;
-    if session.status == SessionState::Active && session.sandbox_id.is_some() {
-        Ok(())
-    } else {
-        Err(crate::error::ApiError::Conflict(
-            "session has no live VM".into(),
-        ))
+    fn start_retirement(self, state: &SharedState) {
+        spawn(state.clone(), self.maximum_lifetime);
+        spawn_retirement(state.clone());
+    }
+
+    async fn host_loss_target(
+        _: &dyn engram_core::traits::MetadataStore,
+        _: SessionId,
+    ) -> Option<SessionState> {
+        Some(SessionState::Dead)
+    }
+
+    async fn ensure_available(
+        state: &SharedState,
+        id: SessionId,
+        _: crate::availability::WakePolicy,
+    ) -> Result<(), crate::error::ApiError> {
+        let session = state.services.meta.get_session(id).await?;
+        if session.status == SessionState::Active && session.sandbox_id.is_some() {
+            Ok(())
+        } else {
+            Err(crate::error::ApiError::Conflict(
+                "session has no live VM".into(),
+            ))
+        }
     }
 }
 
@@ -108,6 +119,44 @@ mod tests {
         session::SessionMode, traits::MetadataStore, BindingDisposition, SandboxId, SessionSpec,
     };
     use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn only_the_original_live_vm_is_available() {
+        use crate::{availability::WakePolicy, lifecycle::SessionLifecycle};
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(2)),
+        );
+        let state = crate::test_support::sim_state(meta.clone(), clock);
+        let id = meta
+            .create_session(SessionSpec {
+                image: "example:v1".into(),
+                mode: SessionMode::DevVm,
+            })
+            .await
+            .unwrap();
+        meta.transition_session_created(id, SandboxId::new())
+            .await
+            .unwrap();
+        for wake in [WakePolicy::NoWake, WakePolicy::AllowWake] {
+            assert!(matches!(
+                EphemeralLifecycle::ensure_available(&state, id, wake).await,
+                Err(crate::ApiError::Conflict(_))
+            ));
+        }
+        meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+            .await
+            .unwrap();
+        EphemeralLifecycle::ensure_available(&state, id, WakePolicy::AllowWake)
+            .await
+            .unwrap();
+        assert_eq!(
+            EphemeralLifecycle::host_loss_target(meta.as_ref(), id).await,
+            Some(SessionState::Dead)
+        );
+        assert!(meta.with_db(|db| db.session_ops.is_empty()));
+    }
 
     #[tokio::test]
     async fn expiry_survives_restart_and_concurrent_scans() {

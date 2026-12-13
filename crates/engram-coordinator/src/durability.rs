@@ -24,10 +24,6 @@ use serde::Serialize;
 use std::time::Duration;
 use tracing::Instrument;
 
-pub(crate) fn start_retirement(state: &SharedState) {
-    teleport::spawn(teleport::TeleportConfig::default(), state.clone());
-}
-
 pub(crate) fn start_retention(state: &SharedState) {
     checkpoint_retention::spawn(
         checkpoint_retention::CheckpointRetentionConfig::default(),
@@ -43,34 +39,52 @@ pub(crate) fn start_idle_workers(state: &SharedState) {
     idle_detector::spawn(idle_detector::IdleDetectorConfig::from_env(), state.clone());
 }
 
-pub(crate) async fn ensure_available(
-    state: &SharedState,
-    id: SessionId,
-    wake: crate::availability::WakePolicy,
-) -> Result<(), ApiError> {
-    match wake {
-        crate::availability::WakePolicy::AllowWake => wake_session(state, id).await,
-        crate::availability::WakePolicy::NoWake => Ok(()),
+pub struct DurableLifecycle;
+
+impl DurableLifecycle {
+    pub fn from_env() -> Result<Self, crate::CoordinatorError> {
+        Ok(Self)
     }
 }
 
-/// A failed snapshot lookup defers settlement until the next scan.
-pub(crate) async fn host_loss_target(
-    meta: &dyn engram_core::traits::MetadataStore,
-    session_id: SessionId,
-) -> Option<SessionState> {
-    let snapshot = match meta.latest_snapshot_for_session(session_id).await {
-        Ok(opt) => opt,
-        Err(e) => {
-            tracing::warn!(error = %e, %session_id,
-                "settle_host_lost: snapshot lookup failed; leaving session at HostLost");
-            return None;
+impl crate::lifecycle::SessionLifecycle for DurableLifecycle {
+    const DURABLE: bool = true;
+
+    fn start_retirement(self, state: &SharedState) {
+        teleport::spawn(teleport::TeleportConfig::default(), state.clone());
+    }
+
+    async fn ensure_available(
+        state: &SharedState,
+        id: SessionId,
+        wake: crate::availability::WakePolicy,
+    ) -> Result<(), ApiError> {
+        match wake {
+            crate::availability::WakePolicy::AllowWake => wake_session(state, id).await,
+            crate::availability::WakePolicy::NoWake => Ok(()),
         }
-    };
-    let has_recoverable_snapshot = snapshot.as_ref().is_some_and(|s| s.recoverable);
-    let target = recovery_target(has_recoverable_snapshot);
-    note_unrecoverable_if_dead(target, snapshot.as_ref(), session_id);
-    Some(target)
+    }
+
+    /// A failed snapshot lookup defers settlement until the next scan.
+    async fn host_loss_target(
+        meta: &dyn engram_core::traits::MetadataStore,
+        session_id: SessionId,
+    ) -> Option<SessionState> {
+        let snapshot = match meta.latest_snapshot_for_session(session_id).await {
+            Ok(opt) => opt,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e, %session_id,
+                    "settle_host_lost: snapshot lookup failed; leaving session at HostLost"
+                );
+                return None;
+            }
+        };
+        let has_recoverable_snapshot = snapshot.as_ref().is_some_and(|s| s.recoverable);
+        let target = recovery_target(has_recoverable_snapshot);
+        note_unrecoverable_if_dead(target, snapshot.as_ref(), session_id);
+        Some(target)
+    }
 }
 
 /// Only a verified snapshot permits lazy resume. Host loss never starts a migration.

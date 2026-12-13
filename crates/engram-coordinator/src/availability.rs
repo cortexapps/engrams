@@ -1,4 +1,6 @@
 //! Resolve the current binding after any permitted recovery.
+
+use crate::lifecycle::{Lifecycle, SessionLifecycle};
 use crate::{error::ApiError, state::SharedState};
 use engram_core::{SandboxId, SessionId};
 
@@ -18,7 +20,7 @@ pub(crate) async fn acquire_live_sandbox(
     wake: WakePolicy,
     missing: &'static str,
 ) -> Result<SandboxId, ApiError> {
-    crate::lifecycle::ensure_available(state, id, wake).await?;
+    Lifecycle::ensure_available(state, id, wake).await?;
     state
         .resolve_sandbox(id)
         .await

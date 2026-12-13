@@ -1,6 +1,11 @@
 //! Check workload requirements before admission and before adopting stored sessions.
-use crate::{api::sessions::CreateSessionRequest, egress::load_session_policy};
-use crate::{error::ApiError, state::SharedState};
+use crate::{
+    api::sessions::CreateSessionRequest,
+    egress::load_session_policy,
+    error::ApiError,
+    lifecycle::{Lifecycle, SessionLifecycle},
+    state::SharedState,
+};
 use engram_core::{
     types::{session::QueueOrigin, IntegrationPolicy},
     SessionState,
@@ -8,7 +13,7 @@ use engram_core::{
 
 pub(crate) const FLEET: engram_protocol::heartbeat::FleetCapabilities =
     engram_protocol::heartbeat::FleetCapabilities {
-        durability: cfg!(feature = "durability"),
+        durability: Lifecycle::DURABLE,
         harness: cfg!(feature = "harness"),
         integrations: cfg!(feature = "integrations"),
     };

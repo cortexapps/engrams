@@ -52,6 +52,22 @@ session or warm image forks the shared manifest. A normal resume continues
 the saved chain. A post-copy destination waits for the peer drain before
 it seeds the chain.
 
+## Lifecycle policies
+
+The deployment selects a concrete session lifecycle and disk policy at
+build time. The coordinator validates the lifecycle configuration before
+it starts services. Session availability and host loss use the same policy
+as retirement. Disk creation, release, reconciliation and maintenance
+use one disk policy. Default tests exercise both implementations.
+
+Each upgrade hook passes its drain policy to the shared planner. The hook
+runs before normal coordinator startup and needs no session lifetime.
+
+A queued policy read failure and a missing guest IP retain their existing
+create behavior. Builds with integrations warn and degrade. Other builds
+propagate the read error and reject an absent IP when headers need injection.
+Resume always propagates policy read errors.
+
 ## Build and deployment
 
 The default build enables all four features. Build the minimal artifacts

@@ -77,6 +77,7 @@ use engram_core::types::BindingDisposition;
 use engram_core::types::SessionState;
 use engram_core::{HostId, MetaError};
 
+use crate::lifecycle::{Lifecycle, SessionLifecycle};
 use crate::state::{IndexedEvent, SessionEvent, SessionEventBus, SharedState};
 use engram_core::SessionId;
 
@@ -398,7 +399,7 @@ pub(crate) async fn settle_host_lost(
     session_id: SessionId,
     now: DateTime<Utc>,
 ) {
-    let Some(target) = crate::lifecycle::host_loss_target(meta, session_id).await else {
+    let Some(target) = Lifecycle::host_loss_target(meta, session_id).await else {
         return;
     };
     match meta
