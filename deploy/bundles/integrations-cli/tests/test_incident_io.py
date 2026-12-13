@@ -122,6 +122,28 @@ exit 97
         tests = self.get("/v2/incidents", "mode[one_of]=test")
         self.assertEqual([i["id"] for i in tests["incidents"]], ["I3"])
 
+    def test_incident_filter_mode_combines_filters_before_pagination(self) -> None:
+        path = "/v2/incidents"
+        filters = ("status_category[one_of]=live", "status[one_of]=ST2")
+        self.assertEqual(self.get(path, *filters)["incidents"], [])
+        self.assertEqual(self.get(path, *filters, "filter_mode=all")["incidents"], [])
+
+        fields = (*filters, "filter_mode=any", "page_size=1")
+        first = self.get(path, *fields)
+        self.assertEqual([i["id"] for i in first["incidents"]], ["I1"])
+        self.assertEqual(first["pagination_meta"]["total_record_count"], 2)
+        second = self.get(path, *fields, f"after={first['pagination_meta']['after']}")
+        self.assertEqual([i["id"] for i in second["incidents"]], ["I2"])
+        self.assertNotIn("after", second["pagination_meta"])
+
+    def test_any_returns_each_public_match_once(self) -> None:
+        path = "/v2/incidents"
+        default = self.get(path, "filter_mode=any")
+        self.assertEqual([i["id"] for i in default["incidents"]], ["I1", "I2"])
+        matches = self.get(path, "filter_mode=any", "mode[one_of]=test",
+                           "status[not_in]=ST1", "status_category[one_of]=triage")
+        self.assertEqual([i["id"] for i in matches["incidents"]], ["I2", "I3"])
+
     def test_pagination_and_lookup_by_id_or_number(self) -> None:
         first = self.get("/v2/incidents", "page_size=1")
         self.assertEqual(first["pagination_meta"]["total_record_count"], 2)
@@ -172,7 +194,7 @@ exit 97
                 self.assertIn(str(status), result.stderr)
 
     def test_provider_error_returns_body_and_failure(self) -> None:
-        for field in ("page_size=0", "page_size=x", "page_size=501", "after=unknown"):
+        for field in ("page_size=0", "page_size=x", "page_size=501", "after=unknown", "filter_mode=bad"):
             with self.subTest(field=field):
                 self.assert_error(self.run_inc("GET", "/v2/incidents", "--field", field), 422)
 

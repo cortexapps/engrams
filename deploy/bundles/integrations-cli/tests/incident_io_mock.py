@@ -44,6 +44,26 @@ def incident(number: int, name: str, status: dict, severity: dict,
     }
 
 
+def matches_incident(row: dict, query: Query) -> bool:
+    matches = []
+    if "mode[one_of]" in query:
+        matches.append(row["mode"] in query["mode[one_of]"])
+    elif row["mode"] not in ("standard", "retrospective"):
+        # The default scope still excludes test and tutorial incidents with "any".
+        return False
+    for key, value in (
+        ("status_category", row["incident_status"]["category"]),
+        ("status", row["incident_status"]["id"]),
+        ("severity", row["severity"]["id"]),
+    ):
+        if include := query.get(f"{key}[one_of]"):
+            matches.append(value in include)
+        if exclude := query.get(f"{key}[not_in]"):
+            matches.append(value not in exclude)
+    combine = any if query.get("filter_mode") == ["any"] else all
+    return not matches or combine(matches)
+
+
 class IncidentServer(HTTPServer):
     """Handle one request at a time so mutations and retries are atomic."""
 
@@ -82,14 +102,10 @@ class IncidentServer(HTTPServer):
                 "teams": [], "team_roles": [], "dashboard_url": "https://incident.example.invalid",
             }}
         if path == "/v2/incidents":
-            rows = [row for row in self.incidents if row["visibility"] == "public"
-                    and row["mode"] in query.get("mode[one_of]", ["standard", "retrospective"])]
-            for key, group, field in (("status_category", "incident_status", "category"),
-                                      ("status", "incident_status", "id"), ("severity", "severity", "id")):
-                include = query.get(f"{key}[one_of]")
-                exclude = query.get(f"{key}[not_in]", [])
-                rows = [row for row in rows if (include is None or row[group][field] in include)
-                        and row[group][field] not in exclude]
+            if query.get("filter_mode", ["all"]) not in (["all"], ["any"]):
+                return invalid("filter_mode")
+            rows = [row for row in self.incidents
+                    if row["visibility"] == "public" and matches_incident(row, query)]
             return page("incidents", rows, query, 500, include_total=True)
         if path.startswith("/v2/incidents/"):
             row = self.find(path.removeprefix("/v2/incidents/"))
