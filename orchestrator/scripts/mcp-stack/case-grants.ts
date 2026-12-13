@@ -2,7 +2,10 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import { z } from "zod";
 import { ProfileIntegrationGrantSchema } from "../../src/gen/engram/app/v1/profile_pb.ts";
-import type { GetSessionMcpStateResponse } from "../../src/gen/engram/app/v1/integration_pb.ts";
+import type {
+  GetSessionMcpStateResponse,
+  McpExecutionReview,
+} from "../../src/gen/engram/app/v1/integration_pb.ts";
 import {
   bindingTools,
   expectRejected,
@@ -170,16 +173,48 @@ export function assertNoProjectedAuthority(
         call.cancellationReceipt.state === "canceled"),
     `guest_projection_has_no_journal_authority_${projectionState(call)}`,
   );
-  if (resultJson !== undefined) {
-    const result = z
-      .object({ outcome: z.string() })
-      .parse(JSON.parse(resultJson));
-    requireThat(
-      result.outcome !== "succeeded",
-      "guest_projection_has_no_success_result",
-    );
-  }
+  requireThat(resultJson === undefined, "guest_projection_has_no_result");
 }
+// The session and result RPCs read separate journal snapshots. When the
+// turn ends, the lifecycle scanner can cancel the pending call between
+// these reads. Only a receipt for the next revision proves that transition.
+export async function verifyProjectionResult(
+  pending: McpExecutionReview,
+  readCall: () => Promise<McpExecutionReview | undefined>,
+  readResult: () => Promise<{ state: string; resultJson?: string }>,
+) {
+  const snapshot = async () => {
+    const call = await readCall();
+    requireThat(
+      call && call.executionId === pending.executionId,
+      "same_pending_journal_identity",
+    );
+    assertNoProjectedAuthority(call, undefined);
+    const receipt = call.cancellationReceipt;
+    requireThat(
+      call.state === "waiting_approval"
+        ? !receipt && call.journalRevision === pending.journalRevision
+        : receipt?.cause === "authority_changed" &&
+            !receipt.actorId &&
+            receipt.expectedJournalRevision === pending.journalRevision &&
+            receipt.journalRevision === pending.journalRevision + 1 &&
+            call.journalRevision === receipt.journalRevision,
+      "projection_journal_revision",
+    );
+    return call;
+  };
+  let afterCall = await snapshot();
+  const result = await readResult();
+  assertNoProjectedAuthority(afterCall, result.resultJson);
+  if (afterCall.state === "waiting_approval" && result.state === "canceled")
+    afterCall = await snapshot();
+  requireThat(
+    result.state === afterCall.state,
+    "projection_result_state_matches_journal",
+  );
+  return { afterCall, result };
+}
+
 function projectionState(
   call: { state: string; approvalDecision: string } | undefined,
 ) {
@@ -813,19 +848,14 @@ export const grantDenialsDriver: CaseDriver = async (input) => {
       },
       (value) => !!value,
     );
-    const afterCall = await execution(ctx, forged, false);
-    requireThat(
-      afterCall && afterCall.executionId === pending.executionId,
-      "same_pending_journal_identity",
-    );
-    const result = await forged.reviewClient.integration.getMcpExecutionResult({
-      sessionId: forged.sessionId,
-      executionId: pending.executionId,
-    });
-    assertNoProjectedAuthority(afterCall, result.resultJson);
-    requireThat(
-      result.state === afterCall.state,
-      "projection_result_state_matches_journal",
+    const { afterCall, result } = await verifyProjectionResult(
+      pending,
+      () => execution(ctx, forged, false),
+      () =>
+        forged.reviewClient.integration.getMcpExecutionResult({
+          sessionId: forged.sessionId,
+          executionId: pending.executionId,
+        }),
     );
     const after = await forged.fixture.observe();
     assertNoDispatch(before, after);
@@ -846,6 +876,8 @@ export const grantDenialsDriver: CaseDriver = async (input) => {
         policyObservation("public-rpc", pending.executionId, "denied", {
           transported,
           state: afterCall.state,
+          journalRevision: afterCall.journalRevision,
+          cancellation: afterCall.cancellationReceipt?.cause ?? null,
           approvalDecision: afterCall.approvalDecision,
           resultHash: result.resultJson ? sha256(result.resultJson) : null,
         }),

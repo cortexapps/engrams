@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import {
   assertPolicyDenial,
   assertPlanWriteDenial,
@@ -10,6 +10,7 @@ import {
   assertAbsentToolDenial,
   assertNoProjectedAuthority,
   projectionTransport,
+  verifyProjectionResult,
   assertDeltaOneConstraints,
 } from "./case-grants.ts";
 import { create } from "@bufbuild/protobuf";
@@ -264,6 +265,127 @@ describe("premature guest completion", () => {
         ...invalid,
       });
       expect(() => check(request, bad, finished)).toThrow();
+    }
+  });
+});
+
+describe("projection journal and result snapshots", () => {
+  const pending = create(McpExecutionReviewSchema, {
+    executionId: "call",
+    journalRevision: 7,
+    state: "waiting_approval",
+    approvalDecision: "pending",
+  });
+  const canceled = create(McpExecutionReviewSchema, {
+    executionId: pending.executionId,
+    journalRevision: 8,
+    state: "canceled",
+    approvalDecision: "denied",
+    cancellationReceipt: {
+      executionId: pending.executionId,
+      expectedJournalRevision: 7,
+      journalRevision: 8,
+      state: "canceled",
+      cause: "authority_changed",
+      actorId: "",
+    },
+  });
+  function probe(
+    result: { state: string; resultJson?: string },
+    ...calls: (typeof pending | undefined)[]
+  ) {
+    const readCall = mock(async () => calls.shift());
+    const readResult = mock(async () => result);
+    const verified = verifyProjectionResult(pending, readCall, readResult);
+    return { verified, readCall, readResult };
+  }
+
+  test("only a cancellation between reads needs a second journal snapshot", async () => {
+    for (const calls of [[pending], [canceled], [pending, canceled]]) {
+      const afterCall = calls.at(-1)!;
+      const result = { state: afterCall.state };
+      const check = probe(result, ...calls);
+      expect(await check.verified).toEqual({ afterCall, result });
+      expect(check.readCall).toHaveBeenCalledTimes(calls.length);
+      expect(check.readResult).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test("a confirming read must prove the same adjacent cancellation", async () => {
+    const receipt = canceled.cancellationReceipt!;
+    for (const invalid of [
+      undefined,
+      pending,
+      { ...canceled, executionId: "other" },
+      { ...canceled, journalRevision: 9 },
+      { ...canceled, approvalDecision: "approved" },
+      { ...canceled, cancellationReceipt: undefined },
+      {
+        ...canceled,
+        journalRevision: 9,
+        cancellationReceipt: { ...receipt, journalRevision: 9 },
+      },
+      ...[
+        { executionId: "other" },
+        { expectedJournalRevision: 6 },
+        { journalRevision: 9 },
+        { state: "outcome_unknown" },
+        { cause: "human" },
+        { actorId: "user" },
+      ].map((change) => ({
+        ...canceled,
+        cancellationReceipt: { ...receipt, ...change },
+      })),
+    ]) {
+      const check = probe({ state: "canceled" }, pending, invalid, canceled);
+      await expect(check.verified).rejects.toThrow();
+      expect(check.readCall).toHaveBeenCalledTimes(2);
+      expect(check.readResult).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test("a canceled pending call cannot have any worker result", async () => {
+    for (const outcome of ["failed", "outcome_unknown", "succeeded"]) {
+      const check = probe(
+        { state: "canceled", resultJson: JSON.stringify({ outcome }) },
+        pending,
+        canceled,
+      );
+      await expect(check.verified).rejects.toThrow(
+        "guest_projection_has_no_result",
+      );
+      expect(check.readCall).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test("invalid snapshots and other mismatches fail without a retry", async () => {
+    for (const [call, state] of [
+      [undefined, "canceled"],
+      [{ ...pending, executionId: "other" }, "canceled"],
+      [{ ...pending, journalRevision: 8 }, "canceled"],
+      [
+        { ...pending, cancellationReceipt: canceled.cancellationReceipt },
+        "waiting_approval",
+      ],
+      [{ ...pending, approvalDecision: "approved" }, "canceled"],
+      [{ ...canceled, cancellationReceipt: undefined }, "canceled"],
+      [canceled, "waiting_approval"],
+      [pending, "succeeded"],
+      [pending, "outcome_unknown"],
+      [{ ...pending, state: "authorized" }, "authorized"],
+      [{ ...pending, state: "dispatching" }, "dispatching"],
+    ] as const) {
+      const check = probe({ state }, call, canceled);
+      await expect(check.verified).rejects.toThrow();
+      expect(check.readCall).toHaveBeenCalledTimes(1);
+    }
+    for (const call of [pending, canceled]) {
+      const check = probe(
+        { state: call.state, resultJson: '{"outcome":"succeeded"}' },
+        call,
+      );
+      await expect(check.verified).rejects.toThrow();
+      expect(check.readCall).toHaveBeenCalledTimes(1);
     }
   });
 });
