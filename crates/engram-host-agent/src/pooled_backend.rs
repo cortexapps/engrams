@@ -2,6 +2,7 @@
 //! sandbox: its session disks, the image cache, the chunk store, the
 //! checkpoint chain, and the optional egress proxy. The inner backend
 //! (VZ or FC) only attaches the devices this layer provisions.
+use crate::session_disks;
 use engram_core::types::sandbox::SessionDisks;
 use engram_core::types::snapshot::{DiskRole, MIGRATION_DISK_BLOCK_BYTES};
 use engram_host_core::session_volumes::{Lineage, PendingCheckpoint, Source};
@@ -791,13 +792,6 @@ pub(crate) async fn discard_pending(volumes: &SessionVolumes, pending: PendingCh
     }
 }
 
-async fn release_disks(volumes: &SessionVolumes, id: SandboxId) -> std::io::Result<()> {
-    if cfg!(feature = "durability") {
-        return volumes.release(id).await;
-    }
-    volumes.release_ephemeral(id).await
-}
-
 /// The seal's snapshot is deleted when this holder is the last one; an
 /// export still serving from it keeps it until commit or abort.
 async fn discard_seal(volumes: &SessionVolumes, seal: Arc<DiskSeal>) {
@@ -1290,8 +1284,8 @@ enum RestorePurpose {
 impl RestorePurpose {
     fn lineage(self) -> Lineage {
         match self {
-            Self::NewSession if !cfg!(feature = "durability") => Lineage::Local,
-            _ => Lineage::Published,
+            Self::NewSession => session_disks::NEW_LINEAGE,
+            Self::WarmImage | Self::Resume => Lineage::Published,
         }
     }
 }
@@ -2075,7 +2069,7 @@ impl PooledBackend {
             (Err(_), _) => {
                 self.drop_failed_restore(id);
                 if let Some(volumes) = volumes {
-                    if let Err(error) = release_disks(volumes, id).await {
+                    if let Err(error) = session_disks::release(volumes, id).await {
                         tracing::warn!(sandbox_id = %id, %error, "release after a failed restore failed");
                     }
                 }
@@ -2664,13 +2658,7 @@ impl PooledBackend {
         for id in live.iter().copied() {
             self.settle_disks(id);
         }
-        let result = if cfg!(feature = "durability") {
-            let finalizer = self.eviction_finalizer();
-            crate::eviction_finalize::reconcile_volumes(volumes, finalizer.as_ref(), live).await
-        } else {
-            volumes.reconcile_ephemeral(&live).await
-        };
-        match result {
+        match session_disks::reconcile(self, volumes, live).await {
             Ok(report) => {
                 if !report.deleted.is_empty() || !report.failed.is_empty() {
                     tracing::info!(
@@ -4894,7 +4882,7 @@ impl SandboxBackend for PooledBackend {
                 // A create from a manifest hydrates like a resume.
                 Ok(()) => self.settle_disks(id),
                 Err(_) => {
-                    if let Err(error) = release_disks(volumes, id).await {
+                    if let Err(error) = session_disks::release(volumes, id).await {
                         tracing::warn!(sandbox_id = %id, %error, "release after a failed create failed");
                     }
                 }
@@ -6175,7 +6163,7 @@ impl SandboxBackend for PooledBackend {
                             }
                         }
                         if !pending_finalizes.contains_key(&id) {
-                            if let Err(error) = release_disks(volumes, id).await {
+                            if let Err(error) = session_disks::release(volumes, id).await {
                                 tracing::warn!(sandbox_id = %id, %error, "release of the session disks failed");
                             }
                         }

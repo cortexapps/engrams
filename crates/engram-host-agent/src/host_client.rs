@@ -16,7 +16,9 @@ use engram_core::types::snapshot::SnapshotMetadata;
 use engram_core::types::{SandboxId, SessionId};
 
 #[cfg(feature = "harness")]
-use crate::harness::{HarnessError, HarnessHub};
+use crate::harness::HarnessHub;
+mod agent;
+use agent::AgentOperations;
 
 /// What the idle-eviction capture ([`HostClient::snapshot_begin`]) does
 /// with the in-guest harness.
@@ -60,9 +62,7 @@ impl std::str::FromStr for IdleEvictionHarness {
 pub struct LocalHostClient {
     sandbox: Arc<dyn SandboxBackend>,
     bindings: crate::bindings::BindingStore,
-    #[cfg(feature = "harness")]
-    harness_hub: Option<Arc<HarnessHub>>,
-    #[cfg(feature = "harness")]
+    agent: Option<Arc<dyn AgentOperations>>,
     idle_eviction_harness: IdleEvictionHarness,
 }
 
@@ -76,7 +76,7 @@ impl LocalHostClient {
         Self {
             sandbox,
             bindings: harness_hub.bindings().clone(),
-            harness_hub: Some(harness_hub),
+            agent: Some(harness_hub),
             idle_eviction_harness,
         }
     }
@@ -89,16 +89,13 @@ impl LocalHostClient {
         Self {
             sandbox,
             bindings,
-            #[cfg(feature = "harness")]
-            harness_hub: None,
-            #[cfg(feature = "harness")]
+            agent: None,
             idle_eviction_harness: IdleEvictionHarness::Keep,
         }
     }
 
-    #[cfg(feature = "harness")]
-    fn harness(&self) -> Result<&HarnessHub, SandboxError> {
-        self.harness_hub.as_deref().ok_or_else(agent_unavailable)
+    fn agent(&self) -> Result<&dyn AgentOperations, SandboxError> {
+        self.agent.as_deref().ok_or_else(agent_unavailable)
     }
 
     pub fn with_noop_hub(sandbox: Arc<dyn SandboxBackend>) -> Self {
@@ -212,12 +209,8 @@ impl HostClient for LocalHostClient {
         // methods and never drain. A drain is best-effort: a harness that
         // stays attached past the grace is captured live and reattached on
         // resume, so an eviction never waits on a stuck agent.
-        #[cfg(feature = "harness")]
         if self.idle_eviction_harness == IdleEvictionHarness::Drain
-            && !self
-                .harness()?
-                .drain(id, crate::harness::IDLE_DRAIN_GRACE_SECS)
-                .await
+            && !self.agent()?.drain_for_eviction(id).await
         {
             tracing::warn!(
                 sandbox_id = %id,
@@ -361,10 +354,7 @@ impl HostClient for LocalHostClient {
         _fence: SessionFence,
     ) -> Result<(), SandboxError> {
         if !agent.argv.is_empty() {
-            #[cfg(not(feature = "harness"))]
-            return Err(agent_unavailable());
-            #[cfg(feature = "harness")]
-            self.harness()?;
+            self.agent()?;
         }
         // ADR 0073: persist the binding record BEFORE the harness can
         // dial (the spawn below), so the first attach validates instead
@@ -429,18 +419,6 @@ impl HostClient for LocalHostClient {
         }
     }
 
-    #[cfg(not(feature = "harness"))]
-    async fn send_prompt(
-        &self,
-        _sandbox_id: SandboxId,
-        _prompt_id: String,
-        _text: String,
-        _mode: Option<String>,
-    ) -> Result<(), SandboxError> {
-        Err(agent_unavailable())
-    }
-
-    #[cfg(feature = "harness")]
     async fn send_prompt(
         &self,
         sandbox_id: SandboxId,
@@ -448,90 +426,45 @@ impl HostClient for LocalHostClient {
         text: String,
         mode: Option<String>,
     ) -> Result<(), SandboxError> {
-        self.harness()?
+        self.agent()?
             .send_prompt(sandbox_id, prompt_id, text, mode)
             .await
-            .map_err(harness_err_to_sandbox)
     }
 
-    #[cfg(not(feature = "harness"))]
-    async fn edit_queued_prompt(
-        &self,
-        _sandbox_id: SandboxId,
-        _prompt_id: String,
-        _text: String,
-    ) -> Result<(), SandboxError> {
-        Err(agent_unavailable())
-    }
-
-    #[cfg(feature = "harness")]
     async fn edit_queued_prompt(
         &self,
         sandbox_id: SandboxId,
         prompt_id: String,
         text: String,
     ) -> Result<(), SandboxError> {
-        self.harness()?
+        self.agent()?
             .edit_queued_prompt(sandbox_id, prompt_id, text)
             .await
-            .map_err(harness_err_to_sandbox)
     }
 
-    #[cfg(not(feature = "harness"))]
-    async fn dequeue_queued_prompt(
-        &self,
-        _sandbox_id: SandboxId,
-        _prompt_id: String,
-    ) -> Result<(), SandboxError> {
-        Err(agent_unavailable())
-    }
-
-    #[cfg(feature = "harness")]
     async fn dequeue_queued_prompt(
         &self,
         sandbox_id: SandboxId,
         prompt_id: String,
     ) -> Result<(), SandboxError> {
-        self.harness()?
+        self.agent()?
             .dequeue_queued_prompt(sandbox_id, prompt_id)
             .await
-            .map_err(harness_err_to_sandbox)
     }
 
-    #[cfg(not(feature = "harness"))]
-    async fn tool_result(
-        &self,
-        _sandbox_id: SandboxId,
-        _tool_call_id: String,
-        _result_json: String,
-    ) -> Result<(), SandboxError> {
-        Err(agent_unavailable())
-    }
-
-    #[cfg(feature = "harness")]
     async fn tool_result(
         &self,
         sandbox_id: SandboxId,
         tool_call_id: String,
         result_json: String,
     ) -> Result<(), SandboxError> {
-        self.harness()?
+        self.agent()?
             .tool_result(sandbox_id, tool_call_id, result_json)
             .await
-            .map_err(harness_err_to_sandbox)
     }
 
-    #[cfg(not(feature = "harness"))]
-    async fn interrupt(&self, _sandbox_id: SandboxId) -> Result<(), SandboxError> {
-        Err(agent_unavailable())
-    }
-
-    #[cfg(feature = "harness")]
     async fn interrupt(&self, sandbox_id: SandboxId) -> Result<(), SandboxError> {
-        self.harness()?
-            .interrupt(sandbox_id)
-            .await
-            .map_err(harness_err_to_sandbox)
+        self.agent()?.interrupt(sandbox_id).await
     }
 
     // ADR 0045 Phase F: freeze/unfreeze the microVM in place — pure
@@ -675,20 +608,6 @@ impl HostClient for LocalHostClient {
 
     fn set_upload_sink(&self, sink: engram_core::traits::UploadSink) {
         self.sandbox.set_upload_sink(sink);
-    }
-}
-
-#[cfg(feature = "harness")]
-fn harness_err_to_sandbox(e: HarnessError) -> SandboxError {
-    match e {
-        HarnessError::NotAttached => SandboxError::NotFound,
-        HarnessError::Io(io) => SandboxError::Io(io),
-        HarnessError::SessionMismatch { .. } => SandboxError::InvalidSpec(format!("{e}")),
-        HarnessError::Sink(_)
-        | HarnessError::FrameEpochAboveAttach { .. }
-        | HarnessError::CheckpointAlreadyInFlight
-        | HarnessError::CommandTimeout
-        | HarnessError::WriterClosed => SandboxError::Vm(format!("{e}").into()),
     }
 }
 
