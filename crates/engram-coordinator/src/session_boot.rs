@@ -888,13 +888,7 @@ pub(crate) async fn resolve_inject_entries(
     let mut out = Vec::with_capacity(stored.len() + derived.len());
     // One mint per source in one build: every API entry of a source shares
     // the result, a failure included.
-    let mut minted: Vec<(
-        &CredentialMintSource,
-        Option<(
-            engram_core::traits::InjectHeader,
-            chrono::DateTime<chrono::Utc>,
-        )>,
-    )> = Vec::new();
+    let mut minted: Vec<(&CredentialMintSource, Option<MintedHeader>)> = Vec::new();
     for (inj, purpose) in entries {
         let entry = |secret: String,
                      header_name: String,
@@ -1129,6 +1123,13 @@ pub(crate) fn policy_holds_source(
         .any(|held| held == source)
 }
 
+/// A minted credential: the header (or the raw token, with an empty name) and
+/// when the proxy mints it again.
+type MintedHeader = (
+    engram_core::traits::InjectHeader,
+    chrono::DateTime<chrono::Utc>,
+);
+
 /// The reason a broker mint failed; the broker client logs the details.
 const BROKER_MINT_FAILED: &str = "the connection broker could not mint the credential";
 
@@ -1148,13 +1149,7 @@ async fn mint_inject_header(
     source: &CredentialMintSource,
     purpose: &CredentialPurpose,
     caps: &[engram_core::types::Capability],
-) -> Result<
-    (
-        engram_core::traits::InjectHeader,
-        chrono::DateTime<chrono::Utc>,
-    ),
-    String,
-> {
+) -> Result<MintedHeader, String> {
     let git = *purpose == CredentialPurpose::git();
     let (connection_id, provider) = match source {
         CredentialMintSource::Connection {
@@ -1485,16 +1480,7 @@ pub(crate) async fn refresh_inject_header(
     session_id: SessionId,
     source: &CredentialMintSource,
     purpose: &CredentialPurpose,
-) -> Result<
-    Result<
-        (
-            engram_core::traits::InjectHeader,
-            chrono::DateTime<chrono::Utc>,
-        ),
-        String,
-    >,
-    ApiError,
-> {
+) -> Result<Result<MintedHeader, String>, ApiError> {
     let caps = state
         .services
         .meta
