@@ -22,7 +22,7 @@ unused_dependencies = "allow"
 disallowed_methods = "deny"
 
 [features]
-harness = ["dep:parking_lot","dep:engram-telemetry"]
+harness = ["dep:parking_lot", "dep:engram-telemetry"]
 
 [dependencies]
 serde_json.workspace = true

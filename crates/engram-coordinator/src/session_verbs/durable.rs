@@ -56,17 +56,7 @@ pub(super) const RESUME_FAILURE_STREAK_BUDGET: i64 = 5;
 /// failing.
 pub(super) const SHORTCUT_MAX_ATTEMPTS: i32 = 3;
 
-/// The resume verb: bring an Idle / Created session back to Active.
-/// Steps: `dispatch → restore → bind → finish` (the restore/bind/finish
-/// markers are recorded inside `api::snapshot`'s pipeline functions,
-/// which this verb owns exclusively now). Wraps [`resume_inner`] with the
-/// retry-budget livelock terminator.
-/// ADR 0116 B-D3: the resume plan, derived from durable state — the
-/// recorded step, whether a binding exists, the session status, and the
-/// attempt count. Replaces the old inline shortcut/fall-through fork
-/// whose "falling through to full dispatch (re-restore)" log lied for
-/// Created rows (resume_from_created never re-restores — it retries the
-/// identical finish). Pure, table-tested.
+/// The binding and recorded step determine whether a retry can reuse the VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResumePlan {
     /// A prior attempt already restored + bound a VM: skip to the

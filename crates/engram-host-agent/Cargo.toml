@@ -41,7 +41,7 @@ name = "rehome_retained_harness"
 required-features = ["harness"]
 
 [features]
-default = ["durability","harness","integrations"]
+default = ["durability", "harness", "integrations"]
 durability = []
 harness = ["engram-host-core/harness"]
 integrations = ["engram-egress-proxyd/integrations"]

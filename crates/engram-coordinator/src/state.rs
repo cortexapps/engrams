@@ -1860,11 +1860,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Shared `AppState` fixture for tests that need a full `Services`
-    /// wiring backed by [`MiniMeta`] — same-crate unit test modules
-    /// (`api::snapshot`, `api::prompt`, …) share `pub(crate)` fns fine, so
-    /// this retires what used to be a per-file ~60-line copy of the same
-    /// wiring (finding #4, PR #556 review).
+    /// Shared coordinator fixture backed by [`MiniMeta`].
     #[cfg(any(feature = "durability", feature = "harness"))]
     pub(crate) fn build_state_for_session(
         session: Session,

@@ -106,7 +106,11 @@ struct Cli {
     grpc_advertise_addr: Option<String>,
 
     /// Address of the live migration page server. Set to "disabled" to skip it.
-    #[arg(long,env="ENGRAM_MIGRATE_PEER_LISTEN_ADDR",default_value=if cfg!(feature="durability") {"0.0.0.0:9102"}else{"disabled"})]
+    #[arg(
+        long,
+        env = "ENGRAM_MIGRATE_PEER_LISTEN_ADDR",
+        default_value = if cfg!(feature = "durability") { "0.0.0.0:9102" } else { "disabled" }
+    )]
     migrate_peer_listen_addr: String,
 
     /// Which sandbox backend to wrap. `firecracker` (Linux+KVM) or

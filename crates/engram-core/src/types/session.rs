@@ -267,11 +267,7 @@ impl SessionState {
             HostLost => matches!(target, Created | Idle | Dead | Completed),
             // ADR 0123 B8: attach and rollback return to Active.
             Evacuating => matches!(target, Active | Created | Idle | Dead | Completed),
-            // ADR 0074 rung 1: `Active` is the cancel edge — a returning
-            // user's prompt un-nominates an eviction whose capture has
-            // not begun (lease-guarded CAS; see
-            // api::snapshot::try_cancel_nominated_eviction). The ONLY
-            // new FSM edge in the 2026-07 overhaul.
+            // A prompt can cancel a nominated eviction before capture starts.
             Evicting => matches!(target, Active | Parked | Idle | HostLost | Dead | Completed),
             // ADR 0101 C: a parked VM either wakes in place (Active),
             // descends (Evicting), or is lost with its host (HostLost —

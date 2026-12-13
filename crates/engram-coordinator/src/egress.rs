@@ -1135,12 +1135,8 @@ mod credential_tests {
 #[cfg(test)]
 mod binding_tests {
     use super::*;
-    /// ADR 0016 §A.1.7 / ADR 0057 regression guard. The pure assembly path must
-    /// stamp the real `guest_ip` (was UNSPECIFIED pre-fix), carry the policy's
-    /// `network.allow_*` lists, and pass the precomputed broker egress entries
-    /// (placeholder + real value + per-secret allow lists) straight through.
     #[test]
-    fn assemble_resume_egress_policy_uses_real_guest_ip_and_allow_lists() {
+    fn binding_preserves_guest_ip_and_allow_lists() {
         use engram_core::types::egress::EgressSecretEntry;
         use engram_core::types::image::{NetworkDefault, NetworkPolicy};
         let session_id = SessionId::new();
@@ -1187,10 +1183,8 @@ mod binding_tests {
         assert_eq!(entry.allow_host_patterns, vec!["*.anthropic.com"]);
     }
 
-    /// ADR 0057: a session with no policy (e.g. a direct/CLI create) resumes to
-    /// a deny-all network with no secrets — the secure default, no manifest.
     #[test]
-    fn assemble_resume_egress_policy_empty_policy_is_deny_all() {
+    fn binding_without_a_policy_denies_all() {
         let session_id = SessionId::new();
         let sandbox_id = SandboxId::new();
         let guest_ip: std::net::Ipv4Addr = "10.200.0.8".parse().unwrap();

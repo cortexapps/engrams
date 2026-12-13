@@ -97,11 +97,11 @@ impl HostServiceImpl {
     ///   — restore/start_agent/teardown-destroy); only the QUEUED-create
     ///   path rides the create_boot op. Sound: the session is brand new,
     ///   no competing executor can exist before its first op claim.
-    /// - the rung-1/2 ascent from the wire (`ensure_active` →
+    /// - the rung-1/2 ascent from the wire (`wake_session` →
     ///   `try_cancel_nominated_eviction` → `ascend_evicting_to_active`),
     ///   which un-pauses only after proving no op is running.
     /// - the admin in-place `pause`/`resume` debug endpoints
-    ///   (`api/admin.rs`) — operator tools, no lifecycle writes.
+    ///   (`durability/admin.rs`) — operator tools, no lifecycle writes.
     ///
     /// TODO(#543): flip 0 to reject once those paths migrate onto ops /
     /// fenced enqueues (the ADR 0079 divergence log records the deferral).

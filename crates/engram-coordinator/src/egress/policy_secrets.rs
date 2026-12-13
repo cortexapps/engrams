@@ -175,12 +175,7 @@ mod tests {
         }
     }
 
-    /// ADR 0057: broker substitution authenticates only because the placeholder
-    /// `install_policy_secret` writes into the guest env is the SAME string it
-    /// puts on the egress entry the proxy substitutes against. Built once in one
-    /// function now (no longer split across modules), but locked here regardless.
-    /// The proxy half (placeholder → real_value on an allowed host) is covered by
-    /// `engram-egress-proxy/tests/intercept_e2e.rs`.
+    /// The proxy matches the guest placeholder before it substitutes a secret.
     #[test]
     fn broker_policy_secret_env_placeholder_matches_egress_entry() {
         use engram_core::types::{image::SecretMode, IntegrationSecret};

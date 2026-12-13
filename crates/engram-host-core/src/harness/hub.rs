@@ -377,12 +377,7 @@ impl HarnessHub {
             .ok_or(HarnessError::NotAttached)
     }
 
-    /// Push a prompt to the running adapter. Adapter starts a
-    /// fresh run (or queues if a run is in flight).
-    ///
-    /// Returns `NotAttached` if no harness is bound to `sandbox_id`
-    /// (e.g., session is `Idle` and needs auto-resume first — call
-    /// `ensure_active` upstream).
+    /// Returns `NotAttached` until the session has a live harness.
     pub async fn send_prompt(
         &self,
         sandbox_id: SandboxId,
