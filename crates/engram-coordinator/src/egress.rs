@@ -1,5 +1,5 @@
 //! Resolve session credentials independently of restoration, then bind the guest address.
-mod secrets;
+mod policy_secrets;
 /// Load the persisted session policy. Lookup and parse errors block resume.
 pub(crate) async fn load_session_policy(
     state: &SharedState,
@@ -30,7 +30,7 @@ use engram_core::types::{
 #[cfg(feature = "harness")]
 use engram_core::{traits::SecretContext, types::session::split_image_ref};
 use engram_core::{HostId, SandboxId, SessionId};
-pub(crate) use secrets::{resolve_explicit_secret_ref, resolve_policy_secrets};
+pub(crate) use policy_secrets::{resolve_explicit_secret_ref, resolve_policy_secrets};
 #[cfg(test)]
 use std::collections::HashMap;
 
