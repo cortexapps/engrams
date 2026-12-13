@@ -1,7 +1,7 @@
 use super::{environment::stamp_committer_env, GuestConfig, Workload};
 use crate::{
     boot_bundle::BootBundle,
-    egress::{resolve_policy_secrets, EgressPlan},
+    egress::{load_session_policy, resolve_policy_secrets, CreateCredentialPolicy, EgressPlan},
     error::ApiError,
     session_boot::BootPlan,
     session_secrets::load_session_secrets,
@@ -14,14 +14,15 @@ use engram_core::{
     Session, SessionId,
 };
 use std::collections::HashMap;
-/// ADR 0048 C6: resolve the same boot inputs from a durable `queued` row,
-/// so the queue scanner can boot a session no live request is holding.
-/// Secret overrides come from the sealed `session_secrets` row. The
-/// create-time prompt is NOT re-delivered here — it was enqueued to the
-/// durable outbox when the session was first created (ADR 0073), so the
-/// delivery driver forwards it once this boot brings the harness up.
-/// Tolerant image lookup (the image may have been soft-deleted while the
-/// session waited — the lineage is still pinned).
+
+/// Only queued create can tolerate a policy read error. Resume always propagates it.
+const CREATE_CREDENTIALS: CreateCredentialPolicy = if crate::admission::FLEET.integrations {
+    CreateCredentialPolicy::AllowDegraded
+} else {
+    CreateCredentialPolicy::RequireHeaderIp
+};
+
+/// The queued image stays pinned after soft deletion. The outbox owns the first prompt.
 pub(crate) async fn prepare_from_row(
     state: &SharedState,
     session: &Session,
@@ -33,15 +34,12 @@ pub(crate) async fn prepare_from_row(
             "prepare_from_row: secret overrides unavailable; continuing without them");
             None
         });
-    // Issue #535 (a): the queued path stays tolerant of a soft-deleted image
-    // (the lineage is still pinned) — the cache's `_any` fill is exactly this.
-    // Propagate the cache's own error verbatim (missing row / bad manifest /
-    // missing snapshot each carry a distinct message already).
     let bundle = state
         .boot_bundles
         .bundle_for(state.services.meta.as_ref(), &session.image)
         .await?;
-    let integration_policy = crate::egress::queued_policy(state, session.id).await?;
+    let stored = load_session_policy(state, session.id).await;
+    let integration_policy = CREATE_CREDENTIALS.queued_policy(session.id, stored)?;
     // A missing spec predates runtime pins. A read error must retry the boot.
     let (spec, harness) = state
         .services
@@ -146,6 +144,7 @@ pub(crate) async fn prepare_boot(
         },
         workload: Workload { mounts, guest },
         egress: EgressPlan {
+            credentials: CREATE_CREDENTIALS,
             image: input.image.to_owned(),
             policy,
             secrets,
@@ -183,4 +182,21 @@ impl Preparation<'_> {
         }
         Ok(Selection::Plain)
     }
+}
+
+#[test]
+fn only_degraded_create_tolerates_unreadable_policy() {
+    let id = SessionId::new();
+    let error = || Err(ApiError::Internal("invalid policy".into()));
+    assert!(matches!(
+        CreateCredentialPolicy::AllowDegraded.queued_policy(id, error()),
+        Ok(None)
+    ));
+    assert!(
+        matches!(CreateCredentialPolicy::RequireHeaderIp.queued_policy(id, error()), Err(ApiError::Internal(message)) if message == "invalid policy")
+    );
+    assert_eq!(
+        matches!(CREATE_CREDENTIALS, CreateCredentialPolicy::AllowDegraded),
+        cfg!(feature = "integrations")
+    );
 }

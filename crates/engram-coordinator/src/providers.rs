@@ -601,20 +601,3 @@ impl<'a> MintBatch<'a> {
         })
     }
 }
-
-/// Queued boots with providers tolerate a policy read failure.
-pub(crate) async fn queued_policy(
-    state: &SharedState,
-    id: SessionId,
-) -> Result<Option<engram_core::types::IntegrationPolicy>, ApiError> {
-    match crate::egress::load_session_policy(state, id).await {
-        Ok(policy) => Ok(policy),
-        Err(error) => {
-            tracing::warn!(
-                session_id = %id, %error,
-                "cannot load integration policy, booting without injection"
-            );
-            Ok(None)
-        }
-    }
-}

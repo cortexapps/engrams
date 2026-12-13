@@ -3,10 +3,21 @@ pub(crate) mod injections;
 mod policy_secrets;
 use injections::resolve_inject_entries;
 
-#[cfg(feature = "integrations")]
-pub(crate) use crate::providers::queued_policy;
-#[cfg(not(feature = "integrations"))]
-pub(crate) use load_session_policy as queued_policy;
+use crate::{error::ApiError, state::SharedState};
+use engram_core::types::{
+    egress::{
+        AppEndpoint, EgressInjectEntry, EgressObserveEntry, EgressSecretEntry, SessionEgressPolicy,
+    },
+    image::{NetworkPolicy, SecretMode},
+    integration::{GuestService, IntegrationPolicy, SessionTunnel},
+};
+#[cfg(feature = "harness")]
+use engram_core::{traits::SecretContext, types::session::split_image_ref};
+use engram_core::{HostId, SandboxId, SessionId};
+pub(crate) use policy_secrets::{resolve_explicit_secret_ref, resolve_policy_secrets};
+#[cfg(test)]
+use std::collections::HashMap;
+
 /// Load the persisted session policy. Lookup and parse errors block resume.
 pub(crate) async fn load_session_policy(
     state: &SharedState,
@@ -24,21 +35,6 @@ pub(crate) async fn load_session_policy(
     }
 }
 
-use crate::{error::ApiError, state::SharedState};
-use engram_core::types::{
-    egress::{
-        AppEndpoint, EgressInjectEntry, EgressObserveEntry, EgressSecretEntry, SessionEgressPolicy,
-    },
-    image::{NetworkPolicy, SecretMode},
-    integration::{GuestService, IntegrationPolicy, SessionTunnel},
-};
-#[cfg(feature = "harness")]
-use engram_core::{traits::SecretContext, types::session::split_image_ref};
-use engram_core::{HostId, SandboxId, SessionId};
-pub(crate) use policy_secrets::{resolve_explicit_secret_ref, resolve_policy_secrets};
-#[cfg(test)]
-use std::collections::HashMap;
-
 /// A resume without a guest IP uses an unregistered policy.
 #[cfg(feature = "harness")]
 pub(crate) fn placeholder_egress_policy(
@@ -52,7 +48,32 @@ pub(crate) fn placeholder_egress_policy(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreateCredentialPolicy {
+    AllowDegraded,
+    RequireHeaderIp,
+}
+
+impl CreateCredentialPolicy {
+    pub(crate) fn queued_policy(
+        self,
+        id: SessionId,
+        result: Result<Option<IntegrationPolicy>, ApiError>,
+    ) -> Result<Option<IntegrationPolicy>, ApiError> {
+        match (self, result) {
+            (Self::AllowDegraded, Err(error)) => {
+                tracing::warn!(
+                    session_id = %id, %error, "cannot load integration policy, booting without injection"
+                );
+                Ok(None)
+            }
+            (_, result) => result,
+        }
+    }
+}
+
 pub(crate) struct EgressPlan {
+    pub credentials: CreateCredentialPolicy,
     pub image: String,
     pub policy: Option<IntegrationPolicy>,
     pub secrets: Vec<EgressSecretEntry>,
@@ -64,18 +85,52 @@ impl EgressPlan {
         self,
         state: &SharedState,
         id: SessionId,
-    ) -> Result<ResolvedEgressPolicy, ApiError> {
+    ) -> Result<ResolvedCreate, ApiError> {
         let injects = resolve_inject_entries(state, id, self.policy.as_ref(), &self.image).await?;
-        Ok(ResolvedEgressPolicy::new(
-            self.policy,
-            self.secrets,
-            injects,
-            self.apps,
-        ))
+        Ok(ResolvedCreate {
+            credentials: self.credentials,
+            policy: ResolvedEgressPolicy::new(self.policy, self.secrets, injects, self.apps),
+        })
     }
 }
 
-pub(crate) struct ResolvedEgressPolicy {
+pub(crate) struct ResolvedCreate {
+    credentials: CreateCredentialPolicy,
+    policy: ResolvedEgressPolicy,
+}
+
+impl ResolvedCreate {
+    pub fn bind_create(
+        self,
+        session_id: SessionId,
+        sandbox_id: SandboxId,
+        host_id: HostId,
+        guest_ip: Option<std::net::Ipv4Addr>,
+    ) -> Result<SessionEgressPolicy, ApiError> {
+        let mut policy = self.policy;
+        if let Some(ip) = guest_ip {
+            return Ok(policy.bind(session_id, sandbox_id, ip));
+        }
+        if self.credentials == CreateCredentialPolicy::RequireHeaderIp && !policy.injects.is_empty()
+        {
+            return Err(ApiError::Unavailable(
+                "guest IP unavailable for header injection".into(),
+            ));
+        }
+        // Backends without a guest address retain only the allowlist and guest services.
+        tracing::warn!(%session_id, %sandbox_id, %host_id,
+            dropped_secrets = policy.secrets.len(), dropped_injects = policy.injects.len(),
+            "no guest IP for this sandbox; registering a DEGRADED egress policy (unspecified IP, no secrets, no injects) — the proxy will reject all guest traffic as UnknownGuest and brokered credentials will not substitute");
+        policy.secrets.clear();
+        policy.injects.clear();
+        policy.observes.clear();
+        policy.tunnels.clear();
+        policy.apps.clear();
+        Ok(policy.bind(session_id, sandbox_id, std::net::Ipv4Addr::UNSPECIFIED))
+    }
+}
+
+struct ResolvedEgressPolicy {
     network: NetworkPolicy,
     secrets: Vec<EgressSecretEntry>,
     injects: Vec<EgressInjectEntry>,
@@ -103,34 +158,6 @@ impl ResolvedEgressPolicy {
             tunnels: policy.tunnels,
             apps,
         }
-    }
-
-    pub fn bind_create(
-        mut self,
-        session_id: SessionId,
-        sandbox_id: SandboxId,
-        host_id: HostId,
-        guest_ip: Option<std::net::Ipv4Addr>,
-    ) -> Result<SessionEgressPolicy, ApiError> {
-        if let Some(ip) = guest_ip {
-            return Ok(self.bind(session_id, sandbox_id, ip));
-        }
-        #[cfg(not(feature = "integrations"))]
-        if !self.injects.is_empty() {
-            return Err(ApiError::Unavailable(
-                "guest IP unavailable for header injection".into(),
-            ));
-        }
-        // Backends without a guest address retain only the allowlist and guest services.
-        tracing::warn!(%session_id, %sandbox_id, %host_id,
-            dropped_secrets = self.secrets.len(), dropped_injects = self.injects.len(),
-            "no guest IP for this sandbox; registering a DEGRADED egress policy (unspecified IP, no secrets, no injects) — the proxy will reject all guest traffic as UnknownGuest and brokered credentials will not substitute");
-        self.secrets.clear();
-        self.injects.clear();
-        self.observes.clear();
-        self.tunnels.clear();
-        self.apps.clear();
-        Ok(self.bind(session_id, sandbox_id, std::net::Ipv4Addr::UNSPECIFIED))
     }
 
     fn bind(
@@ -604,23 +631,33 @@ mod credential_tests {
             entries
         );
 
-        let plan = EgressPlan {
-            image: "test/image:v1".into(),
-            policy: persisted,
-            secrets: vec![],
-            apps: vec![],
-        };
-        let resolved = plan.resolve(&restarted, session).await.unwrap();
-        let bound = resolved.bind_create(session, SandboxId::new(), HostId::new(), None);
-        #[cfg(feature = "integrations")]
-        {
-            let degraded = bound.unwrap();
-            assert!(degraded.guest_ip.is_unspecified());
-            assert!(degraded.injects.is_empty());
-            assert_eq!(degraded.network_allow_hosts, ["git.example.test"]);
+        for mode in [
+            CreateCredentialPolicy::AllowDegraded,
+            CreateCredentialPolicy::RequireHeaderIp,
+        ] {
+            let resolved = EgressPlan {
+                credentials: mode,
+                image: "test/image:v1".into(),
+                policy: persisted.clone(),
+                secrets: vec![],
+                apps: vec![],
+            }
+            .resolve(&restarted, session)
+            .await
+            .unwrap();
+            let bound = resolved.bind_create(session, SandboxId::new(), HostId::new(), None);
+            match mode {
+                CreateCredentialPolicy::AllowDegraded => {
+                    let degraded = bound.unwrap();
+                    assert!(degraded.guest_ip.is_unspecified());
+                    assert!(degraded.injects.is_empty());
+                    assert_eq!(degraded.network_allow_hosts, ["git.example.test"]);
+                }
+                CreateCredentialPolicy::RequireHeaderIp => assert!(
+                    matches!(bound, Err(ApiError::Unavailable(message)) if message == "guest IP unavailable for header injection")
+                ),
+            }
         }
-        #[cfg(not(feature = "integrations"))]
-        assert!(matches!(bound, Err(ApiError::Unavailable(_))));
 
         // Once the session ends, its values are gone.
         meta.transition_session(
