@@ -602,7 +602,9 @@ literal). The pair of hosts comes from the forge's mint kind
   `inject::without_yielding_git_entries`) and the derived entry serves the rest. Of two
   API credentials, the first gets the entry.
 - **Minting.** A minted git host credential is minted on the first request, not at boot
-  or resume. Until a mint succeeds, the proxy answers the git host's requests with 503.
+  or resume, and a policy registered again for the same VM keeps it
+  (`Registry::register`). Until a mint succeeds, the proxy answers the git host's
+  requests with 503, and the proxy log has the coordinator's reason.
   A connection mint (an installation token) and a federated token are also unavailable
   past their expiry; for an OAuth source the expiry can be only the time to resolve the
   token again, so after a failed re-check the proxy keeps the token it has
