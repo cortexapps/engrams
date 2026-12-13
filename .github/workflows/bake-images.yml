@@ -83,15 +83,16 @@ jobs:
       # binaries (host_binaries -> thin bake); an OS-layer change rebakes the
       # base (host_base -> base bake, which then re-triggers a thin bake).
       # Level-triggered image lanes (#1281): resolve each container image's
-      # newest published GHCR SHA tag of a main commit that is an ancestor or a
-      # descendant of HEAD as its BASELINE (a run started by hand on a branch
-      # publishes that branch's SHA too, and a branch build is not a build of
-      # HEAD), so the detector can evaluate the lane against the
-      # registry↔HEAD divergence instead of only this push's range. A cancelled or failed predecessor's bake
-      # then self-heals on the NEXT push of any kind, and a re-run of an old
-      # run no-ops instead of republishing stale content as newest. A failed
-      # lookup falls back to the push range for that image, loudly — never
-      # silently narrower than the pre-baseline behavior.
+      # newest published GHCR SHA tag of a main commit that is an ancestor or
+      # a descendant of HEAD as its BASELINE (a run started by hand on a
+      # branch publishes that branch's SHA too, and a branch build is not a
+      # build of HEAD), so the detector can evaluate the lane against the
+      # registry↔HEAD divergence instead of only this push's range. A
+      # cancelled or failed predecessor's bake then self-heals on the NEXT
+      # push of any kind, and a re-run of an old run no-ops instead of
+      # republishing stale content as newest. A failed lookup falls back to
+      # the push range for that image, loudly — never silently narrower than
+      # the pre-baseline behavior.
       - id: baselines
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -101,6 +102,8 @@ jobs:
           args=""
           # A tag of a main commit on HEAD's line: an ancestor of HEAD, or a
           # descendant (the registry is at-or-ahead, so the detector skips).
+          # main's history is linear, so full ancestry here is the same as
+          # first-parent ancestry.
           on_heads_line() {
             git merge-base --is-ancestor "$1" origin/main 2>/dev/null \
               && { git merge-base --is-ancestor "$1" "$HEAD_SHA" 2>/dev/null \
