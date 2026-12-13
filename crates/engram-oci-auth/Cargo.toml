@@ -25,7 +25,10 @@ chrono.workspace = true
 # gcloud CLI / SA file) and produces tokens with caching. ~30 transitive
 # deps; localized to this crate so coordinator's main tree doesn't
 # pull GCP unless the resolver is wired.
-gcp_auth = "0.13"
+# 0.13.1 flipped its default TLS provider from `ring` to `aws-lc-rs`
+# (the same cmake+nasm backend the rest of the workspace forbids — see
+# the aws sdk note in the root manifest). Pin `ring` to match.
+gcp_auth = { version = "0.13", default-features = false, features = ["ring"] }
 # AWS ECR (ADR 0122): token exchange via the ambient IAM identity.
 # SdkConfig construction rides engram-aws (ring TLS, retries off).
 # `default-features = false` is load-bearing — see the aws sdk note in
