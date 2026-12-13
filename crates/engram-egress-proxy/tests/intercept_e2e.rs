@@ -2400,7 +2400,12 @@ async fn h2_unavailable_minted_credential_answers_503_and_sends_nothing() {
     .await;
     assert_eq!(response.status(), 503);
     let (body, _) = h2_body(response).await;
-    assert!(String::from_utf8_lossy(&body).contains("unavailable"));
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("credential for this host is not available; the request was not sent"),
+        "{body}"
+    );
+    assert!(!body.contains("later"), "{body}");
     assert!(
         seen_authorization.lock().is_none(),
         "upstream must see nothing"

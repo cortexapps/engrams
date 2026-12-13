@@ -136,6 +136,21 @@ impl InjectEntry {
         self.cred.secret()
     }
 
+    /// Whether this entry, registered again, takes over `old`'s credential: it
+    /// arrives with no credential (a git host entry mints on first use), and
+    /// `old` is the same credential (hosts, header, template, purpose and mint
+    /// source). An entry that arrives with a credential (an API entry the
+    /// coordinator minted for this registration) keeps its own.
+    pub fn keeps_credential_of(&self, old: &InjectEntry) -> bool {
+        self.mint_source.is_some()
+            && self.secret().is_empty()
+            && self.mint_source == old.mint_source
+            && self.purpose == old.purpose
+            && self.allow == old.allow
+            && self.header_name == old.header_name
+            && self.header_template == old.header_template
+    }
+
     /// A minted entry with no credential, or one past a hard expiry
     /// ([`CredentialMintSource::expiry_is_hard`]). Its requests are refused:
     /// sending them without the header would reach the upstream
@@ -609,12 +624,32 @@ impl Registry {
         Self::default()
     }
 
-    /// Replace prior registrations for this session or guest IP.
-    pub fn register(&self, state: SessionState) {
+    /// Replace prior registrations for this session or guest IP. A policy
+    /// registered again for the same VM keeps the credential that a minted
+    /// entry arriving without one already holds
+    /// ([`InjectEntry::keeps_credential_of`]), so a re-registration does not
+    /// cost the session a new mint.
+    pub fn register(&self, mut state: SessionState) {
         let guest_ip = state.guest_ip;
         let session_id = state.session_id;
-        let arc = Arc::new(state);
         let mut g = self.inner.write();
+        let previous = g
+            .by_guest_ip
+            .get(&guest_ip)
+            .filter(|old| old.session_id == session_id && old.sandbox_id == state.sandbox_id)
+            .cloned();
+        if let Some(previous) = previous {
+            for entry in &mut state.injects {
+                if let Some(old) = previous
+                    .injects
+                    .iter()
+                    .find(|old| entry.keeps_credential_of(old))
+                {
+                    entry.cred = old.cred.clone();
+                }
+            }
+        }
+        let arc = Arc::new(state);
         // A session can move to a different guest IP.
         if let Some(old_ip) = g.by_session.insert(session_id, guest_ip) {
             if old_ip != guest_ip {
@@ -1276,6 +1311,89 @@ mod tests {
         assert!(expired.credential_unavailable());
         assert_eq!(failing.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(!format!("{:?}", expired.cred).contains("expired\""));
+    }
+
+    /// A policy registered again for the same VM keeps the git host entry's
+    /// minted token, so the next request makes no refresh call. A changed
+    /// source, or another sandbox (a resume or a teleport), starts empty; an
+    /// API entry that arrives with its own credential keeps that one.
+    #[tokio::test]
+    async fn a_re_registered_policy_keeps_a_minted_git_credential() {
+        let git_entry = |source: CredentialMintSource| InjectEntry {
+            header_template: "Basic {basic:x-access-token}".into(),
+            purpose: CredentialPurpose::git(),
+            mint_source: Some(source),
+            ..mint_entry("", Some(Utc::now()))
+        };
+        let github = CredentialMintSource::Connection {
+            connection_id: "github-default".into(),
+            provider: "github".into(),
+        };
+        let api = mint_entry("api-token-1", Some(Utc::now() + Duration::hours(1)));
+        let first = SessionState {
+            injects: vec![git_entry(github.clone()), api],
+            ..state()
+        };
+        let (session_id, sandbox_id, guest_ip) =
+            (first.session_id, first.sandbox_id, first.guest_ip);
+        let registry = Registry::new();
+        registry.register(first);
+        // The first request mints the git token.
+        let minted = RefreshedInject {
+            secret: "ghs_minted".into(),
+            expires_at: Utc::now() + Duration::hours(1),
+        };
+        let refresher = StubRefresher {
+            calls: Default::default(),
+            purposes: Default::default(),
+            result: Some(minted),
+        };
+        let registered = registry.lookup(guest_ip).unwrap();
+        registered.injects[0]
+            .refresh_if_stale(session_id, &refresher)
+            .await;
+        assert_eq!(registered.injects[0].secret(), "ghs_minted");
+
+        let again = |injects: Vec<InjectEntry>, sandbox_id| SessionState {
+            session_id,
+            sandbox_id,
+            guest_ip,
+            injects,
+            ..state()
+        };
+        let api = mint_entry("api-token-2", Some(Utc::now() + Duration::hours(1)));
+        registry.register(again(vec![git_entry(github.clone()), api], sandbox_id));
+        let registered = registry.lookup(guest_ip).unwrap();
+        assert_eq!(registered.injects[0].secret(), "ghs_minted");
+        assert_eq!(registered.injects[1].secret(), "api-token-2");
+        registered.injects[0]
+            .refresh_if_stale(session_id, &refresher)
+            .await;
+        assert_eq!(refresher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let federated = CredentialMintSource::Federated {
+            connection_id: "github-default".into(),
+            provider: "github".into(),
+        };
+        registry.register(again(vec![git_entry(federated)], sandbox_id));
+        assert!(registry.lookup(guest_ip).unwrap().injects[0]
+            .secret()
+            .is_empty());
+
+        registry.register(again(vec![git_entry(github.clone())], sandbox_id));
+        assert!(registry.lookup(guest_ip).unwrap().injects[0]
+            .secret()
+            .is_empty());
+        registry.lookup(guest_ip).unwrap().injects[0]
+            .refresh_if_stale(session_id, &refresher)
+            .await;
+        registry.register(again(
+            vec![git_entry(github)],
+            engram_core::SandboxId::new(),
+        ));
+        assert!(registry.lookup(guest_ip).unwrap().injects[0]
+            .secret()
+            .is_empty());
     }
 
     /// A user token's `expires_at` can be only the time to resolve it again
