@@ -21,11 +21,11 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::exec_journal::{AttachOrStart, AttachState, ExecJournal, JournalEntry};
-use crate::harness_supervisor::HarnessSupervisor;
 use crate::proto::{
     read_msg, write_msg, WireDownloadResponse, WireExecEvent, WireFileChunk, WireHandshake,
     WireHandshakeAck, WireRequest, WireResponse, WireStatResponse,
 };
+use crate::session::GuestSession;
 
 /// Channel buffer between the stdout/stderr readers and the writer.
 /// Modest depth: under backpressure we'd rather slow the child than
@@ -53,7 +53,7 @@ static UPLOAD_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub async fn serve_connection<S>(
     stream: S,
     expected_token: Option<String>,
-    supervisor: Arc<HarnessSupervisor>,
+    session: Arc<GuestSession>,
     cacerts: Arc<crate::cacerts::CaCertInstaller>,
 ) -> io::Result<()>
 where
@@ -62,7 +62,7 @@ where
     serve_connection_with_journal(
         stream,
         expected_token,
-        supervisor,
+        session,
         cacerts,
         Arc::new(ExecJournal::default()),
     )
@@ -75,7 +75,7 @@ where
 pub async fn serve_connection_with_journal<S>(
     stream: S,
     expected_token: Option<String>,
-    supervisor: Arc<HarnessSupervisor>,
+    session: Arc<GuestSession>,
     cacerts: Arc<crate::cacerts::CaCertInstaller>,
     journal: Arc<ExecJournal>,
 ) -> io::Result<()>
@@ -238,7 +238,7 @@ where
             // The interactive shell inherits the same durable session env
             // as the harness and `/exec`, so `cargo build` in the SHELL tab
             // uses the shared sccache + sees the image's secrets.
-            let resp = match crate::shell::start_shell(port, supervisor.session_env()).await {
+            let resp = match crate::shell::start_shell(port, session.context().env).await {
                 Ok(outcome) => WireResponse::ShellReady {
                     port: outcome.port,
                     spawned: outcome.spawned,
@@ -256,7 +256,7 @@ where
             // The browser stack inherits the same durable session env as the
             // harness and `/exec`, so chromium sees the image's proxy/secret
             // env (mirrors the StartShell arm above).
-            let resp = match crate::browser::start_browser(port, supervisor.session_env()).await {
+            let resp = match crate::browser::start_browser(port, session.context().env).await {
                 Ok(outcome) => WireResponse::BrowserReady {
                     port: outcome.port,
                     spawned: outcome.spawned,
@@ -289,13 +289,8 @@ where
             // integrated terminal behaves identically to the Shell tab. The
             // workdir agentd recorded from the SpawnHarness frame rides
             // along so code-server opens on the workspace.
-            let resp = match crate::ide::start_ide(
-                port,
-                supervisor.session_env(),
-                supervisor.session_workdir(),
-            )
-            .await
-            {
+            let context = session.context();
+            let resp = match crate::ide::start_ide(port, context.env, context.workdir).await {
                 Ok(outcome) => WireResponse::IdeReady {
                     port: outcome.port,
                     spawned: outcome.spawned,
@@ -381,33 +376,14 @@ where
             }
         }
         WireRequest::SpawnHarness(req) => {
-            // 2026-07 core-ops fold: install the per-host egress-proxy
-            // CA (if this request carries one) BEFORE spawning, and
-            // before the empty-argv readiness-probe early return inside
-            // `HarnessSupervisor::spawn` — so a dev_vm probe still
-            // delivers the CA. Install failure is loud: a harness
-            // spawned without the proxy CA would fail every outbound
-            // TLS dial opaquely, so we reject the whole request instead
-            // of spawning a harness that can't reach anything.
-            let ca_changed = match req.host_ca_pem.as_deref() {
-                Some(pem) if !pem.is_empty() => match cacerts.install(pem).await {
-                    Ok(changed) => Some(changed),
-                    Err(e) => {
-                        let resp = WireResponse::Error {
-                            kind: format!("{:?}", e.kind()),
-                            message: format!("install_host_ca: {e}"),
-                        };
-                        write_msg(&mut writer, &resp).await?;
-                        return Ok(());
-                    }
+            let resp = match session.bind(req, &cacerts).await {
+                Ok(ready) => WireResponse::HarnessSpawned {
+                    pid: ready.pid,
+                    ca_changed: ready.ca_changed,
                 },
-                _ => None,
-            };
-            let resp = match supervisor.spawn(req).await {
-                Ok(pid) => WireResponse::HarnessSpawned { pid, ca_changed },
                 Err(e) => WireResponse::Error {
                     kind: format!("{:?}", e.kind()),
-                    message: format!("spawn_harness: {e}"),
+                    message: e.to_string(),
                 },
             };
             write_msg(&mut writer, &resp).await?;
@@ -452,13 +428,13 @@ where
         }
     };
 
-    serve_exec(exec_req, writer, supervisor, journal).await
+    serve_exec(exec_req, writer, session, journal).await
 }
 
 async fn serve_exec<W>(
     req: crate::proto::WireExecRequest,
     mut writer: W,
-    supervisor: Arc<HarnessSupervisor>,
+    session: Arc<GuestSession>,
     journal: Arc<ExecJournal>,
 ) -> io::Result<()>
 where
@@ -540,7 +516,7 @@ where
                 })?;
                 return Ok(());
             }
-            serve_durable_start(req, entry, writer, supervisor).await
+            serve_durable_start(req, entry, writer, session).await
         }
         AttachOrStart::Missing => {
             write_msg(
@@ -556,7 +532,7 @@ where
         AttachOrStart::DegradedStart { reason, .. } => {
             tracing::warn!(%exec_id, %reason, "durable exec degraded to stage-1 live streaming");
             write_msg(&mut writer, &WireExecEvent::Degraded(reason)).await?;
-            serve_live_exec(req, writer, supervisor).await
+            serve_live_exec(req, writer, session).await
         }
     }
 }
@@ -565,7 +541,7 @@ async fn serve_durable_start<W>(
     mut req: crate::proto::WireExecRequest,
     entry: JournalEntry,
     writer: W,
-    supervisor: Arc<HarnessSupervisor>,
+    session: Arc<GuestSession>,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin + Send + 'static,
@@ -586,7 +562,7 @@ where
     // and the interactive shell get, so `engram exec cargo build` sees the
     // same sccache/secret env an agent would. The request's own env layers
     // on top: a caller can override an image default.
-    let session_env = supervisor.session_env();
+    let session_env = session.context().env;
     for (k, v) in &session_env {
         cmd.env(k, v);
     }
@@ -709,14 +685,14 @@ where
 async fn serve_live_exec<W>(
     mut req: crate::proto::WireExecRequest,
     writer: W,
-    supervisor: Arc<HarnessSupervisor>,
+    session: Arc<GuestSession>,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut cmd = Command::new(&req.command[0]);
     cmd.args(&req.command[1..]);
-    let session_env = supervisor.session_env();
+    let session_env = session.context().env;
     for (key, value) in &session_env {
         cmd.env(key, value);
     }
@@ -1337,7 +1313,7 @@ mod tests {
             serve_connection(
                 server,
                 None,
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await
@@ -1594,7 +1570,7 @@ mod tests {
             serve_connection(
                 server,
                 None,
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await
@@ -1628,7 +1604,7 @@ mod tests {
             serve_connection(
                 server,
                 None,
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await
@@ -1665,7 +1641,7 @@ mod tests {
             serve_connection(
                 server,
                 Some(token),
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await
@@ -1728,7 +1704,7 @@ mod tests {
             serve_connection(
                 server,
                 Some("expected".into()),
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await
@@ -1765,7 +1741,7 @@ mod tests {
             serve_connection(
                 server,
                 None,
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await
@@ -1849,7 +1825,7 @@ mod tests {
             serve_connection(
                 server,
                 None,
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await
@@ -1866,23 +1842,7 @@ mod tests {
         assert!(matches!(resp, WireResponse::Pong));
     }
 
-    /// StartShell with a fake `ttyd` binary (a tiny shell script that
-    /// `exec`s `python3 -m http.server $3` — args from `start_shell`
-    /// are `["-W", "-p", "<port>", "<shell>"]`, so $3 is the port).
-    /// We pick a random unused port up-front, point ENGRAM_TTYD_BIN
-    /// at the script, fire StartShell, and assert the response says
-    /// the port is ready. The probe inside agentd does a real TCP
-    /// connect to 127.0.0.1:<port> so this confirms the full
-    /// "spawn → bind → ready" sequence works.
-    ///
-    /// Skipped when `python3` isn't on PATH (CI runners without
-    /// python). The dev-vm and macOS dev hosts both have it.
-    /// Path 0 of start_shell: the port is ALREADY bound by something
-    /// else (the bake's init script's pre-started ttyd in prod). We
-    /// must NOT try to spawn — that'd fail with EADDRINUSE and the
-    /// host's proxy_shell would surface a bogus error. Instead we
-    /// recognise the existing listener and return ShellReady with
-    /// spawned=false.
+    /// An existing listener must prevent a second spawn on the same port.
     #[tokio::test]
     async fn start_shell_recognises_a_preexisting_listener_without_spawning() {
         // Pick an unused port, then bind our own listener on it
@@ -1960,11 +1920,20 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("fake-ttyd.sh");
-        // `$3` is the port (matching start_shell's argv shape).
+        let script = dir.path().join("fake-ttyd");
+        // ttyd receives -W -p <port> <shell>. Bind directly to avoid a reverse
+        // hostname lookup before the first readiness probe.
         std::fs::write(
             &script,
-            "#!/bin/sh\nexec python3 -m http.server \"$3\" --bind 127.0.0.1 > /dev/null 2>&1\n",
+            r#"#!/usr/bin/env python3
+import socket, sys
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", int(sys.argv[3])))
+    listener.listen()
+    while True:
+        connection, _ = listener.accept()
+        connection.close()
+"#,
         )
         .unwrap();
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
@@ -2164,7 +2133,7 @@ mod tests {
     ) -> WireResponse {
         let (mut client, server) = duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
-            serve_connection(server, None, HarnessSupervisor::new(), cacerts).await
+            serve_connection(server, None, GuestSession::new(), cacerts).await
         });
         write_msg(&mut client, &req).await.unwrap();
         let resp: WireResponse = read_msg(&mut client).await.unwrap();
@@ -2184,6 +2153,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "harness")]
     #[tokio::test]
     async fn spawn_harness_installs_ca_before_spawn() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2258,6 +2228,28 @@ mod tests {
         assert!(paths.extra_cert.exists());
     }
 
+    #[cfg(not(feature = "harness"))]
+    #[tokio::test]
+    async fn unsupported_command_cannot_replace_the_guest_ca() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = temp_cacert_paths(&tmp);
+        let cacerts = Arc::new(crate::cacerts::CaCertInstaller::new(paths.clone()));
+        let resp = round_trip_with_cacerts(
+            WireRequest::SpawnHarness(crate::proto::SpawnHarnessRequest {
+                argv: vec!["agent".into()],
+                env: HashMap::new(),
+                session_env: HashMap::new(),
+                host_ca_pem: Some(
+                    "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----".into(),
+                ),
+            }),
+            cacerts,
+        )
+        .await;
+        assert!(matches!(resp, WireResponse::Error { kind, .. } if kind == "Unsupported"));
+        assert!(!paths.bundle.exists());
+    }
+
     #[tokio::test]
     async fn readiness_probe_installs_ca_without_spawn() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2307,7 +2299,7 @@ mod tests {
                 .join("etc/chromium/policies/managed/engram-egress-ca.json"),
         };
         let cacerts = Arc::new(crate::cacerts::CaCertInstaller::new(paths));
-        // The issue spec required pinning "supervisor never spawned", not
+        // The issue spec required pinning "session never spawned", not
         // just "the response is an Error" — a regression that spawns the
         // harness AND still returns Error would pass a message-only
         // assertion unchanged. Have the argv (which would only ever run
@@ -2316,6 +2308,9 @@ mod tests {
         let marker = tmp.path().join("spawned.marker");
         let resp = round_trip_with_cacerts(
             WireRequest::SpawnHarness(crate::proto::SpawnHarnessRequest {
+                #[cfg(not(feature = "harness"))]
+                argv: vec![],
+                #[cfg(feature = "harness")]
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
@@ -2343,7 +2338,7 @@ mod tests {
         }
         assert!(
             !marker.exists(),
-            "supervisor must never spawn when CA install fails"
+            "session must never spawn when CA install fails"
         );
     }
 
@@ -2355,7 +2350,7 @@ mod tests {
         let pem = "-----BEGIN CERTIFICATE-----\nDDDD\n-----END CERTIFICATE-----".to_string();
         let req = || {
             WireRequest::SpawnHarness(crate::proto::SpawnHarnessRequest {
-                argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+                argv: vec![],
                 env: HashMap::new(),
                 session_env: HashMap::new(),
                 host_ca_pem: Some(pem.clone()),
@@ -2403,7 +2398,7 @@ mod tests {
             serve_connection(
                 server,
                 None,
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await
@@ -2473,7 +2468,7 @@ mod tests {
             serve_connection(
                 server,
                 None,
-                HarnessSupervisor::new(),
+                GuestSession::new(),
                 Arc::new(crate::cacerts::CaCertInstaller::for_tests()),
             )
             .await

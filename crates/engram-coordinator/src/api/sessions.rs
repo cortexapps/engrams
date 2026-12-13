@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 
-use engram_core::traits::{SecretContext, SessionFence};
-use engram_core::types::image::ImageConfig;
-use engram_core::types::integration::GuestService;
+use engram_core::traits::{SessionCreateWriteSet, SessionFence};
 use engram_core::types::session::{split_image_ref, ImageRef, SessionMode};
 use engram_core::types::BindingDisposition;
 use engram_core::types::{Session, SessionSpec, SessionState};
@@ -10,469 +8,16 @@ use engram_core::SessionId;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
+use crate::boot_bundle::BootBundle;
 use crate::error::ApiError;
+use crate::placement::{RankedCandidates, ScheduleContext};
+use crate::session_boot::BootPlan;
 use crate::state::{SessionEvent, SharedState};
 
-/// Default disk sizing for sessions created without an explicit limit.
-/// (RAM/vCPU defaults live with their derivation on `ImageConfig` —
-/// `resolved_memory_mib`/`resolved_vcpus` in engram-core — since ADR 0081
-/// placement reserves them for sessions and captures alike.)
-pub(crate) const DEFAULT_DISK_GIB: u32 = 20;
-
-// The cold-boot `SandboxSpec` shape moved to `crate::boot_materializer::
-// capture_boot_spec` (ADR 0116): capture keeps the sentinel-slot shape by
-// design; the disk-only recovery flavor now overlays the session's persisted
-// slot selections (`materialize_cold_boot`).
-
-/// Resolve the session policy's secrets into (env additions, broker egress
-/// entries). The session policy is the only source of secrets.
-///
-/// Each secret's `secret_ref` is resolved via the composed `SecretStore` (the
-/// org-secret backend layered ahead of the deployment one). A `literal` secret
-/// is placed in the guest env; a `broker` secret installs a per-session
-/// placeholder in the env + an egress entry the proxy substitutes on the
-/// secret's `allow_hosts` (the guest never holds the value). A ref that doesn't
-/// resolve is skipped + warn-logged — the session still boots, that one secret
-/// is just absent (mirrors `resolve_inject_entries`).
-///
-/// Issue #535 (c): the per-secret `SecretStore` round trips are independent
-/// (no secret's resolution depends on another's), so they run concurrently
-/// via `join_all` instead of one-at-a-time — the result folds back into the
-/// SAME order-insensitive (env map + entries vec) shape a serial loop would
-/// have produced.
-/// Missing secrets and store errors block launch and resume.
-pub(crate) async fn resolve_policy_secrets(
-    state: &SharedState,
-    policy: Option<&engram_core::types::IntegrationPolicy>,
-    ctx: &SecretContext<'_>,
-    session: SessionId,
-) -> Result<
-    (
-        HashMap<String, String>,
-        Vec<engram_core::types::egress::EgressSecretEntry>,
-    ),
-    ApiError,
-> {
-    let mut env: HashMap<String, String> = HashMap::new();
-    let mut entries: Vec<engram_core::types::egress::EgressSecretEntry> = Vec::new();
-    let Some(policy) = policy else {
-        return Ok((env, entries));
-    };
-    let resolved = futures::future::join_all(policy.secrets.iter().map(|s| async move {
-        let result =
-            resolve_explicit_secret_ref(state.services.secrets.as_ref(), ctx, &s.secret_ref, false)
-                .await;
-        (s, result)
-    }))
-    .await;
-    for (s, result) in resolved {
-        let value = result
-            .map_err(|e| ApiError::Internal(format!("policy secret resolution: {e}")))?
-            .ok_or_else(|| {
-                ApiError::Internal(format!("policy secret {} is not configured", s.env_var))
-            })?;
-        install_policy_secret(&mut env, &mut entries, s, value, session);
-    }
-    Ok((env, entries))
-}
-
-/// Resolve a persisted policy/capture ref through both supported lookup shapes:
-/// the ref remains the logical name for the org-secret backend, and is also
-/// carried in `SecretSchema.ref` for deployment backends such as GCP SM.
-pub(crate) async fn resolve_explicit_secret_ref(
-    secrets: &dyn engram_core::traits::SecretStore,
-    ctx: &SecretContext<'_>,
-    secret_ref: &str,
-    required: bool,
-) -> Result<Option<String>, engram_core::SecretError> {
-    // An empty ref is persistent config state ("not configured"), not
-    // a lookup to attempt: the GCP backend would render it as
-    // `projects/<p>/secrets//versions/latest` and 400 on every call,
-    // which makes a deterministic defect look transient.
-    if secret_ref.trim().is_empty() {
-        return Ok(None);
-    }
-    let schema = engram_core::types::image::SecretSchema {
-        r#ref: Some(secret_ref.to_string()),
-        required,
-        ..Default::default()
-    };
-    secrets.get(ctx, secret_ref, &schema).await
-}
-
-/// Pure: install one resolved secret value into the env (`literal`) or as a
-/// broker placeholder + egress entry. The placeholder written to the env is the
-/// SAME string put on the entry (built once here), so broker substitution
-/// authenticates by construction.
-fn install_policy_secret(
-    env: &mut HashMap<String, String>,
-    entries: &mut Vec<engram_core::types::egress::EgressSecretEntry>,
-    secret: &engram_core::types::IntegrationSecret,
-    value: String,
-    session: SessionId,
-) {
-    match secret.mode {
-        engram_core::types::image::SecretMode::Literal => {
-            env.insert(secret.env_var.clone(), value);
-        }
-        engram_core::types::image::SecretMode::Broker => {
-            let placeholder = format!(
-                "engram_ph_{}_{}",
-                session.as_uuid().simple(),
-                short_hash(&secret.env_var),
-            );
-            env.insert(secret.env_var.clone(), placeholder.clone());
-            entries.push(engram_core::types::egress::EgressSecretEntry {
-                placeholder,
-                real_value: value,
-                allow_hosts: secret.allow_hosts.clone(),
-                allow_host_patterns: secret.allow_host_patterns.clone(),
-            });
-        }
-    }
-}
-
-fn short_hash(s: &str) -> String {
-    // Stable 8-char tag of `s`, just for placeholder uniqueness. Not
-    // a security primitive — placeholders aren't sensitive.
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    format!("{:08x}", h.finish() & 0xffff_ffff)
-}
-
-/// Seal the per-request `secrets` overrides under the deployment KEK —
-/// PURE crypto, no PG write. Issue #535 (b): the async KEK seal has no
-/// place inside `reserve_and_persist_create`'s DB transaction, so it
-/// happens here, BEFORE that call, and the sealed row rides
-/// `SessionCreateWriteSet::sealed_secrets` into the transaction instead of
-/// a separate post-insert `upsert_session_secrets` write. Caller is
-/// expected to have validated `overrides` is non-empty.
-pub(crate) async fn seal_session_secrets(
-    state: &SharedState,
-    session_id: SessionId,
-    overrides: &HashMap<String, String>,
-) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
-    seal_session_json(state, session_id, overrides, &[], "session secrets").await
-}
-
-/// Seal `value`, JSON-encoded, under the deployment KEK into the
-/// per-session envelope. `aad` is authenticated but not stored (see
-/// `CredCipher::seal_with_aad`); [`open_session_json`] needs the same bytes.
-/// `what` names the value in errors; the value itself never appears in one.
-pub(crate) async fn seal_session_json<T: Serialize>(
-    state: &SharedState,
-    session_id: SessionId,
-    value: &T,
-    aad: &[u8],
-    what: &str,
-) -> Result<engram_core::types::registry::SessionSecrets, ApiError> {
-    let plaintext = serde_json::to_vec(value)
-        .map_err(|e| ApiError::Internal(format!("serialize {what}: {e}")))?;
-    let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
-    let sealed = cipher
-        .seal_with_aad(&plaintext, aad)
-        .await
-        .map_err(|e| ApiError::Internal(format!("seal {what}: {e}")))?;
-    Ok(engram_core::types::registry::SessionSecrets {
-        session_id,
-        wrapped_dek: sealed.wrapped_dek,
-        nonce: sealed.nonce.to_vec(),
-        ciphertext: sealed.ciphertext,
-        key_id: sealed.key_id,
-        created_at: state.services.clock.now_utc(),
-    })
-}
-
-/// Reverse of [`seal_session_json`].
-pub(crate) async fn open_session_json<T: serde::de::DeserializeOwned>(
-    state: &SharedState,
-    row: engram_core::types::registry::SessionSecrets,
-    aad: &[u8],
-    what: &str,
-) -> Result<T, ApiError> {
-    let nonce: [u8; 12] = row
-        .nonce
-        .as_slice()
-        .try_into()
-        .map_err(|_| ApiError::Internal(format!("{what}: nonce wrong length")))?;
-    let sealed = engram_crypto::SealedCred {
-        wrapped_dek: row.wrapped_dek,
-        nonce,
-        ciphertext: row.ciphertext,
-        key_id: row.key_id,
-    };
-    let cipher = engram_crypto::CredCipher::new(state.services.kek.as_ref());
-    let plaintext = cipher
-        .open_with_aad(&sealed, aad)
-        .await
-        .map_err(|e| ApiError::Internal(format!("open {what}: {e}")))?;
-    serde_json::from_slice(&plaintext)
-        .map_err(|e| ApiError::Internal(format!("deserialize {what}: {e}")))
-}
-
-/// Material returned by [`resume_manifest_bundle`] — everything the
-/// resume path needs from the image's effective config (ADR 0080: the
-/// RPC-supplied ImageConfig merged over the Dockerfile-derived
-/// defaults) to (1) build the post-resume launch env and (2) rebuild
-/// the per-session egress policy (§A.1.7) without a second SecretStore
-/// round-trip.
-pub(crate) struct ResumeManifestBundle {
-    pub config: ImageConfig,
-    /// `config.env` with the session policy's secrets applied (ADR 0057:
-    /// literal values / broker placeholders). Per-request overrides from
-    /// `load_session_secrets` are NOT folded in here — the caller layers them on.
-    pub env: HashMap<String, String>,
-}
-
-/// Re-resolve the image manifest's `[secrets.*]` schema against the
-/// deployment's `SecretStore` for a session. Looks up the session's
-/// image_uri in `enabled_images`, parses the cached manifest, calls
-/// `services.secrets.resolve(...)` with the same `(repo, tag)`
-/// context the create path used, and applies the bundle into a fresh
-/// env map via the same `apply_secrets_to_env` rules. Returns the
-/// parsed manifest + the resolved bundle + the env-with-placeholders
-/// so callers that also need to rebuild the egress policy can do so
-/// without a second resolve.
-///
-/// Re-resolving (vs. snapshotting at create) means an operator who
-/// rotates a secret in the deployment's secret store mid-session
-/// sees the new value land on the next resume — surprising the
-/// harness with a stale value would be a bug, not the fix. The
-/// caller is expected to fold per-request overrides
-/// (CLAUDE_CODE_OAUTH_TOKEN, etc.) on top via [`load_session_secrets`].
-pub(crate) async fn resume_manifest_bundle(
-    state: &SharedState,
-    session: &Session,
-) -> Result<ResumeManifestBundle, ApiError> {
-    // ADR 0021 P1.8: resume reads via `get_enabled_image_any` so a
-    // session whose image was soft-deleted while it was idle still
-    // resumes — the chunk lineage is pinned by the soft-deleted
-    // row until the (future) refcount-based GC retires it, and the
-    // manifest_toml is still on the same row regardless of the
-    // soft-delete flag. Only a completely-physically-missing row
-    // (no PG entry at all) is terminal; that's the chunk-GC-ran
-    // case, which today's deployment can't reach (GC was pulled
-    // pre-ADR-0021, per commit 3a3fa50).
-    let enabled = state
-        .services
-        .meta
-        .get_enabled_image_any(&session.image)
-        .await?
-        .ok_or_else(|| {
-            ApiError::Internal(format!(
-                "session image `{}` has no enabled_images row at all (lineage gone — chunk-GC or operator nuke); session is unrecoverable",
-                session.image,
-            ))
-        })?;
-    // ADR 0080: the row carries the config as typed JSONB — no TOML parse.
-    let config = enabled.effective_config();
-    let (repo, tag) = split_image_ref(&session.image);
-    let secret_ctx = SecretContext {
-        repo,
-        image_tag: tag,
-    };
-    // ADR 0057: the launch env's secrets come from the persisted session policy
-    // (re-read from PG, like the egress rebuild), not the manifest. Deterministic
-    // placeholders (env var + session id) match the egress entries the proxy
-    // gets, so broker substitution authenticates after resume.
-    let policy = load_session_policy(state, session.id).await?;
-    let (policy_secret_env, _egress) =
-        resolve_policy_secrets(state, policy.as_ref(), &secret_ctx, session.id).await?;
-    let mut env: HashMap<String, String> = config.env.clone();
-    env.extend(policy_secret_env);
-    Ok(ResumeManifestBundle { config, env })
-}
-
-/// Load the persisted session policy. Lookup and parse errors block resume.
-pub(crate) async fn load_session_policy(
-    state: &SharedState,
-    session_id: SessionId,
-) -> Result<Option<engram_core::types::IntegrationPolicy>, ApiError> {
-    match state
-        .services
-        .meta
-        .get_session_integration_policy(session_id)
-        .await?
-    {
-        Some(json) => engram_core::types::IntegrationPolicy::parse(&json)
-            .map_err(|e| ApiError::Internal(format!("session policy: {e}"))),
-        None => Ok(None),
-    }
-}
-
-/// Resolve the persisted environment. A failed load blocks harness spawn.
-pub(crate) async fn resolve_session_env(
-    state: &SharedState,
-    session: &Session,
-) -> Result<(ResumeManifestBundle, HashMap<String, String>), ApiError> {
-    let bundle = resume_manifest_bundle(state, session).await?;
-    let mut env = bundle.env.clone();
-    if let Some(overrides) = load_session_secrets(state, session.id).await? {
-        env.extend(overrides);
-    }
-    stamp_committer_env(&state.cfg, &mut env);
-    Ok((bundle, env))
-}
-
-/// Stamp the deployment's app committer identity (`--git-committer-email`)
-/// into a session launch env as git's native `GIT_COMMITTER_*` overrides:
-/// every in-session commit is *committed* by the engrams app identity, while
-/// authorship stays with the gitconfig `[user]` block (the human initiator
-/// when known — ADR 0031 §7 — else this same identity via the in-guest
-/// fallback in `engram-session-bundles`). `or_insert` so an image- or
-/// caller-supplied value wins over the deployment default. No-op when the
-/// deployment doesn't configure a committer email.
-fn stamp_committer_env(cfg: &crate::config::CoordinatorConfig, env: &mut HashMap<String, String>) {
-    let Some(email) = cfg.git_committer_email.as_ref() else {
-        return;
-    };
-    env.entry("GIT_COMMITTER_EMAIL".into())
-        .or_insert_with(|| email.clone());
-    env.entry("GIT_COMMITTER_NAME".into())
-        .or_insert_with(|| cfg.git_committer_name.clone());
-}
-
-/// ADR 0016 §A.1.7: rebuild the post-resume [`SessionEgressPolicy`]
-/// from a previously-loaded [`ResumeManifestBundle`] + the new
-/// sandbox's guest IP. Returns `None` when the host doesn't know a
-/// guest IP for this sandbox (process backend, VZ in some configs)
-/// or when the IP isn't parseable as v4 — callers then fall through
-/// to the legacy unspecified-IP placeholder, matching the pre-fix
-/// behaviour.
-///
-/// Async only because of `host.guest_ip`. Pure assembly delegated to
-/// [`assemble_resume_egress_policy`] for testability.
-/// Build the egress policy for a resume. Lossy by design: a
-/// resolution failure degrades to a reduced policy (the session must
-/// come up; the user is present to retry, and the mint refresh seam
-/// re-mints stale entries on first use). `None` = no guest IP for
-/// this sandbox (yet). ADR 0111 removed the strict survivor face:
-/// the host persists every APPLIED policy beside its binding record
-/// and rebuilds its registry locally, so no post-restart rebuild
-/// happens on the coordinator at all.
-pub(crate) async fn build_resume_egress_policy(
-    state: &SharedState,
-    session_id: SessionId,
-    sandbox_id: engram_core::SandboxId,
-    image: &str,
-) -> Result<Option<engram_core::types::egress::SessionEgressPolicy>, ApiError> {
-    let Some(guest_ip) = state.services.host.guest_ip(sandbox_id).await else {
-        return Ok(None);
-    };
-    // ADR 0057: re-read the persisted session policy once → network + secrets +
-    // injects (resolved host-side) + observes (pure), so a resumed session
-    // re-derives its whole egress policy on the new host (same as create).
-    let policy = load_session_policy(state, session_id).await?;
-    let (repo, tag) = split_image_ref(image);
-    let secret_ctx = SecretContext {
-        repo,
-        image_tag: tag,
-    };
-    let (_policy_env, egress_secrets) =
-        resolve_policy_secrets(state, policy.as_ref(), &secret_ctx, session_id).await?;
-    let network = policy
-        .as_ref()
-        .map(|p| p.network.clone())
-        .unwrap_or_default();
-    let injects =
-        crate::session_boot::resolve_inject_entries(state, session_id, policy.as_ref(), image)
-            .await?;
-    let observes = crate::session_boot::build_observe_entries(policy.as_ref());
-    // ADR 0118: replay the session's apps from the persisted RuntimeSpec. A
-    // resume that dropped them would silently kill the app-to-app short circuit
-    // for the rest of the session's life; one that re-minted them would publish
-    // addresses the guest's env — fixed at its first bind — knows nothing about.
-    let apps = state
-        .services
-        .meta
-        .get_session_runtime_spec(session_id)
-        .await?
-        .map(|rs| rs.apps)
-        .unwrap_or_default();
-    Ok(Some(assemble_resume_egress_policy(
-        session_id,
-        sandbox_id,
-        guest_ip,
-        egress_secrets,
-        &network,
-        injects,
-        observes,
-        policy
-            .as_ref()
-            .map(|policy| policy.guest_services.clone())
-            .unwrap_or_default(),
-        policy
-            .as_ref()
-            .map(|policy| policy.tunnels.clone())
-            .unwrap_or_default(),
-        apps,
-    )))
-}
-
-/// Pure synchronous assembly path for the resume egress policy.
-/// Split out from [`build_resume_egress_policy`] so unit tests can
-/// exercise the placeholder-matching + allow-list cloning logic
-/// without standing up a SharedState. The behaviour mirrors the
-/// create path's policy build (sessions.rs around line 635) by
-/// construction.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn assemble_resume_egress_policy(
-    session_id: SessionId,
-    sandbox_id: engram_core::SandboxId,
-    guest_ip: std::net::Ipv4Addr,
-    egress_secrets: Vec<engram_core::types::egress::EgressSecretEntry>,
-    network: &engram_core::types::image::NetworkPolicy,
-    injects: Vec<engram_core::types::egress::EgressInjectEntry>,
-    observes: Vec<engram_core::types::egress::EgressObserveEntry>,
-    guest_services: Vec<GuestService>,
-    tunnels: Vec<engram_core::types::integration::SessionTunnel>,
-    apps: Vec<engram_core::types::egress::AppEndpoint>,
-) -> engram_core::types::egress::SessionEgressPolicy {
-    engram_core::types::egress::SessionEgressPolicy {
-        session_id,
-        sandbox_id,
-        guest_ip,
-        // ADR 0057: network + secrets come from the session policy, not the
-        // manifest. Broker substitution entries were precomputed (with the same
-        // deterministic placeholders the resumed env carries).
-        network_allow_hosts: network.allow_hosts.clone(),
-        network_allow_host_patterns: network.allow_host_patterns.clone(),
-        allow_all: false,
-        secrets: egress_secrets,
-        // ADR 0056 (B′): the resolved Plane-B injections (from the persisted
-        // policy), so a resumed session re-injects on the new host.
-        injects,
-        // ADR 0056 (Phase 4): observe specs (from the persisted policy), so a
-        // resumed session keeps emitting assets on the new host.
-        observes,
-        guest_services,
-        tunnels,
-        // ADR 0118: the session's own app hostnames, replayed verbatim so the
-        // short circuit survives the move to a new host.
-        apps,
-        // ADR 0057: per-secret mode; the proxy substitutes per entry. Vestigial.
-        secret_mode: engram_core::types::image::SecretMode::Broker,
-    }
-}
-
-/// Reverse of [`seal_session_secrets`]: fetch the sealed row,
-/// open it under the deployment KEK, and return the original
-/// `(name, value)` map. `Ok(None)` when no row exists (the session
-/// either had no overrides at create or was created before this
-/// persistence path landed).
-pub(crate) async fn load_session_secrets(
-    state: &SharedState,
-    session_id: SessionId,
-) -> Result<Option<HashMap<String, String>>, ApiError> {
-    match state.services.meta.get_session_secrets(session_id).await? {
-        Some(row) => Ok(Some(
-            open_session_json(state, row, &[], "session secrets").await?,
-        )),
-        None => Ok(None),
-    }
-}
-
+use crate::{
+    session_secrets::seal_session_secrets,
+    workload::prepare::{prepare_boot, Preparation},
+};
 #[derive(Deserialize)]
 pub struct CreateSessionRequest {
     /// ADR 0109: trusted app-gRPC callers can reserve an ID so their external
@@ -482,18 +27,10 @@ pub struct CreateSessionRequest {
     pub requested_session_id: Option<SessionId>,
     /// Which baked image to boot. Required.
     pub image: ImageRef,
-    /// How the session uses the image (ADR 0021 P1.3). Defaults to
-    /// `SessionMode::Agent` — drive the image's baked harness if it
-    /// has one. `SessionMode::DevVm` keeps a harnessed image's agent
-    /// resident-but-undriven; the user interacts via shell /
-    /// `engram exec`. Per-session *selection* of which harness to
-    /// run is gone (the harness is baked at image-bake time).
+    /// Agent sessions launch the selected harness. Plain sessions only initialize the guest.
     #[serde(default)]
     pub mode: SessionMode,
-    /// Initial prompt for the agent. Only meaningful when
-    /// `mode = Agent` and the image carries a `[harness]` block;
-    /// the API rejects with 400 when set alongside `mode = DevVm`
-    /// (silent drop is a footgun).
+    /// The initial prompt is valid only for an agent session.
     #[serde(default)]
     pub prompt: Option<String>,
     /// ADR 0107: session mode for the initial `prompt` (e.g. `plan`) —
@@ -509,7 +46,7 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub secrets: Option<HashMap<String, String>>,
     /// ADR 0055: profile-selected skill bundle names; resolved to reserved-slot
-    /// mounts at `prepare_inner` against the fleet's staged bundles. Empty for
+    /// mounts at `prepare_boot` against the fleet's staged bundles. Empty for
     /// non-gRPC / legacy callers.
     #[serde(default)]
     pub selected_skills: Vec<String>,
@@ -520,7 +57,7 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub apps: Vec<engram_core::types::egress::AppEndpoint>,
     /// ADR 0056: profile-granted "provider:action[@resource]" capability
-    /// strings, parsed + validated at `prepare_inner` and bound to the session
+    /// strings, parsed + validated at `prepare_boot` and bound to the session
     /// after its row exists. Empty for non-gRPC / legacy callers.
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -531,7 +68,7 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub integration_policy: Option<engram_core::types::IntegrationPolicy>,
     /// ADR 0062: the selected harness name (a catalog key) for an agent-mode
-    /// session — resolved at `prepare_inner` to the `dyn_0` catalog mount + the
+    /// session — resolved at `prepare_boot` to the `dyn_0` catalog mount + the
     /// `argv` the backend execs. `None` for a dev-VM session.
     #[serde(default)]
     pub selected_harness: Option<String>,
@@ -605,6 +142,7 @@ pub(crate) async fn create_session_core(
     req: CreateSessionRequest,
     _owner: Option<String>,
 ) -> Result<CreateSessionResponse, ApiError> {
+    crate::admission::validate_create(&req, !identity_env.is_empty())?;
     let start = state.services.clock.now_mono();
     let prepared = match prepare_from_grpc(state, identity_env, &req).await {
         Ok(p) => p,
@@ -623,14 +161,7 @@ pub(crate) async fn create_session_core(
             return result;
         }
     };
-    let result = boot_prepared(
-        state,
-        prepared,
-        start,
-        req.oauth_credential.clone(),
-        req.labels.clone(),
-    )
-    .await;
+    let result = boot_prepared(state, prepared, start).await;
     let kind = match &result {
         Ok(body) => body.kind,
         Err(_) => "unknown",
@@ -656,202 +187,55 @@ pub(crate) async fn create_session_core(
     result
 }
 
-/// The shared reserve-and-persist → queue-or-boot → detached-disposition
-/// path. Both create entry points (axum + gRPC) hand it a fully-resolved
-/// [`PreparedBoot`]; the hardening (ADR 0046 best-fit reservation, ADR 0048
-/// queue-on-no-capacity, issue #210 boot detachment, panic backstop) lives
-/// here once.
-///
-/// Issue #535 (b): `reserve_and_persist_create` commits the ENTIRE write-set
-/// — the row (placed or queued) plus every satellite (secrets, capabilities,
-/// integration policy, harness, selected skills) — in ONE transaction,
-/// before any host RPC. The FK-ordering bug class (a satellite write that
-/// silently no-ops because the row doesn't exist yet — the ADR 0051
-/// forge-token regression) is dead by construction: nothing downstream of
-/// this call can observe a partially-written session, so `boot_on_reserved_
-/// host` no longer does ANY satellite writes of its own.
+struct PreparedSession<'a> {
+    placement: ScheduleContext<'a>,
+    candidates: RankedCandidates,
+    persistence: SessionCreateWriteSet,
+    boot: BootPlan,
+    #[cfg(feature = "harness")]
+    prompt: Option<InitialPrompt>,
+}
+
+#[cfg(feature = "harness")]
+struct InitialPrompt {
+    text: String,
+    mode: Option<String>,
+}
+
+/// Commit the full write set with the reservation before any host RPC.
 async fn boot_prepared(
     state: &SharedState,
-    prepared: crate::session_boot::PreparedBoot,
-    // Issue #535 (observability): `create_session_core`'s entry mark (a
-    // `Clock::now_mono` duration, ADR 0098 D1), so the `coord_prepare`
-    // phase covers everything from the RPC landing through the write-set
-    // commit — the coordinator-owned serial prefix ahead of the
-    // (now-concurrent, host-side) restore work.
+    prepared: PreparedSession<'_>,
     create_start: std::time::Duration,
-    oauth_credential: Option<engram_core::types::oauth::OAuthCredentialKey>,
-    labels: engram_core::types::labels::SessionLabels,
 ) -> Result<CreateSessionResponse, ApiError> {
-    let crate::session_boot::PreparedBoot {
-        mut inputs,
-        memory_mib,
-        cpu_budget_vcpus,
-        image_repo,
-        image_tag,
-        manifest_digest,
-        needs_uffd_substrate,
+    let PreparedSession {
+        placement,
+        candidates,
+        persistence,
+        boot,
+        #[cfg(feature = "harness")]
+        prompt,
     } = prepared;
-    let session_id = inputs.session_id;
-
-    // -------- Candidates (ADR 0046 best-fit, ADR 0048 2D) --------
-    // Issue #535 (a) "conscious divergence": kept as its own scan (unlike the
-    // manifest/fleet-catalog reads folded into the boot bundle) — placement
-    // needs a heartbeat-fresh host view, not a cached one.
-    //
-    // ADR 0036 amendment (issue #538): gate the candidate pool on the
-    // image's manifest digest, the per-host half of the fleet chunk-
-    // prestage invariant (the enable-scanner's `prestaging` stage is the
-    // other half — an `enabled_images` row only exists once the eligible
-    // fleet has staged it). `candidates_for` never surfaces
-    // `PickError::ImageNotReady` — a digest match that filters every host
-    // out just yields empty `RankedCandidates`, so `reserve_and_persist_
-    // create` returns `Queued` below and this falls into the SAME queue arm
-    // a capacity miss does. A straggler host that hasn't staged yet simply
-    // isn't in the ranked pool; its next heartbeat un-gates it.
-    let ctx = crate::placement::ScheduleContext {
-        repo: &image_repo,
-        image_version: &image_tag,
-        // ADR 0078: a base snapshot is fleet-wide (prewarmed on many
-        // hosts, #538), not a single-host fact — no authoritative
-        // affinity on create. (The old `prefer_snapshot_id` tier keyed
-        // on the never-populated `local_snapshots`, so this was already
-        // a no-op in prod.)
-        snapshot_host: None,
-        memory_mib: Some(memory_mib),
-        cpu_budget_vcpus: Some(cpu_budget_vcpus),
-        required_image_digest: Some(engram_protocol::heartbeat::ManifestDigest::new(
-            manifest_digest,
-        )),
-        exclude_host: None,
-        prefer_host: None,
-        // ADR 0068: a fresh create with an FC memory-manifest base
-        // snapshot needs a host with a healthy UFFD substrate. No
-        // `fc_snapshot_version` constraint on create — NOT because a
-        // create is somehow exempt from the cross-`SNAPSHOT_VERSION`
-        // corruption class (a create IS an FC restore of the base
-        // snapshot, ADR 0020; there is no warm pool). Base-template rows
-        // now DO carry a real `fc_snapshot_version`
-        // (`enabled_images.rs::capture_and_record_base_snapshot`), but
-        // this `PreparedBoot` assembly only has `enabled.
-        // base_snapshot_memory_manifest`, not the base row's recorded
-        // version — the query that builds `enabled` would need a new
-        // column threaded through before a create could pair against it.
-        // Deferred as a follow-up; not done here to keep this review-fix
-        // pass scoped to the two `record_snapshot` call sites (PR #564
-        // review findings 2/3).
-        caps: crate::placement::CapabilityRequirements {
-            needs_uffd_substrate,
-            needs_live_substrate: false,
-            fc_snapshot_version: None,
-        },
-        // Fresh create: the harness resolves against the target's own
-        // current stamp — nothing pinned yet to prefer.
-        prefer_bundles: &[],
-    };
-    let candidates = crate::placement::candidates_for(
-        state.services.meta.as_ref(),
-        &ctx,
-        state.services.clock.now_utc(),
-    )
-    .await
-    .map_err(engram_core::SandboxError::from)?;
-    // ADR 0068 (core-ops-batch correction pass): this path used to fall
-    // silently into the `Queued` disposition below with zero visibility
-    // into why every host was excluded — the same "no capacity with free
-    // hosts" mystery mode `pick_for_session` already fixed on the
-    // resume/evac path. Mirror it here.
-    if candidates.hosts.is_empty() {
-        crate::placement::log_empty_candidates(
-            state.services.meta.as_ref(),
-            &ctx,
-            "create",
-            state.services.clock.now_utc(),
-        )
-        .await;
-    }
-
-    // -------- Seal secrets + serialize the policy BEFORE the transaction --------
-    // Issue #535 (b): the KEK seal is async crypto with no place inside a DB
-    // transaction — do it here, once, and hand the SEALED row (not the
-    // plaintext) to `reserve_and_persist_create`.
-    let sealed_secrets = match inputs.deferred_session_secrets.as_ref() {
-        Some(overrides) => Some(seal_session_secrets(state, session_id, overrides).await?),
-        None => None,
-    };
-    let sealed_credential_values = match inputs.credential_values.take() {
-        Some(values) => Some(crate::session_credentials::seal(state, session_id, &values).await?),
-        None => None,
-    };
-    let integration_policy_json = match inputs.integration_policy.as_ref() {
-        Some(policy) => Some(
-            serde_json::to_string(policy)
-                .map_err(|e| ApiError::Internal(format!("serialize integration policy: {e}")))?,
-        ),
-        None => None,
-    };
-
-    let write_set = engram_core::traits::SessionCreateWriteSet {
-        session_id,
-        spec: inputs.spec.clone(),
-        mem_budget_mib: memory_mib as i64,
-        cpu_budget_vcpus: cpu_budget_vcpus as i32,
-        sealed_secrets,
-        sealed_credential_values,
-        capabilities: inputs.capabilities.clone(),
-        integration_policy_json,
-        // ADR 0077 phase 3: the session's boot inputs as ONE persisted
-        // document, written into `session_runtime_specs` inside the create
-        // transaction (subsumes the retired `sessions.selected_skills`
-        // column). `reserve_and_persist_create` also mirrors the harness key
-        // into the pre-existing `sessions.harness` column.
-        runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
-            inputs.selected_skills.clone(),
-            inputs.selected_harness.clone(),
-            // workdir re-derives from the stable image manifest at boot; it is
-            // not a re-derivation-drift source, so it is not persisted here.
-            None,
-            // ADR 0118: apps are minted BEFORE the session exists and can never
-            // be re-derived — a resume that re-minted them would produce fresh
-            // hostnames while the guest's env, fixed at the first bind, still
-            // pointed at the originals.
-            inputs.apps.clone(),
-        ),
-        oauth_binding: oauth_credential
-            .map(|key| engram_core::types::oauth::SessionOAuthBinding { session_id, key }),
-        labels,
-    };
-
+    let session_id = boot.session_id;
+    let image_tag = placement.image_version.to_owned();
+    let memory_mib = persistence.mem_budget_mib;
+    let cpu_budget_vcpus = persistence.cpu_budget_vcpus;
     let disposition = state
         .services
         .meta
-        .reserve_and_persist_create(write_set, &candidates.hosts, candidates.affinity_len)
+        .reserve_and_persist_create(persistence, &candidates.hosts, candidates.affinity_len)
         .await
         .map_err(|e| ApiError::Internal(format!("reserve_and_persist_create: {e}")))?;
 
-    // ADR 0073 → ADR 0108 A6: the create-time initial prompt gets its
-    // durable accept here (receipt + user echo + outbox row, committed
-    // before any boot), but its DELIVERY rides the spawn:
-    // `boot_on_reserved_host` peeks this row, stamps the
-    // `ENGRAM_INITIAL_PROMPT*` env (the #542 rail, revived now that the
-    // harness consumer exists — #1309 — and WITH a durable record this
-    // time), and marks it delivered once `start_agent` returns; the
-    // harness's `run_started{prompt_id}` acks it. `RidesBoot` mints no
-    // Deliver op and defers the row's due-ness one ACK_TIMEOUT, so
-    // nothing chases a prompt that is already riding the boot — the row
-    // is purely the at-least-once backstop (a stale-bundle host that
-    // ignores the env, a boot that dies pre-stamp, an oversize prompt).
-    // Covers BOTH dispositions below (the queued lane's eventual boot
-    // runs the same fn). Deterministic `prompt_id` so a create retry
-    // dedups against the same outbox row. Best-effort: a failure here
-    // logs + proceeds (the session is still usable via a follow-up
-    // prompt); we never fail the create over the initial-prompt accept.
-    if let Some(text) = inputs.prompt.clone().filter(|s| !s.is_empty()) {
+    // Accept the prompt before either boot path. The outbox owns retries.
+    #[cfg(feature = "harness")]
+    if let Some(InitialPrompt { text, mode }) = prompt {
         if let Err(e) = crate::api::prompt::send_prompt_core(
             state,
             session_id,
             format!("create:{session_id}"),
             text,
-            inputs.harness_mode.clone(),
+            mode,
             crate::api::prompt::PromptDelivery::RidesBoot,
         )
         .await
@@ -888,11 +272,11 @@ async fn boot_prepared(
             // this is the "no capacity with free hosts" mystery again.
             crate::placement::log_reserve_no_fit(
                 state.services.meta.as_ref(),
-                &ctx,
+                &placement,
                 "create",
                 &candidates.hosts,
-                memory_mib as i64,
-                cpu_budget_vcpus as i32,
+                memory_mib,
+                cpu_budget_vcpus,
                 state.services.clock.now_utc(),
             )
             .await;
@@ -954,7 +338,7 @@ async fn boot_prepared(
             // create_boot verb.
             match crate::session_boot::boot_on_reserved_host(
                 &st,
-                inputs,
+                boot,
                 host_id,
                 SessionFence::unfenced(),
             )
@@ -1008,13 +392,13 @@ async fn boot_prepared(
 /// orchestrator owns auth/authz, so there is no human `Principal` — it passes
 /// an `identity_env` carrying any harness-secret injection (e.g.
 /// `CLAUDE_CODE_OAUTH_TOKEN`) the SecretService unsealed. Strict image lookup
-/// (a create may only target a LIVE enabled image). Shares [`prepare_inner`]
+/// (a create may only target a LIVE enabled image). Shares [`prepare_boot`]
 /// with the queue scanner's [`prepare_from_row`] so the two paths can't drift.
-pub(crate) async fn prepare_from_grpc(
+async fn prepare_from_grpc<'a>(
     state: &SharedState,
     identity_env: HashMap<String, String>,
-    req: &CreateSessionRequest,
-) -> Result<crate::session_boot::PreparedBoot, ApiError> {
+    req: &'a CreateSessionRequest,
+) -> Result<PreparedSession<'a>, ApiError> {
     // The values that inject entries name leave `secrets` here, so they are
     // never set in the session env or sealed with its env overrides.
     let mut secrets = req.secrets.clone();
@@ -1035,551 +419,141 @@ pub(crate) async fn prepare_from_grpc(
             req.image
         )));
     }
-    prepare_inner(
-        state,
-        identity_env,
-        &req.image,
-        req.mode,
-        req.prompt.clone(),
-        req.harness_mode.clone(),
-        secrets,
-        // ADR 0109: the trusted orchestrator reserves the ID before boot so it
-        // can persist the immutable authorization snapshot first. Other create
-        // paths keep using injected entropy for deterministic replay.
-        req.requested_session_id
-            .unwrap_or_else(|| SessionId::from(state.services.entropy.uuid())),
-        bundle,
-        req.selected_skills.clone(),
-        req.apps.clone(),
-        req.capabilities.clone(),
-        req.integration_policy.clone(),
-        credential_values,
-        req.selected_harness.clone(),
-    )
-    .await
-}
-
-/// ADR 0048 C6: resolve the same boot inputs from a durable `queued` row,
-/// so the queue scanner can boot a session no live request is holding.
-/// Secret overrides come from the sealed `session_secrets` row. The
-/// create-time prompt is NOT re-delivered here — it was enqueued to the
-/// durable outbox when the session was first created (ADR 0073), so the
-/// delivery driver forwards it once this boot brings the harness up.
-/// Tolerant image lookup (the image may have been soft-deleted while the
-/// session waited — the lineage is still pinned).
-pub(crate) async fn prepare_from_row(
-    state: &SharedState,
-    session: &Session,
-) -> Result<crate::session_boot::PreparedBoot, ApiError> {
-    let overrides = load_session_secrets(state, session.id)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(session_id = %session.id, error = %e,
-            "prepare_from_row: secret overrides unavailable; continuing without them");
-            None
-        });
-    // Issue #535 (a): the queued path stays tolerant of a soft-deleted image
-    // (the lineage is still pinned) — the cache's `_any` fill is exactly this.
-    // Propagate the cache's own error verbatim (missing row / bad manifest /
-    // missing snapshot each carry a distinct message already).
-    let bundle = state
-        .boot_bundles
-        .bundle_for(state.services.meta.as_ref(), &session.image)
-        .await?;
-    // ADR 0056 (B′): re-read the persisted integration policy so the queued
-    // boot re-injects (`resolve_inject_entries` resolves its refs again on the
-    // new host, via `boot_on_reserved_host`'s overlapped env/egress leg).
-    // A malformed/absent blob → None (no injection).
-    let integration_policy = match state
-        .services
-        .meta
-        .get_session_integration_policy(session.id)
-        .await
-    {
-        Ok(Some(json)) => engram_core::types::IntegrationPolicy::parse(&json).unwrap_or_else(|e| {
-            tracing::warn!(session_id = %session.id, error = %e,
-                    "persisted integration policy failed to parse; booting without injection");
-            None
-        }),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!(session_id = %session.id, error = %e,
-                "integration policy lookup failed; booting without injection");
-            None
-        }
-    };
-    // ADR 0077 phase 3: read the persisted RuntimeSpec so the queued /
-    // resumed boot re-resolves the session's dynamic skill NAMES against
-    // the current fleet stamp — fixing the ADR 0055 TODO(P1-D) where the
-    // scanner booted queued sessions with base skills only. A pre-0077
-    // session (no spec row) yields an empty list, i.e. the old behavior —
-    // but a READ ERROR (PG blip, spec decode failure) must PROPAGATE, not
-    // degrade to "no skills": FC needs skills pre-staged at boot, so a
-    // swallowed error here boots the session's whole life without its
-    // mounts, silently. The caller's retry (queue scanner tick / resume
-    // re-dispatch) is the correct recovery.
-    let persisted_skills = state
-        .services
-        .meta
-        .get_session_runtime_spec(session.id)
-        .await
-        .map_err(|e| {
-            ApiError::Internal(format!(
-                "runtime spec read for {} failed (retryable — refusing to boot skill-less): {e}",
-                session.id
-            ))
-        })?
-        .map(|rs| (rs.selected_skills, rs.apps))
-        .unwrap_or_default();
-    let (persisted_skills, persisted_apps) = persisted_skills;
-    prepare_inner(
-        state,
-        HashMap::new(),
-        &session.image,
-        session.mode,
-        // The initial prompt already lives in the outbox (enqueued at create);
-        // the queued reboot only needs to bring the harness up so the delivery
-        // driver can forward it. Same for its mode directive.
-        None,
-        None,
-        overrides,
-        session.id,
-        bundle,
-        // ADR 0077 phase 3: the persisted skill NAMES from the RuntimeSpec
-        // (the TODO(P1-D) fix) — re-resolved against the current fleet catalog
-        // below, since the sha may have rolled while queued.
-        persisted_skills,
-        // ADR 0118: the persisted app hostnames, replayed VERBATIM. Re-minting
-        // them here would publish fresh addresses while the guest's env, fixed
-        // at its first bind, still pointed at the originals.
-        persisted_apps,
-        // ADR 0056: a queued session's capabilities were already bound to
-        // `session_capabilities` at create/enqueue (issue #535 (b): now in
-        // the SAME transaction as the row); the re-prepare carries an empty
-        // set purely because `capabilities` is no longer read by the boot
-        // pipeline at all (see `BootInputs::capabilities` docs).
-        Vec::new(),
-        // ADR 0056 (B′): the integration policy persisted at create/enqueue,
-        // re-read above so the queued boot re-injects on the new host.
-        integration_policy,
-        // Sealed at create; `resolve_inject_entries` opens them from PG.
-        None,
-        // ADR 0062: the harness persisted at create/enqueue, re-read so the
-        // queued boot mounts + execs the same harness.
-        state
-            .services
-            .meta
-            .get_session_harness(session.id)
-            .await
-            .map_err(|e| ApiError::Internal(format!("get_session_harness: {e}")))?,
-    )
-    .await
-}
-
-/// Shared resolution for both boot entry points (ADR 0048 C5/C6). Mirrors
-/// the original create phases: harness-launchable gate → resolve secrets →
-/// build spec_env / session_env / agent / network → resolve the base
-/// snapshot + budgets. `identity_env` (ADR 0051) carries an
-/// orchestrator-resolved harness-secret injection (e.g.
-/// `CLAUDE_CODE_OAUTH_TOKEN`) folded into the session env — empty for the
-/// queue path, populated only on the gRPC create.
-#[allow(clippy::too_many_arguments)]
-/// ADR 0055: resolve profile-selected skill bundle names to reserved-slot mount
-/// specs. A name resolves against the **fleet stamp ∪ the org-shared upload
-/// catalog** (ADR 0055 P2): the fleet bakes identical bundles, so any active
-/// host's `current_bundles` (name -> staged sha) is the baked admin catalog, and
-/// a name the fleet doesn't carry is looked up in the `mount_catalog` table.
-/// Each skill gets a reserved slot (dyn_0..) + the staged sha the host
-/// `patch_drive`s in.
-pub(crate) async fn resolve_selected_skills(
-    state: &SharedState,
-    names: &[String],
-) -> Result<Vec<engram_core::types::sandbox::AuxRoDrive>, ApiError> {
-    use engram_core::types::sandbox::AuxRoDrive;
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Cap up front so an over-cap request doesn't trigger N catalog lookups.
-    // Slots 0-2 are the harness / agentd / guest-tools (ADR 0062/0080), so
-    // skills get RESERVED_SLOTS - 3.
-    if names.len() > AuxRoDrive::MAX_SKILL_SLOTS {
-        return Err(ApiError::BadRequest(format!(
-            "session requested {} skills but only {} skill slots exist \
-             (slots 0-2 are the harness / agentd / guest-tools)",
-            names.len(),
-            AuxRoDrive::MAX_SKILL_SLOTS,
-        )));
-    }
-    // Start from the fleet stamp (baked admin bundles)…
-    let mut catalog = fleet_bundle_catalog(state).await?;
-    // …then fall through to the org-shared upload catalog for any selected name
-    // the fleet doesn't carry (ADR 0055 P2).
-    for name in names {
-        if catalog.contains_key(name) {
-            continue;
-        }
-        if let Some(skill) = state
-            .services
-            .meta
-            .get_skill_by_name(name)
-            .await
-            .map_err(|e| ApiError::Internal(format!("catalog lookup for skill `{name}`: {e}")))?
-        {
-            catalog.insert(name.clone(), skill.sha256);
-        }
-    }
-    let view: std::collections::HashMap<&str, &str> = catalog
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    assign_skill_slots(&view, names)
-}
-
-/// ADR 0080 §D: the guest-tools bundle's reserved-slot mount for a fresh
-/// create, pinned to the fleet's current `guest-tools` generation. Carries
-/// engrams-owned in-guest tooling (today: the static `ttyd` agentd's
-/// `shell.rs` spawns for the SHELL tab) so session images no longer bake it.
-/// `None` (with a LOUD warn) when no host reports one — soft like agentd.
-/// The dev Process fleet stages only harness and skill bundles, so a session
-/// without this mount degrades to whatever `ttyd` the image itself carries
-/// (agentd warns again at StartShell when it falls back), never to a failed
-/// create.
-pub(crate) async fn resolve_guest_tools_mount(
-    state: &SharedState,
-) -> Result<Option<engram_core::types::sandbox::AuxRoDrive>, ApiError> {
-    use engram_core::types::sandbox::AuxRoDrive;
-    let catalog = fleet_bundle_catalog(state).await?;
-    let Some(sha) = catalog.get(AuxRoDrive::GUEST_TOOLS_STAMP_KEY) else {
-        tracing::warn!(
-            "ADR 0080: no host reports a staged `{}` bundle — new sessions get \
-             no guest-tools mount; the SHELL tab only works if the image itself \
-             bakes ttyd (stage bundle-guest-tools via node-assets / \
-             `just bundles-squashfs`)",
-            AuxRoDrive::GUEST_TOOLS_STAMP_KEY,
-        );
-        return Ok(None);
-    };
-    Ok(Some(AuxRoDrive {
-        drive_id: AuxRoDrive::slot_drive_id(AuxRoDrive::GUEST_TOOLS_SLOT_INDEX),
-        guest_mount: AuxRoDrive::slot_guest_mount(AuxRoDrive::GUEST_TOOLS_SLOT_INDEX),
-        fs_type: "squashfs".into(),
-        sha256: Some(sha.clone()),
-    }))
-}
-
-/// ADR 0080: the agentd bundle's reserved-slot mount for a fresh create,
-/// pinned to the fleet's current `agentd` generation. `None` (with a LOUD
-/// warn) when no host reports one: the restore then keeps the snapshot's
-/// pinned agentd — which the host's restore staging hard-checks — so the
-/// session runs a stale-but-working agentd instead of failing the create.
-/// Deliberately soft, unlike skills: the Process backend runs no guest
-/// agentd at all, and on FC the *capture* path already hard-fails a fleet
-/// that stages no agentd bundle, so mis-staging can't compound silently.
-pub(crate) async fn resolve_agentd_mount(
-    state: &SharedState,
-) -> Result<Option<engram_core::types::sandbox::AuxRoDrive>, ApiError> {
-    use engram_core::types::sandbox::AuxRoDrive;
-    let catalog = fleet_bundle_catalog(state).await?;
-    let Some(sha) = catalog.get(AuxRoDrive::AGENTD_STAMP_KEY) else {
-        tracing::warn!(
-            "ADR 0080: no host reports a staged `{}` bundle — new sessions keep \
-             their base snapshot's pinned agentd generation (agentd rolls are \
-             NOT reaching this fleet; stage bundle-agentd via node-assets / \
-             `just bundles-squashfs`)",
-            AuxRoDrive::AGENTD_STAMP_KEY,
-        );
-        return Ok(None);
-    };
-    Ok(Some(AuxRoDrive {
-        drive_id: AuxRoDrive::slot_drive_id(AuxRoDrive::AGENTD_SLOT_INDEX),
-        guest_mount: AuxRoDrive::slot_guest_mount(AuxRoDrive::AGENTD_SLOT_INDEX),
-        fs_type: "squashfs".into(),
-        sha256: Some(sha.clone()),
-    }))
-}
-
-/// The fleet's baked bundle catalog: any active host's `current_bundles`
-/// (name -> staged sha256). All hosts bake the same generations, so the first
-/// non-empty report is authoritative; empty if no host has reported yet. Shared
-/// by the session-create resolver and `RegisterSkill`'s fleet-name collision
-/// check (ADR 0055 P2: catalog names may not shadow a fleet bundle name).
-pub(crate) async fn fleet_bundle_catalog(
-    state: &SharedState,
-) -> Result<std::collections::HashMap<String, String>, ApiError> {
-    // Issue #535 (a): read-through the cache instead of a fresh
-    // `list_active_hosts` scan every call — invalidated by `pg_listener` on
-    // an actual `current_bundles` stamp change (host roll), not per create.
-    let catalog = state
-        .boot_bundles
-        .fleet_catalog(state.services.meta.as_ref())
-        .await?;
-    Ok((*catalog).clone())
-}
-
-/// Pure half of skill resolution (no I/O): assign each selected skill name to a
-/// reserved slot (dyn_0..) carrying its staged content sha from `catalog` (the
-/// combined fleet ∪ upload-catalog view). Caps at `RESERVED_SLOTS`; a name in
-/// neither source is a 400.
-fn assign_skill_slots(
-    catalog: &std::collections::HashMap<&str, &str>,
-    names: &[String],
-) -> Result<Vec<engram_core::types::sandbox::AuxRoDrive>, ApiError> {
-    use engram_core::types::sandbox::AuxRoDrive;
-    if names.len() > AuxRoDrive::MAX_SKILL_SLOTS {
-        return Err(ApiError::BadRequest(format!(
-            "session requested {} skills but only {} skill slots exist \
-             (slots 0-2 are the harness / agentd / guest-tools)",
-            names.len(),
-            AuxRoDrive::MAX_SKILL_SLOTS,
-        )));
-    }
-    let mut mounts = Vec::with_capacity(names.len());
-    for (i, name) in names.iter().enumerate() {
-        // Skills occupy dyn_3.. — slot 0 is the harness (ADR 0062), slot 1
-        // is agentd, slot 2 is guest-tools (ADR 0080).
-        let slot = AuxRoDrive::FIRST_SKILL_SLOT_INDEX + i;
-        let sha = catalog.get(name.as_str()).ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "skill `{name}` is unknown (not a staged fleet bundle and not in the \
-                 upload catalog), or no host has reported its bundle yet"
-            ))
-        })?;
-        mounts.push(AuxRoDrive {
-            drive_id: AuxRoDrive::slot_drive_id(slot),
-            guest_mount: AuxRoDrive::slot_guest_mount(slot),
-            fs_type: "squashfs".into(),
-            sha256: Some((*sha).to_string()),
-        });
-    }
-    Ok(mounts)
-}
-
-#[allow(clippy::too_many_arguments)] // cohesive session-create inputs; threading a struct buys nothing
-async fn prepare_inner(
-    state: &SharedState,
-    identity_env: HashMap<String, String>,
-    image_uri: &str,
-    mode: SessionMode,
-    prompt: Option<String>,
-    // ADR 0107: the mode directive riding the create-time prompt.
-    harness_mode: Option<String>,
-    secret_overrides: Option<HashMap<String, String>>,
-    session_id: SessionId,
-    // Issue #535 (a): the per-enabled-image boot bundle (manifest already
-    // parsed, base snapshot already fetched) — a read-through cache fill,
-    // not per-create I/O. `Arc` because the cache hands out shared handles.
-    bundle: std::sync::Arc<crate::boot_bundle::BootBundle>,
-    // ADR 0055: profile-selected skill names; resolved to reserved-slot mounts.
-    selected_skills: Vec<String>,
-    // ADR 0118: the session's apps, already resolved to public hostnames.
-    apps: Vec<engram_core::types::egress::AppEndpoint>,
-    // ADR 0056: profile-granted "provider:action[@resource]" capability strings.
-    capabilities: Vec<String>,
-    // ADR 0056 (B′): the orchestrator-compiled integration policy, if any.
-    integration_policy: Option<engram_core::types::IntegrationPolicy>,
-    // The values named by `session_value` entries, still to be sealed (create only).
-    credential_values: Option<crate::session_credentials::CredentialValues>,
-    // ADR 0062: the selected harness name (catalog key) — resolved to the dyn_0
-    // catalog mount + argv, and persisted so queue/resume can reconstruct it.
-    selected_harness: Option<String>,
-) -> Result<crate::session_boot::PreparedBoot, ApiError> {
-    // ADR 0021 P1.3: a dev-VM session leaves any baked harness undriven,
-    // so a prompt is meaningless — reject it explicitly.
-    if mode.is_dev_vm() && !prompt.as_deref().map(str::is_empty).unwrap_or(true) {
+    let session_id = req
+        .requested_session_id
+        .unwrap_or_else(|| SessionId::from(state.services.entropy.uuid()));
+    if req.mode.is_dev_vm() && req.prompt.as_deref().is_some_and(|text| !text.is_empty()) {
         return Err(ApiError::BadRequest(
             "`prompt` requires `mode = agent` — a dev-VM session has no agent to receive it".into(),
         ));
     }
-
-    // ADR 0056: parse + validate the capability strings now (a malformed one
-    // is a create-time 400, mirroring the skills cap check). Nothing enforces
-    // them yet; they are bound to the session after its row exists.
-    let capabilities = capabilities
+    let capabilities = req
+        .capabilities
         .iter()
         .map(|s| engram_core::types::Capability::parse(s))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ApiError::BadRequest(format!("invalid capability: {e}")))?;
 
-    let (image_repo, image_tag) = {
-        let (r, t) = split_image_ref(image_uri);
-        (r.to_string(), t.to_string())
-    };
-    // Issue #535 (a): the effective config was computed ONCE at
-    // bundle-fill time (enable or cache-refresh), not per create.
-    let config = &bundle.config;
-    // ADR 0062: the harness is no longer baked into the image — it's selected
-    // per session and resolved from the catalog below (`resolve_harness`). The
-    // image's `[harness]` block, if any legacy one survives, is ignored here.
+    let boot = prepare_boot(
+        state,
+        Preparation {
+            session_id,
+            image: &req.image,
+            bundle: &bundle,
+            mode: req.mode,
+            overrides: secrets.as_ref(),
+            identity_env: Some(&identity_env),
+            skills: &req.selected_skills,
+            harness: req.selected_harness.as_deref(),
+            harness_mode: req.harness_mode.as_deref(),
+            apps: req.apps.clone(),
+            policy: req.integration_policy.clone(),
+        },
+    )
+    .await?;
 
-    // -------- Resolve the session policy's secrets --------
-    // Literal secrets fold into the guest env; broker secrets become egress
-    // substitution entries (placeholder in env).
-    let secret_ctx = SecretContext {
-        repo: &image_repo,
-        image_tag: &image_tag,
-    };
-    let (policy_secret_env, egress_secrets) =
-        resolve_policy_secrets(state, integration_policy.as_ref(), &secret_ctx, session_id).await?;
-
-    let spec = SessionSpec {
-        image: image_uri.to_string(),
-        mode,
-    };
-
-    // -------- Build the sandbox env --------
-    // Base = image manifest `[env]`; then the policy's secrets (literal values /
-    // broker placeholders) layered on.
-    let mut spec_env: HashMap<String, String> = config.env.clone();
-    spec_env.extend(policy_secret_env);
-
-    // The map that gets sealed into `session_secrets` and replayed on resume.
-    // It folds together (a) Literal-mode per-request user overrides and (b) the
-    // orchestrator-resolved `identity_env` (ADR 0051) — independent of
-    // `secret_mode`, because identity_env is the trusted orchestrator's harness
-    // injection, NOT a user override. identity_env wins on key collision.
-    // `deferred_session_secrets` stays `None` when the merged map is empty, so
-    // the queue path (empty identity_env, no Literal overrides) keeps exactly
-    // today's behavior.
-    let mut deferred_map: HashMap<String, String> = HashMap::new();
-    // Per-request `secrets` overrides are literal env, injected verbatim and
-    // sealed for resume. The values that inject entries name are already
-    // gone from this map (`session_credentials::take`).
-    if let Some(overrides) = secret_overrides.as_ref() {
-        for (name, value) in overrides {
-            spec_env.insert(name.clone(), value.clone());
-            deferred_map.insert(name.clone(), value.clone());
-        }
+    // Rank against a fresh heartbeat view. An unstaged image queues like a capacity miss.
+    let placement = placement_for_create(&req.image, &bundle);
+    let candidates = crate::placement::candidates_for(
+        state.services.meta.as_ref(),
+        &placement,
+        state.services.clock.now_utc(),
+    )
+    .await
+    .map_err(engram_core::SandboxError::from)?;
+    if candidates.hosts.is_empty() {
+        crate::placement::log_empty_candidates(
+            state.services.meta.as_ref(),
+            &placement,
+            "create",
+            state.services.clock.now_utc(),
+        )
+        .await;
     }
 
-    let mut session_env = spec_env.clone();
-    session_env.insert("ENGRAM_SESSION_ID".into(), session_id.to_string());
-
-    // ADR 0051: fold the orchestrator-resolved harness identity env (e.g.
-    // CLAUDE_CODE_OAUTH_TOKEN) into the session env for the live launch, AND
-    // into the deferred map so it is sealed into `session_secrets` and
-    // replayed on resume. identity_env wins on key collision (over Literal
-    // overrides). Empty for the queue path; populated only on the gRPC create
-    // where the orchestrator resolved it. NEVER log these values.
-    for (k, v) in identity_env {
-        session_env.insert(k.clone(), v.clone());
-        deferred_map.insert(k, v);
-    }
-
-    // App committer identity (deployment config): stamped after every other
-    // layer with `or_insert`, so anything explicit above wins. Resume takes
-    // the same stamp via `resolve_session_env` — deliberately NOT sealed
-    // into `session_secrets` (config is durable and hot-swappable).
-    stamp_committer_env(&state.cfg, &mut session_env);
-
-    let deferred_session_secrets: Option<HashMap<String, String>> = if deferred_map.is_empty() {
+    // Identity overrides win on replay, just as they do at the first bind.
+    let mut overrides = secrets.unwrap_or_default();
+    overrides.extend(identity_env);
+    let sealed_secrets = if overrides.is_empty() {
         None
     } else {
-        Some(deferred_map)
+        Some(seal_session_secrets(state, session_id, &overrides).await?)
     };
-
-    // ADR 0062: resolve the per-session harness from the catalog → the AgentSpec
-    // the backend execs + the `dyn_0` mount carrying the current catalog
-    // generation. `None` for a dev VM (no harness, dyn_0 stays sentinel).
-    let (agent, harness_mount, harness_egress) = match resolve_harness(
-        state,
-        selected_harness.as_deref(),
-        mode,
+    let sealed_credential_values = match credential_values {
+        Some(values) => Some(crate::session_credentials::seal(state, session_id, &values).await?),
+        None => None,
+    };
+    let persistence = SessionCreateWriteSet {
         session_id,
-        session_env.clone(),
-        config.workdir.clone(),
-        harness_mode.as_deref(),
-    )
-    .await?
-    {
-        // The CREATE flavor consumes all three fields BY NAME (ADR 0116
-        // B2): the agent spec, the dyn_0 mount for the slot plan, and
-        // the egress to merge into the policy it persists.
-        Some(h) => (Some(h.agent), Some(h.mount), h.egress),
-        None => (None, None, Default::default()),
-    };
-
-    // ADR 0063 addendum: fold the selected harness's declared egress
-    // (`harness.toml [egress]` — route-independent hosts) into the session policy
-    // BEFORE the boot network is read and the policy is persisted, so queued
-    // boots / resume / recovery all re-read the merged value. Profiles never
-    // list LLM-provider hosts themselves.
-    let integration_policy =
-        engram_core::types::merge_harness_egress(integration_policy, &harness_egress);
-
-    // ADR 0057: egress network comes from the session policy (deny-all when the
-    // session has no policy — e.g. a direct/CLI create), never the manifest.
-    let network = integration_policy
-        .as_ref()
-        .map(|p| p.network.clone())
-        .unwrap_or_default();
-
-    // -------- Base snapshot + budgets --------
-    // Issue #535 (a): the record was fetched ONCE at bundle-fill time
-    // (`bundle_for` already errors if the enabled image has no base
-    // snapshot) — no per-create `get_snapshot` on this path.
-    let base_snapshot_id = bundle.base_snapshot.id;
-    // ADR 0116: slot assembly (skills dyn_3.., agentd dyn_1, guest-tools
-    // dyn_2, harness dyn_0 — ADR 0055/0080/0062) lives in the boot
-    // materializer, shared with the disk-only cold-boot recovery so the two
-    // paths can never disagree about what rides the reserved slots. The
-    // per-slot semantics (soft agentd/guest-tools, hard skills) are
-    // documented on the resolvers.
-    let harness_slot = match (harness_mount, agent.as_ref()) {
-        (Some(mount), Some(spec)) => Some((spec.argv[0].clone(), mount)),
-        _ => None,
-    };
-    let selected_mounts =
-        crate::boot_materializer::slot_plan_for_create(state, harness_slot, &selected_skills)
-            .await?
-            .into_mounts();
-    // Issue #535 (a): already resolved at bundle-fill time; reuse rather
-    // than recompute (identical inputs, so identical outputs).
-    let memory_mib = bundle.memory_mib;
-    let cpu_budget_vcpus = bundle.cpu_budget_vcpus;
-    // ADR 0036 amendment (issue #538): carried so `boot_prepared` can gate
-    // the reserve-side `ScheduleContext` on `required_image_digest`.
-    let manifest_digest = bundle.enabled.manifest_digest.clone();
-
-    Ok(crate::session_boot::PreparedBoot {
-        inputs: crate::session_boot::BootInputs {
-            session_id,
-            spec,
-            base_snapshot_id,
-            base_snapshot: bundle.base_snapshot.clone(),
-            spec_env,
-            agent,
-            session_env,
-            egress_secrets,
-            network,
-            selected_mounts,
-            // ADR 0077 phase 3: the raw skill names, persisted in the
-            // RuntimeSpec so a queued re-prepare / resume re-resolves them.
-            selected_skills,
-            // ADR 0118: persisted verbatim in the RuntimeSpec — unlike skills
-            // these are never RE-resolved, because the guest's env was built
-            // from these exact hostnames before the first boot.
-            apps,
-            capabilities,
-            integration_policy,
-            selected_harness,
-            deferred_session_secrets,
-            credential_values,
-            prompt: prompt.filter(|s| !s.is_empty()),
-            harness_mode,
+        spec: SessionSpec {
+            image: req.image.clone(),
+            mode: req.mode,
         },
-        memory_mib,
-        cpu_budget_vcpus,
-        image_repo,
-        image_tag,
-        manifest_digest,
-        // ADR 0068: this create restores the enabled image's base
-        // snapshot — the placement gate needs the UFFD substrate iff
-        // that base snapshot carries a memory manifest (an FC image;
-        // VZ/Process enabled-image rows never set this).
-        needs_uffd_substrate: bundle.enabled.base_snapshot_memory_manifest.is_some(),
+        mem_budget_mib: i64::from(bundle.memory_mib),
+        cpu_budget_vcpus: bundle.cpu_budget_vcpus as i32,
+        sealed_secrets,
+        sealed_credential_values,
+        capabilities,
+        integration_policy_json: boot
+            .egress
+            .policy
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| ApiError::Internal(format!("serialize integration policy: {e}")))?,
+        // Resume must reuse the published hostnames and the selected bundles.
+        runtime_spec: engram_core::types::runtime_spec::RuntimeSpec::new(
+            req.selected_skills.clone(),
+            req.selected_harness.clone(),
+            None,
+            req.apps.clone(),
+        ),
+        oauth_binding: req
+            .oauth_credential
+            .clone()
+            .map(|key| engram_core::types::oauth::SessionOAuthBinding { session_id, key }),
+        labels: req.labels.clone(),
+    };
+    Ok(PreparedSession {
+        placement,
+        candidates,
+        persistence,
+        boot,
+        #[cfg(feature = "harness")]
+        prompt: req
+            .prompt
+            .clone()
+            .filter(|text| !text.is_empty())
+            .map(|text| InitialPrompt {
+                text,
+                mode: req.harness_mode.clone(),
+            }),
     })
 }
-/// ADR 0051: fetch a session by id (gRPC `GetSession`). 404 on unknown id.
+
+fn placement_for_create<'a>(image: &'a str, bundle: &BootBundle) -> ScheduleContext<'a> {
+    let (repo, image_version) = split_image_ref(image);
+    ScheduleContext {
+        repo,
+        image_version,
+        snapshot_host: None,
+        memory_mib: Some(bundle.memory_mib),
+        cpu_budget_vcpus: Some(bundle.cpu_budget_vcpus),
+        required_image_digest: Some(engram_protocol::heartbeat::ManifestDigest::new(
+            bundle.enabled.manifest_digest.clone(),
+        )),
+        exclude_host: None,
+        prefer_host: None,
+        caps: crate::placement::CapabilityRequirements {
+            needs_uffd_substrate: bundle.enabled.base_snapshot_memory_manifest.is_some(),
+            needs_live_substrate: false,
+            // The enabled image view has no Firecracker snapshot version.
+            fc_snapshot_version: None,
+        },
+        prefer_bundles: &[],
+    }
+}
+
 pub(crate) async fn get_session_core(
     state: &SharedState,
     id: SessionId,
@@ -1712,320 +686,98 @@ pub(crate) async fn delete_session_core(
     .await
 }
 
-/// ADR 0062: resolve the session's **selected** harness into the [`AgentSpec`]
-/// the backend spawns at `start_agent` + the `dyn_0` catalog mount it execs
-/// from. Returns `None` for a dev VM (the catalog isn't mounted; any resident
-/// agent stays undriven). For an agent-mode session it returns
-/// `Some((agent_spec, harness_mount))`, where `harness_mount` is the current
-/// catalog generation bound on `dyn_0` (the SAME sha for every session at a
-/// given catalog version — selection lives in `argv`, not the drive content).
-///
-/// `argv[0] = /opt/engram/dyn/0/<name>/<exec>` (the selected harness's launch
-/// entry within the shared catalog squashfs), with backend-specific dial flags:
-/// - `HostTcp` (Process): `--connect <host:port>` against the coord-owned
-///   harness listener.
-/// - `Vsock` (FC/VZ): `--vsock-host <port>` for AF_VSOCK loopback into the host.
-///
-/// The harness's descriptor `args` ride after the standard flags.
-/// Resolve a harness name to its parsed descriptor: built-in (embedded
-/// harness.toml) first, then the `harness_catalog` row. Built-ins win, so a
-/// custom row can never shadow one. Shared by `resolve_harness` (the full
-/// launch resolution) and the ADR 0107 `harness_mode` validation in
-/// `send_prompt_core`, so the two can never disagree on what a name means.
-pub(crate) async fn resolve_descriptor(
-    state: &SharedState,
-    name: &str,
-) -> Result<engram_core::types::harness::HarnessDescriptor, ApiError> {
-    if let Some(builtin) = crate::builtin_harness::builtin(name) {
-        return builtin
-            .descriptor()
-            .map_err(|e| ApiError::Internal(format!("built-in harness `{name}` descriptor: {e}")));
-    }
-    if let Some(row) = state
-        .services
-        .meta
-        .get_harness_by_name(name)
-        .await
-        .map_err(|e| ApiError::Internal(format!("harness catalog lookup for `{name}`: {e}")))?
-    {
-        return row.descriptor().map_err(|e| {
-            ApiError::Internal(format!(
-                "stored harness.toml for `{name}` failed to parse: {e}"
-            ))
-        });
-    }
-    Err(ApiError::BadRequest(format!(
-        "harness `{name}` is not a built-in and is not registered in the catalog"
-    )))
-}
-
-/// ADR 0107: is `requested` a mode this harness declares?
-///
-/// Both entry points share it: `send_prompt_core` (every prompt) and
-/// `resolve_harness` (the create path, BEFORE the session row is committed —
-/// the create enqueues its first prompt best-effort so an infra failure never
-/// fails the create, which means a validation error raised there would be
-/// swallowed and the prompt lost behind a 200).
-pub(crate) fn validate_harness_mode(
-    descriptor: &engram_core::types::harness::HarnessDescriptor,
-    harness: &str,
-    requested: Option<&str>,
-) -> Result<(), ApiError> {
-    let Some(mode) = requested.filter(|m| !m.is_empty()) else {
-        return Ok(());
-    };
-    if descriptor.mode(mode).is_none() {
-        return Err(ApiError::BadRequest(format!(
-            "harness `{harness}` does not declare mode `{mode}`"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) async fn resolve_harness(
-    state: &SharedState,
-    selected_harness: Option<&str>,
-    session_mode: SessionMode,
-    session_id: SessionId,
-    session_env: HashMap<String, String>,
-    workdir: Option<String>,
-    // ADR 0107: the create-time mode directive, validated HERE — before the
-    // session row is committed. `send_prompt_core` validates it too, but the
-    // create path enqueues the first prompt best-effort (an infra failure must
-    // not fail the create), so a validation error there would be swallowed and
-    // the user's first prompt would vanish with a 200. Resume passes None: its
-    // mode was validated when the prompt that carried it was accepted.
-    harness_mode: Option<&str>,
-) -> Result<Option<ResolvedHarness>, ApiError> {
-    if session_mode.is_dev_vm() {
-        return Ok(None);
-    }
-    let Some(name) = selected_harness else {
-        return Err(ApiError::BadRequest(
-            "an agent-mode session requires a harness selection (none provided)".into(),
-        ));
-    };
-
-    let (descriptor, exec, mount) = resolve_harness_mount(state, name).await?;
-    validate_harness_mode(&descriptor, name, harness_mode)?;
-
-    // Harness-only extras, layered on top of `session_env` for the harness
-    // child. `session_env` already carries ENGRAM_SESSION_ID + the image env +
-    // secrets, so they aren't repeated here.
-    //
-    // ADR 0073 (completion): the create-time initial prompt is NOT stamped into
-    // the spawn env — it rides the durable outbox exactly like every follow-up
-    // (enqueued in `create_session_core` right after the session row commits;
-    // the delivery driver forwards it once the harness attaches). #542 stamped
-    // an `ENGRAM_INITIAL_PROMPT` here that no in-guest consumer ever read, so
-    // create-time prompts were silently dropped — that env var is retired.
-    let mut env: HashMap<String, String> = HashMap::new();
-    // The manifest `workdir` reaches agentd as a reserved env entry so the
-    // harness child starts there instead of `/`. See `HARNESS_CWD_ENV` for why
-    // this isn't a wire-struct field.
-    if let Some(cwd) = workdir {
-        env.insert(engram_harness_proto::HARNESS_CWD_ENV.to_string(), cwd);
-    }
-
-    let mut argv = match state.services.host.harness_dial() {
-        engram_core::traits::HarnessDial::HostTcp => {
-            let addr = match *state.harness_listen_addr.lock() {
-                Some(addr) => addr,
-                None => {
-                    return Err(ApiError::Internal(
-                        "harness listener not bound (HostTcp backend)".into(),
-                    ));
-                }
-            };
-            env.insert("ENGRAM_HARNESS_ADDR".into(), addr.to_string());
-            vec![
-                exec,
-                "--connect".into(),
-                addr.to_string(),
-                "--session-id".into(),
-                session_id.to_string(),
-            ]
-        }
-        engram_core::traits::HarnessDial::Vsock => {
-            let port = engram_harness_proto::HARNESS_VSOCK_PORT;
-            vec![
-                exec,
-                "--vsock-host".into(),
-                port.to_string(),
-                "--session-id".into(),
-                session_id.to_string(),
-            ]
-        }
-    };
-    // Harness descriptor `args` ride after the standard dial flags so they can
-    // specialise the adapter without overriding the SDK contract.
-    argv.extend(descriptor.args.iter().cloned());
-
-    let agent = engram_core::types::sandbox::AgentSpec {
-        // ADR 0073: stamped with the real minted epoch in session_boot
-        // (the mint happens once the sessions row exists); 0 = unstamped.
-        binding_epoch: 0,
-        argv,
-        env,
-        session_env,
-        host_ca_pem: None,
-    };
-    Ok(Some(ResolvedHarness {
-        agent,
-        mount,
-        egress: descriptor.egress,
-    }))
-}
-
-/// ADR 0116 B2: `resolve_harness`'s output, with NAMED fields so each
-/// boot flavor consumes exactly what it needs by name — positional
-/// tuple-dropping (`let (agent, _mount, _egress) = …`) is how the
-/// cold-boot harness wedge survived review, and it is retired.
-pub(crate) struct ResolvedHarness {
-    /// The spec the backend execs (argv points into `dyn_0`).
-    pub agent: engram_core::types::sandbox::AgentSpec,
-    /// The `dyn_0` catalog mount. Consumed by the CREATE flavor's slot
-    /// plan (and, via `resolve_harness_mount`, the cold-boot flavor).
-    /// A snapshot RESUME structurally has no use for it: the eviction
-    /// snapshot's `aux_bundles` pins re-anchor the slot host-side, and
-    /// the restore staging hard-checks them (fc restore: "resumes never
-    /// swap").
-    pub mount: engram_core::types::sandbox::AuxRoDrive,
-    /// The harness's declared egress. Merged into the session policy at
-    /// CREATE (ADR 0063 addendum) and persisted; a resume re-reads the
-    /// merged policy rather than re-merging.
-    pub egress: engram_core::types::harness::HarnessEgress,
-}
-
-/// Resolve a harness name to its `dyn_0` mount + the in-guest exec path the
-/// agent argv points at, against the fleet stamp ∪ the harness catalog
-/// (built-ins win, so a custom row can never shadow one). Shared by the
-/// create path ([`resolve_harness`], which also builds the `AgentSpec`) and
-/// the cold-boot materializer (ADR 0116, `crate::boot_materializer`), so
-/// the two can never disagree about what rides slot 0.
-pub(crate) async fn resolve_harness_mount(
-    state: &SharedState,
-    name: &str,
-) -> Result<
-    (
-        engram_core::types::harness::HarnessDescriptor,
-        String,
-        engram_core::types::sandbox::AuxRoDrive,
-    ),
-    ApiError,
-> {
-    use engram_core::types::sandbox::AuxRoDrive;
-
-    let descriptor = resolve_descriptor(state, name).await?;
-    let harness_sha = if let Some(builtin) = crate::builtin_harness::builtin(name) {
-        fleet_bundle_catalog(state)
-            .await?
-            .get(builtin.stamp_key)
-            .cloned()
-            .ok_or_else(|| {
-                ApiError::BadRequest(format!(
-                    "built-in harness `{name}` squashfs (`{}`) is not staged on any host yet",
-                    builtin.stamp_key
-                ))
-            })?
-    } else if let Some(row) = state
-        .services
-        .meta
-        .get_harness_by_name(name)
-        .await
-        .map_err(|e| ApiError::Internal(format!("harness catalog lookup for `{name}`: {e}")))?
-    {
-        row.squashfs_sha256
-    } else {
-        return Err(ApiError::BadRequest(format!(
-            "harness `{name}` is not a built-in and is not registered in the catalog"
-        )));
-    };
-
-    // The harness's launch entry within its own squashfs on dyn_0.
-    let exec = format!(
-        "{}/{}",
-        AuxRoDrive::slot_guest_mount(AuxRoDrive::HARNESS_SLOT_INDEX).display(),
-        descriptor.exec_path(),
-    );
-    let mount = AuxRoDrive {
-        drive_id: AuxRoDrive::slot_drive_id(AuxRoDrive::HARNESS_SLOT_INDEX),
-        guest_mount: AuxRoDrive::slot_guest_mount(AuxRoDrive::HARNESS_SLOT_INDEX),
-        fs_type: "squashfs".into(),
-        sha256: Some(harness_sha),
-    };
-    Ok((descriptor, exec, mount))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_core::SandboxId;
-
-    struct ExplicitRefStore;
-
-    #[async_trait::async_trait]
-    impl engram_core::traits::SecretStore for ExplicitRefStore {
-        async fn get(
-            &self,
-            _ctx: &SecretContext<'_>,
-            name: &str,
-            schema: &engram_core::types::SecretSchema,
-        ) -> Result<Option<String>, engram_core::SecretError> {
-            assert_eq!(name, "gcp-sm://projects/p/secrets/cache/versions/latest");
-            assert_eq!(schema.r#ref.as_deref(), Some(name));
-            assert!(!schema.required);
-            Ok(Some("resolved-value".into()))
-        }
-    }
+    #[cfg(feature = "harness")]
+    use crate::workload::agent::validate_harness_mode;
+    use crate::workload::{
+        environment::stamp_committer_env, mounts::assign_skill_slots, prepare::prepare_from_row,
+    };
+    use engram_core::types::image::ImageConfig;
 
     #[tokio::test]
-    async fn profile_secret_resolution_passes_explicit_ref_to_backend() {
-        let ctx = SecretContext {
-            repo: "cortexapps/engrams",
-            image_tag: "dogfood",
+    async fn queued_boot_reconstructs_guest_without_exposing_header_values() {
+        use crate::boot_bundle::tests::{test_enabled_image, test_snapshot};
+        use engram_core::{types::SnapshotId, MetadataStore};
+        use std::sync::Arc;
+
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let state = crate::test_support::sim_state(meta.clone(), clock.clone());
+        let base = SnapshotId::from(state.services.entropy.uuid());
+        let mut image = test_enabled_image(base);
+        let mut snapshot = test_snapshot(base);
+        let manifest = || engram_core::types::manifest::ManifestRef {
+            manifest_id: state.services.entropy.uuid(),
+            version: 1,
         };
-        let value = resolve_explicit_secret_ref(
-            &ExplicitRefStore,
-            &ctx,
-            "gcp-sm://projects/p/secrets/cache/versions/latest",
-            false,
-        )
-        .await
+        snapshot.disk_manifest = Some(manifest());
+        snapshot.memory_manifest = Some(manifest());
+        image.base_snapshot_disk_manifest = snapshot.disk_manifest;
+        image.base_snapshot_memory_manifest = snapshot.memory_manifest;
+        let request = serde_json::from_value::<CreateSessionRequest>(serde_json::json!({
+            "image": image.image_uri,
+            "mode": "dev_vm",
+            "secrets": {"HEADER": "Bearer test-only", "COLOR": "blue"},
+            "integration_policy": {
+                "injects": [{
+                    "hosts": ["api.example.test"],
+                    "header_name": "Authorization",
+                    "header_template": "{}",
+                    "session_value": "HEADER"
+                }],
+                "network": {"allow_hosts": ["api.example.test"]}
+            }
+        }))
         .unwrap();
-        assert_eq!(value.as_deref(), Some("resolved-value"));
-    }
-
-    struct PanicStore;
-
-    #[async_trait::async_trait]
-    impl engram_core::traits::SecretStore for PanicStore {
-        async fn get(
-            &self,
-            _ctx: &SecretContext<'_>,
-            name: &str,
-            _schema: &engram_core::types::SecretSchema,
-        ) -> Result<Option<String>, engram_core::SecretError> {
-            panic!("an empty ref must never reach the secret store (got {name:?})");
-        }
-    }
-
-    /// An empty `secret_ref` sent to the GCP backend becomes
-    /// `projects/<p>/secrets//versions/latest` and 400s on every call —
-    /// a persistent config defect that reads as a transient failure.
-    /// An empty ref is "not configured": it
-    /// resolves to `None` with ZERO store calls.
-    #[tokio::test]
-    async fn empty_secret_ref_is_not_configured_never_a_store_call() {
-        let ctx = SecretContext {
-            repo: "cortexapps/engrams",
-            image_tag: "dogfood",
-        };
-        for empty in ["", "   ", "\t"] {
-            let value = resolve_explicit_secret_ref(&PanicStore, &ctx, empty, false)
+        meta.record_snapshot(snapshot).await.unwrap();
+        meta.upsert_enabled_image(image).await.unwrap();
+        let prepared = prepare_from_grpc(&state, HashMap::new(), &request)
+            .await
+            .unwrap();
+        let fresh = prepared.boot;
+        let id = fresh.session_id;
+        assert!(prepared.candidates.hosts.is_empty());
+        assert!(matches!(
+            meta.reserve_and_persist_create(prepared.persistence, &[], 0)
                 .await
+                .unwrap(),
+            engram_core::traits::CreateDisposition::Queued
+        ));
+
+        let restarted = crate::test_support::sim_state(meta.clone(), clock);
+        let row = meta.get_session(id).await.unwrap();
+        let queued = prepare_from_row(&restarted, &row).await.unwrap();
+        assert_eq!(fresh.workload.guest.env, queued.workload.guest.env);
+        assert_eq!(fresh.image.env, queued.image.env);
+        assert_eq!(fresh.egress.policy, queued.egress.policy);
+        for plan in [fresh, queued] {
+            assert_eq!(plan.image.snapshot.id, base);
+            assert_eq!(plan.image.env["COLOR"], "blue");
+            assert!(!plan.image.env.contains_key("HEADER"));
+            let frame = plan.workload.guest.into_bind_frame(1);
+            assert_eq!(frame.session_env["ENGRAM_SESSION_ID"], id.to_string());
+            assert_eq!(frame.session_env["COLOR"], "blue");
+            assert!(!frame.session_env.contains_key("HEADER"));
+            assert!(frame.env.is_empty() && frame.argv.is_empty());
+            let bound = plan
+                .egress
+                .resolve(&restarted, id)
+                .await
+                .unwrap()
+                .bind_create(
+                    id,
+                    engram_core::SandboxId::new(),
+                    engram_core::HostId::new(),
+                    Some(std::net::Ipv4Addr::LOCALHOST),
+                )
                 .unwrap();
-            assert_eq!(value, None);
+            assert_eq!(bound.injects.len(), 1);
+            assert_eq!(bound.injects[0].secret, "Bearer test-only");
         }
     }
 
@@ -2090,73 +842,6 @@ mod tests {
         );
     }
 
-    /// ADR 0057: broker substitution authenticates only because the placeholder
-    /// `install_policy_secret` writes into the guest env is the SAME string it
-    /// puts on the egress entry the proxy substitutes against. Built once in one
-    /// function now (no longer split across modules), but locked here regardless.
-    /// The proxy half (placeholder → real_value on an allowed host) is covered by
-    /// `engram-egress-proxy/tests/intercept_e2e.rs`.
-    #[test]
-    fn broker_policy_secret_env_placeholder_matches_egress_entry() {
-        use engram_core::types::{image::SecretMode, IntegrationSecret};
-        let session = SessionId::new();
-
-        // Broker: env carries a placeholder (never the real value); the egress
-        // entry carries the SAME placeholder + the real value + allow_hosts.
-        let broker = IntegrationSecret {
-            secret_ref: "openai-key".into(),
-            env_var: "OPENAI_API_KEY".into(),
-            mode: SecretMode::Broker,
-            allow_hosts: vec!["api.openai.com".into()],
-            allow_host_patterns: vec![],
-        };
-        let mut env = HashMap::new();
-        let mut entries = Vec::new();
-        install_policy_secret(
-            &mut env,
-            &mut entries,
-            &broker,
-            "sk-real-value".into(),
-            session,
-        );
-        let env_ph = env.get("OPENAI_API_KEY").expect("placeholder injected");
-        assert_ne!(
-            env_ph, "sk-real-value",
-            "broker must not leak the real value into env"
-        );
-        assert!(env_ph.starts_with("engram_ph_"));
-        assert_eq!(entries.len(), 1);
-        assert_eq!(
-            &entries[0].placeholder, env_ph,
-            "the proxy's substitution target must equal the env placeholder"
-        );
-        assert_eq!(entries[0].real_value, "sk-real-value");
-        assert_eq!(entries[0].allow_hosts, vec!["api.openai.com".to_string()]);
-
-        // Literal: env carries the real value; no egress entry (the guest holds it).
-        let literal = IntegrationSecret {
-            secret_ref: "db-url".into(),
-            env_var: "DATABASE_URL".into(),
-            mode: SecretMode::Literal,
-            allow_hosts: vec![],
-            allow_host_patterns: vec![],
-        };
-        let mut env_lit = HashMap::new();
-        let mut entries_lit = Vec::new();
-        install_policy_secret(
-            &mut env_lit,
-            &mut entries_lit,
-            &literal,
-            "postgres://x".into(),
-            session,
-        );
-        assert_eq!(env_lit.get("DATABASE_URL").unwrap(), "postgres://x");
-        assert!(
-            entries_lit.is_empty(),
-            "literal secrets produce no egress entry"
-        );
-    }
-
     /// ADR 0055: the pure half of skill resolution assigns each selected name a
     /// reserved slot (dyn_0..) carrying its staged sha, caps at RESERVED_SLOTS,
     /// and rejects unknown names. The host-list → catalog half is exercised by
@@ -2207,86 +892,6 @@ mod tests {
         assert!(matches!(err, ApiError::BadRequest(_)), "got {err:?}");
     }
 
-    /// ADR 0016 §A.1.7 / ADR 0057 regression guard. The pure assembly path must
-    /// stamp the real `guest_ip` (was UNSPECIFIED pre-fix), carry the policy's
-    /// `network.allow_*` lists, and pass the precomputed broker egress entries
-    /// (placeholder + real value + per-secret allow lists) straight through.
-    #[test]
-    fn assemble_resume_egress_policy_uses_real_guest_ip_and_allow_lists() {
-        use engram_core::types::egress::EgressSecretEntry;
-        use engram_core::types::image::{NetworkDefault, NetworkPolicy};
-        let session_id = SessionId::new();
-        let sandbox_id = SandboxId::new();
-        let guest_ip: std::net::Ipv4Addr = "10.200.0.7".parse().unwrap();
-
-        let network = NetworkPolicy {
-            default: NetworkDefault::Deny,
-            allow_hosts: vec!["registry.npmjs.org".into()],
-            allow_host_patterns: vec!["*.openai.com".into()],
-        };
-        let egress_secrets = vec![EgressSecretEntry {
-            placeholder: "engram_ph_test_abcd1234".into(),
-            real_value: "sk-real-secret-do-not-leak".into(),
-            allow_hosts: vec!["api.anthropic.com".into()],
-            allow_host_patterns: vec!["*.anthropic.com".into()],
-        }];
-
-        let policy = assemble_resume_egress_policy(
-            session_id,
-            sandbox_id,
-            guest_ip,
-            egress_secrets,
-            &network,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-
-        // Real IP, not UNSPECIFIED.
-        assert_eq!(policy.guest_ip, guest_ip);
-        assert_ne!(policy.guest_ip, std::net::Ipv4Addr::UNSPECIFIED);
-        assert_eq!(policy.session_id, session_id);
-        assert_eq!(policy.sandbox_id, sandbox_id);
-        // Network allow lists come from the policy, not the manifest.
-        assert_eq!(policy.network_allow_hosts, vec!["registry.npmjs.org"]);
-        assert_eq!(policy.network_allow_host_patterns, vec!["*.openai.com"]);
-        // The broker entry passes through verbatim.
-        assert_eq!(policy.secrets.len(), 1);
-        let entry = &policy.secrets[0];
-        assert_eq!(entry.placeholder, "engram_ph_test_abcd1234");
-        assert_eq!(entry.real_value, "sk-real-secret-do-not-leak");
-        assert_eq!(entry.allow_hosts, vec!["api.anthropic.com"]);
-        assert_eq!(entry.allow_host_patterns, vec!["*.anthropic.com"]);
-    }
-
-    /// ADR 0057: a session with no policy (e.g. a direct/CLI create) resumes to
-    /// a deny-all network with no secrets — the secure default, no manifest.
-    #[test]
-    fn assemble_resume_egress_policy_empty_policy_is_deny_all() {
-        use engram_core::types::image::NetworkPolicy;
-        let session_id = SessionId::new();
-        let sandbox_id = SandboxId::new();
-        let guest_ip: std::net::Ipv4Addr = "10.200.0.8".parse().unwrap();
-        let policy = assemble_resume_egress_policy(
-            session_id,
-            sandbox_id,
-            guest_ip,
-            Vec::new(),
-            &NetworkPolicy::default(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-        assert_eq!(policy.guest_ip, guest_ip);
-        assert!(policy.network_allow_hosts.is_empty());
-        assert!(policy.network_allow_host_patterns.is_empty());
-        assert!(policy.secrets.is_empty());
-    }
-
     /// ADR 0107 (PR #927 review): the create path enqueues its first prompt
     /// best-effort — an infra failure must not fail the create. That means a
     /// mode-validation error raised from inside the enqueue would be swallowed
@@ -2294,6 +899,7 @@ mod tests {
     /// validates the mode itself, before the session row is committed. Both
     /// entry points call this one function.
     #[test]
+    #[cfg(feature = "harness")]
     fn harness_mode_is_validated_against_the_declared_modes() {
         let descriptor = engram_core::types::harness::HarnessDescriptor {
             name: "claude".into(),

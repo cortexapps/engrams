@@ -145,7 +145,7 @@ impl HttpCoordClient {
 
     /// POST /api/v1/hosts/register
     pub async fn register(&self, req: &RegisterRequest) -> Result<RegisterResponse, CoordError> {
-        let url = self.endpoint("/hosts/register");
+        let url = self.endpoint(&FLEET.host_path("register"));
         let builder = self.http.post(&url);
         let resp = self
             .auth(builder, req)
@@ -186,7 +186,7 @@ impl HttpCoordClient {
         host_id: HostId,
         req: &HeartbeatRequest,
     ) -> Result<HeartbeatResponse, CoordError> {
-        let url = self.endpoint(&format!("/hosts/{host_id}/heartbeat"));
+        let url = self.endpoint(&FLEET.host_path(&format!("{host_id}/heartbeat")));
         let builder = self.http.post(&url);
         let resp = self
             .auth(builder, req)
@@ -904,3 +904,10 @@ mod harness_event_retry_tests {
         );
     }
 }
+
+const FLEET: engram_protocol::heartbeat::FleetCapabilities =
+    engram_protocol::heartbeat::FleetCapabilities {
+        durability: cfg!(feature = "durability"),
+        harness: cfg!(feature = "harness"),
+        integrations: cfg!(feature = "integrations"),
+    };

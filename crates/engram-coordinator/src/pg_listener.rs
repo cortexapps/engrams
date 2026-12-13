@@ -25,6 +25,7 @@ use tokio::sync::{broadcast, Notify};
 
 use crate::boot_bundle::BootBundleCache;
 use crate::host_registry::HostRegistry;
+#[cfg(feature = "integrations")]
 use crate::integrations::IntegrationBroker;
 use crate::state::{IndexedEvent, SessionEvent, SessionEventBus};
 
@@ -55,7 +56,7 @@ pub fn spawn(
     meta: Arc<dyn MetadataStore>,
     events: Arc<SessionEventBus>,
     host_registry: Arc<HostRegistry>,
-    integrations: IntegrationBroker,
+    #[cfg(feature = "integrations")] integrations: IntegrationBroker,
     boot_bundles: Arc<BootBundleCache>,
     queue_wake: Arc<Notify>,
     outbox_wake: Arc<Notify>,
@@ -68,6 +69,7 @@ pub fn spawn(
             meta,
             events,
             host_registry,
+            #[cfg(feature = "integrations")]
             integrations,
             boot_bundles,
             queue_wake,
@@ -88,7 +90,7 @@ async fn run(
     meta: Arc<dyn MetadataStore>,
     events: Arc<SessionEventBus>,
     host_registry: Arc<HostRegistry>,
-    integrations: IntegrationBroker,
+    #[cfg(feature = "integrations")] integrations: IntegrationBroker,
     boot_bundles: Arc<BootBundleCache>,
     queue_wake: Arc<Notify>,
     outbox_wake: Arc<Notify>,
@@ -100,6 +102,7 @@ async fn run(
     listener.listen("session_event_deltas").await?;
     listener.listen("host_dead").await?;
     // ADR 0057 C2: org-secret writes/rotations invalidate the mint-engine cache.
+    #[cfg(feature = "integrations")]
     listener.listen("org_secret_changed").await?;
     // Issue #535 (a): boot-bundle cache invalidation. `enabled_image_changed`
     // fires on every enable/soft-delete/delete of an `enabled_images` row;
@@ -116,6 +119,7 @@ async fn run(
     // ADR 0073: every outbox enqueue (any replica) NOTIFYs this
     // channel; the delivery driver's poll interval is only the
     // crash-recovery fallback.
+    #[cfg(feature = "harness")]
     listener.listen("session_outbox").await?;
     // ADR 0079: `session_ops` wakes the op executor; the op-finished
     // channel wakes the RPCs that wait for an op to end.
@@ -180,6 +184,7 @@ async fn run(
                 }
                 continue;
             }
+            #[cfg(feature = "integrations")]
             "org_secret_changed" => {
                 // ADR 0057 C2: an org secret was written or rotated (A1's write
                 // path NOTIFYs the secret name). Invalidate the broker's lazy

@@ -409,6 +409,9 @@ pub(crate) async fn settle_host_lost(
     session_id: SessionId,
     now: DateTime<Utc>,
 ) {
+    #[cfg(not(feature = "durability"))]
+    let snapshot: Option<engram_core::types::snapshot::SnapshotRecord> = None;
+    #[cfg(feature = "durability")]
     let snapshot = match meta.latest_snapshot_for_session(session_id).await {
         Ok(opt) => opt,
         Err(e) => {
@@ -465,7 +468,7 @@ async fn host_responds(client: &Arc<dyn engram_core::traits::HostClient>) -> boo
 /// about resumability. Proactive relocation is operator drain only, so
 /// nothing routes here into `Evacuating`.
 pub(crate) fn recovery_target(has_recoverable_snapshot: bool) -> SessionState {
-    if has_recoverable_snapshot {
+    if cfg!(feature = "durability") && has_recoverable_snapshot {
         SessionState::Idle
     } else {
         SessionState::Dead
@@ -707,6 +710,7 @@ mod tests {
     // only the no-recoverable-state case is terminal. The first arg is
     // the snapshot's `recoverable` FLAG, not mere row presence — an
     // un-recoverable snapshot alone is NOT resumable.
+    #[cfg(feature = "durability")]
     #[test]
     fn recovery_target_routes_recoverable_to_idle_never_evacuating() {
         assert_eq!(recovery_target(true), SessionState::Idle);

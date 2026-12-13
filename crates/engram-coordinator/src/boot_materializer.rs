@@ -22,10 +22,13 @@
 //! `aux_bundles` pins re-anchor host-side — see
 //! `engram-sandbox-firecracker`'s restore staging).
 
+const DEFAULT_DISK_GIB: u32 = 20;
+#[cfg(feature = "durability")]
 use std::collections::HashMap;
 
 use engram_core::types::image::ImageConfig;
 use engram_core::types::sandbox::{AuxRoDrive, SandboxSpec};
+#[cfg(any(feature = "durability", feature = "harness"))]
 use engram_core::types::Session;
 
 use crate::error::ApiError;
@@ -74,12 +77,7 @@ impl SlotPlan {
     }
 }
 
-/// The system's cold-boot `SandboxSpec` shape — a fresh kernel boot (not a
-/// snapshot restore) with manifest-derived resources and the full reserved
-/// slot pool carrying sentinels. Moved verbatim from `api::sessions::
-/// cold_boot_spec` (ADR 0116); the capture path uses it as-is (the base
-/// snapshot stays skill-agnostic — one per image, not one per
-/// skill-combination), the session cold boot overlays a [`SlotPlan`].
+/// Image capture leaves reserved slots empty. Disk recovery overlays the session's mounts.
 pub(crate) fn capture_boot_spec(
     image_uri: &str,
     config: &ImageConfig,
@@ -97,7 +95,7 @@ pub(crate) fn capture_boot_spec(
     let disk_gib = config
         .resources
         .suggested_disk_gib
-        .unwrap_or(crate::api::sessions::DEFAULT_DISK_GIB);
+        .unwrap_or(DEFAULT_DISK_GIB);
     // ADR 0112: swap is opt-in per image; 0 stays `None` so backends
     // and old sidecars see "no swap device" identically.
     let swap_mib = config.resolved_swap_mib();
@@ -135,6 +133,7 @@ pub(crate) fn capture_boot_spec(
 /// Write the plan's resolved shas over the spec's reserved sentinel slots,
 /// keyed by `drive_id` (the slot is the device identity; the sha is the
 /// content). Slots the plan doesn't name keep their sentinel.
+#[cfg(feature = "durability")]
 pub(crate) fn overlay_slots(spec: &mut SandboxSpec, plan: &SlotPlan) {
     let mut by_id: HashMap<&str, &AuxRoDrive> = HashMap::new();
     for m in plan
@@ -158,6 +157,7 @@ pub(crate) fn overlay_slots(spec: &mut SandboxSpec, plan: &SlotPlan) {
 /// by a drive for that slot carrying real content (`sha256 = Some`). A
 /// sentinel slot under a referenced path is exactly the 2026-08-12 wedge:
 /// the guest boots, agentd answers, and `spawn_harness` ENOENTs forever.
+#[cfg(feature = "durability")]
 pub(crate) fn check_argv_slot_agreement(
     argv: &[String],
     drives: &[AuxRoDrive],
@@ -185,19 +185,26 @@ pub(crate) fn check_argv_slot_agreement(
     Ok(())
 }
 
-/// The create path's slot assembly (moved from `prepare_inner`): the
-/// caller supplies the already-resolved harness mount (create builds the
-/// `AgentSpec` in the same breath) and the profile-selected skill names.
-pub(crate) async fn slot_plan_for_create(
+/// Resolve guest tools and skills alongside the selected harness mount.
+pub(crate) async fn slot_plan(
     state: &SharedState,
     harness: Option<(String, AuxRoDrive)>,
     selected_skills: &[String],
 ) -> Result<SlotPlan, ApiError> {
+    #[cfg(not(feature = "harness"))]
+    if !selected_skills.is_empty() || harness.is_some() {
+        return Err(ApiError::BadRequest(
+            "agent execution is unavailable".into(),
+        ));
+    }
     Ok(SlotPlan {
         harness,
-        agentd: crate::api::sessions::resolve_agentd_mount(state).await?,
-        guest_tools: crate::api::sessions::resolve_guest_tools_mount(state).await?,
-        skills: crate::api::sessions::resolve_selected_skills(state, selected_skills).await?,
+        agentd: crate::workload::mounts::resolve_agentd_mount(state).await?,
+        guest_tools: crate::workload::mounts::resolve_guest_tools_mount(state).await?,
+        #[cfg(not(feature = "harness"))]
+        skills: Vec::new(),
+        #[cfg(feature = "harness")]
+        skills: crate::workload::mounts::resolve_selected_skills(state, selected_skills).await?,
     })
 }
 
@@ -207,10 +214,12 @@ pub(crate) async fn slot_plan_for_create(
 /// catalog. Read errors PROPAGATE (retryable), never degrade: a cold
 /// boot without its mounts boots the session's whole remaining life
 /// broken, silently.
+#[cfg(feature = "durability")]
 pub(crate) async fn slot_plan_for_session(
     state: &SharedState,
     session: &Session,
 ) -> Result<SlotPlan, ApiError> {
+    #[cfg(feature = "harness")]
     let harness = if session.mode.is_dev_vm() {
         None
     } else {
@@ -233,8 +242,17 @@ pub(crate) async fn slot_plan_for_session(
                 ))
             })?;
         let (_descriptor, exec, mount) =
-            crate::api::sessions::resolve_harness_mount(state, &name).await?;
+            crate::workload::agent::resolve_harness_mount(state, &name).await?;
         Some((exec, mount))
+    };
+    #[cfg(not(feature = "harness"))]
+    let harness = {
+        if !session.mode.is_dev_vm() {
+            return Err(ApiError::BadRequest(
+                "agent execution is unavailable".into(),
+            ));
+        }
+        None
     };
     let skill_names = state
         .services
@@ -250,12 +268,7 @@ pub(crate) async fn slot_plan_for_session(
         })?
         .map(|rs| rs.selected_skills)
         .unwrap_or_default();
-    Ok(SlotPlan {
-        harness,
-        agentd: crate::api::sessions::resolve_agentd_mount(state).await?,
-        guest_tools: crate::api::sessions::resolve_guest_tools_mount(state).await?,
-        skills: crate::api::sessions::resolve_selected_skills(state, &skill_names).await?,
-    })
+    slot_plan(state, harness, &skill_names).await
 }
 
 /// ADR 0028 Fix B, rebuilt on the materializer (ADR 0116): derive the
@@ -268,6 +281,7 @@ pub(crate) async fn slot_plan_for_session(
 /// harness exec by construction — enforced with an `invariant!` because a
 /// spec that cannot spawn what its argv names is corruption-class: it
 /// converts every downstream resume attempt into the 2026-08-12 loop.
+#[cfg(feature = "durability")]
 pub(crate) async fn materialize_cold_boot(
     state: &SharedState,
     session: &Session,
@@ -329,16 +343,10 @@ pub(crate) async fn materialize_cold_boot(
     Ok(Some(spec))
 }
 
-/// ADR 0116 B2: everything a snapshot RESUME materializes — the agent
-/// spec and the per-sandbox egress policy. **Deliberately no mount
-/// field**: the eviction snapshot's `aux_bundles` pins re-anchor the
-/// `dyn` slots host-side (fc restore staging hard-checks them; "resumes
-/// never swap" — live guest processes hold fds into the pinned bundle),
-/// and the harness egress was merged into the persisted policy at
-/// create. Making those absences STRUCTURAL is the point: the pre-B2
-/// shape expressed them by positionally dropping tuple fields, which is
-/// how the cold-boot harness wedge survived review.
+/// Snapshot recovery keeps the pinned mounts and the previously merged egress policy.
+#[cfg(any(feature = "durability", feature = "harness"))]
 pub(crate) enum HarnessPlan {
+    #[cfg(feature = "harness")]
     Spawn {
         agent: engram_core::types::sandbox::AgentSpec,
         policy: Box<engram_core::types::egress::SessionEgressPolicy>,
@@ -348,45 +356,41 @@ pub(crate) enum HarnessPlan {
 
 /// Resolve a prompt-free harness plan. Only an explicit no-harness selection
 /// can skip spawn. Resolution failures must not make the session Active.
+#[cfg(any(feature = "durability", feature = "harness"))]
 pub(crate) async fn materialize_snapshot_resume(
     state: &SharedState,
     session: &Session,
     sandbox_id: engram_core::SandboxId,
     binding_epoch: u64,
 ) -> Result<HarnessPlan, ApiError> {
-    let id = session.id;
-    // Only a dev-VM session has no harness. An agent-mode session with no
-    // persisted selection is an error from `resolve_harness`, never a
-    // silent "no harness".
     if session.mode.is_dev_vm() {
         return Ok(HarnessPlan::None);
     }
-    let selected = state.services.meta.get_session_harness(id).await?;
-    let (b, mut session_env) = crate::api::sessions::resolve_session_env(state, session).await?;
-    session_env.insert("ENGRAM_SESSION_ID".into(), id.to_string());
-    let Some(resolved) = crate::api::sessions::resolve_harness(
-        state,
-        selected.as_deref(),
-        session.mode,
-        id,
-        session_env,
-        b.config.workdir.clone(),
-        None,
-    )
-    .await?
-    else {
-        return Ok(HarnessPlan::None);
-    };
-    let mut agent = resolved.agent;
-    agent.binding_epoch = binding_epoch;
-    let policy =
-        crate::api::sessions::build_resume_egress_policy(state, id, sandbox_id, &session.image)
-            .await?
-            .unwrap_or_else(|| crate::api::snapshot::placeholder_egress_policy(id, sandbox_id));
-    Ok(HarnessPlan::Spawn {
-        agent,
-        policy: Box::new(policy),
-    })
+    #[cfg(not(feature = "harness"))]
+    {
+        let _ = (state, sandbox_id, binding_epoch);
+        Err(ApiError::BadRequest(
+            "agent execution is unavailable".into(),
+        ))
+    }
+    #[cfg(feature = "harness")]
+    {
+        let id = session.id;
+        let selected = state.services.meta.get_session_harness(id).await?;
+        let mut guest = crate::workload::environment::resolve_session_env(state, session).await?;
+        let name = crate::workload::agent::required_name(selected.as_deref())?;
+        let resolved = crate::workload::agent::resolve_harness(state, name, id, None).await?;
+        guest.agent = Some(resolved.agent);
+        let agent = guest.into_bind_frame(binding_epoch);
+        let policy =
+            crate::egress::build_resume_egress_policy(state, id, sandbox_id, &session.image)
+                .await?
+                .unwrap_or_else(|| crate::egress::placeholder_egress_policy(id, sandbox_id));
+        Ok(HarnessPlan::Spawn {
+            agent,
+            policy: Box::new(policy),
+        })
+    }
 }
 
 /// The `(memory_mib, vcpus)` a resume, a queued resume, or a move of
@@ -397,6 +401,7 @@ pub(crate) async fn materialize_snapshot_resume(
 /// recorded budget: a config that changed after the create does not
 /// resize the VM. `None` when neither source resolves; the caller then
 /// places without a capacity check.
+#[cfg(feature = "durability")]
 pub(crate) async fn resolve_resume_budget(
     meta: &std::sync::Arc<dyn engram_core::traits::MetadataStore>,
     session: &Session,
@@ -428,6 +433,7 @@ pub(crate) async fn resolve_resume_budget(
 }
 
 #[cfg(test)]
+#[cfg(feature = "durability")]
 mod tests {
     use super::*;
 
@@ -540,9 +546,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(feature = "durability")]
 mod readiness_tests {
     use super::*;
-    use crate::api::snapshot::{finish_resume_to_active, FinishResumeOutcome};
+    use crate::durability::{finish_resume_to_active, FinishResumeOutcome};
     use async_trait::async_trait;
     use engram_core::traits::SessionFence;
     use engram_core::traits::{Entropy, HostClient, MetadataStore};
@@ -721,14 +728,11 @@ mod readiness_tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "harness")]
     async fn resolution_error_never_becomes_active() {
         let (state, meta, host, session, sandbox) = fixture().await;
         meta.with_db_mut(|db| {
-            db.runtime_specs.insert(
-                session.id,
-                serde_json::from_value(serde_json::json!({"v": 1, "selected_harness": "claude"}))
-                    .unwrap(),
-            );
+            db.session_harnesses.insert(session.id, "claude".into());
         });
         let result = materialize_snapshot_resume(&state, &session, sandbox, 1).await;
         assert!(result.is_err(), "a missing image bundle must fail");
@@ -754,6 +758,37 @@ mod readiness_tests {
         assert_eq!(host.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    #[cfg(not(feature = "harness"))]
+    #[tokio::test]
+    async fn durable_plain_boot_rejects_persisted_agent_requirements() {
+        let (state, meta, host, mut session, sandbox) = fixture().await;
+        let result = materialize_snapshot_resume(&state, &session, sandbox, 1).await;
+        assert!(matches!(result, Err(ApiError::BadRequest(_))));
+        session.mode = engram_core::types::session::SessionMode::DevVm;
+        let slots = slot_plan_for_session(&state, &session).await.unwrap();
+        assert!(slots.harness.is_none() && slots.skills.is_empty());
+        meta.put_session_runtime_spec(
+            session.id,
+            &engram_core::types::runtime_spec::RuntimeSpec::new(
+                vec!["docs".into()],
+                None,
+                None,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            slot_plan_for_session(&state, &session).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        assert_eq!(host.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            meta.get_session(session.id).await.unwrap().status,
+            SessionState::Created
+        );
+    }
+
     #[tokio::test]
     async fn explicit_no_harness_reaches_active_without_spawn() {
         let (state, meta, host, mut session, sandbox) = fixture().await;
@@ -776,6 +811,7 @@ mod readiness_tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "harness")]
     async fn spawn_precedes_active() {
         let (state, meta, host, session, sandbox) = fixture().await;
         let plan = HarnessPlan::Spawn {
@@ -786,7 +822,7 @@ mod readiness_tests {
                 binding_epoch: 1,
                 host_ca_pem: None,
             },
-            policy: Box::new(crate::api::snapshot::placeholder_egress_policy(
+            policy: Box::new(crate::egress::placeholder_egress_policy(
                 session.id, sandbox,
             )),
         };
@@ -807,7 +843,7 @@ mod readiness_tests {
     async fn bind_error_propagates_without_spawn() {
         let (state, meta, host, session, sandbox) = fixture().await;
         assert!(
-            crate::api::snapshot::bind_harness_generation(&state, session.id, sandbox, 1)
+            crate::availability::bind_session_generation(&state, session.id, sandbox, 1)
                 .await
                 .is_err()
         );

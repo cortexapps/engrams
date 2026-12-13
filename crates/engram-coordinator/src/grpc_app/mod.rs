@@ -13,12 +13,18 @@
 pub mod auth;
 mod convert;
 mod fleet;
+#[cfg(feature = "harness")]
 mod harness_catalog;
 mod image;
+#[cfg(feature = "integrations")]
 mod integration_op;
+#[cfg(feature = "integrations")]
 mod mint;
+#[cfg(feature = "harness")]
 mod mount_catalog;
+#[cfg(feature = "integrations")]
 mod oauth;
+#[cfg(feature = "integrations")]
 mod org_secret;
 mod port_relay;
 mod session;
@@ -32,12 +38,18 @@ use engram_protocol::app;
 use tonic::Status;
 
 pub use fleet::AppFleetService;
+#[cfg(feature = "harness")]
 pub use harness_catalog::AppHarnessCatalogService;
 pub use image::AppImageService;
+#[cfg(feature = "integrations")]
 pub use integration_op::AppIntegrationOpService;
+#[cfg(feature = "integrations")]
 pub use mint::AppMintService;
+#[cfg(feature = "harness")]
 pub use mount_catalog::AppMountCatalogService;
+#[cfg(feature = "integrations")]
 pub use oauth::AppOAuthCredentialService;
+#[cfg(feature = "integrations")]
 pub use org_secret::AppOrgSecretService;
 pub use port_relay::AppPortRelayService;
 pub use session::AppSessionService;
@@ -145,7 +157,7 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
         .build_v1()
         .expect("app-gRPC reflection descriptor is malformed (engram-protocol build.rs)");
 
-    tonic::transport::Server::builder()
+    let server = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .add_service(reflection)
@@ -181,7 +193,9 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
                 state: state.clone(),
                 auth: auth.clone(),
             },
-        ))
+        ));
+    #[cfg(feature = "harness")]
+    let server = server
         // ADR 0055 P2: the org-shared user-uploaded skill catalog. ADR 0058
         // uploaded-binary arm: raise the decode cap above tonic's 4 MiB default so
         // a CLI-binary upload (`skill_pack` caps it at MAX_SKILL_UPLOAD_BYTES) is
@@ -206,7 +220,9 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
                     auth: auth.clone(),
                 },
             ),
-        )
+        );
+    #[cfg(feature = "integrations")]
+    let server = server
         // ADR 0057 C3: the read-only mint-kind registry (Plane-A form metadata).
         .add_service(app::mint_service_server::MintServiceServer::new(
             AppMintService {
@@ -236,9 +252,11 @@ pub fn server(state: SharedState) -> tonic::transport::server::Router {
                 AppOAuthCredentialService { state, auth },
             )
             .max_decoding_message_size(MAX_OAUTH_CONTROL_MESSAGE_BYTES),
-        )
+        );
+    server
 }
 
+#[cfg(feature = "integrations")]
 const MAX_OAUTH_CONTROL_MESSAGE_BYTES: usize = crate::oauth::MAX_OAUTH_BUNDLE_BYTES + 16 * 1024;
 
 #[cfg(test)]

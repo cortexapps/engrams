@@ -86,8 +86,8 @@ pub(crate) async fn send_prompt_core(
                     "harness_mode is only valid on an agent-mode session with a harness".into(),
                 )
             })?;
-        let descriptor = crate::api::sessions::resolve_descriptor(state, &harness).await?;
-        crate::api::sessions::validate_harness_mode(&descriptor, &harness, Some(mode))?;
+        let descriptor = crate::workload::agent::resolve_descriptor(state, &harness).await?;
+        crate::workload::agent::validate_harness_mode(&descriptor, &harness, Some(mode))?;
     }
     // Phase 1b: the client (web) mints `prompt_id` so it can correlate its
     // optimistic bubble with the server echo + `RunStarted{prompt_id}`
@@ -465,7 +465,7 @@ mod tests {
 
     /// `AppState` fixture backed by `MiniMeta`, so assertions can inspect
     /// the exact `session_events` order `send_prompt_core` produced.
-    /// Shared with `api::snapshot`'s `evicting_gate_tests` via
+    /// Shared with `durability`'s `evicting_gate_tests` via
     /// `state::tests::build_state_for_session` (PR #556 review finding #4 —
     /// same-crate unit test modules share `pub(crate)` fns fine).
     use crate::state::tests::build_state_for_session;
@@ -481,6 +481,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,

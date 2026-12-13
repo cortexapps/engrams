@@ -102,7 +102,7 @@ pub fn remount_bundle_mounts() -> Vec<(String, RemountOutcome)> {
 }
 
 /// [`remount_bundle_mounts`] + the standard per-outcome logging. Shared
-/// by the session-bind path (`HarnessSupervisor::spawn`) and the ADR
+/// by the session-bind path (`GuestSession::bind`) and the ADR
 /// 0080 `RefreshAgent` path, which both need the same "re-parse every
 /// possibly-swapped device" dance with the same loudness contract.
 pub fn remount_and_log() {

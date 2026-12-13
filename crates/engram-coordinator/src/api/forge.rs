@@ -17,10 +17,13 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
+#[cfg(feature = "embedded-host")]
 use engram_core::traits::HarnessByteStream;
 use engram_core::types::ids::SessionId;
 use engram_core::{HostId, SandboxId};
-use engram_harness_proto::{read_msg, write_msg, ForgeOp, ForgeRequest, ForgeResponse};
+#[cfg(feature = "embedded-host")]
+use engram_harness_proto::{read_msg, write_msg};
+use engram_harness_proto::{ForgeOp, ForgeRequest, ForgeResponse};
 
 use crate::state::SharedState;
 
@@ -42,6 +45,7 @@ pub async fn forge_forward(
 /// Errors (including a refusal) come back as `ForgeResponse::Error`
 /// rather than dropping the connection, so the guest gets a usable
 /// message.
+#[cfg(feature = "embedded-host")]
 pub async fn handle_vsock_connection(
     state: SharedState,
     host_id: HostId,

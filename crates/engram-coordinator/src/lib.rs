@@ -9,52 +9,83 @@ use std::sync::Arc;
 
 use engram_core::traits::{BlobStorage, HostClient, MetadataStore, SecretStore};
 
+mod admission;
 pub mod api;
 mod auth;
+mod availability;
 pub mod base_snapshot_retention;
 pub mod boot_bundle;
 pub mod boot_materializer;
+#[cfg(feature = "harness")]
 pub mod builtin_harness;
 pub mod bundle_gc;
+#[cfg(feature = "durability")]
 pub mod checkpoint_retention;
 pub mod chunk_gc;
 pub mod config;
 pub mod dead_host;
+#[cfg(feature = "durability")]
+pub mod durability;
+mod egress;
 pub mod enable_scanner;
+#[cfg(not(feature = "durability"))]
+pub mod ephemeral;
 pub mod error;
 pub mod grpc_app;
+#[cfg(feature = "harness")]
 pub mod harness_catalog;
+#[cfg(feature = "harness")]
 pub mod harness_desync;
+mod session_secrets;
+pub mod snapshot_artifacts;
+mod workload;
+#[cfg(feature = "harness")]
+pub(crate) use session_verbs::delivery::ATTACH_GRACE;
 pub mod harness_paths;
 pub mod host_registry;
+#[cfg(feature = "durability")]
 pub mod idle_detector;
+#[cfg(feature = "durability")]
 pub mod idle_evictor;
+#[cfg(feature = "integrations")]
 pub mod integration_ops;
+#[cfg(feature = "integrations")]
 pub mod integrations;
 pub mod metrics;
+#[cfg(feature = "integrations")]
 pub mod oauth;
+#[cfg(feature = "integrations")]
 pub mod oauth_client_credentials;
+#[cfg(feature = "integrations")]
 pub mod oauth_redirect;
+#[cfg(feature = "integrations")]
 pub mod oauth_refresh;
+#[cfg(feature = "integrations")]
 pub mod oauth_service_account;
+#[cfg(feature = "integrations")]
 pub mod org_secrets;
+#[cfg(feature = "harness")]
 pub mod outbox_delivery;
 pub mod pg_listener;
 pub mod placement;
 pub mod queue_scanner;
 pub mod reconcile;
+mod retirement;
 pub mod scheduler;
 pub mod session_boot;
 pub mod session_credentials;
 pub mod session_ops;
 pub mod session_shell_pin;
 pub mod session_verbs;
+#[cfg(feature = "harness")]
 pub mod skill_pack;
 pub mod snapshot_blob_gc;
 #[cfg(test)]
 mod span_parenting_tests;
+#[cfg(feature = "harness")]
 pub mod squashfs;
 pub mod state;
+#[cfg(feature = "durability")]
 pub mod teleport;
 #[cfg(test)]
 mod test_support;
@@ -132,24 +163,37 @@ pub struct Services {
 /// plumbs vsock dials into. Without this, in-process harness routing
 /// would target a different hub than the FC backend's sink writes to.
 pub async fn run_with_registry_and_local(
+    #[cfg(not(feature = "durability"))] lifetime: chrono::TimeDelta,
     cfg: CoordinatorConfig,
     services: Services,
     host_registry: Arc<HostRegistry>,
-    in_proc_local: Option<(
+    #[cfg(feature = "embedded-host")] in_proc_local: Option<(
         engram_core::HostId,
         Arc<dyn engram_core::traits::SandboxBackend>,
     )>,
     // ADR 0056: configured provider integrations (the GitHub App, etc), or
     // empty. Set onto `AppState.integrations` for the in-session forge endpoints.
-    integrations: crate::integrations::IntegrationBroker,
+    #[cfg(feature = "integrations")] integrations: crate::integrations::IntegrationBroker,
 ) -> Result<(), CoordinatorError> {
     let meta_for_listener = services.meta.clone();
-    let mut app = AppState::new_with_registry(cfg.clone(), services, host_registry);
-    app.integrations = integrations;
+    let app = AppState::new_with_registry(cfg.clone(), services, host_registry);
+    #[cfg(feature = "integrations")]
+    let app = {
+        let mut app = app;
+        app.integrations = integrations;
+        app
+    };
     let state = Arc::new(app);
+    admission::check_stored(&state)
+        .await
+        .map_err(|e| CoordinatorError::Config(format!("cannot adopt stored sessions: {e}")))?;
+    #[cfg(feature = "integrations")]
     crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
+    #[cfg(feature = "integrations")]
     crate::oauth_refresh::spawn_connector_refresh(state.oauth.clone(), state.subscribe_shutdown());
+    #[cfg(feature = "embedded-host")]
     let local_host_id = in_proc_local.as_ref().map(|(host_id, _)| *host_id);
+    #[cfg(feature = "embedded-host")]
     if let Some((host_id, backend)) = in_proc_local {
         state.register_local_host(host_id, backend);
     }
@@ -198,6 +242,7 @@ pub async fn run_with_registry_and_local(
         meta_for_listener.clone(),
         state.events.clone(),
         state.host_registry.clone(),
+        #[cfg(feature = "integrations")]
         state.integrations.clone(),
         state.boot_bundles.clone(),
         queue_wake.clone(),
@@ -213,6 +258,11 @@ pub async fn run_with_registry_and_local(
     // simulator. An expired binding lease (ADR 0116 A-D4) triggers
     // eviction within ~host_lease_ttl + poll_interval.
     let _dead_host = dead_host::spawn(dead_host::DeadHostConfig::default(), state.clone());
+    #[cfg(not(feature = "durability"))]
+    let _expiry = ephemeral::spawn(state.clone(), lifetime);
+    #[cfg(not(feature = "durability"))]
+    let _retire = retirement::spawn(state.clone());
+    #[cfg(feature = "durability")]
     let _teleport = teleport::spawn(teleport::TeleportConfig::default(), state.clone());
 
     // ADR 0048: the session queue scanner. Drives `queued` sessions to
@@ -222,6 +272,7 @@ pub async fn run_with_registry_and_local(
     // Push-driven via `queue_wake` (see above); polling is the fallback.
     // ADR 0073 phase 2: the outbox delivery driver — resume-behind-
     // enqueue + at-least-once forward + redelivery-until-acked.
+    #[cfg(feature = "harness")]
     let _outbox_delivery = outbox_delivery::spawn(state.clone(), state.outbox_wake.clone());
     // ADR 0079: the session-op executor — the lifecycle kernel.
     let _session_ops = session_ops::spawn(state.clone(), state.session_ops_wake.clone());
@@ -235,6 +286,7 @@ pub async fn run_with_registry_and_local(
     // (latest-per-session always kept; the window doubles as the
     // forkable history). Without it, periodic checkpoints grow
     // `snapshots` one row per session per cadence interval forever.
+    #[cfg(feature = "durability")]
     let _checkpoint_retention = checkpoint_retention::spawn(
         checkpoint_retention::CheckpointRetentionConfig::default(),
         state.clone(),
@@ -261,34 +313,13 @@ pub async fn run_with_registry_and_local(
         state.clone(),
     );
 
-    // ADR 0079: the session-lease reaper is GONE — the op executor's
-    // reclaim sweep (session_ops.rs) is the fence-then-resume successor
-    // for any lifecycle holder that dies mid-pipeline.
-
-    // ADR 0013 + ADR 0011 #2: the idle-eviction *detection driver*
-    // runs on each host-agent (its local HarnessHub is authoritative
-    // for "is this sandbox idle?"). The host POSTs candidates to
-    // `/api/hosts/:id/idle-eviction-candidates`.
-    //
-    // ADR 0034: the receiving handler only flips Active → Evicting;
-    // this scanner sweeps `status='evicting'` and runs the snapshot
-    // pipeline detached from any request lifetime (the pre-0034
-    // inline pipeline died by cancellation at the host's POST
-    // timeout). Its first tick after startup also recovers rows
-    // wedged across a coord deploy.
+    #[cfg(feature = "durability")]
     let _eviction_scanner = idle_evictor::spawn_eviction_scanner(
         idle_evictor::EvictionScannerConfig::default(),
         state.clone(),
     );
 
-    // ADR 0034 L3: PG-derived idle-detection backstop. Catches
-    // Active sessions whose harness the host has gone blind to
-    // (vsock detach wipes the hub's tracking; `idle_sandboxes` only
-    // nominates attached harnesses) by reading the durable activity
-    // record — session_events — instead. Hard-TTL only; nominates
-    // into the same Evicting lane the host path uses.
-    // ADR 0073 phase 4: THE idle detector (the host detection plane +
-    // the L3 backstop are unified here — see idle_detector.rs).
+    #[cfg(feature = "durability")]
     let _idle_detector =
         idle_detector::spawn(idle_detector::IdleDetectorConfig::from_env(), state.clone());
 
@@ -306,6 +337,7 @@ pub async fn run_with_registry_and_local(
     // calls reconcile directly), so this task is harmless even when
     // it runs — but we skip it in coordinator-only mode to keep the
     // wire path the single source of truth.
+    #[cfg(feature = "embedded-host")]
     let _reconcile_driver = if matches!(state.cfg.mode, crate::config::RunMode::All) {
         Some(reconcile::spawn_in_proc(
             state.clone(),
@@ -328,18 +360,23 @@ pub async fn run_with_registry_and_local(
     // `SandboxSpec::agent`-spawned harnesses (today: the dev
     // `engram-harness-noop`) can dial the hub. Off the critical
     // path for sessions that don't declare an agent.
-    let (harness_addr, _harness_listener) = engram_host_agent::harness::spawn_tcp_listener(
+    #[cfg(feature = "harness")]
+    let (harness_addr, _harness_listener) = engram_host_core::harness::spawn_tcp_listener(
         (*state.harness_hub).clone(),
         cfg.harness_listen_addr,
     )
     .await
     .map_err(CoordinatorError::Io)?;
-    *state.harness_listen_addr.lock() = Some(harness_addr);
+    #[cfg(feature = "harness")]
+    {
+        *state.harness_listen_addr.lock() = Some(harness_addr);
+    }
 
     // Firecracker path: register a HarnessSink on the sandbox
     // backend so per-VM vsock UDS accepts feed the same HarnessHub
     // as the TCP listener above. ProcessBackend's default no-op
     // is fine — its harness binary dials TCP loopback directly.
+    #[cfg(feature = "harness")]
     {
         let hub = state.harness_hub.clone();
         let sink: engram_core::traits::HarnessSink = std::sync::Arc::new(move |stream| {
@@ -352,16 +389,20 @@ pub async fn run_with_registry_and_local(
     // control, artifact upload) are served by the coord. Each dial carries
     // the calling sandbox, and the request acts for that VM's session.
     // Remote hosts relay these themselves (host-agent → /api/hosts/...).
+    #[cfg(feature = "embedded-host")]
     if let Some(host_id) = local_host_id {
-        let forge_state = state.clone();
-        let forge: engram_core::traits::ForgeSink =
-            std::sync::Arc::new(move |sandbox_id, stream| {
-                let st = forge_state.clone();
-                tokio::spawn(crate::api::forge::handle_vsock_connection(
-                    st, host_id, sandbox_id, stream,
-                ));
-            });
-        state.services.host.set_forge_sink(forge);
+        #[cfg(feature = "integrations")]
+        {
+            let forge_state = state.clone();
+            let forge: engram_core::traits::ForgeSink =
+                std::sync::Arc::new(move |sandbox_id, stream| {
+                    let st = forge_state.clone();
+                    tokio::spawn(crate::api::forge::handle_vsock_connection(
+                        st, host_id, sandbox_id, stream,
+                    ));
+                });
+            state.services.host.set_forge_sink(forge);
+        }
         let upload_state = state.clone();
         let upload: engram_core::traits::UploadSink =
             std::sync::Arc::new(move |sandbox_id, stream| {
@@ -622,3 +663,6 @@ impl From<engram_upgrade_drain::DrainError> for CoordinatorError {
         Self::UpgradeDrain(e)
     }
 }
+
+#[cfg(feature = "integrations")]
+mod providers;

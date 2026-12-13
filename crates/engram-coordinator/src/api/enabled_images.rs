@@ -668,6 +668,11 @@ pub(crate) async fn resolve_cold_base_plan(
 ) -> engram_core::types::capture_job::ColdBasePlan {
     use engram_core::types::capture_job::{ColdBaseMissReason, ColdBasePlan};
 
+    // A warm overlay needs dirty tracking. Ephemeral hosts capture the complete image.
+    if !cfg!(feature = "durability") {
+        return ColdBasePlan::NotApplicable;
+    }
+
     let hosts = match state.services.meta.list_active_hosts().await {
         Ok(hosts) => hosts,
         Err(e) => {
@@ -984,7 +989,7 @@ pub(crate) async fn finalize_capture_job(
     // durable in BlobStorage — verify before recording, so an
     // unrecoverable capture aborts the enable rather than persisting a
     // dead pointer.
-    let recoverable = crate::api::snapshot::verify_snapshot_recoverable(
+    let recoverable = crate::snapshot_artifacts::verify_snapshot_recoverable(
         state.services.blob.as_ref(),
         meta.disk_manifest.as_ref(),
         meta.memory_manifest.as_ref(),
@@ -1155,7 +1160,7 @@ pub(crate) async fn resolve_capture_env(
         let value = match &entry.value {
             CaptureEnvValue::Literal { value } => value.clone(),
             CaptureEnvValue::SecretRef { secret_ref } => {
-                match super::sessions::resolve_explicit_secret_ref(
+                match crate::egress::resolve_explicit_secret_ref(
                     state.services.secrets.as_ref(),
                     &ctx,
                     secret_ref,

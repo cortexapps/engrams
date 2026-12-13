@@ -9,7 +9,9 @@ use std::sync::Arc;
 use engram_protocol::app;
 use tonic::{Request, Response, Status};
 
-use super::{auth, convert, into_status, parse_session_id};
+#[cfg(feature = "durability")]
+use super::parse_session_id;
+use super::{auth, convert, into_status};
 use crate::state::SharedState;
 
 pub struct AppFleetService {
@@ -343,29 +345,36 @@ impl app::fleet_service_server::FleetService for AppFleetService {
         req: Request<app::TeleportSessionRequest>,
     ) -> Result<Response<app::TeleportSessionResponse>, Status> {
         self.auth.check(&req)?;
-        let input = req.into_inner();
-        let id = parse_session_id(&input.session_id)?;
-        let target = input
-            .target_host
-            .map(|h| {
-                h.parse()
-                    .map_err(|_| Status::invalid_argument("malformed target_host"))
-            })
-            .transpose()?;
-        let row = crate::teleport::admit_for_rpc(&self.state, id, target)
-            .await
-            .map_err(|e| match e {
-                crate::error::ApiError::Conflict(reason) if reason == "busy_lane" => {
-                    Status::aborted(reason)
-                }
-                crate::error::ApiError::Conflict(reason) => Status::failed_precondition(reason),
-                other => into_status(other),
-            })?;
-        Ok(Response::new(app::TeleportSessionResponse {
-            teleport_id: row.id.to_string(),
-            kind: row.kind.as_str().into(),
-            dest_host_id: row.dest_host_id.to_string(),
-        }))
+        #[cfg(not(feature = "durability"))]
+        {
+            Err(Status::unimplemented("session persistence is unavailable"))
+        }
+        #[cfg(feature = "durability")]
+        {
+            let input = req.into_inner();
+            let id = parse_session_id(&input.session_id)?;
+            let target = input
+                .target_host
+                .map(|h| {
+                    h.parse()
+                        .map_err(|_| Status::invalid_argument("malformed target_host"))
+                })
+                .transpose()?;
+            let row = crate::teleport::admit_for_rpc(&self.state, id, target)
+                .await
+                .map_err(|e| match e {
+                    crate::error::ApiError::Conflict(reason) if reason == "busy_lane" => {
+                        Status::aborted(reason)
+                    }
+                    crate::error::ApiError::Conflict(reason) => Status::failed_precondition(reason),
+                    other => into_status(other),
+                })?;
+            Ok(Response::new(app::TeleportSessionResponse {
+                teleport_id: row.id.to_string(),
+                kind: row.kind.as_str().into(),
+                dest_host_id: row.dest_host_id.to_string(),
+            }))
+        }
     }
 
     async fn chunk_gc(

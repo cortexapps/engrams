@@ -1,3 +1,4 @@
+#![cfg(feature = "integrations")]
 //! The generic authorization-code flow family against a fake provider:
 //! RFC-shaped grants, Slack's HTTP-200 `{"ok":false}` failure body, Linear's
 //! array `scope`, PKCE derivation, the durable-flow CSRF fence, and stale-

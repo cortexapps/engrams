@@ -6,7 +6,10 @@ use engram_coordinator::{
     config::{RunMode, SandboxBackendChoice},
     CoordinatorConfig, CoordinatorError, HostRegistry, Services,
 };
-use engram_core::traits::{HostClient, MetadataStore, SandboxBackend, SecretStore};
+use engram_core::traits::{HostClient, SecretStore};
+#[cfg(feature = "embedded-host")]
+use engram_core::traits::{MetadataStore, SandboxBackend};
+#[cfg(feature = "embedded-host")]
 use engram_core::HostId;
 use engram_postgres::PostgresStore;
 use engram_secrets_dev::EnvSecretStore;
@@ -213,6 +216,7 @@ fn parse_secrets_choice(s: &str) -> Result<SecretsChoice, String> {
 /// minting working unchanged. Dropping the boot env (`ENGRAM_GITHUB_APP_*`) is
 /// the deliberate post-C4 cutover once the key is entered via the UI. The PEM is
 /// validated here so a bad key still fails boot (as before).
+#[cfg(feature = "integrations")]
 fn github_boot_fallback(
     cli: &Cli,
 ) -> Result<Option<std::collections::HashMap<String, String>>, CoordinatorError> {
@@ -281,6 +285,7 @@ fn parse_kek_choice(s: &str) -> Result<KekChoice, String> {
     }
 }
 
+#[cfg(feature = "embedded-host")]
 fn in_process_heartbeat(
     ready_images: Vec<String>,
     current_bundles: Vec<engram_core::types::sandbox::AuxBundleRef>,
@@ -309,6 +314,7 @@ fn in_process_heartbeat(
     }
 }
 
+#[cfg(feature = "embedded-host")]
 async fn touch_in_process_host<M: MetadataStore + ?Sized>(
     meta: &M,
     host_id: HostId,
@@ -346,6 +352,23 @@ async fn main() -> Result<(), CoordinatorError> {
     let entropy: Arc<dyn engram_core::traits::Entropy> = Arc::new(engram_core::traits::OsEntropy);
 
     let cli = Cli::parse();
+    #[cfg(not(feature = "durability"))]
+    let lifetime = engram_coordinator::ephemeral::maximum_lifetime()?;
+    if !cfg!(feature = "embedded-host") && matches!(cli.mode, RunMode::All) {
+        return Err(CoordinatorError::Config(
+            "mode all requires embedded host support".into(),
+        ));
+    }
+    if !cfg!(feature = "integrations")
+        && (cli.git_forge != "none"
+            || cli.github_app_id.is_some()
+            || cli.github_app_private_key_path.is_some()
+            || cli.github_app_private_key.is_some())
+    {
+        return Err(CoordinatorError::Config(
+            "GitHub configuration requires integrations".into(),
+        ));
+    }
 
     // Bring up the metrics exporter early so any later init step
     // (postgres connect, KEK load, etc.) can record startup
@@ -509,6 +532,7 @@ async fn main() -> Result<(), CoordinatorError> {
     // before construction. Cross-host trace replay (snapshot-on-
     // host-A → restore-on-host-B reuses A's trace) keys off the
     // matching id on both sides.
+    #[cfg(feature = "embedded-host")]
     let in_proc_host: HostId = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000a11")
         .expect("stable in-proc host UUID must parse")
         .into();
@@ -517,8 +541,10 @@ async fn main() -> Result<(), CoordinatorError> {
     // `run_with_registry_and_local` below so AppState's `HarnessHub`
     // is in scope when we wrap it as a `LocalHostClient` and register
     // it.
+    #[cfg(feature = "embedded-host")]
     let mut in_proc_local_backend: Option<Arc<dyn SandboxBackend>> = None;
 
+    #[cfg(feature = "embedded-host")]
     if matches!(cli.mode, RunMode::All) {
         // `--mode=all` (single-binary, coordinator embeds a local
         // sandbox backend) only ever ran the split topology's FC/VZ
@@ -708,37 +734,22 @@ async fn main() -> Result<(), CoordinatorError> {
         ),
     };
 
-    // ADR 0057: layer the admin-managed org-secret store ahead of the
-    // deployment backend. An admin-entered org secret (profile secret,
-    // integration inject cred, GitHub App mint key) resolves first; anything it
-    // doesn't hold falls through to the deployment backend (image/manifest env
-    // secrets, ops-provisioned refs). Resolution stays coordinator-side and
-    // PG-authoritative (ADR 0047) — resume re-resolves with no orchestrator hop.
-    let org_secret_backend =
-        engram_coordinator::org_secrets::OrgSecretBackend::new(meta_arc.clone(), kek.clone());
-    let mut secret_backends: Vec<Arc<dyn SecretStore>> =
-        vec![Arc::new(org_secret_backend) as Arc<dyn SecretStore>];
-    // ADR 0057 C2: the boot-env GitHub App key (if `--git-forge=github`) rides as a
-    // `StaticSecretStore` under canonical `github_app.*` names, layered AHEAD of the
-    // deployment backend. The order is load-bearing: the deployment backend (GCP SM)
-    // can't resolve the synthetic mint-key name — an empty repo + a `.` build an invalid
-    // Secret Manager id, which it maps to a `400`/`Err` that `LayeredSecretStore`
-    // PROPAGATES before reaching a later layer. A fallback placed *after* it would never
-    // be consulted and git minting would break on the coord roll. Placed first, the
-    // `github_app.*` names resolve here and never touch the deployment backend. The org
-    // store (layered first of all) still wins, so an admin-entered key takes precedence;
-    // dropping the boot env is the post-C4 cutover. The static layer holds ONLY
-    // `github_app.*`, so it can't shadow any real image/profile secret (those fall
-    // through to the deployment backend below).
-    if let Some(fallback) = github_boot_fallback(&cli)? {
-        secret_backends.push(
-            Arc::new(engram_core::traits::StaticSecretStore::new(fallback)) as Arc<dyn SecretStore>,
-        );
-    }
-    secret_backends.push(deployment_secrets);
-    let secrets: Arc<dyn SecretStore> = Arc::new(engram_core::traits::LayeredSecretStore::new(
-        secret_backends,
-    ));
+    #[cfg(not(feature = "integrations"))]
+    let secrets = deployment_secrets;
+    #[cfg(feature = "integrations")]
+    let secrets: Arc<dyn SecretStore> = {
+        let org =
+            engram_coordinator::org_secrets::OrgSecretBackend::new(meta_arc.clone(), kek.clone());
+        let mut layers: Vec<Arc<dyn SecretStore>> = vec![Arc::new(org)];
+        // Deployment backends can reject synthetic GitHub key names before a fallback runs.
+        if let Some(fallback) = github_boot_fallback(&cli)? {
+            layers.push(Arc::new(engram_core::traits::StaticSecretStore::new(
+                fallback,
+            )));
+        }
+        layers.push(deployment_secrets);
+        Arc::new(engram_core::traits::LayeredSecretStore::new(layers))
+    };
 
     // KEK + meta_arc + blob were constructed up-front so the OCI
     // auth resolver / chunk store could reference them. They flow
@@ -775,6 +786,7 @@ async fn main() -> Result<(), CoordinatorError> {
     // ADR 0057 C2: the broker carries the static mint-kind registry; engines are
     // built lazily from `services.secrets` (org store → deployment → the boot-env
     // fallback layered above), so no eager GitHub App build at boot.
+    #[cfg(feature = "integrations")]
     let integrations = engram_coordinator::integrations::IntegrationBroker::new()
         .with_remote(engram_coordinator::integrations::RemoteConnectionBroker::from_env());
 
@@ -784,16 +796,20 @@ async fn main() -> Result<(), CoordinatorError> {
     // the app-gRPC bearer on the gRPC surface).
 
     engram_coordinator::run_with_registry_and_local(
+        #[cfg(not(feature = "durability"))]
+        lifetime,
         cfg,
         services,
         host_registry,
+        #[cfg(feature = "embedded-host")]
         in_proc_local_backend.map(|b| (in_proc_host, b)),
+        #[cfg(feature = "integrations")]
         integrations,
     )
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "embedded-host"))]
 mod tests {
     use super::*;
     use engram_core::traits::Clock;

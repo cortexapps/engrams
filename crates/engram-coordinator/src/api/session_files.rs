@@ -1,5 +1,6 @@
 //! Streaming session-disk file operations (ADR 0113).
 
+use crate::availability::{acquire_live_sandbox, WakePolicy};
 use engram_core::types::sandbox::{
     SessionFileMetadata, SessionFileSpec, SessionFileStream, MAX_SESSION_FILE_BYTES,
 };
@@ -54,11 +55,13 @@ async fn active_sandbox(
     state: &SharedState,
     session_id: SessionId,
 ) -> Result<engram_core::SandboxId, ApiError> {
-    crate::api::snapshot::ensure_active(state, session_id).await?;
-    state
-        .resolve_sandbox(session_id)
-        .await
-        .ok_or_else(|| ApiError::Conflict("session has no live sandbox after resume".into()))
+    acquire_live_sandbox(
+        state,
+        session_id,
+        WakePolicy::AllowWake,
+        "session has no live sandbox after resume",
+    )
+    .await
 }
 
 pub(crate) async fn write_file_core(

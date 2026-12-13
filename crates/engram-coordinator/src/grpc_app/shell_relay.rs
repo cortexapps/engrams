@@ -1,39 +1,7 @@
-//! `ShellRelayService` over gRPC (ADR 0051 §8, Task 12).
-//!
-//! The orchestrator uses this bidi-streaming RPC to bridge a terminal
-//! session through the coordinator into the session's `ttyd` process.
-//! The first inbound frame **must** be `open { session_id }` — this
-//! replaces the WebSocket path parameter that the axum shell handler
-//! reads from the URL.  Subsequent frames map 1:1 to `ShellFrame`.
-//!
-//! The session-lifecycle contract is identical to the WS handler
-//! (`api/shell.rs`): `ensure_active` auto-resumes Idle/Evacuating
-//! sessions; `acquire_shell` non-fatally pins the sandbox against
-//! idle eviction; `proxy_shell` opens the host-agent tunnel;
-//! `release_shell` is called on every exit path.
-//!
-//! ## Teardown under tonic
-//!
-//! The WS handler (`api/shell.rs`) calls `release_shell` synchronously
-//! after its bridge future resolves.  Tonic *drops* the server-side
-//! future when the client disconnects, which means `release_shell`
-//! cannot be `await`ed inside the `Drop` of a guard.  We solve this
-//! with a RAII guard whose `Drop` impl spawns a detached task that
-//! performs the async release.  On the normal (non-cancel) exit path
-//! the explicit `release_shell` call is made before the guard goes out
-//! of scope, so the guard's `Drop` is a no-op (it checks the flag).
-//!
-//! ```text
-//!   open frame received
-//!     → ensure_active
-//!     → registry.get (→ Conflict if no sandbox)
-//!     → acquire_shell (warn-and-continue on failure)
-//!     → proxy_shell (→ Unavailable on failure, release + close)
-//!     → pump loop (b2t || t2b, select!)
-//!     → explicit release_shell
-//!   [drop of ShellLeaseGuard is a no-op because released=true]
-//! ```
+//! A shell opens with a session ID. Resolve its current sandbox before
+//! taking the idle eviction pin. On cancellation the guard releases the pin.
 
+use crate::availability::{acquire_live_sandbox, WakePolicy};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -85,24 +53,15 @@ impl app::shell_relay_service_server::ShellRelayService for AppShellRelayService
         let session_id = parse_session_id(&session_id_str)?;
 
         // ---- 2. Session lifecycle: ensure active (auto-resume Idle) --
-        crate::api::snapshot::ensure_active(&self.state, session_id)
-            .await
-            .map_err(into_status)?;
-
-        // ADR 0047: PG is the routing authority — resolve the bound sandbox
-        // from the session row (works on any replica), not the removed
-        // in-memory registry.
-        let sandbox_id = self
-            .state
-            .resolve_sandbox(session_id)
-            .await
-            .ok_or_else(|| {
-                into_status(crate::error::ApiError::Conflict(
-                    "session has no live sandbox after auto-resume; \
-                 try again or `engram session resume <id>` and retry"
-                        .into(),
-                ))
-            })?;
+        let sandbox_id = acquire_live_sandbox(
+            &self.state,
+            session_id,
+            WakePolicy::AllowWake,
+            "session has no live sandbox after auto-resume; \
+                 try again or `engram session resume <id>` and retry",
+        )
+        .await
+        .map_err(into_status)?;
 
         // ---- 3. Pin against idle eviction (ADR 0073: a PG column the
         // idle detector reads; no host RPC, no refcount) ---------------

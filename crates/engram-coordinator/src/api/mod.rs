@@ -4,37 +4,25 @@ use axum::Router;
 
 use crate::state::SharedState;
 
-// `pub(crate)`: the live-migration regression test (issue #208) drives
-// the real `teleport_session` handler to prove HTTP cancellation no
-// longer abandons the verb.
 pub(crate) mod admin;
 pub mod auth;
 pub(crate) mod enabled_images;
-// `pub`: ADR 0051's app-gRPC service and ADR 0103's co-simulator both call
-// the transport-agnostic exec core. The latter composes the real coordinator
-// persistence path with the real host/guest exec boundary.
 pub(crate) mod events;
 pub mod exec;
+#[cfg(feature = "integrations")]
 pub(crate) mod forge;
-// ADR 0021 P1.5a retired `mod harnesses;` — the harness_packs
-// registry doesn't exist anymore (the harness is an image property
-// baked at image-bake time).
 mod health;
-// `pub`: ADR 0084 P1b live-PG tests (`enable_reuse_live_pg`,
-// `enable_jobs_live_pg`) drive `claim_capture_job` directly (in-process,
-// no HTTP) to simulate a host claiming + executing a capture job without
-// standing up a real host-agent.
 pub mod host_http;
 pub(crate) mod hosts;
+#[cfg(feature = "harness")]
 pub(crate) mod interrupt;
+#[cfg(feature = "harness")]
 pub(crate) mod prompt;
 pub(crate) mod registries;
 pub(crate) mod session_files;
-// `pub(crate)`: `boot_materializer` (ADR 0116) reuses the slot/harness
-// resolvers (`resolve_selected_skills`, `resolve_harness_mount`, …) from
-// outside `api`.
 pub(crate) mod sessions;
 pub(crate) mod sessions_inspect;
+#[cfg(feature = "durability")]
 pub mod snapshot;
 pub(crate) mod storage;
 pub(crate) mod upload;
@@ -53,19 +41,27 @@ pub fn router(state: SharedState) -> Router {
     // ADR 0031 internal control-plane: host → coord ingestion. Machine
     // traffic authenticated by the deployment bearer (`require_bearer`).
     // pause/resume live here (not a human surface) behind the same bearer.
-    let internal = Router::new()
+    let internal = Router::new();
+    #[cfg(feature = "durability")]
+    let internal = internal
         // In-place freeze / unfreeze for orchestrators that do not use app-gRPC.
         .route("/admin/sessions/{id}/pause", post(admin::pause_session))
-        .route("/admin/sessions/{id}/resume", post(admin::resume_session))
-        .route("/hosts/register", post(host_http::register))
-        .route("/hosts/{id}/heartbeat", post(host_http::heartbeat))
+        .route("/admin/sessions/{id}/resume", post(admin::resume_session));
+    let internal = internal
+        .route(&FLEET.host_path("register"), post(host_http::register))
+        .route(
+            &FLEET.host_path("{id}/heartbeat"),
+            post(host_http::heartbeat),
+        )
         // ADR 0116 A-D2: the host's SIGTERM-ladder handoff belt (the
         // operator's authoritative declaration rides app-gRPC instead).
-        .route("/hosts/{id}/handoff", post(host_http::handoff))
-        .route(
-            "/hosts/{id}/sessions/{session_id}/sandboxes/{sandbox_id}/credential-control",
-            post(forge::forge_forward),
-        )
+        .route("/hosts/{id}/handoff", post(host_http::handoff));
+    #[cfg(feature = "integrations")]
+    let internal = internal.route(
+        "/hosts/{id}/sessions/{session_id}/sandboxes/{sandbox_id}/credential-control",
+        post(forge::forge_forward),
+    );
+    let internal = internal
         .route(
             "/hosts/{id}/sessions/{session_id}/sandboxes/{sandbox_id}/upload",
             post(upload::upload_forward),
@@ -86,24 +82,28 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/hosts/{id}/sandboxes/{sandbox_id}/owner",
             get(host_http::sandbox_owner),
-        )
+        );
+    #[cfg(feature = "integrations")]
+    let internal = internal
         // WS4: the egress proxy re-mints a near-expiry inject credential.
         .route(
             "/hosts/{id}/sessions/{session_id}/inject/refresh",
             post(host_http::refresh_inject),
-        )
-        .route(
-            "/sessions/{id}/harness-events",
-            post(host_http::harness_event_ingest),
-        )
-        .route(
-            "/sessions/{id}/integration-asset",
-            post(host_http::integration_asset_ingest),
-        )
-        .layer(middleware::from_fn_with_state(
-            auth_state,
-            auth::require_bearer,
-        ));
+        );
+    #[cfg(feature = "harness")]
+    let internal = internal.route(
+        "/sessions/{id}/harness-events",
+        post(host_http::harness_event_ingest),
+    );
+    #[cfg(feature = "integrations")]
+    let internal = internal.route(
+        "/sessions/{id}/integration-asset",
+        post(host_http::integration_asset_ingest),
+    );
+    let internal = internal.layer(middleware::from_fn_with_state(
+        auth_state,
+        auth::require_bearer,
+    ));
 
     // `/healthz` + `/readyz` stay at root so k8s + the GCP LB health
     // checks don't have to know the `/api/v1` prefix.
@@ -113,3 +113,10 @@ pub fn router(state: SharedState) -> Router {
         .nest("/api/v1", internal)
         .with_state(state)
 }
+
+const FLEET: engram_protocol::heartbeat::FleetCapabilities =
+    engram_protocol::heartbeat::FleetCapabilities {
+        durability: cfg!(feature = "durability"),
+        harness: cfg!(feature = "harness"),
+        integrations: cfg!(feature = "integrations"),
+    };

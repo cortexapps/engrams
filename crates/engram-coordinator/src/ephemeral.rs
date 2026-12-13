@@ -1,0 +1,135 @@
+//! Ephemeral sessions keep their original VM until teardown.
+use crate::{state::SharedState, CoordinatorError};
+use chrono::TimeDelta;
+use engram_core::{types::session_op::OpKind, SessionState};
+
+pub fn maximum_lifetime() -> Result<TimeDelta, CoordinatorError> {
+    std::env::var("ENGRAM_MAX_LIFETIME_SECS")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .and_then(TimeDelta::try_seconds)
+        .ok_or_else(|| {
+            CoordinatorError::Config(
+                "ENGRAM_MAX_LIFETIME_SECS must be a positive duration for ephemeral sessions"
+                    .into(),
+            )
+        })
+}
+
+pub(crate) fn spawn(state: SharedState, limit: TimeDelta) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = engram_core::periodic(std::time::Duration::from_secs(5));
+        loop {
+            timer.tick().await;
+            if let Err(error) = run_once(&state, limit).await {
+                tracing::error!(%error,"ephemeral session scan failed");
+            }
+        }
+    })
+}
+
+async fn run_once(state: &SharedState, limit: TimeDelta) -> Result<(), engram_core::MetaError> {
+    let now = state.services.clock.now_utc();
+    let meta = &state.services.meta;
+    let mut due = meta
+        .sessions_due_for_teardown(
+            now.checked_sub_signed(limit)
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
+        )
+        .await?;
+    due.sort_unstable();
+    for id in due {
+        if let Err(error) = crate::session_ops::enqueue(
+            state,
+            id,
+            OpKind::Destroy,
+            serde_json::json!({}),
+            Some("destroy"),
+        )
+        .await
+        {
+            tracing::error!(%id,%error,"could not enqueue session teardown");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn require_live(
+    state: &SharedState,
+    id: engram_core::SessionId,
+) -> Result<(), crate::error::ApiError> {
+    let session = state.services.meta.get_session(id).await?;
+    if session.status == SessionState::Active && session.sandbox_id.is_some() {
+        Ok(())
+    } else {
+        Err(crate::error::ApiError::Conflict(
+            "session has no live VM".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::{
+        session::SessionMode, traits::MetadataStore, BindingDisposition, SandboxId, SessionSpec,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn expiry_survives_restart_and_concurrent_scans() {
+        let clock = engram_sim::ManualClock::new();
+        let meta = engram_sim::SimMetadataStore::new(
+            clock.clone(),
+            Arc::new(engram_sim::SimEntropy::seeded(1)),
+        );
+        let state = crate::test_support::sim_state(meta.clone(), clock.clone());
+        let id = meta
+            .create_session(SessionSpec {
+                image: "example:v1".into(),
+                mode: SessionMode::DevVm,
+            })
+            .await
+            .unwrap();
+        let limit = TimeDelta::seconds(10);
+        clock.advance(Duration::from_secs(60));
+        meta.transition_session_created(id, SandboxId::new())
+            .await
+            .unwrap();
+        meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+            .await
+            .unwrap();
+        let started = state.services.clock.now_utc();
+        clock.advance(Duration::from_secs(9));
+        run_once(&state, limit).await.unwrap();
+        assert!(meta.with_db(|db| db.session_ops.is_empty()));
+        let restarted = crate::test_support::sim_state(meta.clone(), clock.clone());
+        clock.advance(Duration::from_secs(1));
+        let (a, b) = tokio::join!(run_once(&state, limit), run_once(&restarted, limit));
+        a.unwrap();
+        b.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !meta.get_session(id).await.unwrap().status.is_terminal() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let ended = state.services.clock.now_utc();
+        clock.advance(Duration::from_secs(10));
+        run_once(&restarted, limit).await.unwrap();
+        let session = meta.get_session(id).await.unwrap();
+        assert_eq!(session.first_active_at, Some(started));
+        assert_eq!(session.terminated_at, Some(ended));
+        assert!(session.sandbox_id.is_none());
+        assert_eq!(
+            meta.with_db(|db| db
+                .session_ops
+                .values()
+                .map(|op| op.kind)
+                .collect::<Vec<_>>()),
+            vec![OpKind::Destroy]
+        );
+    }
+}

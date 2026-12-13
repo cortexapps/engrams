@@ -614,6 +614,12 @@ pub struct Session {
     /// than by the last state transition.
     #[serde(default)]
     pub last_event_at: Option<DateTime<Utc>>,
+    /// The first successful activation. Queue time is excluded.
+    #[serde(default)]
+    pub first_active_at: Option<DateTime<Utc>>,
+    /// The first terminal transition, independent of host cleanup.
+    #[serde(default)]
+    pub terminated_at: Option<DateTime<Utc>>,
     /// ADR 0074 parking ladder: which rung this session's sandbox is
     /// currently parked at. `0` = not parked (normal). `1` = nominated
     /// for eviction (still Active, cancellable). `2` = parked-paused
@@ -641,6 +647,14 @@ pub struct Session {
     /// map and does not validate it again.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+impl Session {
+    pub fn due_for_teardown(&self, cutoff: DateTime<Utc>) -> bool {
+        self.status == SessionState::Unreachable
+            || (self.status == SessionState::Active
+                && self.first_active_at.is_some_and(|t| t <= cutoff))
+    }
 }
 
 #[cfg(test)]
@@ -1086,6 +1100,8 @@ mod tests {
             created_at: Utc::now(),
             last_active_at: Utc::now(),
             last_event_at: Some(Utc::now()),
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,

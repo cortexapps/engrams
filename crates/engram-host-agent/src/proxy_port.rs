@@ -37,8 +37,8 @@ const READ_CHUNK: usize = 64 * 1024;
 /// ADR 0066: open a raw-byte tunnel to the guest's `127.0.0.1:target_port` via
 /// the in-guest agentd relay. `stream` is a fresh vsock connection to the relay
 /// listener (from `SandboxBackend::open_guest_stream`); we send the
-/// [`RelayConnect`](engram_harness_proto::RelayConnect) header and read the
-/// [`RelayAck`](engram_harness_proto::RelayAck) — so a dev server that isn't
+/// [`RelayConnect`](engram_transport::relay::RelayConnect) header and read the
+/// [`RelayAck`](engram_transport::relay::RelayAck) — so a dev server that isn't
 /// listening surfaces as a synchronous error (a clean 502), preserving ADR
 /// 0064's fail-fast contract — then splice through the unchanged pump. The
 /// guest reaches loopback-bound dev servers a direct dial_ip dial cannot.
@@ -54,8 +54,8 @@ pub async fn open_vsock_tunnel_at(
 
 /// The ADR 0066 relay handshake, on its own.
 ///
-/// Sends [`RelayConnect`](engram_harness_proto::RelayConnect) and awaits the
-/// [`RelayAck`](engram_harness_proto::RelayAck), returning the same stream now
+/// Sends [`RelayConnect`](engram_transport::relay::RelayConnect) and awaits the
+/// [`RelayAck`](engram_transport::relay::RelayAck), returning the same stream now
 /// positioned at the first spliced byte. A NAK becomes a synchronous error, so
 /// a dev server that is not listening surfaces as a clean failure rather than a
 /// connection that dies on first read.
@@ -69,13 +69,13 @@ pub async fn relay_connect(
     mut stream: HarnessByteStream,
     target_port: u16,
 ) -> Result<HarnessByteStream, SandboxError> {
-    engram_harness_proto::write_msg(
+    engram_transport::relay::write_msg(
         &mut stream,
-        &engram_harness_proto::RelayConnect { target_port },
+        &engram_transport::relay::RelayConnect { target_port },
     )
     .await
     .map_err(|e| SandboxError::Vm(format!("proxy_port: write relay header: {e}").into()))?;
-    let ack: engram_harness_proto::RelayAck = engram_harness_proto::read_msg(&mut stream)
+    let ack: engram_transport::relay::RelayAck = engram_transport::relay::read_msg(&mut stream)
         .await
         .map_err(|e| SandboxError::Vm(format!("proxy_port: read relay ack: {e}").into()))?;
     if !ack.ok {
@@ -120,7 +120,7 @@ impl engram_egress_proxy::GuestPortDialer for BackendGuestPortDialer {
     ) -> std::io::Result<Box<dyn engram_egress_proxy::TunnelStream>> {
         let stream = self
             .sandbox
-            .open_guest_stream(sandbox_id, engram_harness_proto::PROXY_PORT_VSOCK_PORT)
+            .open_guest_stream(sandbox_id, engram_transport::relay::PROXY_PORT_VSOCK_PORT)
             .await
             .map_err(|e| std::io::Error::other(format!("open guest stream: {e}")))?
             .ok_or_else(|| {
@@ -392,12 +392,14 @@ mod tests {
     async fn open_vsock_tunnel_at_round_trips_after_ack() {
         let (host_end, mut agentd) = tokio::io::duplex(4096);
         let fake = tokio::spawn(async move {
-            let hdr: engram_harness_proto::RelayConnect =
-                engram_harness_proto::read_msg(&mut agentd).await.unwrap();
+            let hdr: engram_transport::relay::RelayConnect =
+                engram_transport::relay::read_msg(&mut agentd)
+                    .await
+                    .unwrap();
             assert_eq!(hdr.target_port, 3000);
-            engram_harness_proto::write_msg(
+            engram_transport::relay::write_msg(
                 &mut agentd,
-                &engram_harness_proto::RelayAck {
+                &engram_transport::relay::RelayAck {
                     ok: true,
                     error: None,
                 },
@@ -440,11 +442,13 @@ mod tests {
     async fn open_vsock_tunnel_at_errors_on_nak() {
         let (host_end, mut agentd) = tokio::io::duplex(4096);
         let fake = tokio::spawn(async move {
-            let _: engram_harness_proto::RelayConnect =
-                engram_harness_proto::read_msg(&mut agentd).await.unwrap();
-            engram_harness_proto::write_msg(
+            let _: engram_transport::relay::RelayConnect =
+                engram_transport::relay::read_msg(&mut agentd)
+                    .await
+                    .unwrap();
+            engram_transport::relay::write_msg(
                 &mut agentd,
-                &engram_harness_proto::RelayAck {
+                &engram_transport::relay::RelayAck {
                     ok: false,
                     error: Some("connection refused".into()),
                 },

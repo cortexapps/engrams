@@ -2451,6 +2451,7 @@ dependencies = [
  "engram-harness-proto",
  "engram-heap-profile",
  "engram-host-agent",
+ "engram-host-core",
  "engram-kms-aws",
  "engram-mount-manifest",
  "engram-oci",
@@ -2937,13 +2938,16 @@ dependencies = [
  "engram-harness-proto",
  "engram-protocol",
  "engram-storage-local",
+ "engram-telemetry",
  "libc",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "workspace-hack",
 ]
@@ -3452,6 +3456,8 @@ name = "engram-transport"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bincode",
+ "serde",
  "tokio",
  "tokio-vsock",
  "tracing",

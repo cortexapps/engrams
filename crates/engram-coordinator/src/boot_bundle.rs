@@ -34,7 +34,7 @@ use crate::error::ApiError;
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Everything [`crate::session_boot::boot_on_reserved_host`] and
-/// `prepare_inner` need from an enabled image, resolved ONCE per bake (or
+/// `prepare_boot` need from an enabled image, resolved ONCE per bake (or
 /// per TTL/NOTIFY refresh) instead of per create.
 pub(crate) struct BootBundle {
     /// The row snapshot as of the last fill. Always the `_any` (soft-delete-
@@ -211,7 +211,7 @@ impl BootBundleCache {
 #[cfg(test)]
 // tests drive a live system; wall clock/OS entropy here is input, not a decision source (ADR 0098 D1)
 #[allow(clippy::disallowed_methods)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use async_trait::async_trait;
@@ -237,7 +237,7 @@ mod tests {
         .unwrap()
     }
 
-    fn test_enabled_image(snapshot_id: engram_core::types::SnapshotId) -> EnabledImage {
+    pub(crate) fn test_enabled_image(snapshot_id: engram_core::types::SnapshotId) -> EnabledImage {
         EnabledImage {
             id: uuid::Uuid::new_v4(),
             image_uri: "localhost:5001/demo:test".into(),
@@ -255,7 +255,7 @@ mod tests {
         }
     }
 
-    fn test_snapshot(id: engram_core::types::SnapshotId) -> SnapshotRecord {
+    pub(crate) fn test_snapshot(id: engram_core::types::SnapshotId) -> SnapshotRecord {
         SnapshotRecord {
             id,
             session_id: None,

@@ -99,7 +99,8 @@ use engram_core::types::BindingDisposition;
 use engram_core::SessionId;
 use tokio::sync::Notify;
 
-use crate::api::snapshot::ResumeFit;
+#[cfg(feature = "durability")]
+use crate::durability::ResumeFit;
 use crate::state::{SessionEvent, SharedState};
 
 #[derive(Clone, Debug)]
@@ -272,8 +273,12 @@ pub async fn run_once(
     }
 
     let mut summary = RunSummary::default();
-    'classes: for class in partition_queue(queued) {
+    for class in partition_queue(queued) {
         for q in class {
+            #[cfg(not(feature = "durability"))]
+            if q.origin == QueueOrigin::Resume {
+                return Err("queued resume requires session durability".into());
+            }
             // Timeouts are checked first so a stuck head is failed out
             // rather than blocking its class forever.
             let now = state.services.clock.now_utc();
@@ -331,6 +336,9 @@ pub async fn run_once(
                         }
                     }
                 }
+                #[cfg(not(feature = "durability"))]
+                QueueOrigin::Resume => unreachable!("checked before placement"),
+                #[cfg(feature = "durability")]
                 QueueOrigin::Resume => {
                     // Only dequeue when a host actually FITS this session's
                     // budget (R3 #722) — otherwise leave it queued (don't
@@ -349,7 +357,7 @@ pub async fn run_once(
                             break;
                         }
                         ResumeCapacity::NoHost => {
-                            break 'classes;
+                            return Ok(summary);
                         }
                         ResumeCapacity::Error => {
                             summary.errored += 1;
@@ -466,7 +474,7 @@ async fn place_create(state: &SharedState, q: &QueuedSession) -> PlaceOutcome {
             None
         }
     };
-    // ADR 0068: same derivation `prepare_inner` uses for a live create —
+    // ADR 0068: same derivation `placement_for_create` uses for a live create —
     // the enabled image's base snapshot carrying a memory manifest means
     // this create needs the FC UFFD substrate. Tolerant lookup (mirrors
     // `prepare_from_row`): a transient PG hiccup or a since-disabled
@@ -572,6 +580,7 @@ async fn place_create(state: &SharedState, q: &QueuedSession) -> PlaceOutcome {
 /// verb's own (`resume_context` + `resume_fit`, from the snapshot it
 /// restores), so the scanner never dequeues a session that the resume
 /// would queue again.
+#[cfg(feature = "durability")]
 async fn resume_has_capacity(state: &SharedState, q: &QueuedSession) -> ResumeCapacity {
     let latest = match state
         .services
@@ -586,9 +595,9 @@ async fn resume_has_capacity(state: &SharedState, q: &QueuedSession) -> ResumeCa
             return ResumeCapacity::Error;
         }
     };
-    let ctx = crate::api::snapshot::resume_context(state, &q.session, latest.as_ref()).await;
+    let ctx = crate::durability::resume_context(state, &q.session, latest.as_ref()).await;
     let now = state.services.clock.now_utc();
-    match crate::api::snapshot::resume_fit(state, &ctx, now).await {
+    match crate::durability::resume_fit(state, &ctx, now).await {
         ResumeFit::Fits => ResumeCapacity::Fits,
         ResumeFit::NoFit => ResumeCapacity::NoFit,
         ResumeFit::NoHost => ResumeCapacity::NoHost,
@@ -603,6 +612,7 @@ async fn resume_has_capacity(state: &SharedState, q: &QueuedSession) -> ResumeCa
 /// The resume-origin re-queue check's verdict (R3 #722). Distinguishes a
 /// per-session capacity miss (stay queued, try other classes) from a
 /// fleet-wide stall (global stop).
+#[cfg(feature = "durability")]
 enum ResumeCapacity {
     /// A schedulable host FITS this session's budget — dequeue and resume.
     Fits,
@@ -619,6 +629,7 @@ enum ResumeCapacity {
 /// resume op (ADR 0079 — the op executor owns the pipeline). The resume
 /// verb owns its own placement + re-queues the session if it hits no
 /// capacity (ADR 0048 C7), so this is self-correcting.
+#[cfg(feature = "durability")]
 async fn dequeue_resume(state: &SharedState, q: &QueuedSession) {
     let session_id = q.session.id;
     match state
@@ -886,6 +897,8 @@ mod tests {
                 created_at: Utc::now(),
                 last_active_at: Utc::now(),
                 last_event_at: None,
+                first_active_at: None,
+                terminated_at: None,
                 park_rung: 0,
                 parked_at: None,
                 suggested_title: None,

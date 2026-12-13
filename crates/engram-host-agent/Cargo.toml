@@ -32,6 +32,12 @@ path = "src/lib.rs"
 name = "engram-host-agent"
 path = "src/main.rs"
 
+[features]
+default = ["durability","harness","integrations"]
+durability = []
+harness = ["engram-host-core/harness"]
+integrations = ["engram-egress-proxyd/integrations"]
+
 [dependencies]
 engram-heap-profile.workspace = true
 engram-tls.workspace = true
@@ -119,6 +125,7 @@ libublk = "0.4.8"
 io-uring = "0.7"
 
 [dev-dependencies]
+engram-host-core = {workspace=true,features=["harness"]}
 engram-uffd-handler.workspace = true
 # ADR 0121: test harnesses run a REAL egress daemon as an in-process task.
 engram-egress-proxyd.workspace = true

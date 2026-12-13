@@ -63,7 +63,7 @@ impl app::mount_catalog_service_server::MountCatalogService for AppMountCatalogS
 
         // A catalog name may not shadow a fleet (baked admin) bundle — the
         // resolver treats `fleet_stamp ∪ catalog` as one flat name namespace.
-        let fleet = crate::api::sessions::fleet_bundle_catalog(&self.state)
+        let fleet = crate::workload::mounts::fleet_bundle_catalog(&self.state)
             .await
             .map_err(into_status)?;
         if fleet.contains_key(&name) {

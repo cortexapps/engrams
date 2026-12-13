@@ -5,9 +5,11 @@ use dashmap::DashMap;
 use engram_core::types::{ExecRusage, SessionState};
 use engram_core::{HostId, SandboxId, SessionId, SnapshotId};
 use engram_harness_proto::{FileChange, HarnessEvent};
-use engram_host_agent::harness::{EventSink, HarnessHub};
+#[cfg(any(feature = "harness", test))]
+use engram_host_core::harness::{EventSink, HarnessHub};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+#[cfg(any(feature = "harness", test))]
 use tracing::Instrument as _;
 
 use crate::config::CoordinatorConfig;
@@ -867,7 +869,8 @@ pub enum RunInterruptCause {
 
 /// The delivery identity the host hub forwards with a sequenced harness
 /// event (ADR 0123 C4): one type on both sides of the wire.
-pub use engram_host_agent::harness::EventDelivery;
+#[cfg(any(feature = "harness", test))]
+pub use engram_host_core::harness::EventDelivery;
 
 /// Buffered [`AppState::op_finished`] ids per waiter before it lags.
 const OP_FINISHED_CAPACITY: usize = 1024;
@@ -880,6 +883,7 @@ pub struct AppState {
     /// to clone (`Arc` clone), so handlers freely take a reference and
     /// the listener task takes its own.
     pub events: Arc<SessionEventBus>,
+    #[cfg(any(feature = "harness", test))]
     harness_event_writer: Arc<HarnessEventWriter>,
     /// Multi-host routing layer. In `--mode=all` this has exactly one
     /// entry registered at startup (the local backend, wrapped in
@@ -900,6 +904,7 @@ pub struct AppState {
     /// this; multi-host production will additionally accept inbound
     /// harness connections off a real vsock listener wired through
     /// the same hub.
+    #[cfg(any(feature = "harness", test))]
     pub harness_hub: Arc<HarnessHub>,
     /// Issue #535 (a): per-enabled-image manifest/snapshot/budget cache +
     /// the fleet bundle-catalog cache, invalidated by `pg_listener` on
@@ -943,8 +948,10 @@ pub struct AppState {
     /// `run_with_registry_and_local`; empty in tests and when `--git-forge`
     /// is unset (the forge endpoints then 501). Kept here rather than on
     /// `Services` so the many test `Services` literals don't need touching.
+    #[cfg(feature = "integrations")]
     pub integrations: crate::integrations::IntegrationBroker,
     /// ADR 0106: shared provider registry, sealed store, and active flow owner.
+    #[cfg(feature = "integrations")]
     pub oauth: Arc<crate::oauth::OAuthManager>,
     // ADR 0051: the per-user auth runtime (`auth: Option<Arc<AuthRuntime>>`)
     // is removed. The coordinator no longer resolves human principals — the
@@ -989,36 +996,33 @@ impl AppState {
         host_registry: Arc<HostRegistry>,
     ) -> Self {
         let events = Arc::new(SessionEventBus::default());
-        // ADR 0073: the coordinator's own hub replays remote-host events
-        // (emit_external) and serves mode=all in-process attaches. Its
-        // binding records live under the coordinator's local state dir —
-        // ephemeral per process is correct here: mode=all sandboxes
-        // (Process backend) do not survive a coordinator restart, so
-        // there are no survivor re-dials for a fresh store to validate.
-        let bindings_dir =
-            std::env::temp_dir().join(format!("engram-coord-bindings-{}", std::process::id()));
-        let bindings = engram_host_agent::bindings::BindingStore::open(bindings_dir)
-            .expect("open coordinator binding store");
-        // Created before the hub: the harness event sink wakes the
-        // outbox shim on attach signals (ADR 0108 A3).
         let outbox_wake = Arc::new(tokio::sync::Notify::new());
-        let harness_event_writer = Arc::new(HarnessEventWriter {
-            events: events.clone(),
-            meta: services.meta.clone(),
-            clock: services.clock.clone(),
-            outbox_wake: outbox_wake.clone(),
-            last_kind: DashMap::new(),
-        });
-        let harness_hub = Arc::new(HarnessHub::new(
-            harness_event_writer.clone().sink(),
-            bindings,
-        ));
+        #[cfg(any(feature = "harness", test))]
+        let (harness_hub, harness_event_writer) = {
+            let bindings_dir =
+                std::env::temp_dir().join(format!("engram-coord-bindings-{}", std::process::id()));
+            let bindings = engram_host_core::bindings::BindingStore::open(bindings_dir)
+                .expect("open coordinator binding store");
+            let harness_event_writer = Arc::new(HarnessEventWriter {
+                events: events.clone(),
+                meta: services.meta.clone(),
+                clock: services.clock.clone(),
+                outbox_wake: outbox_wake.clone(),
+                last_kind: DashMap::new(),
+            });
+            let harness_hub = Arc::new(HarnessHub::new(
+                harness_event_writer.clone().sink(),
+                bindings,
+            ));
+            (harness_hub, harness_event_writer)
+        };
         let reconciler =
             crate::reconcile::Reconciler::new(crate::reconcile::grace_ticks_from_env());
         let boot_bundles = Arc::new(crate::boot_bundle::BootBundleCache::new(
             services.clock.clone(),
         ));
         Self {
+            #[cfg(feature = "integrations")]
             oauth: crate::oauth::OAuthManager::new(
                 services.meta.clone(),
                 services.kek.clone(),
@@ -1030,7 +1034,9 @@ impl AppState {
             services,
             events,
             host_registry,
+            #[cfg(any(feature = "harness", test))]
             harness_hub,
+            #[cfg(any(feature = "harness", test))]
             harness_event_writer,
             boot_bundles,
             // ADR 0073: local fast-path wake for the outbox delivery
@@ -1042,6 +1048,7 @@ impl AppState {
             harness_listen_addr: parking_lot::Mutex::new(None),
             reconciler,
             preview_conns: Arc::new(PreviewConnLimiter::from_env()),
+            #[cfg(feature = "integrations")]
             integrations: crate::integrations::IntegrationBroker::new(),
             shutdown_tx: tokio::sync::watch::channel(false).0,
             heartbeat_fleet: Default::default(),
@@ -1088,17 +1095,27 @@ impl AppState {
     /// `services.host` land on the same hub that
     /// `lib.rs::set_harness_sink` plumbs vsock dials into. Used by
     /// `--mode=all`'s startup wiring after AppState is built.
+    #[cfg(feature = "embedded-host")]
     pub fn register_local_host(
         &self,
         host_id: engram_core::HostId,
         sandbox: Arc<dyn engram_core::traits::SandboxBackend>,
     ) {
+        #[cfg(feature = "harness")]
         let client: Arc<dyn engram_core::traits::HostClient> =
             Arc::new(engram_host_agent::LocalHostClient::new(
                 sandbox,
                 self.harness_hub.clone(),
                 engram_host_agent::IdleEvictionHarness::default(),
             ));
+        #[cfg(not(feature = "harness"))]
+        let client = Arc::new(engram_host_agent::LocalHostClient::plain(
+            sandbox,
+            engram_host_agent::bindings::BindingStore::open(
+                std::env::temp_dir().join(format!("engram-coord-bindings-{}", std::process::id())),
+            )
+            .expect("open local bindings"),
+        ));
         self.host_registry.register(host_id, client);
     }
 
@@ -1325,6 +1342,7 @@ pub type SharedState = Arc<AppState>;
 
 /// Persist a remote harness event and publish it. Delivery metadata advances
 /// readiness and supplies the durable replay key. Errors reach the HTTP caller.
+#[cfg(any(feature = "harness", test))]
 pub async fn emit_harness_event(
     state: &SharedState,
     session_id: SessionId,
@@ -1364,6 +1382,7 @@ fn harness_event_sink(
 /// A step span under the current `coord.ingest_harness_event` span, or no
 /// span when the ingest has none (an unsampled chunk), so that the steps
 /// of an untraced event do not become root spans.
+#[cfg(any(feature = "harness", test))]
 macro_rules! ingest_step_span {
     ($name:literal) => {
         if tracing::Span::current().is_disabled() {
@@ -1374,6 +1393,7 @@ macro_rules! ingest_step_span {
     };
 }
 
+#[cfg(any(feature = "harness", test))]
 struct HarnessEventWriter {
     events: Arc<SessionEventBus>,
     meta: Arc<dyn engram_core::traits::MetadataStore>,
@@ -1382,6 +1402,7 @@ struct HarnessEventWriter {
     last_kind: DashMap<SessionId, &'static str>,
 }
 
+#[cfg(any(feature = "harness", test))]
 impl HarnessEventWriter {
     /// The hub's sink. An append failure is returned, not logged: the hub
     /// withholds the acknowledgement and drops the connection, so the
@@ -1393,7 +1414,7 @@ impl HarnessEventWriter {
                 writer
                     .emit(session, event, delivery)
                     .await
-                    .map_err(|e| engram_host_agent::harness::SinkError(e.to_string()))
+                    .map_err(|e| engram_host_core::harness::SinkError(e.to_string()))
             })
         })
     }
@@ -1767,6 +1788,7 @@ impl HarnessEventWriter {
 /// `jsonb` rejects NUL outright (SQLSTATE 22P05) — see the caller in
 /// `harness_event_sink`; guest tool output is the only producer of NULs
 /// in practice, but the sweep is total so no future field regresses.
+#[cfg(any(feature = "harness", test))]
 fn strip_jsonb_nul(v: &mut serde_json::Value) -> bool {
     use serde_json::Value;
     match v {
@@ -2444,6 +2466,7 @@ pub(crate) mod tests {
     /// (`api::snapshot`, `api::prompt`, …) share `pub(crate)` fns fine, so
     /// this retires what used to be a per-file ~60-line copy of the same
     /// wiring (finding #4, PR #556 review).
+    #[cfg(any(feature = "durability", feature = "harness"))]
     pub(crate) fn build_state_for_session(
         session: Session,
     ) -> (
@@ -2507,6 +2530,7 @@ pub(crate) mod tests {
     /// backend is the post-capture settle window and correctly refuses
     /// to ascend — a fixture with a phantom `SandboxId::new()` models
     /// THAT, not the live nomination window.
+    #[cfg(feature = "durability")]
     pub(crate) async fn bind_live_sandbox(
         state: &crate::state::SharedState,
         mini: &Arc<MiniMeta>,
@@ -3647,6 +3671,8 @@ pub(crate) mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -3701,6 +3727,8 @@ pub(crate) mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -3823,6 +3851,8 @@ pub(crate) mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -3883,6 +3913,8 @@ pub(crate) mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,

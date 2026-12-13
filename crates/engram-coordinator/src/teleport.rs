@@ -5,9 +5,10 @@
 //! phase is the recovery cursor. An op step marker never replaces that row.
 
 use crate::error::ApiError;
+use crate::retirement::PlanReport;
 use crate::session_ops::{OpCtx, OpOutcome};
 use crate::state::{SessionEvent, SharedState};
-use engram_core::types::host::{HostStatus, RetirementGrant};
+use engram_core::types::host::HostStatus;
 use engram_core::types::session_op::{OpKind, OpState};
 use engram_core::types::snapshot::{SnapshotMetadata, SnapshotRecord};
 use engram_core::types::teleport::TeleportSettle;
@@ -50,26 +51,7 @@ pub async fn run_once(
     cfg: &TeleportConfig,
     state: &SharedState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for host in state.services.meta.list_retiring_hosts().await? {
-        plan_host_teleports_with_limit(
-            state,
-            host.id,
-            TeleportReason::RetireHost,
-            cfg.max_open_per_dest,
-        )
-        .await;
-        if matches!(
-            state
-                .services
-                .meta
-                .grant_host_retirement(host.id, state.services.clock.now_utc())
-                .await?,
-            RetirementGrant::Granted
-        ) {
-            tracing::info!(host_id=%host.id,"host retirement granted");
-            metrics::counter!("engram_host_retirement_granted_total").increment(1);
-        }
-    }
+    crate::retirement::run_once(state, cfg.max_open_per_dest).await?;
     for row in state.services.meta.list_open_teleports().await? {
         if !state
             .services
@@ -89,12 +71,6 @@ pub async fn run_once(
     }
     Ok(())
 }
-#[derive(Default)]
-pub(crate) struct PlanReport {
-    pub planned: Vec<SessionId>,
-    pub descended: Vec<SessionId>,
-    pub skipped: u32,
-}
 pub(crate) async fn plan_host_teleports(
     state: &SharedState,
     host: HostId,
@@ -108,7 +84,7 @@ pub(crate) async fn plan_host_teleports(
     )
     .await
 }
-async fn plan_host_teleports_with_limit(
+pub(crate) async fn plan_host_teleports_with_limit(
     state: &SharedState,
     host: HostId,
     reason: TeleportReason,
@@ -462,7 +438,7 @@ mod steps {
                 .trim_start_matches("https://");
             let hostname = hostpart.rsplit_once(':').map_or(hostpart, |(h, _)| h);
             let peer_addr = format!("{hostname}:{}", presetup.peer_port);
-            let base = crate::api::snapshot::base_manifests_for_image(state, &session.image).await;
+            let base = crate::durability::base_manifests_for_image(state, &session.image).await;
             let metadata = SnapshotMetadata {
                 id: engram_core::SnapshotId::from(state.services.entropy.uuid()),
                 size_bytes: durable.as_ref().map_or(0, |s| s.size_bytes),
@@ -902,7 +878,7 @@ mod steps {
             swap_manifest: metadata.swap_manifest,
             disk_manifest: metadata.disk_manifest,
             memory_manifest: metadata.memory_manifest,
-            recoverable: crate::api::snapshot::verify_snapshot_recoverable(
+            recoverable: crate::snapshot_artifacts::verify_snapshot_recoverable(
                 ctx.state.services.blob.as_ref(),
                 metadata.disk_manifest.as_ref(),
                 metadata.memory_manifest.as_ref(),
@@ -966,7 +942,7 @@ mod steps {
         let session = state.services.meta.get_session(row.session_id).await?;
         let source = state.services.meta.get_host(row.source_host_id).await?;
         let peer_hints = source_peer_hints(state, source.as_ref());
-        let base = crate::api::snapshot::base_manifests_for_image(state, &session.image).await;
+        let base = crate::durability::base_manifests_for_image(state, &session.image).await;
         let metadata = SnapshotMetadata {
             id: snapshot.id,
             size_bytes: snapshot.size_bytes,
@@ -1060,8 +1036,7 @@ mod steps {
         if attached >= epoch {
             return finish_attach(ctx, row).await;
         }
-        crate::api::snapshot::bind_harness_generation(state, row.session_id, sandbox, epoch)
-            .await?;
+        crate::availability::bind_session_generation(state, row.session_id, sandbox, epoch).await?;
         let plan =
             crate::boot_materializer::materialize_snapshot_resume(state, &session, sandbox, epoch)
                 .await?;
@@ -1073,8 +1048,13 @@ mod steps {
         plan: crate::boot_materializer::HarnessPlan,
         epoch: u64,
     ) -> Result<Option<OpOutcome>, ApiError> {
+        #[cfg(feature = "harness")]
         let state = ctx.state;
+        #[cfg(not(feature = "harness"))]
+        let (crate::boot_materializer::HarnessPlan::None, _) = (plan, epoch);
+        #[cfg(feature = "harness")]
         let sandbox = row.dest_sandbox_id.expect("committed destination");
+        #[cfg(feature = "harness")]
         if let crate::boot_materializer::HarnessPlan::Spawn { agent, policy } = plan {
             let host = state.host_registry.backend_for(row.dest_host_id).await?;
             match host.start_agent(sandbox, agent, *policy, ctx.fence()).await {
@@ -1448,6 +1428,7 @@ mod attach_tests {
             .record_sandbox_owner(rig.dest.sandbox, rig.row.dest_host_id);
         rig
     }
+    #[cfg(feature = "harness")]
     fn plan(rig: &Rig, epoch: u64) -> crate::boot_materializer::HarnessPlan {
         crate::boot_materializer::HarnessPlan::Spawn {
             agent: engram_core::types::sandbox::AgentSpec {
@@ -1457,13 +1438,14 @@ mod attach_tests {
                 binding_epoch: epoch,
                 host_ca_pem: None,
             },
-            policy: Box::new(crate::api::snapshot::placeholder_egress_policy(
+            policy: Box::new(crate::egress::placeholder_egress_policy(
                 rig.row.session_id,
                 rig.dest.sandbox,
             )),
         }
     }
     #[tokio::test(start_paused = true)]
+    #[cfg(feature = "harness")]
     async fn attach_waits_for_the_new_generation_before_active() {
         let rig = committed().await;
         let meta = &rig.state.services.meta;
@@ -1508,6 +1490,7 @@ mod attach_tests {
         );
     }
     #[tokio::test(start_paused = true)]
+    #[cfg(feature = "harness")]
     async fn attach_observes_generation_during_wait_without_respawn() {
         let rig = committed().await;
         let meta = &rig.state.services.meta;
@@ -1558,6 +1541,7 @@ mod attach_tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "harness")]
     async fn harness_generation_settle_wakes_queued_teleport() {
         let rig = committed().await;
         let meta = &rig.state.services.meta;
@@ -1609,18 +1593,6 @@ mod attach_tests {
             .await
             .unwrap()
             .unwrap();
-        let (generation, _) = meta
-            .session_binding_generations(row.session_id)
-            .await
-            .unwrap();
-        meta.settle_harness_generation(
-            row.session_id,
-            generation,
-            &[],
-            rig.state.services.clock.now_utc(),
-        )
-        .await
-        .unwrap();
         let ctx = OpCtx {
             state: &rig.state,
             op: &rig.op,
@@ -1655,6 +1627,7 @@ mod attach_tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "harness")]
     async fn attach_deterministic_failure_rests_at_created_and_still_releases_source() {
         let rig = committed().await;
         rig.dest.spawn_fails.store(true, Ordering::SeqCst);

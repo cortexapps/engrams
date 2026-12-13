@@ -520,6 +520,17 @@ jobs:
       - name: Install squashfs-tools
         run: sudo apt-get install -y -qq --no-install-recommends squashfs-tools
 
+      - name: Check optional VM capabilities
+        run: |
+          packages=(-p engram-coordinator -p engram-host-agent -p engram-agentd
+                    -p engram-egress-proxyd -p engram-host-operator -p engram-upgrade-drain)
+          cargo check "${packages[@]}" --no-default-features --bins
+          cargo nextest run "${packages[@]}" --no-default-features --lib
+          for feature in durability harness integrations embedded-host exec-history; do
+            cargo check -p engram-coordinator --no-default-features --features "$feature"
+            cargo nextest run -p engram-coordinator --lib --no-default-features --features "$feature"
+          done
+
       # Default (non-ignored) tests across the entire workspace. Mirrors
       # `just check`'s nextest pass — same speedup, same coverage. The
       # GCS-emulator round-trip uses STORAGE_EMULATOR_HOST set above.
@@ -1035,6 +1046,14 @@ jobs:
         with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
           rust-cache-shared-key: fc-unpriv
+
+      - name: Stage a guest without the agent runtime
+        run: |
+          dir=target/x86_64-unknown-linux-musl/release
+          cp "$dir/engram-agentd" "$dir/engram-agentd-full"
+          cargo build -p engram-agentd --no-default-features --release --target x86_64-unknown-linux-musl
+          mv "$dir/engram-agentd" "$dir/engram-agentd-minimal"
+          mv "$dir/engram-agentd-full" "$dir/engram-agentd"
 
       # Run the `#[ignore]`'d FC integration tests that don't need
       # root. `--no-fail-fast` so a regression in one test doesn't

@@ -110,6 +110,10 @@ pub fn plan(target: u32, hosts: &[UpgradeHost], sessions: &[UpgradeSession]) -> 
         if !s.host_id.is_some_and(|h| old.contains(&h)) {
             continue;
         }
+        if !cfg!(feature = "durability") {
+            waiting.push(s.id.clone());
+            continue;
+        }
         use SessionState::*;
         let state = [
             Active,
@@ -287,6 +291,37 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "durability"))]
+    #[test]
+    fn retirement_waits_for_residents() {
+        let old = host(0, false);
+        let sessions = [session("s1", "active", &old)];
+        assert_eq!(
+            plan(1, std::slice::from_ref(&old), &sessions),
+            DrainStep::Work {
+                actions: vec![DrainAction::Cordon(old.id)],
+                waiting: vec!["s1".into()]
+            }
+        );
+        let cordoned = UpgradeHost {
+            cordoned: true,
+            ..old
+        };
+        assert_eq!(
+            plan(1, std::slice::from_ref(&cordoned), &sessions),
+            DrainStep::Work {
+                actions: vec![],
+                waiting: vec!["s1".into()]
+            }
+        );
+        assert_eq!(
+            plan(1, &[cordoned], &[]),
+            DrainStep::Done {
+                unreachable: vec![]
+            }
+        );
+    }
+
     #[test]
     fn a_fleet_on_the_target_generation_needs_no_drain() {
         let h = host(1, false);
@@ -301,6 +336,7 @@ mod tests {
         assert_eq!(plan(1, &[h], &[]), DrainStep::NotNeeded);
     }
 
+    #[cfg(feature = "durability")]
     #[test]
     fn an_old_host_is_cordoned_and_each_session_state_gets_its_action() {
         let old = host(0, false);
@@ -327,6 +363,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "durability")]
     #[test]
     fn a_cordoned_empty_old_host_is_done_and_names_unreachable_sessions() {
         let old = host(0, true);

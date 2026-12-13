@@ -25,16 +25,20 @@
 //! body stay authoritative.
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+#[cfg(any(test, feature = "harness"))]
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use engram_core::types::host::{HostCapacity, HostHeartbeat, HostMetadata, HostRecord, HostStatus};
 use engram_core::types::BindingDisposition;
 use engram_core::{HostId, SandboxId, SessionId, SessionState};
+#[cfg(any(feature = "harness", test))]
 use engram_harness_proto::HarnessEvent;
 use engram_protocol::heartbeat::{EnabledImageRef, HostCapacityReport, ManifestDigest};
 use engram_protocol::HandoffMarker;
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "harness"))]
 use tracing::Instrument as _;
 
 use crate::error::ApiError;
@@ -498,6 +502,11 @@ pub async fn heartbeat(
     Path(host_id): Path<HostId>,
     Json(hb): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
+    if !cfg!(feature = "durability") && !hb.checkpoints.is_empty() {
+        return Err(ApiError::BadRequest(
+            "session checkpoints are unavailable".into(),
+        ));
+    }
     // This replica dials the host at the address its heartbeat carries:
     // (re)warm and register when the host is unknown here (this pod
     // started after the host registered) or its address changed (a
@@ -649,6 +658,7 @@ pub async fn heartbeat(
     // handler. Best-effort and deliberately coarse: sessions
     // mid-create/resume legitimately have no attach yet, and the
     // repair only recalls rows that were already waiting.
+    #[cfg(feature = "harness")]
     if hb.running_sandboxes_known && !hb.running_sandboxes.is_empty() {
         let running: std::collections::BTreeSet<_> = hb.running_sandboxes.iter().copied().collect();
         let attached: std::collections::BTreeSet<_> = hb.harness_attached.iter().copied().collect();
@@ -709,7 +719,7 @@ pub async fn heartbeat(
             .latest_event_idx_at_or_before(adv.session_id, adv.paused_at)
             .await
             .unwrap_or_default();
-        let recoverable = crate::api::snapshot::verify_snapshot_recoverable(
+        let recoverable = crate::snapshot_artifacts::verify_snapshot_recoverable(
             state.services.blob.as_ref(),
             adv.disk_manifest.as_ref(),
             adv.memory_manifest.as_ref(),
@@ -1497,9 +1507,9 @@ pub async fn claim_capture_job(
         .as_ref()
         .and_then(|w| w.network.as_ref())
         .and_then(|n| {
-            crate::session_boot::assemble_capture_egress_policy(
+            crate::egress::assemble_capture_egress_policy(
                 n,
-                crate::session_boot::synthetic_capture_session_id(job_id),
+                crate::egress::synthetic_capture_session_id(job_id),
             )
         });
 
@@ -1526,6 +1536,7 @@ pub async fn claim_capture_job(
 // ---- POST /api/sessions/:session_id/harness-events ----
 
 #[derive(Deserialize)]
+#[cfg(any(feature = "harness", test))]
 pub struct HarnessEventRequest {
     #[serde(default)]
     pub delivery: Option<crate::state::EventDelivery>,
@@ -1537,6 +1548,7 @@ pub struct HarnessEventRequest {
     pub at: DateTime<Utc>,
 }
 
+#[cfg(any(feature = "harness", test))]
 pub async fn harness_event_ingest(
     State(state): State<SharedState>,
     Path(session_id): Path<SessionId>,
@@ -1566,6 +1578,7 @@ pub async fn harness_event_ingest(
 /// The `coord.ingest_harness_event` span, parented on the host's POST
 /// span. The host samples agent-message chunks and sends no trace
 /// context for the chunks it skips, so a chunk without one gets no span.
+#[cfg(any(feature = "harness", test))]
 fn ingest_span(
     session_id: SessionId,
     req: &HarnessEventRequest,
@@ -1656,6 +1669,7 @@ pub struct RefreshInjectResponse {
 }
 
 /// Refresh a credential for a non-terminal session bound to the requesting host.
+#[cfg(feature = "integrations")]
 pub async fn refresh_inject(
     State(state): State<SharedState>,
     Path((host_id, session_id)): Path<(HostId, SessionId)>,
@@ -1675,8 +1689,8 @@ pub async fn refresh_inject(
             session.status.as_str()
         )));
     }
-    let policy = crate::api::sessions::load_session_policy(&state, session_id).await?;
-    if !crate::session_boot::policy_holds_source(
+    let policy = crate::egress::load_session_policy(&state, session_id).await?;
+    if !crate::providers::policy_holds_source(
         &state.integrations,
         policy.as_ref(),
         &req.mint_source,
@@ -1705,7 +1719,7 @@ pub async fn refresh_inject(
         req.purpose == Purpose::api() || req.purpose == Purpose::git()
     };
     let (header_name, secret, expires_at) = if inject_purpose {
-        let (header, expires_at) = crate::session_boot::refresh_inject_header(
+        let (header, expires_at) = crate::providers::refresh_inject_header(
             &state,
             session_id,
             &req.mint_source,
@@ -1720,7 +1734,7 @@ pub async fn refresh_inject(
         })?;
         (header.name, header.value, expires_at)
     } else if let Some(connection_id) = remote_connection {
-        let (token, expires_at) = crate::session_boot::mint_remote_connection_credential(
+        let (token, expires_at) = crate::providers::mint_remote_connection_credential(
             &state,
             session_id,
             connection_id,
@@ -1919,6 +1933,7 @@ mod tests {
 
     /// Store a session policy that holds `sources`: the refresh route mints
     /// only a source the session's policy holds.
+    #[cfg(feature = "integrations")]
     async fn hold_sources(
         meta: &engram_sim::SimMetadataStore,
         session: SessionId,
@@ -1947,6 +1962,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integrations")]
     async fn refresh_requires_a_bound_nonterminal_session() {
         use engram_core::traits::MetadataStore;
         use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
@@ -2080,6 +2096,7 @@ mod tests {
     /// for both remote sources, and is refused for a source the orchestrator
     /// does not mint.
     #[tokio::test]
+    #[cfg(feature = "integrations")]
     async fn a_host_only_purpose_mints_the_raw_token_for_remote_sources() {
         use crate::test_support::{FakeConnectionBroker, FAKE_BROKER_EXPIRY};
         use engram_core::traits::MetadataStore;
@@ -2318,6 +2335,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,

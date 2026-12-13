@@ -8,10 +8,12 @@
 //! All endpoints sit behind the same bearer-auth middleware as the
 //! other protected routes.
 
+#[cfg(feature = "durability")]
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::Serialize;
 
+#[cfg(feature = "durability")]
 use engram_core::traits::SessionFence;
 use engram_core::SessionId;
 
@@ -21,11 +23,13 @@ use crate::state::SharedState;
 // Administrative eviction and durable drain planning.
 
 #[derive(Serialize)]
+#[cfg(feature = "durability")]
 pub struct EvictIdleResponse {
     pub session_id: SessionId,
     pub status: &'static str,
 }
 
+#[cfg(feature = "durability")]
 pub(crate) async fn evict_idle_core(
     state: &SharedState,
     session_id: SessionId,
@@ -45,13 +49,13 @@ pub(crate) async fn evict_idle_core(
 
     // ADR 0079: enqueue the evict verb (parking allowed — this is the
     // faithful stand-in for "the session went idle") and observe the op.
-    let observed = crate::api::snapshot::enqueue_and_observe_evict(state, session_id, true).await?;
+    let observed = crate::durability::enqueue_and_observe_evict(state, session_id, true).await?;
     let status = match observed {
-        crate::api::snapshot::ObservedEvict::ParkedPaused => "parked (paused in place)",
-        crate::api::snapshot::ObservedEvict::EvictedSettling => {
+        crate::durability::ObservedEvict::ParkedPaused => "parked (paused in place)",
+        crate::durability::ObservedEvict::EvictedSettling => {
             "evicting (capture landed; settling to idle via the heartbeat reconcile)"
         }
-        crate::api::snapshot::ObservedEvict::Idle => "idle",
+        crate::durability::ObservedEvict::Idle => "idle",
     };
     tracing::info!(
         %session_id,
@@ -68,12 +72,14 @@ pub(crate) async fn evict_idle_core(
 // Remove them only after no deployed or rollback-target orchestrator calls them.
 
 #[derive(Serialize)]
+#[cfg(feature = "durability")]
 pub struct PauseResumeResponse {
     pub session_id: SessionId,
     pub note: &'static str,
 }
 
 /// HTTP compatibility adapter for in-place pause.
+#[cfg(feature = "durability")]
 pub async fn pause_session(
     State(state): State<SharedState>,
     Path(session_id): Path<SessionId>,
@@ -81,6 +87,7 @@ pub async fn pause_session(
     pause_session_core(&state, session_id).await.map(Json)
 }
 
+#[cfg(feature = "durability")]
 pub(crate) async fn pause_session_core(
     state: &SharedState,
     session_id: SessionId,
@@ -105,6 +112,7 @@ pub(crate) async fn pause_session_core(
 }
 
 /// HTTP compatibility adapter for in-place resume.
+#[cfg(feature = "durability")]
 pub async fn resume_session(
     State(state): State<SharedState>,
     Path(session_id): Path<SessionId>,
@@ -112,6 +120,7 @@ pub async fn resume_session(
     resume_session_core(&state, session_id).await.map(Json)
 }
 
+#[cfg(feature = "durability")]
 pub(crate) async fn resume_session_core(
     state: &SharedState,
     session_id: SessionId,
@@ -289,7 +298,7 @@ pub(crate) async fn request_host_retirement_core(
     host_id: engram_core::HostId,
     owner: engram_core::types::host::CordonOwner,
     reason: engram_core::types::teleport::TeleportReason,
-) -> Result<crate::teleport::PlanReport, ApiError> {
+) -> Result<crate::retirement::PlanReport, ApiError> {
     let meta = &state.services.meta;
     let now = state.services.clock.now_utc();
     let requested = meta
@@ -310,7 +319,14 @@ pub(crate) async fn request_host_retirement_core(
             return Err(ApiError::Conflict(why));
         }
     }
-    Ok(crate::teleport::plan_host_teleports(state, host_id, reason).await)
+    #[cfg(feature = "durability")]
+    {
+        Ok(crate::teleport::plan_host_teleports(state, host_id, reason).await)
+    }
+    #[cfg(not(feature = "durability"))]
+    {
+        Ok(crate::retirement::PlanReport::default())
+    }
 }
 
 /// `AdminDrainHost` is the retirement request with `owner = admin`. The

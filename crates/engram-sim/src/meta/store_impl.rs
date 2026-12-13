@@ -564,7 +564,7 @@ impl MetadataStore for SimMetadataStore {
             s.session.status = target;
             s.session.sandbox_id = None;
             s.updated_at = now;
-            db.status_written(r.session_id, target);
+            db.status_written(r.session_id, target, now);
             if let Some(idx) = append_event_idempotent_locked(
                 &mut db,
                 r.session_id,
@@ -669,6 +669,8 @@ impl MetadataStore for SimMetadataStore {
                     created_at: now,
                     last_active_at: now,
                     last_event_at: None,
+                    first_active_at: None,
+                    terminated_at: None,
                     park_rung: 0,
                     parked_at: None,
                     suggested_title: None,
@@ -730,8 +732,6 @@ impl MetadataStore for SimMetadataStore {
             .ok_or(MetaError::NotFound)
     }
 
-    /// `WHERE status IN (pending,created,active,unreachable,idle,
-    /// evacuating,evicting)` — queued and host_lost excluded.
     async fn list_active_sessions_with_labels(
         &self,
         selector: &SessionLabels,
@@ -801,6 +801,8 @@ impl MetadataStore for SimMetadataStore {
                     created_at: now,
                     last_active_at: now,
                     last_event_at: None,
+                    first_active_at: None,
+                    terminated_at: None,
                     park_rung: 0,
                     parked_at: None,
                     suggested_title: None,
@@ -822,6 +824,9 @@ impl MetadataStore for SimMetadataStore {
                 updated_at: now,
             },
         );
+        if let Some(name) = &ws.runtime_spec.selected_harness {
+            db.session_harnesses.insert(ws.session_id, name.clone());
+        }
         db.runtime_specs.insert(ws.session_id, ws.runtime_spec);
         if let Some(secrets) = ws.sealed_secrets {
             db.session_secrets.insert(ws.session_id, secrets);
@@ -2454,6 +2459,7 @@ impl MetadataStore for SimMetadataStore {
                 to.as_str()
             )));
         }
+        let binding = row.session.host_id.zip(row.session.sandbox_id);
         row.session.status = to;
         if matches!(disposition, BindingDisposition::Detach) {
             row.session.sandbox_id = None;
@@ -2472,6 +2478,13 @@ impl MetadataStore for SimMetadataStore {
         if to == SessionState::Queued {
             row.queued_at = Some(now);
             row.queue_origin = Some(row.queue_origin.unwrap_or(QueueOrigin::Create));
+        }
+        if to.is_terminal() && matches!(disposition, BindingDisposition::Detach) {
+            if let Some(key) = binding {
+                db.sandbox_tombstones
+                    .entry(key)
+                    .or_insert((Some(session_id), now));
+            }
         }
         db.log_transition(log_entry);
         drop(db);
@@ -3725,6 +3738,26 @@ impl MetadataStore for SimMetadataStore {
         Ok(())
     }
 
+    async fn get_session_workload(
+        &self,
+        session_id: SessionId,
+    ) -> Result<
+        (
+            Option<engram_core::types::runtime_spec::RuntimeSpec>,
+            Option<String>,
+        ),
+        MetaError,
+    > {
+        self.gate()?;
+        let db = self.db.lock();
+        if !db.sessions.contains_key(&session_id) {
+            return Ok((None, None));
+        }
+        let spec = db.runtime_specs.get(&session_id).cloned();
+        let harness = db.session_harnesses.get(&session_id).cloned();
+        Ok((spec, harness))
+    }
+
     async fn get_session_runtime_spec(
         &self,
         session_id: SessionId,
@@ -4178,10 +4211,7 @@ impl MetadataStore for SimMetadataStore {
         if !db.sessions.contains_key(&session_id) {
             return Ok(None);
         }
-        Ok(db
-            .runtime_specs
-            .get(&session_id)
-            .and_then(|spec| spec.selected_harness.clone()))
+        Ok(db.session_harnesses.get(&session_id).cloned())
     }
 
     // ================= panic-not-default stubs =================

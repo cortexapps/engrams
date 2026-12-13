@@ -101,7 +101,7 @@ const REATTACH: &str = "harness_reattach";
 /// The wait after the `streak`-th re-attach of a series before the next
 /// one: the attach grace, doubled for each re-attach after the first.
 fn reattach_spacing(streak: u64) -> std::time::Duration {
-    crate::session_verbs::ATTACH_GRACE * 2u32.pow(streak.saturating_sub(1) as u32)
+    crate::ATTACH_GRACE * 2u32.pow(streak.saturating_sub(1) as u32)
 }
 
 /// Start a re-attach of the harness of an Active session with nothing to
@@ -118,7 +118,7 @@ async fn reattach_idle_harness(
     let now = state.services.clock.now_utc();
     // A boot or a resume stamps this when its attach starts.
     if let Some(stamp) = state.attach_grace.get(&session_id).map(|e| *e.value()) {
-        let grace = chrono::Duration::from_std(crate::session_verbs::ATTACH_GRACE)
+        let grace = chrono::Duration::from_std(crate::ATTACH_GRACE)
             .expect("ATTACH_GRACE fits chrono::Duration");
         if now.signed_duration_since(stamp) < grace {
             return false;
@@ -204,7 +204,7 @@ async fn reattach_under_claim(
             return;
         }
     };
-    let result = crate::api::snapshot::reattach_harness_in_place(
+    let result = crate::workload::reattach::reattach_harness_in_place(
         state,
         session_id,
         sandbox_id,
@@ -262,6 +262,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -450,8 +452,8 @@ mod tests {
 
     #[test]
     fn the_reattach_spacing_doubles() {
-        assert_eq!(reattach_spacing(1), crate::session_verbs::ATTACH_GRACE);
-        assert_eq!(reattach_spacing(3), crate::session_verbs::ATTACH_GRACE * 4);
+        assert_eq!(reattach_spacing(1), crate::ATTACH_GRACE);
+        assert_eq!(reattach_spacing(3), crate::ATTACH_GRACE * 4);
     }
 
     /// An attach in flight (a boot, a resume, an earlier repair) and a

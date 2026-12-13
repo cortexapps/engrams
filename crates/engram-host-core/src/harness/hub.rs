@@ -60,14 +60,7 @@ const DRAIN_DETACH_SLACK: Duration = Duration::from_secs(3);
 /// `send_prompt` attach-wait loop; off the hot path (idle eviction).
 const DRAIN_DETACH_POLL: Duration = Duration::from_millis(50);
 
-/// Identity of a sequenced event within one binding generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EventDelivery {
-    pub binding_epoch: u64,
-    pub seq: u64,
-    /// The sending process (`HarnessFrame::SeqEvent::incarnation`).
-    pub incarnation: u64,
-}
+use super::EventDelivery;
 
 #[derive(Debug)]
 pub struct SinkError(pub String);
@@ -211,23 +204,8 @@ impl HarnessHub {
             .map(|_| ())
     }
 
-    /// ADR 0111: persist the applied egress policy beside the binding
-    /// record, so a restarted host-agent rebuilds its proxy registry
-    /// from a local read. Called on the `start_agent` path AFTER the
-    /// in-memory registration succeeds and BEFORE the ack returns.
-    pub fn persist_egress_policy(
-        &self,
-        policy: &engram_core::types::egress::SessionEgressPolicy,
-    ) -> std::io::Result<()> {
-        self.inner.bindings.store_policy(policy)
-    }
-
-    /// ADR 0111: every persisted egress policy, for the startup
-    /// registry rebuild pass.
-    pub fn persisted_egress_policies(
-        &self,
-    ) -> std::io::Result<Vec<engram_core::types::egress::SessionEgressPolicy>> {
-        self.inner.bindings.list_policies()
+    pub fn bindings(&self) -> &crate::bindings::BindingStore {
+        &self.inner.bindings
     }
 
     /// Drop the durable binding. Called from `destroy()` paths so a
@@ -549,11 +527,12 @@ impl HarnessHub {
                 return false;
             }
         }
-        let deadline = crate::time_source::metrics_now()
-            + Duration::from_secs(grace_secs as u64)
-            + DRAIN_DETACH_SLACK;
+        use engram_core::traits::{Clock, SystemClock};
+        let clock = SystemClock::new();
+        let deadline =
+            clock.now_mono() + Duration::from_secs(grace_secs as u64) + DRAIN_DETACH_SLACK;
         while self.is_attached(sandbox_id) {
-            if crate::time_source::metrics_now() >= deadline {
+            if clock.now_mono() >= deadline {
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     grace_secs,
@@ -1595,7 +1574,7 @@ mod tests {
         hub.accept_connection(
             sandbox_id,
             Some(session_id),
-            engram_host_core::EpochSeveredStream::new(host_side, epoch_rx),
+            crate::EpochSeveredStream::new(host_side, epoch_rx),
         );
 
         let hub_for_harness = hub.clone();

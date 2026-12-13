@@ -319,6 +319,7 @@ pub(crate) async fn transition_with_fence(
 /// for lifecycle events); their only post-commit side effect is the
 /// in-process publish to live streams, done here with the committed
 /// indices.
+#[cfg(feature = "durability")]
 pub(crate) async fn transition_with_fence_emitting(
     state: &SharedState,
     session_id: SessionId,
@@ -398,6 +399,7 @@ pub(crate) async fn transition_with_fence_emitting(
 /// for the executor's reclaim sweep, whose verb arm terminally fails it
 /// (fence-then-free — the successor to the lease reaper's
 /// free-the-lock-and-hope).
+#[cfg(any(feature = "durability", feature = "harness"))]
 pub(crate) struct OpClaim {
     state: SharedState,
     op: SessionOp,
@@ -405,6 +407,7 @@ pub(crate) struct OpClaim {
     finished: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(any(feature = "durability", feature = "harness"))]
 impl OpClaim {
     pub(crate) async fn try_acquire(
         state: &SharedState,
@@ -449,6 +452,7 @@ impl OpClaim {
     /// View the claim as a verb-execution context, so an inline holder
     /// can drive a REAL step-recorded pipeline (`run_evict_pipeline`)
     /// synchronously under its claim — the admin evacuate/drain shape.
+    #[cfg(feature = "durability")]
     pub(crate) fn as_ctx(&self) -> OpCtx<'_> {
         OpCtx {
             state: &self.state,
@@ -462,6 +466,7 @@ impl OpClaim {
     /// running row's `heartbeat_at` fresh so the reclaim sweep (180s
     /// staleness) never fences a healthy holder. Dropping the returned
     /// handle aborts the loop (RAII, tied to the claim's scope).
+    #[cfg(feature = "durability")]
     pub(crate) fn spawn_heartbeat(&self, step: &'static str) -> OpClaimHeartbeat {
         let state = self.state.clone();
         let op_id = self.op.id;
@@ -511,6 +516,7 @@ impl OpClaim {
     }
 }
 
+#[cfg(any(feature = "durability", feature = "harness"))]
 impl Drop for OpClaim {
     fn drop(&mut self) {
         if self.finished.load(std::sync::atomic::Ordering::SeqCst) {
@@ -549,10 +555,12 @@ fn publish_op_finished(state: &SharedState, op_id: i64) {
 }
 
 /// RAII handle for an inline claim's heartbeat task.
+#[cfg(feature = "durability")]
 pub(crate) struct OpClaimHeartbeat {
     handle: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(feature = "durability")]
 impl Drop for OpClaimHeartbeat {
     fn drop(&mut self) {
         self.handle.abort();

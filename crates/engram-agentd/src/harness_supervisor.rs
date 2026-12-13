@@ -1,34 +1,9 @@
-//! In-VM harness child supervisor.
-//!
-//! Holds the most recent harness child handle and provides
-//! idempotent kill+respawn semantics so the host can re-deliver a
-//! `SpawnHarness` frame after FC snapshot/restore invalidates the
-//! previous adapter's connection.
-//!
-//! ADR 0021 P1.4: the harness binary lives in the rootfs at the
-//! manifest-declared `[harness] exec` path (built-in templates plant
-//! it at `/opt/engram/harness/harness`; custom templates wherever the
-//! author COPY'd it). There's no drive mount on the spawn hot path;
-//! the supervisor just exec's argv. The egress-proxy
-//! CA reaches the child via env vars pointing at the canonical
-//! [`crate::cacerts`] install paths — 2026-07 core-ops fold: the
-//! handler installs the CA (carried on this same `SpawnHarness`
-//! frame) before calling into [`HarnessSupervisor::spawn`], so those
-//! paths are always populated by the time the child execs.
-//!
-//! Concurrency contract: at most one spawn-in-flight per agent.
-//! Concurrent SpawnHarness calls serialise on the inner mutex;
-//! second caller sees the new child after the first finishes its
-//! kill+respawn.
-
-use std::collections::HashMap;
-use std::process::Stdio;
-use std::sync::{Arc, RwLock};
-
-use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+//! Reattach a live agent or replace an exited child.
 
 use crate::proto::SpawnHarnessRequest;
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 
 /// Where the harness child's stdout/stderr land in the guest.
 /// Overridable via `ENGRAM_HARNESS_LOG` (tests point it at a tempdir).
@@ -65,129 +40,19 @@ fn harness_log_stdio() -> (Stdio, Stdio) {
     }
 }
 
-/// Owns the harness child process handle. Cheap to clone via `Arc`;
-/// shared across all `serve_connection` tasks so a fresh
-/// `SpawnHarness` from any connection finds the current child.
-pub struct HarnessSupervisor {
+#[derive(Default)]
+pub(crate) struct HarnessSupervisor {
     inner: Mutex<Inner>,
-    /// The durable session environment, set from each `SpawnHarness`
-    /// frame (including the dev_vm readiness probe) and applied as the
-    /// base env for every process agentd spawns — the harness here,
-    /// plus `/exec` commands and the interactive shell, which read it
-    /// back via [`Self::session_env`]. One agentd serves exactly one
-    /// session, so this single shared map *is* the session's env.
-    session_env: RwLock<HashMap<String, String>>,
-    /// The session working directory, recorded from the reserved
-    /// `HARNESS_CWD_ENV` key on each `SpawnHarness` frame (same lifecycle
-    /// as `session_env`, including the empty-argv readiness probe). The
-    /// IDE (`StartIde`, ADR 0085) reads it back via
-    /// [`Self::session_workdir`] so code-server opens on the workspace,
-    /// not agentd's cwd (`/`). `None` when the frame carried no cwd
-    /// (dev_vm / workdir-less images).
-    session_workdir: RwLock<Option<String>>,
 }
 
+#[derive(Default)]
 struct Inner {
-    /// Most recent harness child. `None` until the first SpawnHarness;
-    /// reset to None on graceful exit (we don't track that today, but
-    /// it'd be the natural place to wire it).
     current_child: Option<Child>,
 }
 
 impl HarnessSupervisor {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: Mutex::new(Inner {
-                current_child: None,
-            }),
-            session_env: RwLock::new(HashMap::new()),
-            session_workdir: RwLock::new(None),
-        })
-    }
-
-    /// The durable session env most recently delivered by the host on a
-    /// `SpawnHarness` frame. Cloned per reader (the map is small — image
-    /// env plus a handful of secrets). Empty until the first bind.
-    pub fn session_env(&self) -> HashMap<String, String> {
-        self.session_env
-            .read()
-            .expect("session_env lock poisoned")
-            .clone()
-    }
-
-    /// The session working directory most recently delivered by the host
-    /// on a `SpawnHarness` frame (the reserved `HARNESS_CWD_ENV` key).
-    /// `None` until the first bind, or when the session has no workdir.
-    pub fn session_workdir(&self) -> Option<String> {
-        self.session_workdir
-            .read()
-            .expect("session_workdir lock poisoned")
-            .clone()
-    }
-
-    /// Spawn (or respawn) the harness child described by `req`.
-    /// Returns the new child's PID on success, or `None` when the
-    /// call was a readiness probe (empty argv) — in which case we
-    /// don't kill any in-flight child either, matching bootstrap's
-    /// "ignore empty argv" branch.
-    ///
-    /// ADR 0019 0c: `agentd.spawn_harness` span — the in-guest tail
-    /// of the host's `fc.spawn_harness`, covering just the child
-    /// fork/exec since ADR 0021 P1.4 retired the harness-drive
-    /// mount (the binary lives in the rootfs now).
     #[tracing::instrument(name = "agentd.spawn_harness", skip_all)]
-    pub async fn spawn(&self, req: SpawnHarnessRequest) -> std::io::Result<Option<u32>> {
-        // Record the session env before the readiness-probe early return:
-        // dev_vm sessions deliver it on an empty-argv probe and never spawn
-        // a harness, but their exec/shell processes still inherit it.
-        *self.session_env.write().expect("session_env lock poisoned") = req.session_env.clone();
-        // ADR 0085: record the session workdir alongside — the IDE
-        // (`StartIde`) opens code-server on it, and like the env it must
-        // land even on the readiness probe (dev_vm spawns no harness).
-        *self
-            .session_workdir
-            .write()
-            .expect("session_workdir lock poisoned") =
-            req.env.get(engram_harness_proto::HARNESS_CWD_ENV).cloned();
-
-        // ADR 0035 §3: re-mount the bundle mounts BEFORE activation. On a
-        // fresh create the host may have patch_drive'd an aux bundle to a
-        // newer generation while load-paused; the guest's captured squashfs
-        // superblock predates the swap, so reads (including activate()'s
-        // probes below) would EIO until a umount/mount re-parses the device.
-        // EBUSY = resume path (drive unswapped, mount still correct) — kept.
-        crate::remount::remount_and_log();
-
-        // Per-spawn extras ride `req.env`, NOT `session_env` (coord keeps
-        // them out of the cached env), so both the swap kill-switch below
-        // and the bundle activation gate on the union — otherwise a
-        // `requires_env` skill gated on one would never wire.
-        let mut gate_env = req.session_env.clone();
-        gate_env.extend(req.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-
-        // Arm inactive swap without changing an existing signature. Capture
-        // probes skip arming; the kill switch still disarms active swap.
-        crate::swap::arm_at_bind(&gate_env);
-
-        // ADR 0027: wire whatever RO bundles the init shim mounted (the
-        // skills / playwright squashfs) into the harness's skill
-        // discovery paths, gated by the session env. Done before the
-        // readiness-probe early return too, so a dev_vm session's exec/shell
-        // also see `share-file` et al. `root = /` — we're in the guest.
-        // Best-effort: this never returns an error, and we don't let a
-        // failure here block the spawn.
-        let report = engram_session_bundles::activate(std::path::Path::new("/"), &gate_env);
-        if !report.activated.is_empty() {
-            tracing::info!(activated = ?report.activated, "ADR 0027: activated session bundles");
-        }
-        for w in &report.warnings {
-            tracing::warn!(warning = %w, "ADR 0027: session bundle activation");
-        }
-
-        if req.argv.is_empty() {
-            tracing::debug!("SpawnHarness with empty argv — readiness probe; no spawn");
-            return Ok(None);
-        }
+    pub(crate) async fn spawn(&self, req: SpawnHarnessRequest) -> std::io::Result<Option<u32>> {
         use engram_harness_proto::attach_token::{
             AttachToken, ATTACH_TOKEN_FILE, ATTACH_TOKEN_FILE_ENV,
         };
@@ -344,38 +209,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    #[tokio::test]
-    async fn empty_argv_probe_records_session_env_without_spawning() {
-        let sup = HarnessSupervisor::new();
-        let mut session_env = HashMap::new();
-        session_env.insert("RUSTC_WRAPPER".to_string(), "sccache".to_string());
-        // A readiness probe spawns no child...
-        let pid = sup
-            .spawn(SpawnHarnessRequest {
-                argv: vec![],
-                env: HashMap::new(),
-                session_env: session_env.clone(),
-                host_ca_pem: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(pid, None);
-        // ...but it DOES record the session env, so a dev_vm session's
-        // exec/shell inherit it even though no harness ever spawns.
-        assert_eq!(sup.session_env(), session_env);
-        // A subsequent probe is still a no-op (no child to clean up).
-        let pid = sup
-            .spawn(SpawnHarnessRequest {
-                argv: vec![],
-                env: HashMap::new(),
-                session_env: HashMap::new(),
-                host_ca_pem: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(pid, None);
-    }
-
     /// ADR 0045 C1: SpawnHarness against a LIVE child reattaches
     /// (same pid, child untouched); against an EXITED child it reaps
     /// and respawns. The live-teleport handshake depends on the first
@@ -383,7 +216,7 @@ mod tests {
     /// move had just preserved.
     #[tokio::test]
     async fn spawn_reattaches_live_child_and_respawns_exited() {
-        let sup = HarnessSupervisor::new();
+        let sup = HarnessSupervisor::default();
         let long = SpawnHarnessRequest {
             argv: vec!["/bin/sh".into(), "-c".into(), "sleep 300".into()],
             env: HashMap::new(),
@@ -411,7 +244,7 @@ mod tests {
             session_env: HashMap::new(),
             host_ca_pem: None,
         };
-        let sup2 = HarnessSupervisor::new();
+        let sup2 = HarnessSupervisor::default();
         let pid3 = sup2.spawn(short.clone()).await.unwrap().expect("pid");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let pid4 = sup2.spawn(short).await.unwrap().expect("pid");
@@ -420,7 +253,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_real_child_returns_pid() {
-        let sup = HarnessSupervisor::new();
+        let sup = HarnessSupervisor::default();
         let pid = sup
             .spawn(SpawnHarnessRequest {
                 argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
@@ -448,7 +281,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("harness.log");
         std::env::set_var("ENGRAM_HARNESS_LOG", &log_path);
-        let sup = HarnessSupervisor::new();
+        let sup = HarnessSupervisor::default();
         let pid = sup
             .spawn(SpawnHarnessRequest {
                 argv: vec![
@@ -478,7 +311,7 @@ mod tests {
     #[tokio::test]
     async fn harness_cwd_env_sets_working_dir_and_is_stripped_from_child() {
         let dir = tempfile::tempdir().unwrap();
-        let sup = HarnessSupervisor::new();
+        let sup = HarnessSupervisor::default();
         // cwd rides in on the reserved key; a normal var rides alongside
         // it. The child writes `pwd`/`env` into files — relative to its
         // cwd, so they land in `dir` iff current_dir was honored.
@@ -552,7 +385,7 @@ mod tests {
             sandbox_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
             binding_epoch: 1,
         };
-        let sup = HarnessSupervisor::new();
+        let sup = HarnessSupervisor::default();
         let script = if reuse {
             "trap 'cp \"$ENGRAM_ATTACH_TOKEN_FILE\" \"$SEEN\"' USR1; touch \"$READY\"; while :; do sleep 0.05; done"
         } else {

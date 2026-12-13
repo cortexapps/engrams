@@ -19,21 +19,25 @@
 //! The serve side (orchestrator `artifactResponseHeaders`) applies the
 //! MIME-agnostic hardening that makes attacker-controlled bytes safe.
 
+use crate::availability::{acquire_live_sandbox, WakePolicy, EXEC_UNBOUND};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use base64::Engine as _;
-use bytes::{Bytes, BytesMut};
+#[cfg(any(feature = "embedded-host", test))]
+use bytes::Bytes;
+use bytes::BytesMut;
 use engram_core::error::BlobError;
 use engram_core::traits::storage::ByteStream;
+#[cfg(feature = "embedded-host")]
 use engram_core::traits::HarnessByteStream;
 use engram_core::types::ids::SessionId;
 use engram_core::types::sandbox::{ExecEvent, ExecEventStream, ExecRequest};
 use engram_core::{HostId, SandboxId};
-use engram_harness_proto::{
-    read_msg, write_msg, UploadOp, UploadRequest, UploadResponse, MAX_ARTIFACT_BYTES,
-};
+#[cfg(feature = "embedded-host")]
+use engram_harness_proto::{read_msg, write_msg};
+use engram_harness_proto::{UploadOp, UploadRequest, UploadResponse, MAX_ARTIFACT_BYTES};
 use futures::StreamExt;
 
 use crate::error::ApiError;
@@ -425,6 +429,7 @@ struct GuestCaller {
 
 /// Adapt a capped `AsyncRead` (the vsock body after the header frame)
 /// into a [`ByteStream`], reading at most `max` bytes.
+#[cfg(feature = "embedded-host")]
 fn reader_to_bytestream<R>(reader: R, max: u64) -> ByteStream
 where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
@@ -457,6 +462,7 @@ where
 /// header, stream the capped raw body into the shared core, write the
 /// [`UploadResponse`]. Wired as the in-process host's `UploadSink` in
 /// `lib.rs`. Errors (incl. a refusal) come back as `UploadResponse::Error`.
+#[cfg(feature = "embedded-host")]
 pub async fn handle_vsock_connection(
     state: SharedState,
     host_id: HostId,
@@ -644,12 +650,8 @@ pub(crate) async fn create_artifact_from_path_core(
     caption: Option<String>,
     suppress_event: bool,
 ) -> Result<SharedArtifact, ApiError> {
-    crate::api::snapshot::ensure_active(state, session).await?;
-    let sandbox_id = state.resolve_sandbox(session).await.ok_or_else(|| {
-        ApiError::Conflict(
-            "session has no live sandbox — create a new session or resume from snapshot".into(),
-        )
-    })?;
+    let sandbox_id =
+        acquire_live_sandbox(state, session, WakePolicy::AllowWake, EXEC_UNBOUND).await?;
     let exec_req = ExecRequest {
         command: vec!["cat".into(), "--".into(), path.to_string()],
         stdin: None,

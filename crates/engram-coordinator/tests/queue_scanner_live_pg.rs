@@ -1230,6 +1230,7 @@ async fn scanner_wakes_on_notify_and_places_within_the_wake_not_the_fallback() {
         meta.clone(),
         state.events.clone(),
         state.host_registry.clone(),
+        #[cfg(feature = "integrations")]
         state.integrations.clone(),
         state.boot_bundles.clone(),
         wake,

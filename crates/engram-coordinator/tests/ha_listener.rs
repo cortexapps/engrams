@@ -378,6 +378,7 @@ async fn build_app_state(
         meta,
         state.events.clone(),
         state.host_registry.clone(),
+        #[cfg(feature = "integrations")]
         state.integrations.clone(),
         state.boot_bundles.clone(),
         Arc::new(tokio::sync::Notify::new()),

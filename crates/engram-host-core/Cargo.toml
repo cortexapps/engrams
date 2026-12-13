@@ -21,7 +21,13 @@ unused_dependencies = "allow"
 [lints.clippy]
 disallowed_methods = "deny"
 
+[features]
+harness = ["dep:parking_lot","dep:engram-telemetry"]
+
 [dependencies]
+serde_json.workspace = true
+parking_lot = { workspace = true, optional = true }
+engram-telemetry = { workspace = true, optional = true }
 bytes.workspace = true
 engram-agentd.workspace = true
 engram-harness-proto.workspace = true
@@ -41,5 +47,5 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 engram-storage-local.workspace = true
-serde_json.workspace = true
+tracing-subscriber.workspace = true
 tempfile = "3"
