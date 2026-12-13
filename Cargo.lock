@@ -3080,6 +3080,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "engram-core",
+ "log",
  "serde",
  "serde_json",
  "sqlx",

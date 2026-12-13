@@ -43,11 +43,12 @@
 //!   `Io` (local-fs ENOSPC and friends) surface immediately. Every
 //!   blob op is idempotent (content-addressed chunks, versioned
 //!   manifests), so retry is unconditionally safe.
-//! - **Throttled PUTs**: a PUT the store refused for load waits for
-//!   seconds, with jitter ([`ClientPolicy::put_throttled`]); the store
-//!   adds capacity over minutes, and an upload burst that retries in
-//!   step meets the same limit again. Reads keep the short schedule: a
-//!   guest can wait on a GET.
+//! - **Throttled writes**: a PUT or a DELETE the store refused for load
+//!   waits for seconds, with jitter ([`ClientPolicy::write_throttled`]);
+//!   the store adds capacity over minutes, and a burst that retries in
+//!   step meets the same limit again. A waiting write also holds its
+//!   caller's concurrency slot, so the caller sends less. Reads keep the
+//!   short schedule: a guest can wait on a GET.
 //! - **Streaming caveats**: `put_streaming` is forwarded verbatim —
 //!   the inbound stream is consumed by the first attempt and cannot
 //!   be replayed here (streaming callers own their resumability, as
@@ -97,14 +98,15 @@ fn is_transient(e: &BlobError) -> bool {
 /// Attempt budget, backoff shape, and per-attempt deadlines.
 /// `attempts` is the TOTAL number of tries (`3` = 1 initial + 2
 /// retries); the delay before retry `n` is `base_backoff * 2^(n-1)`,
-/// with no jitter. A throttled PUT uses [`Self::put_throttled`]
-/// instead. One op counts its attempts across both schedules.
+/// with no jitter. A throttled PUT or DELETE uses
+/// [`Self::write_throttled`] instead. One op counts its attempts across both schedules.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientPolicy {
     pub attempts: u32,
     pub base_backoff: Duration,
-    /// The schedule for a PUT that failed with [`BlobError::Throttled`].
-    pub put_throttled: ThrottleBackoff,
+    /// The schedule for a PUT or a DELETE that failed with
+    /// [`BlobError::Throttled`].
+    pub write_throttled: ThrottleBackoff,
     /// Deadline per attempt for unary ops (`get`/`put`/`head`/
     /// `delete` and `get_streaming`'s initial call). Sized for the
     /// worst honest case — a cold 16 MiB chunk on a congested NIC —
@@ -121,7 +123,7 @@ impl Default for ClientPolicy {
         Self {
             attempts: 3,
             base_backoff: Duration::from_millis(100),
-            put_throttled: ThrottleBackoff::default(),
+            write_throttled: ThrottleBackoff::default(),
             attempt_timeout: Duration::from_secs(30),
             list_timeout: Duration::from_secs(300),
         }
@@ -139,7 +141,7 @@ impl ClientPolicy {
 /// ceiling is `min(base * 2^(n-1), max_delay)`, and the delay is a value
 /// in `[ceiling / 2, ceiling)`: never less than half, so a throttled
 /// store always gets a pause, and spread over the other half, so a burst
-/// of throttled PUTs does not retry at the same instant.
+/// of throttled writes does not retry at the same instant.
 ///
 /// The default (6 tries, 1 s base, 16 s cap) waits 15.5 s to 31 s in all
 /// before it gives up. Google's client libraries start at 1 s and double;
@@ -290,13 +292,15 @@ impl BlobClient {
                 break Err(e);
             };
             metrics::counter!("engram_blob_retry_total", "op" => op).increment(1);
-            tracing::warn!(
-                op,
-                attempt,
-                delay_ms = delay.as_millis() as u64,
-                error = %e,
-                "transient blob error; retrying",
-            );
+            let delay_ms = delay.as_millis() as u64;
+            if matches!(e, BlobError::Throttled(_)) {
+                // Flow control from the store, not a fault, and a wide
+                // caller gets one for each request in flight. The counter
+                // above records each one.
+                tracing::debug!(op, attempt, delay_ms, error = %e, "blob store throttled; retrying");
+            } else {
+                tracing::warn!(op, attempt, delay_ms, error = %e, "transient blob error; retrying");
+            }
             tokio::time::sleep(delay).await;
             attempt += 1;
         };
@@ -317,7 +321,7 @@ impl BlobStorage for BlobClient {
 
     async fn put(&self, key: &str, body: Bytes) -> Result<u64, BlobError> {
         let deadline = Some(self.policy.attempt_timeout);
-        let throttle = Some(&self.policy.put_throttled);
+        let throttle = Some(&self.policy.write_throttled);
         self.with_retry("put", deadline, throttle, || {
             let inner = self.inner.clone();
             let key = key.to_owned();
@@ -375,7 +379,8 @@ impl BlobStorage for BlobClient {
 
     async fn delete(&self, key: &str) -> Result<(), BlobError> {
         let deadline = Some(self.policy.attempt_timeout);
-        self.with_retry("delete", deadline, None, || {
+        let throttle = Some(&self.policy.write_throttled);
+        self.with_retry("delete", deadline, throttle, || {
             let inner = self.inner.clone();
             let key = key.to_owned();
             async move { inner.delete(&key).await }
@@ -509,7 +514,7 @@ mod tests {
         ClientPolicy {
             attempts: 3,
             base_backoff: Duration::from_millis(1),
-            put_throttled: ThrottleBackoff {
+            write_throttled: ThrottleBackoff {
                 attempts: 3,
                 base: Duration::from_millis(1),
                 max_delay: Duration::from_millis(4),
@@ -519,13 +524,14 @@ mod tests {
         }
     }
 
-    /// Answers the first `throttles` PUTs and GETs with
-    /// `BlobError::Throttled`, then succeeds. No I/O, so paused tokio time
+    /// Answers the first `throttles` calls of each of PUT, GET and DELETE
+    /// with `BlobError::Throttled`, then succeeds. No I/O, so paused tokio time
     /// advances only through the client's own sleeps.
     struct ThrottlingStorage {
         throttles: u32,
         puts: AtomicU64,
         gets: AtomicU64,
+        deletes: AtomicU64,
     }
 
     impl ThrottlingStorage {
@@ -534,6 +540,7 @@ mod tests {
                 throttles,
                 puts: AtomicU64::new(0),
                 gets: AtomicU64::new(0),
+                deletes: AtomicU64::new(0),
             })
         }
 
@@ -566,11 +573,33 @@ mod tests {
             unreachable!("not used by these tests")
         }
         async fn delete(&self, _key: &str) -> Result<(), BlobError> {
-            unreachable!("not used by these tests")
+            self.answer(&self.deletes)
         }
         async fn list_prefix(&self, _prefix: &str) -> Result<Vec<String>, BlobError> {
             unreachable!("not used by these tests")
         }
+    }
+
+    /// A DELETE is a write: a throttle gets the same schedule as a PUT's.
+    /// Three throttles, then success, after retries 1-3 (ceilings 1 s,
+    /// 2 s, 4 s; each delay at least half its ceiling).
+    #[tokio::test(start_paused = true)]
+    async fn throttled_delete_backs_off_for_seconds_then_lands() {
+        let store = ThrottlingStorage::new(3);
+        let client = BlobClient::wrap(store.clone());
+
+        let started = tokio::time::Instant::now();
+        client
+            .delete("chunks/sha256/ab/cd")
+            .await
+            .expect("the DELETE lands once the store stops throttling");
+        let waited = started.elapsed();
+
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 4);
+        assert!(
+            waited >= Duration::from_millis(3500) && waited < Duration::from_secs(7),
+            "waited {waited:?}"
+        );
     }
 
     /// Three throttles, then success: the PUT waits through retries 1-3
