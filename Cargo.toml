@@ -116,6 +116,7 @@ blake3 = "1"
 # dropped Kubernetes 1.32). A k8s-openapi-only bump splits the graph into two
 # k8s-openapi minors and the stale 0.28 copy (no version feature) panics in
 # its build script.
+memchr = "2"
 schemars = "1.2"
 # internal
 engram-core = { path = "crates/engram-core" }

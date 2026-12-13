@@ -2651,6 +2651,7 @@ dependencies = [
  "hex",
  "hickory-proto",
  "http",
+ "memchr",
  "parking_lot 0.13.0",
  "rcgen",
  "rustls",

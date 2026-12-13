@@ -566,10 +566,14 @@ where
 /// of host memory on one connection.
 const H2_MAX_CONCURRENT_STREAMS: u32 = 64;
 
-/// Flow-control windows. The connection window is the aggregate bound on data
-/// in flight; the stream window bounds any single stream.
-const H2_STREAM_WINDOW: u32 = 256 * 1024;
-const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
+/// Flow-control windows, advertised to the guest and to the upstream. One
+/// stream moves at most a window per round trip, so the stream window must
+/// cover the bandwidth-delay product of the upstream link (8 MiB: about
+/// 320 MiB/s at a 25 ms round trip). The connection window is the aggregate
+/// bound on data in flight, so it is also the most one connection buffers
+/// while its reader stalls.
+const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+const H2_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 
 /// Forward one HTTP/2 connection. A denied stream gets its own response. Other
 /// streams continue, and slow streams do not block new policy decisions.
@@ -2046,8 +2050,9 @@ struct Http1ResponseRedactor {
     keep: usize,
     /// Wire bytes buffered but not yet released to the guest.
     pending: Vec<u8>,
-    /// Offsets into `pending` that carry scannable text, in wire order.
-    scannable: Vec<usize>,
+    /// The ranges of `pending` that carry scannable text, in wire order, as
+    /// `(start, length)`.
+    scannable: Vec<(usize, usize)>,
 }
 
 impl Http1ResponseRedactor {
@@ -2076,13 +2081,22 @@ impl Http1ResponseRedactor {
         let base = self.pending.len();
         self.pending.extend_from_slice(input);
         for (start, length) in ranges {
-            self.scannable.extend(base + start..base + start + length);
+            push_range(&mut self.scannable, base + start, length);
         }
 
-        let mut joined: Vec<u8> = self.scannable.iter().map(|at| self.pending[*at]).collect();
-        redact_bytes(&mut joined, &self.needles);
-        for (index, at) in self.scannable.iter().enumerate() {
-            self.pending[*at] = joined[index];
+        let scannable_len: usize = self.scannable.iter().map(|(_, length)| length).sum();
+        if !self.needles.is_empty() {
+            let mut joined = Vec::with_capacity(scannable_len);
+            for &(start, length) in &self.scannable {
+                joined.extend_from_slice(&self.pending[start..start + length]);
+            }
+            redact_bytes(&mut joined, &self.needles);
+            let mut offset = 0;
+            for &(start, length) in &self.scannable {
+                self.pending[start..start + length]
+                    .copy_from_slice(&joined[offset..offset + length]);
+                offset += length;
+            }
         }
 
         // Hold back the last `keep` scannable bytes so a credential that
@@ -2091,19 +2105,32 @@ impl Http1ResponseRedactor {
         // between the held bytes — is released now.
         let release_at = if final_chunk || self.keep == 0 {
             self.pending.len()
-        } else if self.scannable.len() > self.keep {
-            self.scannable[self.scannable.len() - self.keep]
+        } else if scannable_len > self.keep {
+            let mut skip = scannable_len - self.keep;
+            let mut at = self.pending.len();
+            for &(start, length) in &self.scannable {
+                if skip < length {
+                    at = start + skip;
+                    break;
+                }
+                skip -= length;
+            }
+            at
         } else {
             self.scannable
                 .first()
-                .copied()
-                .unwrap_or(self.pending.len())
+                .map_or(self.pending.len(), |(start, _)| *start)
         };
         let released: Vec<u8> = self.pending.drain(..release_at).collect();
-        self.scannable.retain(|at| *at >= release_at);
-        for at in &mut self.scannable {
-            *at -= release_at;
-        }
+        self.scannable = self
+            .scannable
+            .iter()
+            .filter_map(|&(start, length)| {
+                let end = start + length;
+                let start = start.max(release_at);
+                (end > start).then(|| (start - release_at, end - start))
+            })
+            .collect();
         released
     }
 }
@@ -2136,14 +2163,9 @@ impl ByteRedactor {
 
 fn redact_bytes(value: &mut [u8], needles: &[Vec<u8>]) {
     for needle in needles.iter().filter(|needle| !needle.is_empty()) {
+        let finder = memchr::memmem::Finder::new(needle);
         let mut start = 0;
-        while start + needle.len() <= value.len() {
-            let Some(relative) = value[start..]
-                .windows(needle.len())
-                .position(|candidate| candidate == needle)
-            else {
-                break;
-            };
+        while let Some(relative) = finder.find(&value[start..]) {
             let found = start + relative;
             value[found..found + needle.len()].fill(b'*');
             start = found + needle.len();
@@ -2222,7 +2244,9 @@ where
     if !first.is_empty() {
         writer.write_all(&first).await?;
     }
-    let mut buffer = [0_u8; 8192];
+    // Large reads keep the per-read redaction and TLS-record work small
+    // against the bytes moved.
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let read = match reader.read(&mut buffer).await {
             Ok(read) => read,
