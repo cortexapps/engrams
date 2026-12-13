@@ -207,8 +207,9 @@ impl InjectRefresher for CoordInjectRefresher {
                 expires_at: resp.expires_at,
             }),
             Err(e) => {
-                // The proxy keeps the stale secret on `None` — a stale token 401s
-                // (recoverable), and a coord blip must not drop the guest's request.
+                // The error holds the coordinator's reason, which the guest
+                // never sees. On `None` the entry keeps its current secret
+                // (see `InjectEntry::credential_unavailable`).
                 tracing::warn!(%session_id, source = ?mint_source, error = %e, "egress inject re-mint via coord failed");
                 None
             }
