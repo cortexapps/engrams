@@ -741,9 +741,14 @@ The coordinator applies the SQL in `deploy/migrations/` at startup. Fresh
 databases and upstream installations use versions 129 and 130 for session
 labels and sealed header values, and 140 and 141 for MCP secret reservations
 and OAuth. A database with the original MCP reservation checksum at 129
-uses the opposite numbering for these two pairs. The coordinator selects
-the order under the SQLx migration lock. SQLx checks the applied checksums
-in both cases. No migration record is rewritten.
+uses the opposite numbering for these two pairs.
+
+Version 131 drops the session broker token table. Version 142 adds the MCP
+write policy. If version 131 already contains the MCP write policy, the
+coordinator applies the table removal at 142. This choice is independent
+of the numbering at 129 and 130. The coordinator selects the order under
+the SQLx migration lock. SQLx checks all applied checksums. The coordinator
+does not rewrite migration records.
 
 The orchestrator uses a separate Drizzle ledger. The child-role and OIDC
 migrations keep their original timestamps and SQL at indices 116 and 117.

@@ -1,7 +1,7 @@
-//! Upstream and MCP both assigned versions 129 and 130. Preserve the recorded
-//! versions and checksums in either history. Fresh databases use the file names.
+//! Upstream and MCP both assigned versions 129–131. Select the matching
+//! SQLx order without rewriting any applied version or checksum.
 
-use sqlx::migrate::{Migrate, MigrateError, Migrator};
+use sqlx::migrate::{AppliedMigration, Migrate, MigrateError, Migrator};
 use sqlx::PgPool;
 
 pub(super) async fn run(pool: &PgPool) -> Result<(), MigrateError> {
@@ -12,29 +12,37 @@ pub(super) async fn run(pool: &PgPool) -> Result<(), MigrateError> {
     conn.ensure_migrations_table().await?;
     let mut migrations = sqlx::migrate!("../../deploy/migrations");
     let applied = conn.list_applied_migrations().await?;
-    if let Some(first) = applied.iter().find(|m| m.version == 129) {
-        if migrations
-            .iter()
-            .any(|m| m.version == 140 && m.checksum == first.checksum)
-        {
-            use_mcp_versions(&mut migrations);
-        }
-    }
+    select_history(&mut migrations, &applied);
     migrations.set_locking(false);
     migrations.run_direct(&mut conn).await?;
     conn.unlock().await
 }
 
-// Only the original MCP secret reservation checksum selects this layout.
-// SQLx verifies all other records, including the OAuth migration at 130.
-fn use_mcp_versions(migrations: &mut Migrator) {
+fn select_history(migrations: &mut Migrator, applied: &[AppliedMigration]) {
+    let installed_as = |version, file_version| {
+        applied.iter().any(|row| {
+            row.version == version
+                && migrations
+                    .iter()
+                    .any(|m| m.version == file_version && m.checksum == row.checksum)
+        })
+    };
+    // The original reservation at 129 also selects OAuth at 130. Either
+    // numbering can have the MCP write policy at 131. SQLx verifies each row.
+    let mcp_credentials = installed_as(129, 140);
+    let mcp_policy = installed_as(131, 142);
+    if !mcp_credentials && !mcp_policy {
+        return;
+    }
     let entries = migrations.migrations.to_mut();
     for entry in entries.iter_mut() {
         entry.version = match entry.version {
-            129 => 140,
-            130 => 141,
-            140 => 129,
-            141 => 130,
+            129 if mcp_credentials => 140,
+            130 if mcp_credentials => 141,
+            140 if mcp_credentials => 129,
+            141 if mcp_credentials => 130,
+            131 if mcp_policy => 142,
+            142 if mcp_policy => 131,
             version => version,
         };
     }
