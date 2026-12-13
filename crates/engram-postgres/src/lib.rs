@@ -60,6 +60,9 @@ const MAX_CONNECTIONS: u32 = 8;
 /// all [`MAX_CONNECTIONS`] are in use.
 const ACQUIRE_SLOW_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Shared by coordinator startup and the test database template.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../deploy/migrations");
+
 impl PostgresStore {
     pub async fn connect(url: &str) -> Result<Self, MetaError> {
         // Retry the initial connect with backoff. In prod PG (Cloud SQL)
@@ -126,7 +129,7 @@ impl PostgresStore {
 
     /// Run sqlx migrations from `deploy/migrations`.
     pub async fn migrate(&self) -> Result<(), MetaError> {
-        sqlx::migrate!("../../deploy/migrations")
+        MIGRATOR
             .run(&self.pool)
             .await
             .map_err(|e| MetaError::Migration(e.to_string()))
@@ -3637,11 +3640,7 @@ impl MetadataStore for PostgresStore {
         prompt_id: &str,
         delay: std::time::Duration,
     ) -> Result<(), MetaError> {
-        // `attempts` counts every delivery *try*, deferred or delivered —
-        // `failure_backoff(attempts)` only grows if defers bump it too. (It
-        // used to bump only on mark_delivered, so a row failing before the
-        // forward — e.g. ensure_active erroring — retried at the floor
-        // backoff forever and read as attempts=0 in every investigation.)
+        // Deferred attempts count toward delivery backoff.
         sqlx::query(
             "UPDATE session_outbox
              SET not_before = $3 + make_interval(secs => $2),

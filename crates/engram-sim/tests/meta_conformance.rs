@@ -1150,6 +1150,42 @@ async fn session_lifecycle(ctx: &Ctx) {
         .unwrap_err();
     assert!(matches!(err, MetaError::Conflict(_)));
 
+    let id = meta.create_session(spec("conf:unreachable")).await.unwrap();
+    meta.transition_session_created(id, engram_core::SandboxId::new())
+        .await
+        .unwrap();
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    let started = ctx.clock.now_utc();
+    let cutoff = started - chrono::Duration::hours(1);
+    assert!(!meta
+        .sessions_due_for_teardown(cutoff)
+        .await
+        .unwrap()
+        .contains(&id));
+    meta.transition_session(id, SessionState::Unreachable, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert!(meta
+        .sessions_due_for_teardown(cutoff)
+        .await
+        .unwrap()
+        .contains(&id));
+    ctx.clock.advance(Duration::from_secs(1));
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    assert_eq!(
+        meta.get_session(id).await.unwrap().first_active_at,
+        Some(started)
+    );
+    assert!(!meta
+        .sessions_due_for_teardown(cutoff)
+        .await
+        .unwrap()
+        .contains(&id));
+
     // Missing row.
     let err = meta
         .transition_session(
