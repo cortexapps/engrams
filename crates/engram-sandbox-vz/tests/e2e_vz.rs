@@ -34,7 +34,8 @@ use std::time::Duration;
 
 use engram_core::traits::sandbox::SandboxBackend;
 use engram_core::types::sandbox::{
-    AuxRoDrive, CpuLimit, DiskLimit, ExecEvent, ExecRequest, MemoryLimit, SandboxSpec, SessionDisks,
+    AgentSpec, AuxRoDrive, CpuLimit, DiskLimit, ExecEvent, ExecRequest, MemoryLimit, SandboxSpec,
+    SessionDisks,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
 use engram_core::{SandboxError, SandboxId};
@@ -897,6 +898,22 @@ async fn e2e_vz_browser_bundle_mounts_and_starts() {
         .await
         .expect("create");
     await_agent(&backend, id).await;
+
+    // Bind the session to put the browser launcher on PATH. An empty
+    // command activates the bundles without starting a harness.
+    backend
+        .start_agent(
+            id,
+            AgentSpec {
+                binding_epoch: 1,
+                argv: Vec::new(),
+                env: HashMap::new(),
+                session_env: HashMap::new(),
+                host_ca_pem: None,
+            },
+        )
+        .await
+        .expect("activate the browser bundle");
 
     // Lazy-spawn the in-guest browser stack. agentd execs `engram-browser`
     // (Xvfb → openbox → x11vnc → chromium) on first call and blocks until
