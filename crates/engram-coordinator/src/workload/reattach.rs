@@ -1,8 +1,8 @@
 use crate::{
     availability::bind_session_generation,
-    boot_materializer::{materialize_snapshot_resume, HarnessPlan},
     error::ApiError,
     state::SharedState,
+    workload::resume::{materialize_snapshot_resume, HarnessPlan},
 };
 use engram_core::{traits::SessionFence, SandboxId, SessionId};
 /// Recheck the binding before asking the guest to reconnect a live process or restart an exited one.

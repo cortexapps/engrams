@@ -27,6 +27,32 @@ pub(crate) async fn wake_delivery(state: &SharedState, session_id: SessionId) {
         tracing::debug!(%session_id, error = %e, "sibling deliver wake after boot failed (5s poll backstops)");
     }
 }
+pub(crate) async fn wake_after_boot(
+    state: &SharedState,
+    op: &engram_core::types::session_op::SessionOp,
+    finished_done: bool,
+) {
+    use engram_core::types::session_op::OpKind;
+    match op.kind {
+        OpKind::CreateBoot => {}
+        OpKind::Resume
+            if op.payload.get("flavor").and_then(|f| f.as_str()) == Some("for_delivery") => {}
+        _ => return,
+    }
+    // A failed but resumable boot must preserve delivery backoff.
+    if !finished_done
+        && !matches!(state.services.meta.get_session(op.session_id).await, Ok(s) if s.status.is_terminal())
+    {
+        return;
+    }
+    // Publish the attach grace period before the delivery worker can run.
+    state
+        .agent
+        .attach_grace
+        .insert(op.session_id, state.services.clock.now_utc());
+    wake_delivery(state, op.session_id).await;
+}
+
 /// Read the committed row so queued boots honor prompt edits. Large prompts
 /// stay in the outbox to avoid the Linux spawn environment limit.
 pub(crate) async fn prepare(

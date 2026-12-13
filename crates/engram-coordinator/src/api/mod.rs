@@ -48,9 +48,12 @@ pub fn router(state: SharedState) -> Router {
         .route("/admin/sessions/{id}/pause", post(admin::pause_session))
         .route("/admin/sessions/{id}/resume", post(admin::resume_session));
     let internal = internal
-        .route(&FLEET.host_path("register"), post(host_http::register))
         .route(
-            &FLEET.host_path("{id}/heartbeat"),
+            &crate::admission::FLEET.host_path("register"),
+            post(host_http::register),
+        )
+        .route(
+            &crate::admission::FLEET.host_path("{id}/heartbeat"),
             post(host_http::heartbeat),
         )
         // ADR 0116 A-D2: the host's SIGTERM-ladder handoff belt (the
@@ -113,10 +116,3 @@ pub fn router(state: SharedState) -> Router {
         .nest("/api/v1", internal)
         .with_state(state)
 }
-
-const FLEET: engram_protocol::heartbeat::FleetCapabilities =
-    engram_protocol::heartbeat::FleetCapabilities {
-        durability: cfg!(feature = "durability"),
-        harness: cfg!(feature = "harness"),
-        integrations: cfg!(feature = "integrations"),
-    };

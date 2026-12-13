@@ -192,6 +192,7 @@ async fn resolve_oauth_token(
         provider: provider.to_string(),
     };
     state
+        .providers
         .oauth
         .resolve_connector_token(&key)
         .await
@@ -246,6 +247,7 @@ async fn apply_credential(
                 .map_err(|e| format!("invalid credentials: {e}"))?
         } else {
             state
+                .providers
                 .integrations
                 .resolve(&spec.mint_provider, &state.services.secrets)
                 .await
@@ -302,6 +304,7 @@ async fn mint_scoped(
     probe: bool,
 ) -> Result<ScopedCredential, String> {
     let engine = state
+        .providers
         .integrations
         .resolve(provider, &state.services.secrets)
         .await
@@ -383,7 +386,7 @@ mod tests {
         let mut state = crate::test_support::sim_state(meta, clock);
         let mut integrations = crate::integrations::IntegrationBroker::new();
         integrations.register(forge);
-        Arc::get_mut(&mut state).unwrap().integrations = integrations;
+        Arc::get_mut(&mut state).unwrap().providers.integrations = integrations;
         state
     }
 

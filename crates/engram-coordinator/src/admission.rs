@@ -6,9 +6,16 @@ use engram_core::{
     SessionState,
 };
 
+pub(crate) const FLEET: engram_protocol::heartbeat::FleetCapabilities =
+    engram_protocol::heartbeat::FleetCapabilities {
+        durability: cfg!(feature = "durability"),
+        harness: cfg!(feature = "harness"),
+        integrations: cfg!(feature = "integrations"),
+    };
+
 fn validate_policy(policy: Option<&IntegrationPolicy>) -> Result<(), ApiError> {
     let Some(policy) = policy else { return Ok(()) };
-    if !cfg!(feature = "integrations")
+    if !FLEET.integrations
         && (policy
             .injects
             .iter()
@@ -29,7 +36,7 @@ pub(crate) fn validate_create(
     req: &CreateSessionRequest,
     has_agent_env: bool,
 ) -> Result<(), ApiError> {
-    if !cfg!(feature = "harness")
+    if !FLEET.harness
         && (!req.mode.is_dev_vm()
             || req.selected_harness.is_some()
             || !req.selected_skills.is_empty()
@@ -41,9 +48,7 @@ pub(crate) fn validate_create(
             "agent execution is unavailable".into(),
         ));
     }
-    if !cfg!(feature = "integrations")
-        && (req.oauth_credential.is_some() || !req.capabilities.is_empty())
-    {
+    if !FLEET.integrations && (req.oauth_credential.is_some() || !req.capabilities.is_empty()) {
         return Err(ApiError::BadRequest(
             "credential providers are unavailable".into(),
         ));
@@ -52,18 +57,14 @@ pub(crate) fn validate_create(
 }
 
 pub(crate) async fn check_stored(state: &SharedState) -> Result<(), ApiError> {
-    if cfg!(all(
-        feature = "durability",
-        feature = "harness",
-        feature = "integrations"
-    )) {
+    if FLEET.durability && FLEET.harness && FLEET.integrations {
         return Ok(());
     }
     let meta = &state.services.meta;
     let mut sessions = meta.list_active_sessions().await?;
     sessions.extend(meta.list_host_lost_sessions().await?);
     for queued in meta.list_queued_sessions_fifo().await? {
-        if !cfg!(feature = "durability") && queued.origin == QueueOrigin::Resume {
+        if !FLEET.durability && queued.origin == QueueOrigin::Resume {
             return Err(ApiError::Conflict(
                 "queued resume requires durability".into(),
             ));
@@ -71,7 +72,7 @@ pub(crate) async fn check_stored(state: &SharedState) -> Result<(), ApiError> {
         sessions.push(queued.session);
     }
     for s in sessions {
-        if !cfg!(feature = "durability")
+        if !FLEET.durability
             && (matches!(
                 s.status,
                 SessionState::Idle
@@ -98,7 +99,7 @@ pub(crate) async fn check_stored(state: &SharedState) -> Result<(), ApiError> {
                 return Err(incompatible());
             }
         }
-        if !cfg!(feature = "integrations") {
+        if !FLEET.integrations {
             if meta.get_session_oauth_binding(s.id).await?.is_some()
                 || !meta.get_session_capabilities(s.id).await?.is_empty()
             {

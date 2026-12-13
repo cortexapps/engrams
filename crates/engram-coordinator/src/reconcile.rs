@@ -7,26 +7,9 @@
 //! consecutive heartbeats (default 3, ~15 s at the 5 s cadence)
 //! transition per the missing-sandbox policy:
 //!
-//! - latest `snapshots` row has `recoverable = true` → `Idle` (the next
-//!   user prompt resumes it).
-//! - else → `Dead` (terminal). The shared `dead_host::recovery_target`
-//!   predicate keys on the `recoverable` flag, never mere row presence.
-//!
-//! This closes case **B** from the failure-mode taxonomy (Active
-//! sessions stuck pointing at sandbox_ids that no longer exist
-//! anywhere). The grace window (3 heartbeats) is symmetric with
-//! `dead_host.rs`'s 30 s heartbeat timeout and absorbs transient
-//! `backend.list()` failures on the host side.
-//!
-//! Multi-replica safety (issue #211): there is intentionally NO
-//! advisory lock here (an earlier version of this doc claimed one —
-//! it never existed; only `dead_host.rs` takes a `pg_try_advisory_lock`).
-//! Two replicas reconciling the same host concurrently are made safe by
-//! idempotent, guarded writes instead: `transition_session` is a legality-
-//! checked atomic CAS (a loser sees `Conflict`), and the `sandbox_id`
-//! clear in [`flip_missing`] is a compare-and-swap on the EXACT sandbox
-//! that struck out — so a replica acting on a stale strike (or racing a
-//! live-migration `rebind_session`) can't null a freshly-landed binding.
+//! Only a durable session with a recoverable checkpoint can return to Idle.
+//! The strike window absorbs transient failures in the host inventory.
+//! A guarded clear checks the exact sandbox so a stale strike cannot detach a new binding.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -398,13 +381,6 @@ async fn flip_missing(
     };
     emit_status_changed(meta, events, session_id, prev, SessionState::HostLost, now).await;
 
-    // ADR 0015 M2 stage 2, unified in issue #777 (ADR 0098 Phase 3):
-    // HostLost -> {Idle, Dead} via the ONE shared predicate
-    // `dead_host::recovery_target`. A session is recoverable iff its
-    // latest snapshot's `recoverable` flag is true (the BlobStorage HEAD
-    // result at snapshot-take time; false means even an Idle-ready
-    // snapshot would not survive a /resume).
-    // ADR 0116 A4: the shared settle.
     crate::dead_host::settle_host_lost(meta, events, session_id, now).await;
     // The Active -> HostLost transition above landed regardless of
     // whether stage 2 (HostLost -> {Idle,Dead}) also succeeded — the

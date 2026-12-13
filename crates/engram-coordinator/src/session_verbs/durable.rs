@@ -438,7 +438,7 @@ async fn resume_inner(ctx: &OpCtx<'_>) -> OpOutcome {
                     .await?;
                 crate::availability::bind_session_generation(state, session.id, sandbox_id, epoch)
                     .await?;
-                crate::boot_materializer::materialize_snapshot_resume(
+                crate::workload::resume::materialize_snapshot_resume(
                     state, &session, sandbox_id, epoch,
                 )
                 .await

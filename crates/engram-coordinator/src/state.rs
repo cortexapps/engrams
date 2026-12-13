@@ -875,6 +875,64 @@ pub use engram_host_core::harness::EventDelivery;
 /// Buffered [`AppState::op_finished`] ids per waiter before it lags.
 const OP_FINISHED_CAPACITY: usize = 1024;
 
+#[cfg(any(feature = "harness", test))]
+pub struct AgentRuntime {
+    pub hub: Arc<HarnessHub>,
+    writer: Arc<HarnessEventWriter>,
+    pub listen_addr: parking_lot::Mutex<Option<std::net::SocketAddr>>,
+    pub outbox_wake: Arc<tokio::sync::Notify>,
+    // A boot may complete before the harness attaches. Avoid restarting it in this window.
+    pub attach_grace: DashMap<SessionId, chrono::DateTime<chrono::Utc>>,
+}
+
+#[cfg(any(feature = "harness", test))]
+impl AgentRuntime {
+    fn new(services: &Services, events: &Arc<SessionEventBus>) -> Self {
+        let outbox_wake = Arc::new(tokio::sync::Notify::new());
+        let bindings_dir =
+            std::env::temp_dir().join(format!("engram-coord-bindings-{}", std::process::id()));
+        let bindings = engram_host_core::bindings::BindingStore::open(bindings_dir)
+            .expect("open coordinator binding store");
+        let writer = Arc::new(HarnessEventWriter {
+            events: events.clone(),
+            meta: services.meta.clone(),
+            clock: services.clock.clone(),
+            outbox_wake: outbox_wake.clone(),
+            last_kind: DashMap::new(),
+        });
+        let hub = Arc::new(HarnessHub::new(writer.clone().sink(), bindings));
+
+        Self {
+            hub,
+            writer,
+            listen_addr: parking_lot::Mutex::new(None),
+            outbox_wake,
+            attach_grace: DashMap::new(),
+        }
+    }
+    #[cfg(feature = "harness")]
+    pub(crate) async fn listen(
+        &self,
+        state: &SharedState,
+    ) -> std::io::Result<tokio::task::JoinHandle<()>> {
+        let (addr, handle) = engram_host_core::harness::spawn_tcp_listener(
+            (*self.hub).clone(),
+            state.cfg.harness_listen_addr,
+        )
+        .await?;
+        *self.listen_addr.lock() = Some(addr);
+        // Both the TCP listener and per-VM vsock connections use the same bindings.
+        let hub = self.hub.clone();
+        state
+            .services
+            .host
+            .set_harness_sink(Arc::new(move |stream| {
+                hub.accept_via_session_lookup(stream)
+            }));
+        Ok(handle)
+    }
+}
+
 pub struct AppState {
     pub cfg: CoordinatorConfig,
     pub services: Services,
@@ -884,7 +942,7 @@ pub struct AppState {
     /// the listener task takes its own.
     pub events: Arc<SessionEventBus>,
     #[cfg(any(feature = "harness", test))]
-    harness_event_writer: Arc<HarnessEventWriter>,
+    pub agent: AgentRuntime,
     /// Multi-host routing layer. In `--mode=all` this has exactly one
     /// entry registered at startup (the local backend, wrapped in
     /// `engram_host_agent::pooled_backend::PooledBackend` so the
@@ -892,49 +950,18 @@ pub struct AppState {
     /// production host-agents); `--mode=coordinator` fills it in as
     /// hosts dial `/api/hosts/connect`.
     pub host_registry: Arc<HostRegistry>,
-    /// Phase 4: harness ↔ host vsock channel hub. Holds one
-    /// connection per attached harness; routes inbound HarnessEvents
-    /// into the configured EventSink (which forwards them into
-    /// session_events). Constructed at AppState creation with a sink
-    /// that captures clones of `services.meta` + `events` — the
-    /// closure is intentionally short so AppState construction stays
-    /// non-circular.
-    ///
-    /// `--mode=all` and the dev `--mode=coordinator` both populate
-    /// this; multi-host production will additionally accept inbound
-    /// harness connections off a real vsock listener wired through
-    /// the same hub.
-    #[cfg(any(feature = "harness", test))]
-    pub harness_hub: Arc<HarnessHub>,
     /// Issue #535 (a): per-enabled-image manifest/snapshot/budget cache +
     /// the fleet bundle-catalog cache, invalidated by `pg_listener` on
     /// `enabled_image_changed` / `fleet_catalog_changed` NOTIFYs. Shared
     /// with the listener task the same way `host_registry`/`integrations`
     /// are (an `Arc` clone at spawn time).
     pub boot_bundles: Arc<crate::boot_bundle::BootBundleCache>,
-    /// ADR 0073: wakes the outbox delivery driver on local enqueues.
-    pub outbox_wake: Arc<tokio::sync::Notify>,
-    /// ADR 0108 A4: sessions whose boot/resume op just completed — the
-    /// harness attach is expected within `ATTACH_GRACE_SECS`. Inside the
-    /// window, a `NotFound` from `send_prompt` means "not attached YET",
-    /// and the deliver verb defers briefly instead of firing the
-    /// destructive `start_agent` reattach (which SIGUSR1s the very
-    /// harness that is mid-attach — the 2026-07-31 boot race).
-    /// In-memory on purpose: pods are stateless, and losing a stamp on
-    /// restart only means one pre-fix-shaped reattach, not corruption.
-    pub attach_grace: Arc<DashMap<SessionId, chrono::DateTime<chrono::Utc>>>,
     /// ADR 0079: wakes the session-op executor on `pg_notify('session_ops', …)`.
     pub session_ops_wake: Arc<tokio::sync::Notify>,
     /// Ids of ops that reached a terminal state: sent by this replica's
     /// executor and by `pg_listener` for every replica's op. A lagged or
     /// lost id is safe: the waiters also re-read the op row on a timer.
     pub op_finished: tokio::sync::broadcast::Sender<i64>,
-    /// Bound address of the harness TCP listener (set by `lib::run`
-    /// once the listener has accepted a port from the OS — `127.0.0.1:0`
-    /// becomes e.g. `127.0.0.1:54123`). The session-create handler
-    /// reads this to plumb `ENGRAM_HARNESS_ADDR` into the spawned
-    /// agent's env. `None` until the listener is up.
-    pub harness_listen_addr: parking_lot::Mutex<Option<std::net::SocketAddr>>,
     /// ADR 0009 reconciliation pass. Holds the per-coord strikes
     /// counter and the policy knob (`grace_ticks`). Invoked on
     /// every inbound `NotifyKind::Heartbeat` in `api/hosts.rs`.
@@ -943,21 +970,8 @@ pub struct AppState {
     /// (port-forward) connections. Kept here (not on `Services`) so the many
     /// test `Services` literals don't need touching.
     pub preview_conns: Arc<PreviewConnLimiter>,
-    /// ADR 0056: the configured provider integrations (GitHub App, etc) —
-    /// subsumes the old single `forge`. Set on `main`'s run path via
-    /// `run_with_registry_and_local`; empty in tests and when `--git-forge`
-    /// is unset (the forge endpoints then 501). Kept here rather than on
-    /// `Services` so the many test `Services` literals don't need touching.
     #[cfg(feature = "integrations")]
-    pub integrations: crate::integrations::IntegrationBroker,
-    /// ADR 0106: shared provider registry, sealed store, and active flow owner.
-    #[cfg(feature = "integrations")]
-    pub oauth: Arc<crate::oauth::OAuthManager>,
-    // ADR 0051: the per-user auth runtime (`auth: Option<Arc<AuthRuntime>>`)
-    // is removed. The coordinator no longer resolves human principals — the
-    // orchestrator owns auth/authz and calls the coordinator over the trusted
-    // app-gRPC surface. Session attribution lives in the orchestrator's task
-    // model, not a coordinator-side `sessions.user_id` column.
+    pub providers: crate::providers::CredentialProviders,
     /// ADR 0050 B: graceful-shutdown fanout. Flipped to `true` once
     /// `run`'s SIGTERM/ctrl-c handler fires, BEFORE axum starts draining
     /// connections. Long-lived response handlers (SSE `/events`,
@@ -996,26 +1010,6 @@ impl AppState {
         host_registry: Arc<HostRegistry>,
     ) -> Self {
         let events = Arc::new(SessionEventBus::default());
-        let outbox_wake = Arc::new(tokio::sync::Notify::new());
-        #[cfg(any(feature = "harness", test))]
-        let (harness_hub, harness_event_writer) = {
-            let bindings_dir =
-                std::env::temp_dir().join(format!("engram-coord-bindings-{}", std::process::id()));
-            let bindings = engram_host_core::bindings::BindingStore::open(bindings_dir)
-                .expect("open coordinator binding store");
-            let harness_event_writer = Arc::new(HarnessEventWriter {
-                events: events.clone(),
-                meta: services.meta.clone(),
-                clock: services.clock.clone(),
-                outbox_wake: outbox_wake.clone(),
-                last_kind: DashMap::new(),
-            });
-            let harness_hub = Arc::new(HarnessHub::new(
-                harness_event_writer.clone().sink(),
-                bindings,
-            ));
-            (harness_hub, harness_event_writer)
-        };
         let reconciler =
             crate::reconcile::Reconciler::new(crate::reconcile::grace_ticks_from_env());
         let boot_bundles = Arc::new(crate::boot_bundle::BootBundleCache::new(
@@ -1023,33 +1017,18 @@ impl AppState {
         ));
         Self {
             #[cfg(feature = "integrations")]
-            oauth: crate::oauth::OAuthManager::new(
-                services.meta.clone(),
-                services.kek.clone(),
-                services.clock.clone(),
-                services.entropy.clone(),
-                services.secrets.clone(),
-            ),
+            providers: crate::providers::CredentialProviders::new(&services),
+            #[cfg(any(feature = "harness", test))]
+            agent: AgentRuntime::new(&services, &events),
             cfg,
             services,
             events,
             host_registry,
-            #[cfg(any(feature = "harness", test))]
-            harness_hub,
-            #[cfg(any(feature = "harness", test))]
-            harness_event_writer,
             boot_bundles,
-            // ADR 0073: local fast-path wake for the outbox delivery
-            // driver (the PG NOTIFY covers cross-pod).
-            outbox_wake,
-            attach_grace: Arc::new(DashMap::new()),
             session_ops_wake: Arc::new(tokio::sync::Notify::new()),
             op_finished: tokio::sync::broadcast::channel(OP_FINISHED_CAPACITY).0,
-            harness_listen_addr: parking_lot::Mutex::new(None),
             reconciler,
             preview_conns: Arc::new(PreviewConnLimiter::from_env()),
-            #[cfg(feature = "integrations")]
-            integrations: crate::integrations::IntegrationBroker::new(),
             shutdown_tx: tokio::sync::watch::channel(false).0,
             heartbeat_fleet: Default::default(),
         }
@@ -1105,7 +1084,7 @@ impl AppState {
         let client: Arc<dyn engram_core::traits::HostClient> =
             Arc::new(engram_host_agent::LocalHostClient::new(
                 sandbox,
-                self.harness_hub.clone(),
+                self.agent.hub.clone(),
                 engram_host_agent::IdleEvictionHarness::default(),
             ));
         #[cfg(not(feature = "harness"))]
@@ -1351,10 +1330,7 @@ pub async fn emit_harness_event(
     _at: chrono::DateTime<chrono::Utc>,
     delivery: Option<EventDelivery>,
 ) -> Result<(), crate::error::ApiError> {
-    state
-        .harness_event_writer
-        .emit(session_id, event, delivery)
-        .await
+    state.agent.writer.emit(session_id, event, delivery).await
 }
 
 /// Build the [`EventSink`] that forwards harness events into

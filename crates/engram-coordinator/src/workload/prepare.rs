@@ -1,7 +1,7 @@
 use super::{environment::stamp_committer_env, GuestConfig, Workload};
 use crate::{
     boot_bundle::BootBundle,
-    egress::{load_session_policy, resolve_policy_secrets, EgressPlan},
+    egress::{resolve_policy_secrets, EgressPlan},
     error::ApiError,
     session_boot::BootPlan,
     session_secrets::load_session_secrets,
@@ -41,14 +41,7 @@ pub(crate) async fn prepare_from_row(
         .boot_bundles
         .bundle_for(state.services.meta.as_ref(), &session.image)
         .await?;
-    let integration_policy = match load_session_policy(state, session.id).await {
-        Ok(policy) => policy,
-        Err(error) if cfg!(feature = "integrations") => {
-            tracing::warn!(session_id = %session.id, %error, "cannot load integration policy, booting without injection");
-            None
-        }
-        Err(error) => return Err(error),
-    };
+    let integration_policy = crate::egress::queued_policy(state, session.id).await?;
     // A missing spec predates runtime pins. A read error must retry the boot.
     let (spec, harness) = state
         .services
@@ -131,7 +124,7 @@ pub(crate) async fn prepare_boot(
             let resolved =
                 super::agent::resolve_harness(state, &name, input.session_id, mode.as_deref())
                     .await?;
-            let slot = (resolved.agent.executable.clone(), resolved.mount);
+            let slot = resolved.mount;
             let policy = engram_core::types::merge_harness_egress(input.policy, &resolved.egress);
             (
                 GuestConfig {
@@ -144,9 +137,7 @@ pub(crate) async fn prepare_boot(
             )
         }
     };
-    let mounts = crate::boot_materializer::slot_plan(state, slot, input.skills)
-        .await?
-        .into_mounts();
+    let mounts = super::mounts::resolve_mounts(state, slot, input.skills).await?;
     Ok(BootPlan {
         session_id: input.session_id,
         image: ImageRestore {

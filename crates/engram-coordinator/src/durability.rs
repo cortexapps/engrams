@@ -6,9 +6,9 @@ use crate::snapshot_artifacts::{
 use crate::state::{RecoveryCause, SessionEvent};
 use crate::{
     availability::bind_session_generation,
-    boot_materializer::{materialize_snapshot_resume, HarnessPlan},
     error::ApiError,
     state::SharedState,
+    workload::resume::{materialize_snapshot_resume, HarnessPlan},
 };
 use engram_core::traits::SessionFence;
 use engram_core::types::snapshot::SnapshotRecord;
@@ -17,6 +17,61 @@ use engram_core::{SandboxId, SessionId};
 use serde::Serialize;
 use std::time::Duration;
 use tracing::Instrument;
+
+pub(crate) async fn ensure_available(
+    state: &SharedState,
+    id: SessionId,
+    wake: crate::availability::WakePolicy,
+) -> Result<(), ApiError> {
+    match wake {
+        crate::availability::WakePolicy::AllowWake => wake_session(state, id).await,
+        crate::availability::WakePolicy::NoWake => Ok(()),
+    }
+}
+
+/// A failed snapshot lookup defers settlement until the next scan.
+pub(crate) async fn host_loss_target(
+    meta: &dyn engram_core::traits::MetadataStore,
+    session_id: SessionId,
+) -> Option<SessionState> {
+    let snapshot = match meta.latest_snapshot_for_session(session_id).await {
+        Ok(opt) => opt,
+        Err(e) => {
+            tracing::warn!(error = %e, %session_id,
+                "settle_host_lost: snapshot lookup failed; leaving session at HostLost");
+            return None;
+        }
+    };
+    let has_recoverable_snapshot = snapshot.as_ref().is_some_and(|s| s.recoverable);
+    let target = recovery_target(has_recoverable_snapshot);
+    note_unrecoverable_if_dead(target, snapshot.as_ref(), session_id);
+    Some(target)
+}
+
+/// Only a verified snapshot permits lazy resume. Host loss never starts a migration.
+pub(crate) fn recovery_target(has_recoverable_snapshot: bool) -> SessionState {
+    if has_recoverable_snapshot {
+        SessionState::Idle
+    } else {
+        SessionState::Dead
+    }
+}
+
+/// Count failed verification separately from sessions that never had a checkpoint.
+fn note_unrecoverable_if_dead(
+    target: SessionState,
+    latest_snapshot: Option<&engram_core::types::snapshot::SnapshotRecord>,
+    session_id: SessionId,
+) {
+    if target == SessionState::Dead && latest_snapshot.is_some() {
+        ::metrics::counter!(crate::metrics::HOST_LOST_UNRECOVERABLE_SNAPSHOT_TOTAL).increment(1);
+        tracing::warn!(
+            session_id = %session_id,
+            "HostLost stage 2: snapshot row(s) exist but none is recoverable; routing to \
+             Dead. Check snapshot durability (BlobStorage HEAD at capture time)",
+        );
+    }
+}
 
 /// ADR 0079: how long the wire-compat entry points (`/resume`,
 /// `wake_session`, `EvictIdle`, `/local`) OBSERVE a just-enqueued op
@@ -1261,78 +1316,61 @@ pub(crate) async fn finish_resume_to_active(
     fence: SessionFence,
 ) -> Result<FinishResumeOutcome, ApiError> {
     let id = session.id;
-    #[cfg(feature = "harness")]
-    let mut start_agent_failed: Option<(String, bool)> = None;
-    #[cfg(feature = "harness")]
-    if let HarnessPlan::Spawn { agent, policy } = plan {
-        if let Err(e) = state
-            .services
-            .host
-            .start_agent(new_sandbox_id, agent, *policy, fence)
-            .await
-        {
-            // ADR 0116 B-D3: classify BEFORE the type is lost — B3
-            // carried the guest's io::ErrorKind across both wires for
-            // exactly this decision.
-            let deterministic = matches!(
-                &e,
-                engram_core::SandboxError::HarnessSpawn { kind, .. }
-                    if engram_core::harness_spawn_kind_is_deterministic(kind)
-            );
-            tracing::warn!(
-                session_id = %id,
-                sandbox_id = %new_sandbox_id,
-                error = %e,
-                deterministic,
-                "post-resume start_agent failed; leaving session at Created so /exec returns 409",
-            );
-            start_agent_failed = Some((e.to_string(), deterministic));
+    match (plan, new_sandbox_id) {
+        (HarnessPlan::None, _) => {}
+        #[cfg(feature = "harness")]
+        (HarnessPlan::Spawn { agent, policy }, sandbox) => {
+            if let Err(e) = state
+                .services
+                .host
+                .start_agent(sandbox, agent, *policy, fence)
+                .await
+            {
+                let deterministic = matches!(
+                    &e,
+                    engram_core::SandboxError::HarnessSpawn { kind, .. }
+                        if engram_core::harness_spawn_kind_is_deterministic(kind)
+                );
+                tracing::warn!(
+                    session_id = %id,
+                    sandbox_id = %sandbox,
+                    error = %e,
+                    deterministic,
+                    "post-resume start_agent failed; leaving session at Created so /exec returns 409",
+                );
+                // Direct resume starts at Idle. Park a failed launch at Created before reporting it.
+                if session.status == SessionState::Idle {
+                    crate::session_ops::transition_with_fence(
+                        state,
+                        id,
+                        fence,
+                        SessionState::Created,
+                        BindingDisposition::Retain,
+                    )
+                    .await
+                    .map_err(|e| {
+                        ApiError::Internal(format!(
+                            "resume: parking harness-failed session at Created failed: {e}"
+                        ))
+                    })?;
+                    let _ = state
+                        .emit_fenced(
+                            id,
+                            fence,
+                            SessionEvent::StatusChanged {
+                                from: SessionState::Idle,
+                                to: SessionState::Created,
+                                at: state.services.clock.now_utc(),
+                            },
+                        )
+                        .await;
+                }
+                return Ok(FinishResumeOutcome::CreatedHarnessFailed {
+                    message: e.to_string(),
+                    deterministic,
+                });
+            }
         }
-    }
-    #[cfg(not(feature = "harness"))]
-    let (HarnessPlan::None, _) = (plan, new_sandbox_id);
-    #[cfg(feature = "harness")]
-    if let Some(err) = start_agent_failed {
-        // ADR 0077 phase 4: with the Created limbo removed from the
-        // happy path, the direct-resume caller arrives here at Idle, so
-        // a start_agent failure must PARK the session at Created
-        // explicitly (the /exec-409 resting contract). Idempotent for
-        // the evac/dead-host callers that pre-transitioned to Created.
-        // The park EMITS its StatusChanged like every other transition —
-        // the event log is the UI's view, and a silent park left clients
-        // offering Idle actions (prompt/resume) the API then 409s. A
-        // transition failure PROPAGATES: reporting CreatedHarnessFailed
-        // for a row that never left Idle would double the divergence.
-        if session.status == SessionState::Idle {
-            crate::session_ops::transition_with_fence(
-                state,
-                id,
-                fence,
-                SessionState::Created,
-                BindingDisposition::Retain,
-            )
-            .await
-            .map_err(|e| {
-                ApiError::Internal(format!(
-                    "resume: parking harness-failed session at Created failed: {e}"
-                ))
-            })?;
-            let _ = state
-                .emit_fenced(
-                    id,
-                    fence,
-                    SessionEvent::StatusChanged {
-                        from: SessionState::Idle,
-                        to: SessionState::Created,
-                        at: state.services.clock.now_utc(),
-                    },
-                )
-                .await;
-        }
-        return Ok(FinishResumeOutcome::CreatedHarnessFailed {
-            message: err.0,
-            deterministic: err.1,
-        });
     }
     let prev_for_active = crate::session_ops::transition_with_fence(
         state,

@@ -695,7 +695,7 @@ pub(crate) async fn run_evict_pipeline(
     // only at `/resume`, which then fails (→ `Dead` via the #782 honest
     // predicate) after the user already tried to come back. Gate the
     // terminal transition on the SAME honest predicate the dead-host
-    // stage-2 ladder uses (`dead_host::recovery_target`): a capture with
+    // stage-2 ladder uses (`durability::recovery_target`): a capture with
     // no recoverable snapshot is not a safe basis for `Idle`.
     //
     // Scope is exactly the transient-blip class — `manifests_present &&

@@ -1,7 +1,7 @@
 //! Ephemeral sessions keep their original VM until teardown.
 use crate::{state::SharedState, CoordinatorError};
 use chrono::TimeDelta;
-use engram_core::{types::session_op::OpKind, SessionState};
+use engram_core::{types::session_op::OpKind, SessionId, SessionState};
 
 pub fn maximum_lifetime() -> Result<TimeDelta, CoordinatorError> {
     std::env::var("ENGRAM_MAX_LIFETIME_SECS")
@@ -55,9 +55,17 @@ async fn run_once(state: &SharedState, limit: TimeDelta) -> Result<(), engram_co
     Ok(())
 }
 
-pub(crate) async fn require_live(
+pub(crate) async fn host_loss_target(
+    _: &dyn engram_core::traits::MetadataStore,
+    _: SessionId,
+) -> Option<SessionState> {
+    Some(SessionState::Dead)
+}
+
+pub(crate) async fn ensure_available(
     state: &SharedState,
-    id: engram_core::SessionId,
+    id: SessionId,
+    _: crate::availability::WakePolicy,
 ) -> Result<(), crate::error::ApiError> {
     let session = state.services.meta.get_session(id).await?;
     if session.status == SessionState::Active && session.sandbox_id.is_some() {
@@ -67,6 +75,25 @@ pub(crate) async fn require_live(
             "session has no live VM".into(),
         ))
     }
+}
+
+async fn retire_once(state: &SharedState) -> Result<(), engram_core::MetaError> {
+    for host in state.services.meta.list_retiring_hosts().await? {
+        crate::retirement::grant_if_empty(state, host.id).await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn_retirement(state: SharedState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = engram_core::periodic(std::time::Duration::from_secs(10));
+        loop {
+            timer.tick().await;
+            if let Err(error) = retire_once(&state).await {
+                tracing::error!(%error,"retirement scan failed");
+            }
+        }
+    })
 }
 
 #[cfg(test)]

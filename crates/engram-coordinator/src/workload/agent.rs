@@ -73,7 +73,7 @@ pub(crate) async fn resolve_harness(
     let mut env = HashMap::new();
     let mut args = match state.services.host.harness_dial() {
         engram_core::traits::HarnessDial::HostTcp => {
-            let addr = match *state.harness_listen_addr.lock() {
+            let addr = match *state.agent.listen_addr.lock() {
                 Some(addr) => addr,
                 None => {
                     return Err(ApiError::Internal(

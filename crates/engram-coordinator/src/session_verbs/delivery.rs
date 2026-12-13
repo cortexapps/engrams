@@ -457,7 +457,7 @@ pub(super) async fn forward_outbox_row(
         Ok(()) => {
             // Delivered — the attach question is settled for this
             // binding; drop the grace stamp.
-            state.attach_grace.remove(&row.session_id);
+            state.agent.attach_grace.remove(&row.session_id);
             Ok(())
         }
         Err(SandboxError::NotFound) => {
@@ -468,7 +468,12 @@ pub(super) async fn forward_outbox_row(
             // — the 2026-07-31 boot race. Defer on the fixed cadence;
             // the attach-signal wake (A3) re-runs this op the moment the
             // harness announces itself.
-            if let Some(stamp) = state.attach_grace.get(&row.session_id).map(|e| *e.value()) {
+            if let Some(stamp) = state
+                .agent
+                .attach_grace
+                .get(&row.session_id)
+                .map(|e| *e.value())
+            {
                 let age = state.services.clock.now_utc().signed_duration_since(stamp);
                 if age
                     < chrono::Duration::from_std(ATTACH_GRACE)
@@ -483,7 +488,7 @@ pub(super) async fn forward_outbox_row(
                 }
                 // Grace expired without an attach: fall through to the
                 // destructive remedy and drop the stale stamp.
-                state.attach_grace.remove(&row.session_id);
+                state.agent.attach_grace.remove(&row.session_id);
             }
             // The VM is alive but no harness is attached past the grace:
             // the genuine harness-unbound desync (harness process gone,

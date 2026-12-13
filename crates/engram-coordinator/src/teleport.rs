@@ -51,7 +51,16 @@ pub async fn run_once(
     cfg: &TeleportConfig,
     state: &SharedState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    crate::retirement::run_once(state, cfg.max_open_per_dest).await?;
+    for host in state.services.meta.list_retiring_hosts().await? {
+        plan_host_teleports_with_limit(
+            state,
+            host.id,
+            engram_core::types::teleport::TeleportReason::RetireHost,
+            cfg.max_open_per_dest,
+        )
+        .await;
+        crate::retirement::grant_if_empty(state, host.id).await?;
+    }
     for row in state.services.meta.list_open_teleports().await? {
         if !state
             .services
@@ -709,7 +718,7 @@ mod steps {
                 .latest_snapshot_for_session(row.session_id)
                 .await?
                 .is_some_and(|s| s.recoverable);
-        let target = crate::dead_host::recovery_target(has_recoverable_snapshot);
+        let target = crate::durability::recovery_target(has_recoverable_snapshot);
         Ok(match (session.status, target) {
             (SessionState::Created, SessionState::Dead) => SessionState::Failed,
             (_, t) => t,
@@ -1038,96 +1047,96 @@ mod steps {
         }
         crate::availability::bind_session_generation(state, row.session_id, sandbox, epoch).await?;
         let plan =
-            crate::boot_materializer::materialize_snapshot_resume(state, &session, sandbox, epoch)
+            crate::workload::resume::materialize_snapshot_resume(state, &session, sandbox, epoch)
                 .await?;
         attach_plan(ctx, row, plan, epoch).await
     }
     pub(super) async fn attach_plan(
         ctx: &OpCtx<'_>,
         row: &TeleportRow,
-        plan: crate::boot_materializer::HarnessPlan,
+        plan: crate::workload::resume::HarnessPlan,
         epoch: u64,
     ) -> Result<Option<OpOutcome>, ApiError> {
-        #[cfg(feature = "harness")]
-        let state = ctx.state;
-        #[cfg(not(feature = "harness"))]
-        let (crate::boot_materializer::HarnessPlan::None, _) = (plan, epoch);
-        #[cfg(feature = "harness")]
-        let sandbox = row.dest_sandbox_id.expect("committed destination");
-        #[cfg(feature = "harness")]
-        if let crate::boot_materializer::HarnessPlan::Spawn { agent, policy } = plan {
-            let host = state.host_registry.backend_for(row.dest_host_id).await?;
-            match host.start_agent(sandbox, agent, *policy, ctx.fence()).await {
-                Ok(()) => {}
-                // The same classification ordinary resume uses: a guest
-                // that cannot spawn this harness today will not spawn it
-                // on retry, so the session rests at Created (/exec → 409).
-                Err(e)
-                    if matches!(&e, SandboxError::InvalidSpec(_))
-                        || matches!(&e, SandboxError::HarnessSpawn { kind, .. }
+        use crate::workload::resume::HarnessPlan;
+        match (plan, epoch) {
+            (HarnessPlan::None, _) => {}
+            #[cfg(feature = "harness")]
+            (HarnessPlan::Spawn { agent, policy }, epoch) => {
+                let state = ctx.state;
+                let sandbox = row.dest_sandbox_id.expect("committed destination");
+                let host = state.host_registry.backend_for(row.dest_host_id).await?;
+                match host.start_agent(sandbox, agent, *policy, ctx.fence()).await {
+                    Ok(()) => {}
+                    // The same classification ordinary resume uses: a guest
+                    // that cannot spawn this harness today will not spawn it
+                    // on retry, so the session rests at Created (/exec → 409).
+                    Err(e)
+                        if matches!(&e, SandboxError::InvalidSpec(_))
+                            || matches!(&e, SandboxError::HarnessSpawn { kind, .. }
                             if engram_core::harness_spawn_kind_is_deterministic(kind)) =>
-                {
-                    let error = e.to_string();
-                    crate::session_ops::transition_with_fence_emitting(
-                        state,
-                        row.session_id,
-                        ctx.fence(),
-                        SessionState::Created,
-                        BindingDisposition::Retain,
-                        vec![SessionEvent::StatusChanged {
-                            from: SessionState::Evacuating,
-                            to: SessionState::Created,
-                            at: state.services.clock.now_utc(),
-                        }],
-                    )
-                    .await?;
-                    return advance(
-                        ctx,
-                        row,
-                        TeleportPhase::Attached,
-                        TeleportPatch {
-                            error: Some(error),
-                            ..Default::default()
-                        },
-                    )
-                    .await;
+                    {
+                        let error = e.to_string();
+                        crate::session_ops::transition_with_fence_emitting(
+                            state,
+                            row.session_id,
+                            ctx.fence(),
+                            SessionState::Created,
+                            BindingDisposition::Retain,
+                            vec![SessionEvent::StatusChanged {
+                                from: SessionState::Evacuating,
+                                to: SessionState::Created,
+                                at: state.services.clock.now_utc(),
+                            }],
+                        )
+                        .await?;
+                        return advance(
+                            ctx,
+                            row,
+                            TeleportPhase::Attached,
+                            TeleportPatch {
+                                error: Some(error),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => return Err(e.into()),
-            }
-            // The executor heartbeat stays active here. This 5 s wait is
-            // below its 180 s stale-claim reclaim threshold.
-            let started = state.services.clock.now_mono();
-            for _ in 0..50 {
+                // The executor heartbeat stays active here. This 5 s wait is
+                // below its 180 s stale-claim reclaim threshold.
+                let started = state.services.clock.now_mono();
+                for _ in 0..50 {
+                    let (_, attached) = state
+                        .services
+                        .meta
+                        .session_binding_generations(row.session_id)
+                        .await?;
+                    if attached >= epoch {
+                        return finish_attach(ctx, row).await;
+                    }
+                    let remaining = Duration::from_secs(5)
+                        .saturating_sub(state.services.clock.now_mono().saturating_sub(started));
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    state
+                        .services
+                        .clock
+                        .sleep(Duration::from_millis(100).min(remaining))
+                        .await;
+                }
+                // Read again after the final sleep before we yield the claim.
                 let (_, attached) = state
                     .services
                     .meta
                     .session_binding_generations(row.session_id)
                     .await?;
-                if attached >= epoch {
-                    return finish_attach(ctx, row).await;
+                if attached < epoch {
+                    return Ok(Some(OpOutcome::RetryAfter(
+                        Duration::from_millis(500),
+                        "waiting for harness generation".into(),
+                    )));
                 }
-                let remaining = Duration::from_secs(5)
-                    .saturating_sub(state.services.clock.now_mono().saturating_sub(started));
-                if remaining.is_zero() {
-                    break;
-                }
-                state
-                    .services
-                    .clock
-                    .sleep(Duration::from_millis(100).min(remaining))
-                    .await;
-            }
-            // Read again after the final sleep before we yield the claim.
-            let (_, attached) = state
-                .services
-                .meta
-                .session_binding_generations(row.session_id)
-                .await?;
-            if attached < epoch {
-                return Ok(Some(OpOutcome::RetryAfter(
-                    Duration::from_millis(500),
-                    "waiting for harness generation".into(),
-                )));
             }
         }
         finish_attach(ctx, row).await
@@ -1248,7 +1257,7 @@ mod steps {
     }
     /// The source is gone during a rollback (dead or retired host, or a
     /// destroyed sandbox): entomb it and settle the session the way a lost
-    /// host settles it (`dead_host::recovery_target`): Idle with a
+    /// host settles it (`durability::recovery_target`): Idle with a
     /// recoverable snapshot, Dead with nothing recoverable.
     async fn settle_lost_source(
         ctx: &OpCtx<'_>,
@@ -1429,8 +1438,8 @@ mod attach_tests {
         rig
     }
     #[cfg(feature = "harness")]
-    fn plan(rig: &Rig, epoch: u64) -> crate::boot_materializer::HarnessPlan {
-        crate::boot_materializer::HarnessPlan::Spawn {
+    fn plan(rig: &Rig, epoch: u64) -> crate::workload::resume::HarnessPlan {
+        crate::workload::resume::HarnessPlan::Spawn {
             agent: engram_core::types::sandbox::AgentSpec {
                 argv: vec!["harness".into()],
                 env: Default::default(),

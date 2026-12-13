@@ -9,6 +9,8 @@ pub(crate) mod prepare;
 pub(crate) mod prompt;
 #[cfg(feature = "harness")]
 pub(crate) mod reattach;
+#[cfg(any(feature = "durability", feature = "harness"))]
+pub(crate) mod resume;
 
 use crate::state::SharedState;
 use engram_core::{

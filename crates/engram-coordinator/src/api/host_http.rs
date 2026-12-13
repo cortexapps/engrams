@@ -502,7 +502,7 @@ pub async fn heartbeat(
     Path(host_id): Path<HostId>,
     Json(hb): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
-    if !cfg!(feature = "durability") && !hb.checkpoints.is_empty() {
+    if !crate::admission::FLEET.durability && !hb.checkpoints.is_empty() {
         return Err(ApiError::BadRequest(
             "session checkpoints are unavailable".into(),
         ));
@@ -1691,7 +1691,7 @@ pub async fn refresh_inject(
     }
     let policy = crate::egress::load_session_policy(&state, session_id).await?;
     if !crate::providers::policy_holds_source(
-        &state.integrations,
+        &state.providers.integrations,
         policy.as_ref(),
         &req.mint_source,
         &req.purpose,
@@ -1708,7 +1708,7 @@ pub async fn refresh_inject(
             Source::Connection {
                 connection_id,
                 provider,
-            } if !state.integrations.has_local_provider(provider) => Some(connection_id),
+            } if !state.providers.integrations.has_local_provider(provider) => Some(connection_id),
             Source::Connection { .. }
             | Source::OauthConnector { .. }
             | Source::OauthUser { .. } => None,
@@ -1975,7 +1975,7 @@ mod tests {
         let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
             "test-token",
         ));
-        Arc::get_mut(&mut state).unwrap().integrations =
+        Arc::get_mut(&mut state).unwrap().providers.integrations =
             crate::integrations::IntegrationBroker::with(forge.clone());
         let session = meta
             .create_session(engram_core::types::session::SessionSpec {
@@ -2108,7 +2108,7 @@ mod tests {
         );
         let mut state = sim_state(meta.clone(), clock);
         let broker = FakeConnectionBroker::start().await;
-        Arc::get_mut(&mut state).unwrap().integrations = broker.integrations();
+        Arc::get_mut(&mut state).unwrap().providers.integrations = broker.integrations();
         let session = meta
             .create_session(engram_core::types::session::SessionSpec {
                 image: "test/image:v1".into(),

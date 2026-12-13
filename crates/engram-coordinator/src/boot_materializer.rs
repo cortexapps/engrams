@@ -1,81 +1,15 @@
-//! ADR 0116 (workstream B): the one place a boot's dynamic-slot contents
-//! are derived.
-//!
-//! Every flavor of "bring a sandbox up" — fresh create, disk-only cold
-//! boot, base-snapshot capture — must agree on what rides the reserved
-//! `dyn_<i>` slots (ADR 0055/0062/0080: slot 0 harness, slot 1 agentd,
-//! slot 2 guest-tools, slots 3.. skills). Before this module, each path
-//! assembled its own slot set; the disk-only cold boot assembled NONE
-//! (sentinel slots only), so a recovered guest's harness argv pointed at
-//! `/opt/engram/dyn/0/…` with nothing mounted there — the 2026-08-12
-//! incident (a 50-minute deterministic `spawn_harness` ENOENT loop).
-//!
-//! The shape: a [`SlotPlan`] names the slot contents; the async
-//! `slot_plan_for_*` constructors derive it from create-time inputs or
-//! from the session's PERSISTED selections (harness, skills, policy);
-//! [`overlay_slots`] writes the plan's shas over a spec's reserved
-//! sentinel slots; [`check_argv_slot_agreement`] is the invariant that a
-//! spec can actually exec what its argv names. Flavors keep their real
-//! asymmetries: capture is session-less and stays sentinel BY DESIGN
-//! (the base snapshot is skill-agnostic, one per image); snapshot
-//! RESUMES never re-plan slots at all (the eviction snapshot's
-//! `aux_bundles` pins re-anchor host-side — see
-//! `engram-sandbox-firecracker`'s restore staging).
-
+//! Image capture reserves empty drive slots. Cold recovery overlays resolved mounts.
+//! A memory resume keeps the drives pinned by the snapshot.
 const DEFAULT_DISK_GIB: u32 = 20;
+use engram_core::types::{
+    image::ImageConfig,
+    sandbox::{AuxRoDrive, SandboxSpec},
+};
 #[cfg(feature = "durability")]
-use std::collections::HashMap;
-
-use engram_core::types::image::ImageConfig;
-use engram_core::types::sandbox::{AuxRoDrive, SandboxSpec};
-#[cfg(any(feature = "durability", feature = "harness"))]
-use engram_core::types::Session;
-
-use crate::error::ApiError;
-use crate::state::SharedState;
-
-/// The derived contents of the reserved dynamic-mount slots for one boot.
-///
-/// `harness` carries the expected harness exec path (the argv head the
-/// agent spec will name) alongside the `dyn_0` mount so
-/// [`check_argv_slot_agreement`] can hold at construction time, not at
-/// guest boot time.
-pub(crate) struct SlotPlan {
-    /// `dyn_0`: the session's selected harness (ADR 0062), with the
-    /// in-guest exec path its argv will point at. `None` for a dev-VM
-    /// session (no harness; the slot stays sentinel).
-    pub harness: Option<(String, AuxRoDrive)>,
-    /// `dyn_1`: the fleet's current agentd generation (ADR 0080). `None`
-    /// keeps the base snapshot's pinned generation (soft, loud-warned in
-    /// the resolver) — on a cold boot the HOST stamp-resolves this slot,
-    /// so a fleet that stages agentd always boots the current one.
-    pub agentd: Option<AuxRoDrive>,
-    /// `dyn_2`: the fleet's guest-tools generation (ttyd; ADR 0080 §D).
-    /// Soft like agentd.
-    pub guest_tools: Option<AuxRoDrive>,
-    /// `dyn_3..`: the session's selected skills (ADR 0055).
-    pub skills: Vec<AuxRoDrive>,
-}
-
-impl SlotPlan {
-    /// Flatten into the `selected_mounts` vec the boot pipeline carries.
-    /// Order mirrors the historical create-path assembly (skills, agentd,
-    /// guest-tools, harness); slot identity rides `drive_id`, so order is
-    /// cosmetic — kept stable for log/diff familiarity.
-    pub(crate) fn into_mounts(self) -> Vec<AuxRoDrive> {
-        let mut mounts = self.skills;
-        if let Some(m) = self.agentd {
-            mounts.push(m);
-        }
-        if let Some(m) = self.guest_tools {
-            mounts.push(m);
-        }
-        if let Some((_, m)) = self.harness {
-            mounts.push(m);
-        }
-        mounts
-    }
-}
+use {
+    crate::{error::ApiError, state::SharedState},
+    engram_core::Session,
+};
 
 /// Image capture leaves reserved slots empty. Disk recovery overlays the session's mounts.
 pub(crate) fn capture_boot_spec(
@@ -130,21 +64,10 @@ pub(crate) fn capture_boot_spec(
     }
 }
 
-/// Write the plan's resolved shas over the spec's reserved sentinel slots,
-/// keyed by `drive_id` (the slot is the device identity; the sha is the
-/// content). Slots the plan doesn't name keep their sentinel.
 #[cfg(feature = "durability")]
-pub(crate) fn overlay_slots(spec: &mut SandboxSpec, plan: &SlotPlan) {
-    let mut by_id: HashMap<&str, &AuxRoDrive> = HashMap::new();
-    for m in plan
-        .skills
-        .iter()
-        .chain(plan.agentd.iter())
-        .chain(plan.guest_tools.iter())
-        .chain(plan.harness.iter().map(|(_, m)| m))
-    {
-        by_id.insert(m.drive_id.as_str(), m);
-    }
+fn overlay_slots(spec: &mut SandboxSpec, mounts: &[AuxRoDrive]) {
+    let by_id: std::collections::HashMap<_, _> =
+        mounts.iter().map(|m| (m.drive_id.as_str(), m)).collect();
     for slot in &mut spec.aux_ro_drives {
         if let Some(planned) = by_id.get(slot.drive_id.as_str()) {
             *slot = (*planned).clone();
@@ -152,11 +75,7 @@ pub(crate) fn overlay_slots(spec: &mut SandboxSpec, plan: &SlotPlan) {
     }
 }
 
-/// The spec-level spawnability invariant: every argv element that points
-/// into a reserved dynamic slot (`/opt/engram/dyn/<i>/…`) must be backed
-/// by a drive for that slot carrying real content (`sha256 = Some`). A
-/// sentinel slot under a referenced path is exactly the 2026-08-12 wedge:
-/// the guest boots, agentd answers, and `spawn_harness` ENOENTs forever.
+/// A process cannot start from a reserved slot with no content.
 #[cfg(feature = "durability")]
 pub(crate) fn check_argv_slot_agreement(
     argv: &[String],
@@ -185,102 +104,7 @@ pub(crate) fn check_argv_slot_agreement(
     Ok(())
 }
 
-/// Resolve guest tools and skills alongside the selected harness mount.
-pub(crate) async fn slot_plan(
-    state: &SharedState,
-    harness: Option<(String, AuxRoDrive)>,
-    selected_skills: &[String],
-) -> Result<SlotPlan, ApiError> {
-    #[cfg(not(feature = "harness"))]
-    if !selected_skills.is_empty() || harness.is_some() {
-        return Err(ApiError::BadRequest(
-            "agent execution is unavailable".into(),
-        ));
-    }
-    Ok(SlotPlan {
-        harness,
-        agentd: crate::workload::mounts::resolve_agentd_mount(state).await?,
-        guest_tools: crate::workload::mounts::resolve_guest_tools_mount(state).await?,
-        #[cfg(not(feature = "harness"))]
-        skills: Vec::new(),
-        #[cfg(feature = "harness")]
-        skills: crate::workload::mounts::resolve_selected_skills(state, selected_skills).await?,
-    })
-}
-
-/// The recovery flavor: re-derive the slot plan from the session's
-/// PERSISTED selections — the harness (ADR 0062), the RuntimeSpec's skill
-/// names (ADR 0077 phase 3), re-resolved against the current fleet
-/// catalog. Read errors PROPAGATE (retryable), never degrade: a cold
-/// boot without its mounts boots the session's whole remaining life
-/// broken, silently.
-#[cfg(feature = "durability")]
-pub(crate) async fn slot_plan_for_session(
-    state: &SharedState,
-    session: &Session,
-) -> Result<SlotPlan, ApiError> {
-    #[cfg(feature = "harness")]
-    let harness = if session.mode.is_dev_vm() {
-        None
-    } else {
-        let name = state
-            .services
-            .meta
-            .get_session_harness(session.id)
-            .await
-            .map_err(|e| {
-                ApiError::Internal(format!(
-                    "harness selection read for {} failed (retryable): {e}",
-                    session.id
-                ))
-            })?
-            .ok_or_else(|| {
-                ApiError::Internal(format!(
-                    "session {} is agent-mode but has no persisted harness selection — \
-                     cannot rebuild its cold-boot spec",
-                    session.id
-                ))
-            })?;
-        let (_descriptor, exec, mount) =
-            crate::workload::agent::resolve_harness_mount(state, &name).await?;
-        Some((exec, mount))
-    };
-    #[cfg(not(feature = "harness"))]
-    let harness = {
-        if !session.mode.is_dev_vm() {
-            return Err(ApiError::BadRequest(
-                "agent execution is unavailable".into(),
-            ));
-        }
-        None
-    };
-    let skill_names = state
-        .services
-        .meta
-        .get_session_runtime_spec(session.id)
-        .await
-        .map_err(|e| {
-            ApiError::Internal(format!(
-                "runtime spec read for {} failed (retryable — refusing to cold-boot \
-                 skill-less): {e}",
-                session.id
-            ))
-        })?
-        .map(|rs| rs.selected_skills)
-        .unwrap_or_default();
-    slot_plan(state, harness, &skill_names).await
-}
-
-/// ADR 0028 Fix B, rebuilt on the materializer (ADR 0116): derive the
-/// disk-only recovery's cold-boot `SandboxSpec` from the session's enabled
-/// image AND its persisted slot selections. `Ok(None)` when the image row
-/// is gone (structural — re-enable and retry); `Err` on transient store
-/// failures (the caller's retry tick is the recovery).
-///
-/// The returned spec satisfies [`check_argv_slot_agreement`] for the
-/// harness exec by construction — enforced with an `invariant!` because a
-/// spec that cannot spawn what its argv names is corruption-class: it
-/// converts every downstream resume attempt into the 2026-08-12 loop.
+/// A missing image is permanent. Store failures leave the recovery retryable.
 #[cfg(feature = "durability")]
 pub(crate) async fn materialize_cold_boot(
     state: &SharedState,
@@ -323,16 +147,12 @@ pub(crate) async fn materialize_cold_boot(
         _ => Default::default(),
     };
 
-    let plan = slot_plan_for_session(state, session).await?;
+    let plan = crate::workload::mounts::slot_plan_for_session(state, session).await?;
     let mut spec = capture_boot_spec(&session.image, &config, None, network);
-    overlay_slots(&mut spec, &plan);
+    overlay_slots(&mut spec, &plan.mounts);
 
-    if let Some((exec, _)) = &plan.harness {
+    if let Some(exec) = &plan.executable {
         let agreement = check_argv_slot_agreement(std::slice::from_ref(exec), &spec.aux_ro_drives);
-        // ADR 0099 H6 site: constructing a spec whose harness argv points at
-        // an unbacked slot is corruption-class — the coordinator is stateless
-        // over PG, so failing this op loudly beats shipping a guest that can
-        // never spawn its harness (the 2026-08-12 wedge).
         engram_core::invariant!(
             agreement.is_ok(),
             "cold-boot spec for {} violates argv-slot agreement: {}",
@@ -341,56 +161,6 @@ pub(crate) async fn materialize_cold_boot(
         );
     }
     Ok(Some(spec))
-}
-
-/// Snapshot recovery keeps the pinned mounts and the previously merged egress policy.
-#[cfg(any(feature = "durability", feature = "harness"))]
-pub(crate) enum HarnessPlan {
-    #[cfg(feature = "harness")]
-    Spawn {
-        agent: engram_core::types::sandbox::AgentSpec,
-        policy: Box<engram_core::types::egress::SessionEgressPolicy>,
-    },
-    None,
-}
-
-/// Resolve a prompt-free harness plan. Only an explicit no-harness selection
-/// can skip spawn. Resolution failures must not make the session Active.
-#[cfg(any(feature = "durability", feature = "harness"))]
-pub(crate) async fn materialize_snapshot_resume(
-    state: &SharedState,
-    session: &Session,
-    sandbox_id: engram_core::SandboxId,
-    binding_epoch: u64,
-) -> Result<HarnessPlan, ApiError> {
-    if session.mode.is_dev_vm() {
-        return Ok(HarnessPlan::None);
-    }
-    #[cfg(not(feature = "harness"))]
-    {
-        let _ = (state, sandbox_id, binding_epoch);
-        Err(ApiError::BadRequest(
-            "agent execution is unavailable".into(),
-        ))
-    }
-    #[cfg(feature = "harness")]
-    {
-        let id = session.id;
-        let selected = state.services.meta.get_session_harness(id).await?;
-        let mut guest = crate::workload::environment::resolve_session_env(state, session).await?;
-        let name = crate::workload::agent::required_name(selected.as_deref())?;
-        let resolved = crate::workload::agent::resolve_harness(state, name, id, None).await?;
-        guest.agent = Some(resolved.agent);
-        let agent = guest.into_bind_frame(binding_epoch);
-        let policy =
-            crate::egress::build_resume_egress_policy(state, id, sandbox_id, &session.image)
-                .await?
-                .unwrap_or_else(|| crate::egress::placeholder_egress_policy(id, sandbox_id));
-        Ok(HarnessPlan::Spawn {
-            agent,
-            policy: Box::new(policy),
-        })
-    }
 }
 
 /// The `(memory_mib, vcpus)` a resume, a queued resume, or a move of
@@ -436,6 +206,7 @@ pub(crate) async fn resolve_resume_budget(
 #[cfg(feature = "durability")]
 mod tests {
     use super::*;
+    use crate::workload::mounts::assemble;
 
     fn sentinel_spec() -> SandboxSpec {
         capture_boot_spec(
@@ -474,15 +245,12 @@ mod tests {
         // The old shape: every slot sentinel — the wedge.
         assert!(check_argv_slot_agreement(&exec, &spec.aux_ro_drives).is_err());
 
-        let plan = SlotPlan {
-            harness: Some((
-                exec[0].clone(),
-                slot_mount(AuxRoDrive::HARNESS_SLOT_INDEX, "sha_harness"),
-            )),
-            agentd: None, // host stamp resolves agentd on create — stays symbolic
-            guest_tools: Some(slot_mount(AuxRoDrive::GUEST_TOOLS_SLOT_INDEX, "sha_tools")),
-            skills: vec![slot_mount(AuxRoDrive::FIRST_SKILL_SLOT_INDEX, "sha_skill")],
-        };
+        let plan = assemble(
+            Some(slot_mount(AuxRoDrive::HARNESS_SLOT_INDEX, "sha_harness")),
+            None,
+            Some(slot_mount(AuxRoDrive::GUEST_TOOLS_SLOT_INDEX, "sha_tools")),
+            vec![slot_mount(AuxRoDrive::FIRST_SKILL_SLOT_INDEX, "sha_skill")],
+        );
         overlay_slots(&mut spec, &plan);
 
         assert!(check_argv_slot_agreement(&exec, &spec.aux_ro_drives).is_ok());
@@ -519,19 +287,16 @@ mod tests {
 
     #[test]
     fn into_mounts_orders_like_the_historical_create_assembly() {
-        let plan = SlotPlan {
-            harness: Some((
-                harness_exec(),
-                slot_mount(AuxRoDrive::HARNESS_SLOT_INDEX, "h"),
-            )),
-            agentd: Some(slot_mount(AuxRoDrive::AGENTD_SLOT_INDEX, "a")),
-            guest_tools: Some(slot_mount(AuxRoDrive::GUEST_TOOLS_SLOT_INDEX, "g")),
-            skills: vec![
+        let plan = assemble(
+            Some(slot_mount(AuxRoDrive::HARNESS_SLOT_INDEX, "h")),
+            Some(slot_mount(AuxRoDrive::AGENTD_SLOT_INDEX, "a")),
+            Some(slot_mount(AuxRoDrive::GUEST_TOOLS_SLOT_INDEX, "g")),
+            vec![
                 slot_mount(AuxRoDrive::FIRST_SKILL_SLOT_INDEX, "s0"),
                 slot_mount(AuxRoDrive::FIRST_SKILL_SLOT_INDEX + 1, "s1"),
             ],
-        };
-        let ids: Vec<String> = plan.into_mounts().into_iter().map(|m| m.drive_id).collect();
+        );
+        let ids: Vec<String> = plan.into_iter().map(|m| m.drive_id).collect();
         assert_eq!(
             ids,
             vec![
@@ -550,6 +315,9 @@ mod tests {
 mod readiness_tests {
     use super::*;
     use crate::durability::{finish_resume_to_active, FinishResumeOutcome};
+    #[cfg(not(feature = "harness"))]
+    use crate::workload::mounts::slot_plan_for_session;
+    use crate::workload::resume::{materialize_snapshot_resume, HarnessPlan};
     use async_trait::async_trait;
     use engram_core::traits::SessionFence;
     use engram_core::traits::{Entropy, HostClient, MetadataStore};
@@ -766,7 +534,12 @@ mod readiness_tests {
         assert!(matches!(result, Err(ApiError::BadRequest(_))));
         session.mode = engram_core::types::session::SessionMode::DevVm;
         let slots = slot_plan_for_session(&state, &session).await.unwrap();
-        assert!(slots.harness.is_none() && slots.skills.is_empty());
+        assert!(
+            slots.executable.is_none()
+                && slots.mounts.iter().all(|m| m.drive_id
+                    == AuxRoDrive::slot_drive_id(AuxRoDrive::AGENTD_SLOT_INDEX)
+                    || m.drive_id == AuxRoDrive::slot_drive_id(AuxRoDrive::GUEST_TOOLS_SLOT_INDEX))
+        );
         meta.put_session_runtime_spec(
             session.id,
             &engram_core::types::runtime_spec::RuntimeSpec::new(

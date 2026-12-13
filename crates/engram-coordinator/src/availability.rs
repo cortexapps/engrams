@@ -18,17 +18,7 @@ pub(crate) async fn acquire_live_sandbox(
     wake: WakePolicy,
     missing: &'static str,
 ) -> Result<SandboxId, ApiError> {
-    match wake {
-        #[cfg(feature = "durability")]
-        WakePolicy::AllowWake => crate::durability::wake_session(state, id).await?,
-        // No-wake exec uses the current binding without driving recovery.
-        #[cfg(feature = "durability")]
-        WakePolicy::NoWake => {}
-        #[cfg(not(feature = "durability"))]
-        WakePolicy::AllowWake | WakePolicy::NoWake => {
-            crate::ephemeral::require_live(state, id).await?
-        }
-    }
+    crate::lifecycle::ensure_available(state, id, wake).await?;
     state
         .resolve_sandbox(id)
         .await

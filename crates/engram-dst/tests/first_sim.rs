@@ -140,7 +140,7 @@ fn driver_coverage_is_declared() {
             DriverKind::OpReclaim => &[],
             DriverKind::IdleDetector => &["idle_detector"],
             DriverKind::IdleEvictor => &["idle_evictor"],
-            DriverKind::Teleport => &["teleport", "retirement"],
+            DriverKind::Teleport => &["teleport"],
             DriverKind::EnableScanner => &["enable_scanner"],
             DriverKind::CheckpointRetention => &["checkpoint_retention"],
             DriverKind::BaseSnapshotRetention => &["base_snapshot_retention"],

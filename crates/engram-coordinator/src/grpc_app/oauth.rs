@@ -209,6 +209,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         let req = req.into_inner();
         let begun = self
             .state
+            .providers
             .oauth
             .begin(key(req.subject, req.provider).map_err(Status::invalid_argument)?)
             .await
@@ -233,6 +234,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
             .map_err(|_| Status::invalid_argument("malformed flow id"))?;
         let flow = self
             .state
+            .providers
             .oauth
             .get_flow(
                 &OAuthCredentialKey {
@@ -262,6 +264,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
             .map_err(|_| Status::invalid_argument("malformed flow id"))?;
         let flow = self
             .state
+            .providers
             .oauth
             .cancel(
                 &OAuthCredentialKey {
@@ -287,6 +290,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         let spec = redirect_spec_from_proto(req.spec).map_err(Status::invalid_argument)?;
         let begun = self
             .state
+            .providers
             .oauth
             .begin_redirect(
                 key(req.subject, req.provider).map_err(Status::invalid_argument)?,
@@ -314,6 +318,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
             .map_err(|_| Status::invalid_argument("malformed flow id"))?;
         let row = self
             .state
+            .providers
             .oauth
             .complete_redirect(
                 key(req.subject, req.provider).map_err(Status::invalid_argument)?,
@@ -342,6 +347,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
             client_credentials_spec_from_proto(req.spec).map_err(Status::invalid_argument)?;
         let row = self
             .state
+            .providers
             .oauth
             .grant_client_credentials(
                 &key(req.subject, req.provider).map_err(Status::invalid_argument)?,
@@ -366,6 +372,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         let spec = service_account_spec_from_proto(req.spec).map_err(Status::invalid_argument)?;
         let row = self
             .state
+            .providers
             .oauth
             .grant_service_account(
                 &key(req.subject, req.provider).map_err(Status::invalid_argument)?,
@@ -402,6 +409,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         let id = subject.id.trim();
         let credentials = self
             .state
+            .providers
             .oauth
             .list(kind, (!id.is_empty()).then_some(id))
             .await
@@ -423,6 +431,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         let req = req.into_inner();
         let row = self
             .state
+            .providers
             .oauth
             .disconnect(
                 &key(req.subject, req.provider).map_err(Status::invalid_argument)?,
@@ -446,6 +455,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         let req = req.into_inner();
         let row = self
             .state
+            .providers
             .oauth
             .put_static_credential(
                 &key(req.subject, req.provider).map_err(Status::invalid_argument)?,
@@ -474,6 +484,7 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
             .map_err(|_| Status::invalid_argument("malformed flow id"))?;
         let flow = self
             .state
+            .providers
             .oauth
             .lookup_flow(flow_id)
             .await

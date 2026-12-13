@@ -1,5 +1,10 @@
 //! Resolve session credentials independently of restoration, then bind the guest address.
 mod policy_secrets;
+
+#[cfg(feature = "integrations")]
+pub(crate) use crate::providers::queued_policy;
+#[cfg(not(feature = "integrations"))]
+pub(crate) use load_session_policy as queued_policy;
 /// Load the persisted session policy. Lookup and parse errors block resume.
 pub(crate) async fn load_session_policy(
     state: &SharedState,
@@ -347,7 +352,7 @@ async fn resolve_inject_entries(
     #[cfg(feature = "integrations")]
     let mut batch = crate::providers::MintBatch::new(state, session_id, stored).await?;
     #[cfg(feature = "integrations")]
-    let derived = crate::providers::git_twins(&state.integrations, integration_policy);
+    let derived = crate::providers::git_twins(&state.providers.integrations, integration_policy);
     let entries = stored.iter().map(|inj| (inj, CredentialPurpose::api()));
     #[cfg(feature = "integrations")]
     let entries = entries.chain(derived.iter().map(|inj| (inj, CredentialPurpose::git())));
@@ -567,7 +572,7 @@ mod credential_tests {
         let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
             "test-token",
         ));
-        Arc::get_mut(&mut state).unwrap().integrations =
+        Arc::get_mut(&mut state).unwrap().providers.integrations =
             crate::integrations::IntegrationBroker::with(forge.clone());
         let source = CredentialMintSource::Connection {
             connection_id: "test-connection".into(),
@@ -800,7 +805,7 @@ mod credential_tests {
                 Arc::new(engram_sim::SimEntropy::seeded(1)),
             );
             let mut state = crate::test_support::sim_state(meta, clock);
-            Arc::get_mut(&mut state).unwrap().integrations = integrations;
+            Arc::get_mut(&mut state).unwrap().providers.integrations = integrations;
             state
         }
 

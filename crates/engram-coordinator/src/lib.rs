@@ -30,6 +30,10 @@ mod egress;
 pub mod enable_scanner;
 #[cfg(not(feature = "durability"))]
 pub mod ephemeral;
+#[cfg(feature = "durability")]
+pub(crate) use durability as lifecycle;
+#[cfg(not(feature = "durability"))]
+pub(crate) use ephemeral as lifecycle;
 pub mod error;
 pub mod grpc_app;
 #[cfg(feature = "harness")]
@@ -171,16 +175,13 @@ pub async fn run_with_registry_and_local(
         engram_core::HostId,
         Arc<dyn engram_core::traits::SandboxBackend>,
     )>,
-    // ADR 0056: configured provider integrations (the GitHub App, etc), or
-    // empty. Set onto `AppState.integrations` for the in-session forge endpoints.
     #[cfg(feature = "integrations")] integrations: crate::integrations::IntegrationBroker,
 ) -> Result<(), CoordinatorError> {
-    let meta_for_listener = services.meta.clone();
     let app = AppState::new_with_registry(cfg.clone(), services, host_registry);
     #[cfg(feature = "integrations")]
     let app = {
         let mut app = app;
-        app.integrations = integrations;
+        app.providers.integrations = integrations;
         app
     };
     let state = Arc::new(app);
@@ -188,9 +189,7 @@ pub async fn run_with_registry_and_local(
         .await
         .map_err(|e| CoordinatorError::Config(format!("cannot adopt stored sessions: {e}")))?;
     #[cfg(feature = "integrations")]
-    crate::oauth::spawn_cleanup(state.oauth.clone(), state.subscribe_shutdown());
-    #[cfg(feature = "integrations")]
-    crate::oauth_refresh::spawn_connector_refresh(state.oauth.clone(), state.subscribe_shutdown());
+    state.providers.start_workers(&state);
     #[cfg(feature = "embedded-host")]
     let local_host_id = in_proc_local.as_ref().map(|(host_id, _)| *host_id);
     #[cfg(feature = "embedded-host")]
@@ -237,19 +236,8 @@ pub async fn run_with_registry_and_local(
     // any replica wins the dead-host race. Drops the JoinHandle —
     // the task lives for the coordinator's lifetime and exits when
     // axum::serve returns (process shutdown).
-    let _pg_listener = pg_listener::spawn(
-        cfg.database_url.clone(),
-        meta_for_listener.clone(),
-        state.events.clone(),
-        state.host_registry.clone(),
-        #[cfg(feature = "integrations")]
-        state.integrations.clone(),
-        state.boot_bundles.clone(),
-        queue_wake.clone(),
-        state.outbox_wake.clone(),
-        state.session_ops_wake.clone(),
-        state.op_finished.clone(),
-    );
+    let _pg_listener =
+        pg_listener::spawn(cfg.database_url.clone(), state.clone(), queue_wake.clone());
 
     // Phase 3d follow-up: dead-host auto-detector. Fully trait-driven
     // (ADR 0098 D4): cross-replica mutual exclusion is a MetadataStore
@@ -261,7 +249,7 @@ pub async fn run_with_registry_and_local(
     #[cfg(not(feature = "durability"))]
     let _expiry = ephemeral::spawn(state.clone(), lifetime);
     #[cfg(not(feature = "durability"))]
-    let _retire = retirement::spawn(state.clone());
+    let _retire = ephemeral::spawn_retirement(state.clone());
     #[cfg(feature = "durability")]
     let _teleport = teleport::spawn(teleport::TeleportConfig::default(), state.clone());
 
@@ -273,7 +261,7 @@ pub async fn run_with_registry_and_local(
     // ADR 0073 phase 2: the outbox delivery driver — resume-behind-
     // enqueue + at-least-once forward + redelivery-until-acked.
     #[cfg(feature = "harness")]
-    let _outbox_delivery = outbox_delivery::spawn(state.clone(), state.outbox_wake.clone());
+    let _outbox_delivery = outbox_delivery::spawn(state.clone(), state.agent.outbox_wake.clone());
     // ADR 0079: the session-op executor — the lifecycle kernel.
     let _session_ops = session_ops::spawn(state.clone(), state.session_ops_wake.clone());
     let _queue_scanner = queue_scanner::spawn(
@@ -356,34 +344,12 @@ pub async fn run_with_registry_and_local(
         chunk_gc::spawn_gc_loops(state.clone(), cfg)
     };
 
-    // Demo wiring: bind the harness-channel TCP listener so
-    // `SandboxSpec::agent`-spawned harnesses (today: the dev
-    // `engram-harness-noop`) can dial the hub. Off the critical
-    // path for sessions that don't declare an agent.
     #[cfg(feature = "harness")]
-    let (harness_addr, _harness_listener) = engram_host_core::harness::spawn_tcp_listener(
-        (*state.harness_hub).clone(),
-        cfg.harness_listen_addr,
-    )
-    .await
-    .map_err(CoordinatorError::Io)?;
-    #[cfg(feature = "harness")]
-    {
-        *state.harness_listen_addr.lock() = Some(harness_addr);
-    }
-
-    // Firecracker path: register a HarnessSink on the sandbox
-    // backend so per-VM vsock UDS accepts feed the same HarnessHub
-    // as the TCP listener above. ProcessBackend's default no-op
-    // is fine — its harness binary dials TCP loopback directly.
-    #[cfg(feature = "harness")]
-    {
-        let hub = state.harness_hub.clone();
-        let sink: engram_core::traits::HarnessSink = std::sync::Arc::new(move |stream| {
-            hub.accept_via_session_lookup(stream);
-        });
-        state.services.host.set_harness_sink(sink);
-    }
+    let _harness_listener = state
+        .agent
+        .listen(&state)
+        .await
+        .map_err(CoordinatorError::Io)?;
 
     // ADR 0023 / 0026: the in-process host's guest channels (credential
     // control, artifact upload) are served by the coord. Each dial carries

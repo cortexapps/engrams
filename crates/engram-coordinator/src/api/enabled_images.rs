@@ -669,7 +669,7 @@ pub(crate) async fn resolve_cold_base_plan(
     use engram_core::types::capture_job::{ColdBaseMissReason, ColdBasePlan};
 
     // A warm overlay needs dirty tracking. Ephemeral hosts capture the complete image.
-    if !cfg!(feature = "durability") {
+    if !crate::admission::FLEET.durability {
         return ColdBasePlan::NotApplicable;
     }
 

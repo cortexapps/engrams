@@ -92,20 +92,23 @@ async fn process_request(
         ForgeOp::FetchCredential { .. } => ForgeResponse::Error {
             message: "git credentials are injected by the egress proxy".into(),
         },
-        ForgeOp::FetchOAuthCredential => match state.oauth.fetch_session(session_id).await {
-            Ok((provider, version, opaque_bundle)) => ForgeResponse::OAuthCredential {
-                provider,
-                version,
-                opaque_bundle,
-            },
-            Err(error) => ForgeResponse::Error {
-                message: error.code().into(),
-            },
-        },
+        ForgeOp::FetchOAuthCredential => {
+            match state.providers.oauth.fetch_session(session_id).await {
+                Ok((provider, version, opaque_bundle)) => ForgeResponse::OAuthCredential {
+                    provider,
+                    version,
+                    opaque_bundle,
+                },
+                Err(error) => ForgeResponse::Error {
+                    message: error.code().into(),
+                },
+            }
+        }
         ForgeOp::UpdateOAuthCredential {
             expected_version,
             opaque_bundle,
         } => match state
+            .providers
             .oauth
             .update_session(session_id, expected_version, &opaque_bundle)
             .await
@@ -127,6 +130,7 @@ async fn process_request(
             // compromised guest cannot write unbounded text into the row.
             let reason: String = reason.chars().take(200).collect();
             match state
+                .providers
                 .oauth
                 .report_session_broken(session_id, expected_version, &reason)
                 .await

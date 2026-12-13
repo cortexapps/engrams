@@ -208,7 +208,7 @@ pub(crate) async fn send_prompt_core(
         crate::outbox_delivery::enqueue_deliver_op(state, id)
             .instrument(tracing::info_span!("coord.send_prompt.enqueue"))
             .await;
-        state.outbox_wake.notify_one();
+        state.agent.outbox_wake.notify_one();
     }
 
     Ok("prompt queued")
@@ -284,7 +284,7 @@ pub(crate) async fn complete_tool_call_core(
         )
         .await?;
     crate::outbox_delivery::enqueue_deliver_op(state, id).await;
-    state.outbox_wake.notify_one();
+    state.agent.outbox_wake.notify_one();
     Ok("tool result queued")
 }
 

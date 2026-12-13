@@ -1,4 +1,108 @@
 use crate::{error::ApiError, state::SharedState};
+use engram_core::types::sandbox::AuxRoDrive;
+#[cfg(feature = "durability")]
+use engram_core::Session;
+
+#[cfg(feature = "durability")]
+pub(crate) struct SlotPlan {
+    pub mounts: Vec<AuxRoDrive>,
+    pub executable: Option<String>,
+}
+
+pub(crate) fn assemble(
+    harness: Option<AuxRoDrive>,
+    agentd: Option<AuxRoDrive>,
+    tools: Option<AuxRoDrive>,
+    skills: Vec<AuxRoDrive>,
+) -> Vec<AuxRoDrive> {
+    let mut drives = skills;
+    drives.extend(agentd);
+    drives.extend(tools);
+    drives.extend(harness);
+    drives
+}
+
+/// Resolve guest tools and skills alongside the selected harness mount.
+pub(crate) async fn resolve_mounts(
+    state: &SharedState,
+    harness: Option<AuxRoDrive>,
+    selected_skills: &[String],
+) -> Result<Vec<AuxRoDrive>, ApiError> {
+    #[cfg(not(feature = "harness"))]
+    if !selected_skills.is_empty() || harness.is_some() {
+        return Err(ApiError::BadRequest(
+            "agent execution is unavailable".into(),
+        ));
+    }
+    let agentd = resolve_agentd_mount(state).await?;
+    let tools = resolve_guest_tools_mount(state).await?;
+    #[cfg(feature = "harness")]
+    let skills = resolve_selected_skills(state, selected_skills).await?;
+    #[cfg(not(feature = "harness"))]
+    let skills = Vec::new();
+    Ok(assemble(harness, agentd, tools, skills))
+}
+
+/// Cold recovery re-resolves persisted selections. A store error must retry the boot.
+#[cfg(feature = "durability")]
+pub(crate) async fn slot_plan_for_session(
+    state: &SharedState,
+    session: &Session,
+) -> Result<SlotPlan, ApiError> {
+    #[cfg(feature = "harness")]
+    let harness = if session.mode.is_dev_vm() {
+        None
+    } else {
+        let name = state
+            .services
+            .meta
+            .get_session_harness(session.id)
+            .await
+            .map_err(|e| {
+                ApiError::Internal(format!(
+                    "harness selection read for {} failed (retryable): {e}",
+                    session.id
+                ))
+            })?
+            .ok_or_else(|| {
+                ApiError::Internal(format!(
+                    "session {} is agent-mode but has no persisted harness selection — \
+                     cannot rebuild its cold-boot spec",
+                    session.id
+                ))
+            })?;
+        let (_descriptor, exec, mount) =
+            crate::workload::agent::resolve_harness_mount(state, &name).await?;
+        Some((exec, mount))
+    };
+    #[cfg(not(feature = "harness"))]
+    let harness: Option<(String, AuxRoDrive)> = {
+        if !session.mode.is_dev_vm() {
+            return Err(ApiError::BadRequest(
+                "agent execution is unavailable".into(),
+            ));
+        }
+        None
+    };
+    let skill_names = state
+        .services
+        .meta
+        .get_session_runtime_spec(session.id)
+        .await
+        .map_err(|e| {
+            ApiError::Internal(format!(
+                "runtime spec read for {} failed (retryable — refusing to cold-boot \
+                 skill-less): {e}",
+                session.id
+            ))
+        })?
+        .map(|rs| rs.selected_skills)
+        .unwrap_or_default();
+    let (executable, mount) = harness.unzip();
+    let mounts = resolve_mounts(state, mount, &skill_names).await?;
+    Ok(SlotPlan { mounts, executable })
+}
+
 /// ADR 0055: resolve profile-selected skill bundle names to reserved-slot mount
 /// specs. A name resolves against the **fleet stamp ∪ the org-shared upload
 /// catalog** (ADR 0055 P2): the fleet bakes identical bundles, so any active
@@ -11,7 +115,6 @@ pub(crate) async fn resolve_selected_skills(
     state: &SharedState,
     names: &[String],
 ) -> Result<Vec<engram_core::types::sandbox::AuxRoDrive>, ApiError> {
-    use engram_core::types::sandbox::AuxRoDrive;
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -63,7 +166,6 @@ pub(crate) async fn resolve_selected_skills(
 pub(crate) async fn resolve_guest_tools_mount(
     state: &SharedState,
 ) -> Result<Option<engram_core::types::sandbox::AuxRoDrive>, ApiError> {
-    use engram_core::types::sandbox::AuxRoDrive;
     let catalog = fleet_bundle_catalog(state).await?;
     let Some(sha) = catalog.get(AuxRoDrive::GUEST_TOOLS_STAMP_KEY) else {
         tracing::warn!(
@@ -94,7 +196,6 @@ pub(crate) async fn resolve_guest_tools_mount(
 pub(crate) async fn resolve_agentd_mount(
     state: &SharedState,
 ) -> Result<Option<engram_core::types::sandbox::AuxRoDrive>, ApiError> {
-    use engram_core::types::sandbox::AuxRoDrive;
     let catalog = fleet_bundle_catalog(state).await?;
     let Some(sha) = catalog.get(AuxRoDrive::AGENTD_STAMP_KEY) else {
         tracing::warn!(
@@ -141,7 +242,6 @@ pub(crate) fn assign_skill_slots(
     catalog: &std::collections::HashMap<&str, &str>,
     names: &[String],
 ) -> Result<Vec<engram_core::types::sandbox::AuxRoDrive>, ApiError> {
-    use engram_core::types::sandbox::AuxRoDrive;
     if names.len() > AuxRoDrive::MAX_SKILL_SLOTS {
         return Err(ApiError::BadRequest(format!(
             "session requested {} skills but only {} skill slots exist \

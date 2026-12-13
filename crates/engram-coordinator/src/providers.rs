@@ -2,6 +2,35 @@
 use crate::{error::ApiError, state::SharedState};
 use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
 use engram_core::SessionId;
+
+pub struct CredentialProviders {
+    pub integrations: crate::integrations::IntegrationBroker,
+    pub oauth: std::sync::Arc<crate::oauth::OAuthManager>,
+}
+
+impl CredentialProviders {
+    pub(crate) fn new(services: &crate::Services) -> Self {
+        Self {
+            integrations: crate::integrations::IntegrationBroker::new(),
+            oauth: crate::oauth::OAuthManager::new(
+                services.meta.clone(),
+                services.kek.clone(),
+                services.clock.clone(),
+                services.entropy.clone(),
+                services.secrets.clone(),
+            ),
+        }
+    }
+
+    pub(crate) fn start_workers(&self, state: &SharedState) {
+        crate::oauth::spawn_cleanup(self.oauth.clone(), state.subscribe_shutdown());
+        crate::oauth_refresh::spawn_connector_refresh(
+            self.oauth.clone(),
+            state.subscribe_shutdown(),
+        );
+    }
+}
+
 /// The git host twin of each forge API credential in the session's policy:
 /// one entry per distinct credential source on a forge's API host, on the
 /// forge's git host, with the same source rendered as git's Basic form. It
@@ -144,7 +173,7 @@ pub(crate) async fn mint_inject_header(
                 subject_id: connection_id.clone(),
                 provider: provider.clone(),
             };
-            return match state.oauth.resolve_connector_token(&key).await {
+            return match state.providers.oauth.resolve_connector_token(&key).await {
                 Ok(token) => Ok((
                     engram_core::traits::InjectHeader {
                         name: String::new(),
@@ -183,7 +212,7 @@ pub(crate) async fn mint_inject_header(
                 subject_id: user_id.clone(),
                 provider: provider.clone(),
             };
-            return match state.oauth.resolve_connector_token(&key).await {
+            return match state.providers.oauth.resolve_connector_token(&key).await {
                 Ok(token) => Ok((
                     engram_core::traits::InjectHeader {
                         name: String::new(),
@@ -232,7 +261,7 @@ pub(crate) async fn mint_inject_header(
     // The orchestrator mints a `Connection` entry of a provider with no local
     // engine. The entry holds no header template, so the header is rendered
     // here.
-    if !state.integrations.has_local_provider(provider) {
+    if !state.providers.integrations.has_local_provider(provider) {
         if git {
             let (token, expires_at) = mint_remote_connection_credential(
                 state,
@@ -255,6 +284,7 @@ pub(crate) async fn mint_inject_header(
             .ok_or_else(|| BROKER_MINT_FAILED.to_string());
     }
     let engine = state
+        .providers
         .integrations
         .resolve(provider, &state.services.secrets)
         .await
@@ -383,7 +413,7 @@ pub(crate) async fn mint_remote_connection_credential(
     connection_id: &str,
     purpose: engram_core::types::integration::CredentialPurpose,
 ) -> Option<(String, chrono::DateTime<chrono::Utc>)> {
-    let Some(broker) = state.integrations.remote() else {
+    let Some(broker) = state.providers.integrations.remote() else {
         tracing::warn!(
             "connection credential mint requested but the orchestrator broker is not configured \
              (ENGRAM_ORCHESTRATOR_INTERNAL_URL, ENGRAM_CONNECTION_BROKER_BEARER)"
@@ -560,5 +590,22 @@ impl<'a> MintBatch<'a> {
             template: header_template,
             expires_at,
         })
+    }
+}
+
+/// Queued boots with providers tolerate a policy read failure.
+pub(crate) async fn queued_policy(
+    state: &SharedState,
+    id: SessionId,
+) -> Result<Option<engram_core::types::IntegrationPolicy>, ApiError> {
+    match crate::egress::load_session_policy(state, id).await {
+        Ok(policy) => Ok(policy),
+        Err(error) => {
+            tracing::warn!(
+                session_id = %id, %error,
+                "cannot load integration policy, booting without injection"
+            );
+            Ok(None)
+        }
     }
 }
