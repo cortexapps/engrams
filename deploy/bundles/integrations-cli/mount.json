@@ -15,6 +15,7 @@
         "bin/jira",
         "bin/sentry",
         "bin/pd",
+        "bin/inc",
         "bin/cloudflare",
         "bin/vercel",
         "bin/netlify",
