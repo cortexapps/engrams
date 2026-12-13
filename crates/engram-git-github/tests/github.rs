@@ -6,10 +6,11 @@ use std::sync::OnceLock;
 
 use engram_core::error::IntegrationError;
 use engram_core::traits::{CredentialHint, Integration, ScopedCredential};
+use engram_core::types::Capability;
 use engram_git_github::GitHubApp;
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use rsa::RsaPrivateKey;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// A throwaway 2048-bit RSA key, generated once per test binary. The JWT
@@ -63,10 +64,10 @@ async fn mints_and_caches_installation_token() {
         .with_base_url(server.uri());
 
     let hint = CredentialHint {
-        served_host: None,
         owner: Some("cortexapps".into()),
     };
-    let t1 = app.mint_credential(&[], &hint).await.unwrap();
+    let caps = [Capability::parse("github:contents:write").unwrap()];
+    let t1 = app.mint_credential(&caps, &hint).await.unwrap();
     let ScopedCredential::Basic {
         username, password, ..
     } = &t1
@@ -76,28 +77,46 @@ async fn mints_and_caches_installation_token() {
     assert_eq!(username, "x-access-token");
     assert_eq!(password, "ghs_abc123");
 
-    // Same scope (empty caps + same owner) → served from cache (both mocks
+    // Same scope (same caps + same owner) → served from cache (both mocks
     // verified `.expect(1)` on drop).
-    let t2 = app.mint_credential(&[], &hint).await.unwrap();
+    let t2 = app.mint_credential(&caps, &hint).await.unwrap();
     assert!(matches!(t2, ScopedCredential::Basic { password, .. } if password == "ghs_abc123"));
 }
 
+/// A mint asks GitHub for exactly the permissions its capabilities name, and
+/// a mint with no GitHub capability is refused before any request.
 #[tokio::test]
-async fn mint_rejects_a_served_host_it_does_not_own() {
-    // served_host is our git host (github.com), NOT the API endpoint
-    // (api.github.com). Handing the connector's egress/API host is a namespace
-    // mismatch and is refused before any HTTP — the false negative a connector
-    // "test connection" hit before the mint hint was fixed.
-    let app = GitHubApp::new("123", test_key()).unwrap();
+async fn a_mint_asks_for_its_capabilities_and_none_is_refused() {
+    let server = MockServer::start().await;
+    mount_installation(&server, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .and(body_json(
+            serde_json::json!({ "permissions": { "metadata": "read" } }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": "ghs_probe",
+            "expires_at": "2099-01-01T00:00:00Z",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let app = GitHubApp::new("123", test_key())
+        .unwrap()
+        .with_base_url(server.uri());
     let hint = CredentialHint {
-        served_host: Some("api.github.com".into()),
-        owner: None,
+        owner: Some("cortexapps".into()),
     };
-    let err = app.mint_credential(&[], &hint).await.unwrap_err();
-    assert!(
-        err.to_string().contains("does not serve host"),
-        "expected a served-host rejection, got: {err}"
-    );
+
+    let probe = [Capability::parse("github:metadata:read").unwrap()];
+    assert!(app.mint_credential(&probe, &hint).await.is_ok());
+    let other = [Capability::parse("linear:issues:write").unwrap()];
+    for caps in [&[][..], &other[..]] {
+        assert!(matches!(
+            app.mint_credential(caps, &hint).await,
+            Err(IntegrationError::InvalidSpec(_))
+        ));
+    }
 }
 
 #[tokio::test]

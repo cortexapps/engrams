@@ -12,6 +12,62 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Upgrade notes
 
+- **This upgrade checkpoints every running session first.** The release raises the host
+  agent's reattach generation, so the pre-upgrade hook cordons every host and evicts each
+  running session to a checkpoint before Helm changes anything. Sessions resume on the new
+  build when they are next used. A command that runs in a session when the drain evicts it
+  is frozen in the checkpoint and continues when the session resumes. Its client's stream
+  ends with an `unavailable` error that says the result can be recovered by attaching
+  again with the same exec id.
+  - The drain must finish inside its budget, `upgradeDrain.timeoutSeconds` (default 3600
+    seconds). The Helm timeout must be longer than that budget: with the default, run
+    `helm upgrade --timeout 65m` or longer. With a shorter Helm timeout, Helm stops the
+    hook before the drain can finish.
+  - If the hook fails or times out, Helm changes nothing and the hosts stay cordoned: no new
+    session is placed. Find why the drain stopped (the hook job's log names the sessions it
+    could not evict), then either run the upgrade again or, to stay on the current release,
+    lift the drain's cordon from each host with `engrams host uncordon <host>`.
+  - Rolling back to the previous release after the upgrade is not supported. A session
+    that the new build created or checkpointed has no git credential configuration in its
+    guest, and the previous build's proxy does not add one, so git to GitHub fails in that
+    session. The previous build's hosts also report a lower reattach generation, so a
+    later upgrade drains every session again.
+- **git in a session authenticates through the host proxy.** For a session with GitHub
+  access, the host's egress proxy adds the session's GitHub API credential to every request
+  to the git host, `github.com`. The guest holds no git credential and no credential
+  helper. A profile's network allow-list must include `github.com` for git to work, as
+  before. What changes for such a session:
+  - git on the git host uses the session's GitHub credential, whatever its kind: a GitHub
+    App installation token, a user's OAuth or personal token, a connector OAuth token, a
+    federated token or a static secret. Before this release git always used the App
+    installation token. With a user-scoped credential, git acts as that user and can do
+    what that user's token allows, also when the profile grants less (for example, a
+    grant of read on issues with a personal token that can push still lets git push).
+  - The proxy intercepts requests to the git host, as it already does for the API host.
+    A client in the session that does not use the system trust store (for example a JVM
+    with its own certificate store) must trust the session's certificate authority to
+    reach the git host.
+  - A credential that the guest sends to the git host itself (a token in a credential
+    helper or in `http.extraHeader`) is replaced by the session's credential.
+  - Responses from the git host are not compressed.
+  - If the session's GitHub credential cannot be minted (for example the App is not
+    installed on the owner), every request to the git host gets HTTP 503 until a mint
+    succeeds, also a request that needs no credential (for example a clone of a public
+    repository). The body says the credential for the host is not available and the
+    request was not sent; the host's proxy log has the reason. The API host behaves as
+    before: its requests go out without a credential.
+  - A session whose profile grants no `github` capability gets no GitHub App token, so its
+    requests to the GitHub API host have no credential and its requests to the git host
+    get HTTP 503. Grant the capabilities the session needs (for example
+    `github:contents:write`).
+  - On the Process backend (development only) there is no egress proxy: a session gets
+    no git credential and no codex sign-in refresh.
+- **Sessions from before the upgrade keep their earlier guest programs.** git works in
+  them: on resume, the earlier guest agent writes the system git configuration again
+  without the credential helper, because the setting that enabled the helper no longer
+  arrives, and the proxy adds the credential. File sharing (`engram-share`) from
+  `engrams exec` or a new shell, and the codex harness's OpenAI sign-in after its process
+  restarts, do not work in such a session. Create a new session to get them back.
 - **Sessions cannot reach private addresses through the egress proxy.** The proxy now
   refuses to connect to an allow-listed host whose name resolves to a loopback, private
   (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package

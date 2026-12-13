@@ -77,7 +77,7 @@ struct Cli {
     /// Test-only service-account credential; production reads CODEX_API_KEY.
     #[arg(skip)]
     test_api_key: Option<String>,
-    /// Test-only credential broker override.
+    /// Test-only credential-control override.
     #[arg(skip)]
     test_credential_control: Option<CredentialControl>,
 }
@@ -188,21 +188,19 @@ struct AppServer {
     generation: u64,
 }
 
+/// The session's credential-control channel. The host authorizes a request
+/// as the session of this VM; the guest holds no credential for it.
 #[derive(Clone)]
 struct CredentialControl {
     session_id: SessionId,
-    broker_token: String,
-    endpoint: Option<String>,
+    transport: Arc<dyn engram_transport::Transport>,
 }
 
 impl std::fmt::Debug for CredentialControl {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CredentialControl")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialControl")
             .field("session_id", &self.session_id)
-            .field("endpoint", &self.endpoint)
-            .field("broker_token", &"[redacted]")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -224,8 +222,6 @@ fn codex_app_server_command(bin: &Path, runtime_home: &Path) -> Command {
         // shell policy below removes it from tool processes.
         .env_remove("CODEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("ENGRAM_CREDENTIAL_BROKER_TOKEN")
-        .env_remove("ENGRAM_CREDENTIAL_ENDPOINT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -235,42 +231,22 @@ fn codex_app_server_command(bin: &Path, runtime_home: &Path) -> Command {
 
 impl CredentialControl {
     fn from_env(session_id: SessionId) -> Result<Self, String> {
-        let broker_token = std::env::var("ENGRAM_CREDENTIAL_BROKER_TOKEN")
-            .map_err(|_| "OpenAI is not connected for this session".to_string())?;
+        let transport = engram_transport::from_env()
+            .map_err(|_| "credential control transport unavailable".to_string())?;
         Ok(Self {
             session_id,
-            broker_token,
-            endpoint: std::env::var("ENGRAM_CREDENTIAL_ENDPOINT").ok(),
+            transport: Arc::from(transport),
         })
     }
 
     async fn exchange(&self, op: ForgeOp) -> Result<ForgeResponse, String> {
         let request = ForgeRequest {
             session_id: self.session_id,
-            broker_token: self.broker_token.clone(),
+            broker_token: String::new(),
             op,
         };
-        if let Some(endpoint) = &self.endpoint {
-            let url = format!(
-                "{}/api/v1/sessions/{}/credential-control",
-                endpoint.trim_end_matches('/'),
-                self.session_id
-            );
-            return engram_tls::client()
-                .post(url)
-                .json(&request)
-                .send()
-                .await
-                .map_err(|_| "credential control request failed".to_string())?
-                .error_for_status()
-                .map_err(|_| "credential control request was rejected".to_string())?
-                .json()
-                .await
-                .map_err(|_| "credential control response was malformed".to_string());
-        }
-        let transport = engram_transport::from_env()
-            .map_err(|_| "credential control transport unavailable".to_string())?;
-        let mut stream = transport
+        let mut stream = self
+            .transport
             .dial(FORGE_VSOCK_PORT)
             .await
             .map_err(|_| "credential control connection failed".to_string())?;
@@ -2368,7 +2344,7 @@ fn thread_params() -> Value {
         "sandbox": "danger-full-access",
         "config": {
             "shell_environment_policy": {
-                "exclude": ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_HOME", "ENGRAM_CREDENTIAL_BROKER_TOKEN", "ENGRAM_CREDENTIAL_ENDPOINT", "ENGRAM_MODEL_ROUTER_API_KEY", "ENGRAM_MODEL_ROUTER_BASE_URL", "ENGRAM_MODEL_ROUTER_ID", "ENGRAM_MODEL_ROUTER_MODEL", "ENGRAM_MODEL_ROUTER_PROTOCOL"]
+                "exclude": ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_HOME", "ENGRAM_MODEL_ROUTER_API_KEY", "ENGRAM_MODEL_ROUTER_BASE_URL", "ENGRAM_MODEL_ROUTER_ID", "ENGRAM_MODEL_ROUTER_MODEL", "ENGRAM_MODEL_ROUTER_PROTOCOL"]
             }
         }
     });
@@ -2567,35 +2543,30 @@ done
         (script, record)
     }
 
-    async fn serve_one_oauth_fetch(payload: Vec<u8>) -> String {
-        use tokio::io::AsyncReadExt as _;
+    /// A credential-control channel whose host answers every dial on the
+    /// credential-control port with `reply`, and records each request.
+    struct OneReplyTransport {
+        reply: ForgeResponse,
+        requests: Arc<std::sync::Mutex<Vec<ForgeRequest>>>,
+    }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0u8; 64 * 1024];
-            let read = stream.read(&mut request).await.unwrap();
-            assert!(read > 0);
-            let body = serde_json::to_vec(&ForgeResponse::OAuthCredential {
-                provider: OPENAI_CODEX_PROVIDER.into(),
-                version: 1,
-                opaque_bundle: payload,
-            })
-            .unwrap();
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            stream.write_all(&body).await.unwrap();
-        });
-        format!("http://{address}")
+    #[async_trait::async_trait]
+    impl engram_transport::Transport for OneReplyTransport {
+        async fn dial(&self, port: u32) -> std::io::Result<engram_transport::BoxedStream> {
+            assert_eq!(port, FORGE_VSOCK_PORT);
+            let (guest, mut host) = tokio::io::duplex(64 * 1024);
+            let (reply, requests) = (self.reply.clone(), self.requests.clone());
+            tokio::spawn(async move {
+                let request: ForgeRequest = read_msg(&mut host).await.unwrap();
+                requests.lock().unwrap().push(request);
+                write_msg(&mut host, &reply).await.unwrap();
+            });
+            Ok(Box::pin(guest))
+        }
+
+        async fn listen(&self, _port: u32) -> std::io::Result<Box<dyn engram_transport::Listener>> {
+            unreachable!("the harness only dials")
+        }
     }
 
     async fn write_crashing_question_fake() -> (PathBuf, PathBuf) {
@@ -2839,14 +2810,20 @@ done
             }
         }))
         .unwrap();
-        let endpoint = serve_one_oauth_fetch(payload).await;
+        let control_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (script, record) = write_fake_oauth_codex().await;
         let mut cli = test_cli(script);
         cli.test_api_key = None;
         cli.test_credential_control = Some(CredentialControl {
             session_id: cli.session_id,
-            broker_token: "session-broker-token".into(),
-            endpoint: Some(endpoint),
+            transport: Arc::new(OneReplyTransport {
+                reply: ForgeResponse::OAuthCredential {
+                    provider: OPENAI_CODEX_PROVIDER.into(),
+                    version: 1,
+                    opaque_bundle: payload,
+                },
+                requests: control_requests.clone(),
+            }),
         });
 
         let mut server = AppServer::spawn(&cli, 1).await.unwrap();
@@ -2858,6 +2835,10 @@ done
         assert!(requests.contains("thread/start"));
         assert!(!requests.contains("AUTH_CACHE_LEAKED"));
         assert!(!requests.contains("access-secret"));
+        let sent = control_requests.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].op, ForgeOp::FetchOAuthCredential);
+        assert_eq!(sent[0].session_id, cli.session_id);
     }
 
     #[tokio::test]
@@ -3956,13 +3937,7 @@ done
             .pointer("/config/shell_environment_policy/exclude")
             .and_then(Value::as_array)
             .unwrap();
-        for name in [
-            "CODEX_API_KEY",
-            "OPENAI_API_KEY",
-            "CODEX_HOME",
-            "ENGRAM_CREDENTIAL_BROKER_TOKEN",
-            "ENGRAM_CREDENTIAL_ENDPOINT",
-        ] {
+        for name in ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_HOME"] {
             assert!(excluded.iter().any(|value| value == name));
         }
         assert_eq!(params.get("approvalPolicy"), Some(&json!("never")));
@@ -3972,12 +3947,7 @@ done
     #[test]
     fn app_server_child_environment_removes_all_credentials() {
         let command = codex_app_server_command(Path::new("codex"), Path::new("/tmp/codex-home"));
-        for name in [
-            "CODEX_API_KEY",
-            "OPENAI_API_KEY",
-            "ENGRAM_CREDENTIAL_BROKER_TOKEN",
-            "ENGRAM_CREDENTIAL_ENDPOINT",
-        ] {
+        for name in ["CODEX_API_KEY", "OPENAI_API_KEY"] {
             assert!(command
                 .as_std()
                 .get_envs()

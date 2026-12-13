@@ -15,7 +15,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::types::image::SecretMode;
-use crate::types::integration::{CredentialMintSource, GuestService, SessionTunnel};
+use crate::types::integration::{
+    CredentialMintSource, CredentialPurpose, GuestService, SessionTunnel,
+};
 use crate::{SandboxId, SessionId};
 
 /// Per-session egress policy the host-agent's proxy registers
@@ -122,8 +124,14 @@ pub struct EgressSecretEntry {
 /// `secret` (its real value, host-side) before shipping; on an outbound
 /// request matching `allow_hosts`/`allow_host_patterns` (SNI) AND the
 /// request policy (`methods` + `path_globs`), the proxy adds
-/// `header_name: <header_template with "{}" → secret>`. The guest never
-/// holds the secret. Empty `methods`/`path_globs` = any.
+/// `header_name: <header_template rendered around secret>` (see
+/// [`crate::types::header_template`]). The guest never holds the secret.
+/// Empty `methods`/`path_globs` = any. A minted entry with an empty
+/// `secret`, or one past `expires_at`, has no usable credential: the proxy
+/// refuses its requests until a refresh gives one.
+///
+/// Positional bincode on the coordinator-host wire: a new field here changes
+/// the bytes of every policy that carries an inject.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressInjectEntry {
     pub secret: String,
@@ -157,6 +165,12 @@ pub struct EgressInjectEntry {
     /// `#[serde(default)]` for resume-safety.
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
+    /// What a minted credential is for. The proxy asks for this purpose when
+    /// it mints again: an API-purpose `Connection` mint gives a rendered
+    /// header, the git purpose gives the raw token that `header_template`
+    /// renders.
+    #[serde(default)]
+    pub purpose: CredentialPurpose,
 }
 
 /// `Debug` never shows `real_value`, so a logged policy holds no secret.
@@ -186,6 +200,7 @@ impl std::fmt::Debug for EgressInjectEntry {
             .field("graphql_field", &self.graphql_field)
             .field("mint_source", &self.mint_source)
             .field("expires_at", &self.expires_at)
+            .field("purpose", &self.purpose)
             .finish()
     }
 }
@@ -247,6 +262,7 @@ mod debug_tests {
             graphql_field: String::new(),
             mint_source: None,
             expires_at: None,
+            purpose: Default::default(),
         };
         let secret = EgressSecretEntry {
             placeholder: "engram_ph_x_y".into(),

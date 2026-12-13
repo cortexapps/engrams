@@ -11,7 +11,7 @@ use engram_protocol::app;
 use tonic::{Code, Request, Response, Status};
 
 use super::auth;
-use crate::oauth::{OAuthServiceError, MAX_OAUTH_BUNDLE_BYTES};
+use crate::oauth::OAuthServiceError;
 use crate::oauth_client_credentials::ClientCredentialsSpec;
 use crate::oauth_redirect::{RedirectMetadataProbe, RedirectMetadataSpec, RedirectOauthSpec};
 use crate::oauth_service_account::ServiceAccountSpec;
@@ -485,75 +485,6 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
             }),
             provider: flow.key.provider,
             status: flow.status.as_str().into(),
-        }))
-    }
-
-    async fn fetch_session_credential(
-        &self,
-        req: Request<app::FetchSessionCredentialRequest>,
-    ) -> Result<Response<app::FetchSessionCredentialResponse>, Status> {
-        self.auth.check(&req)?;
-        let req = req.into_inner();
-        let session_id = req
-            .session_id
-            .parse()
-            .map_err(|_| Status::invalid_argument("malformed session id"))?;
-        if !crate::api::session_auth::authorize_broker_token(
-            &self.state,
-            session_id,
-            &req.broker_token,
-        )
-        .await
-        {
-            return Err(Status::permission_denied("invalid session credential"));
-        }
-        let (provider, version, opaque_bundle) = self
-            .state
-            .oauth
-            .fetch_session(session_id)
-            .await
-            .map_err(oauth_status)?;
-        Ok(Response::new(app::FetchSessionCredentialResponse {
-            provider,
-            version,
-            opaque_bundle,
-        }))
-    }
-
-    async fn update_session_credential(
-        &self,
-        req: Request<app::UpdateSessionCredentialRequest>,
-    ) -> Result<Response<app::UpdateSessionCredentialResponse>, Status> {
-        self.auth.check(&req)?;
-        let req = req.into_inner();
-        if req.opaque_bundle.len() > MAX_OAUTH_BUNDLE_BYTES {
-            return Err(Status::resource_exhausted(
-                "OAuth credential bundle exceeds limit",
-            ));
-        }
-        let session_id = req
-            .session_id
-            .parse()
-            .map_err(|_| Status::invalid_argument("malformed session id"))?;
-        if !crate::api::session_auth::authorize_broker_token(
-            &self.state,
-            session_id,
-            &req.broker_token,
-        )
-        .await
-        {
-            return Err(Status::permission_denied("invalid session credential"));
-        }
-        let (provider, version, opaque_bundle) = self
-            .state
-            .oauth
-            .update_session(session_id, req.expected_version, &req.opaque_bundle)
-            .await
-            .map_err(oauth_status)?;
-        Ok(Response::new(app::UpdateSessionCredentialResponse {
-            provider,
-            version,
-            opaque_bundle,
         }))
     }
 }

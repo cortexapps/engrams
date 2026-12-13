@@ -47,10 +47,6 @@ pub struct MountManifest {
     /// tool agentd drives but that is NOT a user-facing agent skill.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bins: Vec<String>,
-    /// Bundle-relative path to a git askpass binary, if this bundle ships one
-    /// (wired into `/etc/gitconfig` for forge sessions).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provides_askpass: Option<String>,
 }
 
 impl MountManifest {
@@ -72,12 +68,11 @@ impl MountManifest {
             kind: Self::KIND_HARNESS.to_string(),
             skills: Vec::new(),
             bins: Vec::new(),
-            provides_askpass: None,
         }
     }
 
     /// The manifest the coordinator's P2 packer generates for an uploaded skill:
-    /// a single markdown/file skill (no bins, no env gate, no askpass) whose
+    /// a single markdown/file skill (no bins, no env gate) whose
     /// content lives under `skills/<name>/` in the squashfs.
     pub fn single_skill(name: impl Into<String>) -> Self {
         Self::single_skill_with_bins(name, Vec::new())
@@ -98,7 +93,6 @@ impl MountManifest {
                 requires_env: None,
             }],
             bins: Vec::new(),
-            provides_askpass: None,
         }
     }
 
@@ -135,8 +129,7 @@ mod tests {
             { "name": "share-file", "bins": ["bin/engram-share"] },
             { "name": "integrations", "bins": ["bin/engrams-integrations"],
               "requires_env": "ENGRAM_CLI_INTEGRATIONS" }
-          ],
-          "provides_askpass": "bin/git-askpass"
+          ]
         }"#;
         let m: MountManifest = serde_json::from_str(src).unwrap();
         assert_eq!(m.kind, "skill");
@@ -145,7 +138,6 @@ mod tests {
             m.skills[1].requires_env.as_deref(),
             Some("ENGRAM_CLI_INTEGRATIONS")
         );
-        assert_eq!(m.provides_askpass.as_deref(), Some("bin/git-askpass"));
         assert!(!m.is_sentinel());
     }
 

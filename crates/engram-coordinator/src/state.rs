@@ -934,13 +934,6 @@ pub struct AppState {
     /// counter and the policy knob (`grace_ticks`). Invoked on
     /// every inbound `NotifyKind::Heartbeat` in `api/hosts.rs`.
     pub reconciler: crate::reconcile::Reconciler,
-    /// ADR 0023/0047: per-session credential-broker tokens (session →
-    /// expected bearer). PURE READ-THROUGH CACHE over the KEK-sealed
-    /// `session_broker_tokens` PG rows (the authority — minted
-    /// first-writer-wins, so the token is stable for the session's
-    /// lifetime on every replica). A miss loads + unseals from PG;
-    /// cleared at terminal alongside the row.
-    pub git_broker_tokens: Arc<dashmap::DashMap<SessionId, String>>,
     /// ADR 0066: per-session, per-replica cap on concurrent live preview
     /// (port-forward) connections. Kept here (not on `Services`) so the many
     /// test `Services` literals don't need touching.
@@ -1048,7 +1041,6 @@ impl AppState {
             op_finished: tokio::sync::broadcast::channel(OP_FINISHED_CAPACITY).0,
             harness_listen_addr: parking_lot::Mutex::new(None),
             reconciler,
-            git_broker_tokens: Arc::new(dashmap::DashMap::new()),
             preview_conns: Arc::new(PreviewConnLimiter::from_env()),
             integrations: crate::integrations::IntegrationBroker::new(),
             shutdown_tx: tokio::sync::watch::channel(false).0,

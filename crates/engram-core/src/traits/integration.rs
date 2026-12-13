@@ -11,9 +11,9 @@
 //!   capabilities. Inject-source providers don't mint (they are connector
 //!   config); the default errors `Unsupported`.
 //!
-//! Plus two thin per-provider declarations the egress + forge seams key off:
+//! Plus one thin per-provider declaration the egress seam keys off:
 //! [`Integration::inject_header`] (how a minted credential becomes a request
-//! header) and [`Integration::git_forge_host`] (the git remote host, if any).
+//! header).
 //!
 //! Gating, credential injection, and asset observation all live in the egress
 //! interceptor + connector config — NOT here. This trait is only the bespoke,
@@ -31,13 +31,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::IntegrationError;
 use crate::types::Capability;
 
-/// A short-lived, capability-scoped credential the guest wields. Generalizes
-/// the retired `ScopedToken`: a GitHub App installation token is the
-/// `Basic { username: "x-access-token", password: "ghs_…" }` case. `expires_at`
-/// is advisory for the coordinator's caching — the guest fetches fresh per op.
+/// A short-lived, capability-scoped credential minted for a session.
+/// Generalizes the retired `ScopedToken`: a GitHub App installation token is
+/// the `Basic { username: "x-access-token", password: "ghs_…" }` case. The
+/// egress proxy injects it; the guest never holds it. `expires_at` drives the
+/// proxy's next mint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ScopedCredential {
-    /// HTTP basic / git askpass (username + password).
+    /// HTTP basic (username + password).
     Basic {
         username: String,
         password: String,
@@ -70,18 +71,10 @@ impl ScopedCredential {
     }
 }
 
-/// What a credential is being minted for.
-///
-/// `served_host` is the provider's OWN host identity (e.g. `github.com` — the
-/// git host), letting a multi-host provider reject a request meant for a host it
-/// doesn't serve. It is **not** the API endpoint the credential is used against
-/// (e.g. `api.github.com`) — those are different namespaces. Only the git-forge
-/// seam sets it (to the git remote host); every other caller — the egress broker
-/// and the connector "test connection" probe — passes `None`. `owner` selects the
+/// What a credential is being minted for. `owner` selects the
 /// installation/org/user.
 #[derive(Clone, Debug, Default)]
 pub struct CredentialHint {
-    pub served_host: Option<String>,
     pub owner: Option<String>,
 }
 
@@ -115,17 +108,6 @@ pub trait Integration: Send + Sync {
     /// substitution today — a deliberate seam, not a silent drop.
     fn inject_header(&self, cred: &ScopedCredential) -> Option<InjectHeader> {
         default_inject_header(cred)
-    }
-
-    /// ADR 0056 P2: if this provider is a **git forge**, the host its remotes
-    /// live at (e.g. `github.com`). git clone/push speaks a credential-*helper*
-    /// protocol, not a header-injectable HTTP API — the one delivery the egress
-    /// interceptor can't do — so a git-forge provider keeps the askpass seam. This
-    /// declaration is what makes that seam GENERIC: the guest's askpass helper and
-    /// the coordinator's forge-env injection key off this host, not a literal
-    /// `"github"`. `None` for non-git providers (the default).
-    fn git_forge_host(&self) -> Option<String> {
-        None
     }
 }
 
@@ -163,7 +145,7 @@ pub fn default_inject_header(cred: &ScopedCredential) -> Option<InjectHeader> {
 
 /// Minimal standard base64 (RFC 4648, `+/`, `=` padding) — avoids a crate dep for
 /// the one place engram-core needs it (the Basic `inject_header` default).
-fn base64_std(input: &[u8]) -> String {
+pub(crate) fn base64_std(input: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -235,6 +217,18 @@ pub struct MintKindDescriptor {
     /// Build the engine from resolved field values. Pure (no I/O) — the
     /// coordinator resolves the values first.
     pub build: fn(&ResolvedFields) -> Result<Arc<dyn Integration>, IntegrationError>,
+    /// For a git forge: each API host it serves with the git host beside it.
+    /// A session credential for the API host is also injected on the git host.
+    pub git_hosts: &'static [GitHost],
+}
+
+/// A forge's git host beside one of its API hosts, and the Basic user git's
+/// smart-HTTP form of the credential carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitHost {
+    pub api_host: &'static str,
+    pub host: &'static str,
+    pub basic_user: &'static str,
 }
 
 #[cfg(test)]

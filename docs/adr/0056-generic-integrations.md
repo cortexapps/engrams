@@ -363,8 +363,8 @@ push`); the **interceptor** gates the call, and **observes** `POST /repos/*/pull
 / `POST /repos/*/issues` to emit the asset — regardless of whether the agent used
 `gh`, the API, or our `engram-pr` skill. The only hand-coded GitHub Rust left is
 the **mint protocol** (App JWT → installation token, scopes computed from caps);
-the askpass shim that bridges git's credential-helper protocol stays a **skill**
-(ADR 0055), not platform code. GitHub is no longer special — it is one mint adapter
+git's credential is injected at the egress proxy like every other provider
+credential (see "git credentials at the egress proxy" below). GitHub is no longer special — it is one mint adapter
 + a connector config.
 
 ### 8. Step 0 finding: broker-mode secret substitution is already wired
@@ -556,7 +556,7 @@ at the *same* coordinator seam:
   `ScopedCredential` variant (`Bearer`/`Basic` → `Authorization`; `AwsSts` → `None`,
   the SigV4-signing seam). A provider with a non-standard header overrides it — e.g.
   github injects its installation token as `Authorization: Bearer …` (the
-  `Basic{x-access-token,…}` shape is for git askpass). This is what makes the plane
+  `Basic{x-access-token,…}` shape is git's, which the proxy renders for the git host). This is what makes the plane
   truly generic: adding GCP/AWS/an odd-header SaaS is a trait override, not a policy-
   compiler edit.
 - **The host-agent and egress proxy are unchanged** — they inject whatever value the
@@ -570,14 +570,52 @@ normal `POST /pulls` and the existing observe plane emits the `pull_request` ass
 (the `issue` path already works this way). `perform_action` remains only as the
 genuine pre-effect-mediation exception (per the original Decision).
 
-### Generic askpass (the one delivery the HTTP interceptor can't do)
+### git credentials at the egress proxy
 
-git clone/push speaks a credential-*helper* protocol, not a header-injectable HTTP
-API, so it keeps a credential-helper seam. But that seam becomes a **generic
-`Integration` property** — the trait declares its git-remote host(s) + that they need
-helper delivery; the guest's `git` credential config is wired from that declaration,
-not hardcoded to `github.com`. `forge-credential` survives **only** as that generic
-git-askpass primitive (a future gitlab/gitea integration reuses it unchanged).
+git smart-HTTP is header-authenticated: git calls a credential helper only after a
+401. When the egress proxy injects `Authorization` on the first request, git gets no
+401 and calls no helper. GitHub takes the Basic form `x-access-token:<token>` on its
+git endpoints; the API host takes `Bearer`.
+
+The git host uses the session's GitHub credential. On every egress policy build (boot,
+resume, teleport) the coordinator adds, for each credential the session's policy
+injects on a forge's API host, one entry for the forge's git host with the same
+credential source and the git purpose, rendered by the template
+`Basic {basic:x-access-token}` (`engram_core::types::header_template`; only a
+git-purpose entry renders `{basic:USER}`, so a connector's own template keeps that text
+literal). The pair of hosts comes from the forge's mint kind
+(`MintKindDescriptor::git_hosts`). Nothing is stored.
+
+- **Every credential kind.** The entry is derived for every kind of API-host
+  credential: a GitHub App installation mint, a user's OAuth or personal token, a
+  connector OAuth token, a federated token and a static secret. git on the git host can
+  do what that credential allows, also when the profile's grant is narrower than the
+  token; with a user-scoped credential git acts as that user. There is no path rule and
+  no write gate on the git host.
+- **When there is no entry.** A session whose policy has no credential for the API
+  host, or whose network policy does not reach the git host, gets no git host entry. A
+  per-session value on the API host is a whole header value, so it gets no entry.
+- **One value per request.** The proxy refuses a request on which two entries set one
+  header to different values. A stored entry that sets `Authorization` on every request
+  to the git host suppresses the derived entry; a stored entry with method or path rules
+  wins on the requests it matches (the proxy drops the derived entry there,
+  `inject::without_yielding_git_entries`) and the derived entry serves the rest. Of two
+  API credentials, the first gets the entry.
+- **Minting.** A minted git host credential is minted on the first request, not at boot
+  or resume, and a policy registered again for the same VM keeps it
+  (`Registry::register`). Until a mint succeeds, the proxy answers the git host's
+  requests with 503, and the proxy log has the coordinator's reason.
+  A connection mint (an installation token) and a federated token are also unavailable
+  past their expiry; for an OAuth source the expiry can be only the time to resolve the
+  token again, so after a failed re-check the proxy keeps the token it has
+  (`CredentialMintSource::expiry_is_hard`).
+- **Responses.** Where the proxy reads a response (to redact the credential), it asks
+  for `Accept-Encoding: identity`, so responses from the git host are not compressed.
+
+The guest holds no git credential and no git credential configuration. The askpass
+helper, `forge-credential`, the `git-credential` route and `Integration::git_forge_host`
+are removed; a release that removed them raised `REATTACH_GENERATION`, so every
+session resumed on a build that derives its git host entries.
 
 ### Genuine wrinkles (not blockers)
 
@@ -596,7 +634,8 @@ git-askpass primitive (a future gitlab/gitea integration reuses it unchanged).
   emit + `resolve_inject_entries` mint branch + tests. (github API = egress-injected;
   token out of the guest.)
 - **P2** — generic git-askpass: trait-declared git-remote delivery; de-hardcode
-  github; `forge-credential` scoped to that primitive.
+  github; `forge-credential` scoped to that primitive. (Later replaced: the egress
+  proxy injects git credentials and the askpass path is removed.)
 - **P3** — retire `forge-credential` for API + move PR-open to inject+observe.
   Landed in three steps:
   - **P3a** (#409) — egress inject *overwrites* an existing same-name header, so a
@@ -613,7 +652,8 @@ git-askpass primitive (a future gitlab/gitea integration reuses it unchanged).
     `ForgeOp::CreatePullRequest` / `ForgeResponse::PullRequest` wire variants. PR-open
     is now purely an egress-*observed* side effect, never a server-performed one — so
     the §4 "hybrid mediated action" exception is gone; the only forge-bridge op left is
-    the git clone/push credential the interceptor can't header-inject. Removing the
+    the git clone/push credential for askpass (since removed: the egress proxy
+    injects git credentials). Removing the
     middle `ForgeResponse::PullRequest` shifts `Error`'s bincode index 2→1 (a wire
     break gated on session images re-baking with the new agentd; `Credential` stays at
     index 0 so git push keeps working on not-yet-rebaked images).

@@ -10,6 +10,7 @@ pub mod egress;
 pub mod endpoints;
 pub mod event;
 pub mod harness;
+pub mod header_template;
 pub mod host;
 pub mod ids;
 pub mod image;

@@ -442,9 +442,8 @@ pub trait MetadataStore: Send + Sync {
     /// `pending` on that host, ready for `boot_on_reserved_host`) or
     /// [`CreateDisposition::Queued`] (none fit — the row is `queued` for the
     /// scanner, carrying the identical satellites so its later re-prepare
-    /// finds them). The FK-ordering bug class (minting a broker token or
-    /// binding a capability before the row exists silently no-ops — the
-    /// ADR 0051 forge-token regression) is dead by construction: nothing
+    /// finds them). The FK-ordering bug class (binding a capability before
+    /// the row exists silently no-ops) is dead by construction: nothing
     /// downstream of this call can observe a partially-written session.
     ///
     /// The Postgres impl extends `reserve_placement`'s `FOR UPDATE`
@@ -541,30 +540,6 @@ pub trait MetadataStore: Send + Sync {
     /// Default: zeros.
     async fn queued_demand(&self) -> Result<QueuedDemand, MetaError> {
         Ok(QueuedDemand::default())
-    }
-
-    /// ADR 0047 (was `state.git_broker_tokens`): the KEK-sealed
-    /// per-session broker token. `insert_broker_token` is
-    /// first-writer-wins (`ON CONFLICT DO NOTHING`) and returns whether
-    /// THIS call inserted — a `false` means a sibling replica won the
-    /// mint race and the caller re-reads. Default impls (mocks):
-    /// insert always "wins", get finds nothing, delete no-ops — mock
-    /// flows ride the in-memory cache alone, which is exactly the
-    /// pre-0047 behavior.
-    async fn insert_broker_token(
-        &self,
-        _token: crate::types::registry::SessionBrokerToken,
-    ) -> Result<bool, MetaError> {
-        Ok(true)
-    }
-    async fn get_broker_token(
-        &self,
-        _id: SessionId,
-    ) -> Result<Option<crate::types::registry::SessionBrokerToken>, MetaError> {
-        Ok(None)
-    }
-    async fn delete_broker_token(&self, _id: SessionId) -> Result<(), MetaError> {
-        Ok(())
     }
 
     /// ADR 0057: the KEK-sealed, admin-managed org secret store. The org

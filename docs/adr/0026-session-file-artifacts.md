@@ -85,10 +85,12 @@ gates **only** the content-type policy; the caller does auth.
 
 **Surface 1 — in-guest push (Untrusted).** A baked built-in skill `share-file`
 (`engram-share --file <path> [--caption ...]`), mirroring the forge `engram-pr`
-wrapper, dials a new vsock port **1029** with the per-session broker token (reused
-from the forge `git_broker_tokens` map but **decoupled from `[git]` config** — every
-image gets it), sends an `UploadRequest` header frame, then streams the raw file
-body. The coord **magic-byte-validates** the content against a strict allowlist
+wrapper, dials a new vsock port **1029**, sends an `UploadRequest` header frame,
+then streams the raw file body. The upload is authorized as the session of the VM
+that dialled: the backend's per-VM listener names the calling sandbox, and the
+coordinator checks that the sandbox is the session's current binding on that host.
+(The first version carried a per-session broker token in the guest env; it is
+removed.) The coord **magic-byte-validates** the content against a strict allowlist
 (PNG/JPEG/WebP/GIF, MP4/WebM) and **rejects SVG/HTML/everything else** — a
 potentially malicious LLM can only share verified media. Never trusts the
 guest-supplied MIME.

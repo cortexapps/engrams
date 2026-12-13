@@ -105,8 +105,9 @@ is dead, not deferred.
 ### D4 — wire the silent no-ops
 
 - **Forge (vsock 1028):** the VZ bridge registers a 1028 listener and `VzBackend`
-  overrides `set_forge_sink`, mirroring upload/1029 byte-for-byte. In-guest
-  `engram-agentd forge-credential` then works on VZ; a forge-loopback e2e pins it.
+  overrides `set_forge_sink`, mirroring upload/1029 byte-for-byte. (Amended: the
+  channel now carries only the OAuth cache operations; `forge-credential` and its
+  VZ e2e are removed, because the egress proxy injects git credentials.)
 - **Pause/resume:** `VzBackend` overrides the trait methods onto `VzVm`'s
   existing queue-dispatched `pause()`/`resume()`, made idempotent (the trait's
   documented FC contract). A live test pins vsock-survives-resume (ADR 0074's

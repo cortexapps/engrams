@@ -53,7 +53,7 @@ use engram_core::types::egress::{
     EgressInjectEntry, EgressObserveEntry, EgressSecretEntry, SessionEgressPolicy,
 };
 use engram_core::types::image::{NetworkDefault, NetworkPolicy, SecretMode};
-use engram_core::types::integration::{CredentialMintSource, GuestService};
+use engram_core::types::integration::{CredentialMintSource, CredentialPurpose, GuestService};
 use engram_core::types::manifest::ManifestRef;
 use engram_core::types::sandbox::{
     AgentSpec, AuxBundleRef, AuxRoDrive, CpuLimit, DiskLimit, MemoryLimit, SandboxSpec,
@@ -275,6 +275,7 @@ fn session_egress_policy_minted() -> SessionEgressPolicy {
                 provider: "github".into(),
             }),
             expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
+            purpose: CredentialPurpose::api(),
         }],
         observes: vec![EgressObserveEntry {
             allow_hosts: vec!["api.github.com".into()],
@@ -328,6 +329,7 @@ fn session_egress_policy_google() -> SessionEgressPolicy {
                 provider: "gcp".into(),
             }),
             expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
+            purpose: CredentialPurpose::api(),
         }],
         guest_services: vec![GuestService::new("gcp.gce_metadata")],
         tunnels: vec![engram_core::types::integration::SessionTunnel {
@@ -368,6 +370,7 @@ fn session_egress_policy_oauth() -> SessionEgressPolicy {
                 provider: "linear".into(),
             }),
             expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
+            purpose: CredentialPurpose::api(),
         }],
         ..session_egress_policy()
     }
@@ -396,6 +399,7 @@ fn session_egress_policy_oauth_user() -> SessionEgressPolicy {
                 provider: "linear".into(),
             }),
             expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
+            purpose: CredentialPurpose::api(),
         }],
         ..session_egress_policy()
     }
@@ -422,6 +426,32 @@ fn session_egress_policy_federated() -> SessionEgressPolicy {
                 provider: "entra_graph".into(),
             }),
             expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
+            purpose: CredentialPurpose::api(),
+        }],
+        ..session_egress_policy()
+    }
+}
+
+/// Wire v40: a git host entry. The purpose asks the coordinator for the raw
+/// token on a refresh, and the template renders git's Basic form.
+fn session_egress_policy_git() -> SessionEgressPolicy {
+    SessionEgressPolicy {
+        injects: vec![EgressInjectEntry {
+            secret: "ghs_minted".into(),
+            header_name: "Authorization".into(),
+            header_template: "Basic {basic:x-access-token}".into(),
+            allow_hosts: vec!["github.com".into()],
+            allow_host_patterns: vec![],
+            methods: vec![],
+            path_globs: vec![],
+            graphql_operation: String::new(),
+            graphql_field: String::new(),
+            mint_source: Some(CredentialMintSource::Connection {
+                connection_id: "github-default".into(),
+                provider: "github".into(),
+            }),
+            expires_at: Some(DateTime::from_timestamp(1_770_003_600, 0).unwrap()),
+            purpose: CredentialPurpose::git(),
         }],
         ..session_egress_policy()
     }
@@ -531,6 +561,7 @@ fn struct_payloads_golden() {
         "session_egress_policy_federated",
         &session_egress_policy_federated(),
     );
+    assert_golden_no_eq("session_egress_policy_git", &session_egress_policy_git());
     // `Vec<WarmStageRecord>` — the `CaptureProgress.warm_stages_bincode`
     // payload (issue #539). `WarmStageRecord` derives `PartialEq`.
     assert_golden("warm_stages", &warm_stages());
@@ -743,8 +774,11 @@ fn wire_version_pinned() {
     // 38 -> 39: ADR 0127 — `CredentialMintSource` gains the TRAILING
     // `Federated` variant. Existing goldens keep their bytes; the
     // federated-policy golden is ADDED and the variant index is pinned at 3.
+    // 39 -> 40: `EgressInjectEntry` gains the trailing `purpose`. Every golden
+    // with an inject entry changes bytes (lockstep roll); the git-policy
+    // golden is ADDED.
     assert_eq!(
-        WIRE_VERSION, 39,
+        WIRE_VERSION, 40,
         "WIRE_VERSION changed — confirm payload goldens were regenerated too"
     );
 }
@@ -801,6 +835,7 @@ fn regen_golden() {
         "session_egress_policy_federated",
         &session_egress_policy_federated(),
     );
+    write("session_egress_policy_git", &session_egress_policy_git());
     write("warm_stages", &warm_stages());
     // ADR 0080 phase 3b — MaterializeImage payloads (see
     // struct_payloads_golden for the shapes' rationale).

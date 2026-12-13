@@ -1,12 +1,10 @@
-//! GitHub App [`GitForge`] (ADR 0023).
+//! GitHub App mint engine (ADRs 0023, 0056).
 //!
 //! Authenticates as a GitHub App: sign a short-lived RS256 JWT with the
 //! app private key, exchange it for a repo-scoped **installation access
-//! token** (~1h), and use that token for git credentials + the pull
-//! request API. Installation tokens are lazily cached and re-minted
-//! shortly before expiry, so the coordinator hands the in-session
-//! `GIT_ASKPASS` helper a fresh credential on every request without a
-//! round-trip per git op.
+//! token** (~1h), and use that token for git and the REST API. The egress
+//! proxy injects it; the guest never holds it. Installation tokens are
+//! lazily cached and re-minted shortly before expiry.
 //!
 //! The app private key is the only long-lived secret and never leaves
 //! the coordinator.
@@ -19,7 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use engram_core::error::IntegrationError;
 use engram_core::traits::{
-    CredentialHint, Integration, MintFieldKind, MintFieldSchema, MintKindDescriptor,
+    CredentialHint, GitHost, Integration, MintFieldKind, MintFieldSchema, MintKindDescriptor,
     ResolvedFields, ScopedCredential,
 };
 use engram_core::types::Capability;
@@ -29,6 +27,8 @@ use serde::{Deserialize, Serialize};
 
 const GITHUB_API: &str = "https://api.github.com";
 const GITHUB_HOST: &str = "github.com";
+/// The Basic user of a token on GitHub's git smart-HTTP.
+const GITHUB_GIT_USER: &str = "x-access-token";
 const API_VERSION: &str = "2022-11-28";
 
 /// ADR 0056 (Plane A): compute the GitHub App `permissions` object from the
@@ -37,7 +37,7 @@ const API_VERSION: &str = "2022-11-28";
 /// permission key is the resource, except `pulls` → `pull_requests` and
 /// `variables` → `actions_variables`, and the level is the highest granted
 /// (read < write < admin). Returns an empty map when no `github:` cap is
-/// bound; the caller then requests the default scopes.
+/// bound, and the mint is then refused.
 fn permissions_for_caps(caps: &[Capability]) -> BTreeMap<String, String> {
     let rank = |l: &str| match l {
         "admin" => 3,
@@ -330,16 +330,22 @@ impl GitHubApp {
 }
 
 impl GitHubApp {
-    /// Mint an installation token scoped to `caps` — the
-    /// `ScopedCredential::Basic` the git askpass helper wields. Shared by
-    /// [`Integration::mint_credential`] and the mediated PR action.
+    /// Mint an installation token scoped to `caps`, as the
+    /// `ScopedCredential::Basic` git's smart-HTTP form takes.
     async fn mint_basic(
         &self,
         caps: &[Capability],
         owner: Option<&str>,
     ) -> Result<ScopedCredential, IntegrationError> {
-        // ADR 0056 (Plane A): scope the token to the session's bound caps.
+        // ADR 0056 (Plane A): scope the token to the caller's caps. A mint
+        // with no GitHub permission is refused: every caller states what the
+        // token may do.
         let permissions = permissions_for_caps(caps);
+        if permissions.is_empty() {
+            return Err(IntegrationError::InvalidSpec(
+                "a GitHub token needs at least one github: capability".into(),
+            ));
+        }
         let repositories = repositories_for_caps(caps);
         // The cache key MUST include the scope: two sessions with the same
         // owner but different capabilities get DIFFERENT tokens — otherwise a
@@ -377,36 +383,26 @@ impl GitHubApp {
         // change) leaves the request as-is and the 422 fallback still covers it —
         // preserving the historical "surface the original 422" behaviour when the
         // App grants nothing requested.
-        let permissions = if permissions.is_empty() {
-            permissions
-        } else {
-            match self.installation_permissions(owner, id).await {
-                Ok(granted) if !granted.is_empty() => {
-                    let (clamped, dropped) = clamp_permissions(&permissions, &granted);
-                    if clamped.is_empty() || clamped == permissions {
-                        permissions // nothing safely clampable — let the request/422 fallback decide
-                    } else {
-                        tracing::debug!(
-                            owner = owner.unwrap_or("<default>"),
-                            dropped = ?dropped,
-                            "github mint: clamped requested permissions to the App's grant up front",
-                        );
-                        clamped
-                    }
+        let permissions = match self.installation_permissions(owner, id).await {
+            Ok(granted) if !granted.is_empty() => {
+                let (clamped, dropped) = clamp_permissions(&permissions, &granted);
+                if clamped.is_empty() || clamped == permissions {
+                    permissions // nothing safely clampable — let the request/422 fallback decide
+                } else {
+                    tracing::debug!(
+                        owner = owner.unwrap_or("<default>"),
+                        dropped = ?dropped,
+                        "github mint: clamped requested permissions to the App's grant up front",
+                    );
+                    clamped
                 }
-                _ => permissions, // unknown grant — request as-is; 422 fallback covers it
             }
+            _ => permissions, // unknown grant — request as-is; 422 fallback covers it
         };
-        // Permissions are computed from the bound caps; an empty set (a
-        // capability-less profile) falls back to the historical default scopes
-        // so existing forge-bound sessions are unaffected. `repositories` is
-        // added only when every cap names one (else installation-wide).
-        let permissions_json = if permissions.is_empty() {
-            serde_json::json!({ "contents": "write", "pull_requests": "write" })
-        } else {
-            serde_json::to_value(&permissions)
-                .map_err(|e| IntegrationError::Protocol(format!("permissions json: {e}")))?
-        };
+        // `repositories` is added only when every cap names one (else
+        // installation-wide).
+        let permissions_json = serde_json::to_value(&permissions)
+            .map_err(|e| IntegrationError::Protocol(format!("permissions json: {e}")))?;
         let mut body = serde_json::json!({ "permissions": permissions_json });
         if !repositories.is_empty() {
             body["repositories"] = serde_json::json!(repositories);
@@ -427,9 +423,8 @@ impl GitHubApp {
         // without `secrets`) poisons the WHOLE request, breaking git push + the API
         // alike. Clamp to the installation's actual grant and retry once, so the
         // capabilities the App can satisfy still work and only the over-broad ones
-        // drop out. (`permissions.is_empty()` uses the default scopes below — nothing
-        // to clamp.)
-        let resp = if resp.status().as_u16() == 422 && !permissions.is_empty() {
+        // drop out.
+        let resp = if resp.status().as_u16() == 422 {
             let granted = self
                 .installation_permissions(owner, id)
                 .await
@@ -478,7 +473,7 @@ impl GitHubApp {
             .await
             .map_err(|e| IntegrationError::Protocol(format!("token json: {e}")))?;
         let scoped = ScopedCredential::Basic {
-            username: "x-access-token".to_string(),
+            username: GITHUB_GIT_USER.to_string(),
             password: tr.token,
             expires_at: tr.expires_at,
         };
@@ -498,22 +493,14 @@ impl Integration for GitHubApp {
         caps: &[Capability],
         hint: &CredentialHint,
     ) -> Result<ScopedCredential, IntegrationError> {
-        // served_host is our git host (github.com), NOT the API endpoint
-        // (api.github.com); a caller that hands us the API host is mismatched.
-        if let Some(h) = hint.served_host.as_deref().filter(|s| !s.is_empty()) {
-            if !h.eq_ignore_ascii_case(GITHUB_HOST) {
-                return Err(IntegrationError::InvalidSpec(format!(
-                    "github integration does not serve host `{h}`"
-                )));
-            }
-        }
         self.mint_basic(caps, hint.owner.as_deref().filter(|s| !s.is_empty()))
             .await
     }
 
     /// The github installation token is canonically a **bearer** for the REST API
-    /// (the `Basic{username:"x-access-token", …}` shape exists for the git askpass
-    /// helper). Inject it as `Authorization: Bearer <token>` so the same minted
+    /// (git smart-HTTP takes the `Basic{username:"x-access-token", …}` shape,
+    /// which a git-purpose inject renders from the raw token). Inject it as
+    /// `Authorization: Bearer <token>` so the same minted
     /// credential authenticates API calls on the egress inject plane (ADR 0056
     /// amendment) — and as a worked example of a per-provider header override.
     fn inject_header(
@@ -527,12 +514,6 @@ impl Integration for GitHubApp {
             });
         }
         engram_core::traits::default_inject_header(cred)
-    }
-
-    /// github is a git forge served at `github.com`; its clone/push needs the
-    /// askpass credential-helper seam (ADR 0056 P2). De-hardcodes the forge wiring.
-    fn git_forge_host(&self) -> Option<String> {
-        Some(GITHUB_HOST.to_string())
     }
 }
 
@@ -582,6 +563,11 @@ pub fn github_app_descriptor() -> MintKindDescriptor {
                 required: true,
             },
         ],
+        git_hosts: &[GitHost {
+            api_host: "api.github.com",
+            host: GITHUB_HOST,
+            basic_user: GITHUB_GIT_USER,
+        }],
         build: |fields: &ResolvedFields| {
             let app_id = fields.get("app_id").ok_or_else(|| {
                 IntegrationError::InvalidSpec("github_app mint: missing app_id".into())
@@ -638,7 +624,6 @@ mod tests {
 
     #[test]
     fn empty_caps_yield_empty_permissions() {
-        // The caller falls back to the default scopes for an empty set.
         assert!(permissions_for_caps(&[]).is_empty());
     }
 

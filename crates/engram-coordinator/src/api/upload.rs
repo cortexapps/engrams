@@ -7,7 +7,8 @@
 //!
 //! - In-guest push (the `share-file` skill): reaches here over vsock
 //!   ([`handle_vsock_connection`]) or, in split mode, the host-relayed
-//!   [`upload_forward`] (`POST /api/hosts/upload`).
+//!   [`upload_forward`]. It is authorized as the session of the VM that
+//!   dialled, as on the credential-control seam (`api::forge`).
 //! - Operator pull (gRPC `CreateArtifactFromPath`): streams a `cat` of a
 //!   guest path.
 //!
@@ -19,7 +20,7 @@
 //! MIME-agnostic hardening that makes attacker-controlled bytes safe.
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use base64::Engine as _;
@@ -29,6 +30,7 @@ use engram_core::traits::storage::ByteStream;
 use engram_core::traits::HarnessByteStream;
 use engram_core::types::ids::SessionId;
 use engram_core::types::sandbox::{ExecEvent, ExecEventStream, ExecRequest};
+use engram_core::{HostId, SandboxId};
 use engram_harness_proto::{
     read_msg, write_msg, UploadOp, UploadRequest, UploadResponse, MAX_ARTIFACT_BYTES,
 };
@@ -355,25 +357,32 @@ pub async fn process_upload(
     })
 }
 
-/// Authorize an untrusted in-guest [`UploadRequest`] (broker token) and
-/// run the shared core with its body stream, rendering the wire
-/// [`UploadResponse`]. Shared by the vsock and split-mode HTTP transports.
+/// Authorize an untrusted in-guest [`UploadRequest`] as the calling VM's
+/// session and run the shared core with its body stream, rendering the
+/// wire [`UploadResponse`]. Shared by the vsock and split-mode HTTP
+/// transports.
 async fn authorized_untrusted_upload(
     state: &SharedState,
+    caller: GuestCaller,
     header: UploadRequest,
     body: ByteStream,
 ) -> UploadResponse {
-    if !crate::api::session_auth::authorize_broker_token(
+    let session_id = match crate::api::host_http::guest_session(
         state,
+        caller.host_id,
+        caller.sandbox_id,
+        caller.host_session,
         header.session_id,
-        &header.broker_token,
     )
     .await
     {
-        return UploadResponse::Error {
-            message: "invalid or missing upload token".into(),
-        };
-    }
+        Ok(session_id) => session_id,
+        Err(message) => {
+            return UploadResponse::Error {
+                message: message.into(),
+            }
+        }
+    };
     let (ext, caption, file_name) = match header.op {
         UploadOp::ShareFile { ext, caption, .. } => (ext, caption, None),
         UploadOp::ShareFileNamed {
@@ -385,7 +394,7 @@ async fn authorized_untrusted_upload(
     };
     match process_upload(
         state,
-        header.session_id,
+        session_id,
         body,
         &ext.to_ascii_lowercase(),
         sanitize_caption(caption),
@@ -403,6 +412,15 @@ async fn authorized_untrusted_upload(
             message: e.message().to_string(),
         },
     }
+}
+
+/// The VM a guest upload comes from, as its host names it.
+struct GuestCaller {
+    host_id: HostId,
+    sandbox_id: SandboxId,
+    /// The session the host's binding store holds for the sandbox (split
+    /// mode); the in-process host has no store of its own.
+    host_session: Option<SessionId>,
 }
 
 /// Adapt a capped `AsyncRead` (the vsock body after the header frame)
@@ -437,9 +455,14 @@ where
 
 /// Handle one in-guest upload connection: read the [`UploadRequest`]
 /// header, stream the capped raw body into the shared core, write the
-/// [`UploadResponse`]. Wired as the FC backend's `UploadSink` in
-/// `lib.rs`. Errors (incl. auth) come back as `UploadResponse::Error`.
-pub async fn handle_vsock_connection(state: SharedState, stream: HarnessByteStream) {
+/// [`UploadResponse`]. Wired as the in-process host's `UploadSink` in
+/// `lib.rs`. Errors (incl. a refusal) come back as `UploadResponse::Error`.
+pub async fn handle_vsock_connection(
+    state: SharedState,
+    host_id: HostId,
+    sandbox_id: SandboxId,
+    stream: HarnessByteStream,
+) {
     let (mut read_half, mut write_half) = tokio::io::split(stream);
     let header: UploadRequest = match read_msg(&mut read_half).await {
         Ok(h) => h,
@@ -449,7 +472,12 @@ pub async fn handle_vsock_connection(state: SharedState, stream: HarnessByteStre
         }
     };
     let body = reader_to_bytestream(read_half, header.op.size_bytes());
-    let resp = authorized_untrusted_upload(&state, header, body).await;
+    let caller = GuestCaller {
+        host_id,
+        sandbox_id,
+        host_session: None,
+    };
+    let resp = authorized_untrusted_upload(&state, caller, header, body).await;
     if let Err(e) = write_msg(&mut write_half, &resp).await {
         tracing::debug!(error = %e, "upload vsock: response write failed");
     }
@@ -457,17 +485,18 @@ pub async fn handle_vsock_connection(state: SharedState, stream: HarnessByteStre
 
 // ---- host-facing forwarder (Firecracker split mode) --------------------
 
-/// `POST /api/hosts/upload` — ADR 0026 split-mode artifact forwarding.
+/// `POST /api/hosts/{id}/sessions/{session_id}/sandboxes/{sandbox_id}/upload`
+/// — ADR 0026 split-mode artifact forwarding.
 ///
 /// The FC host can't run the `UploadSink` locally (it needs the coord's
-/// BlobStorage + broker map). So the host-agent reads the in-guest
-/// [`UploadRequest`] header off the vsock stream, then streams the raw
-/// body here; the header rides a base64'd bincode `X-Engram-Upload`
-/// request header. Mounted in the bearer-authed `/api/hosts/*` group;
-/// the per-session broker token still rides in the header and is
-/// validated by the shared core (same two-factor check as in-proc).
+/// BlobStorage). So the host-agent reads the in-guest [`UploadRequest`]
+/// header off the vsock stream, then streams the raw body here; the header
+/// rides a base64'd bincode `X-Engram-Upload` request header. The path
+/// names the calling sandbox and the session the host's binding store
+/// holds for it. Mounted in the bearer-authed `/api/hosts/*` group.
 pub async fn upload_forward(
     State(state): State<SharedState>,
+    Path((host_id, session_id, sandbox_id)): Path<(HostId, SessionId, SandboxId)>,
     headers: HeaderMap,
     body: Body,
 ) -> Json<UploadResponse> {
@@ -479,7 +508,12 @@ pub async fn upload_forward(
         body.into_data_stream()
             .map(|r| r.map_err(|e| BlobError::Protocol(format!("recv artifact body: {e}")))),
     );
-    Json(authorized_untrusted_upload(&state, header, src).await)
+    let caller = GuestCaller {
+        host_id,
+        sandbox_id,
+        host_session: Some(session_id),
+    };
+    Json(authorized_untrusted_upload(&state, caller, header, src).await)
 }
 
 // ---- trusted operator pull (any file by path) --------------------------

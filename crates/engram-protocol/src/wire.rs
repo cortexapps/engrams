@@ -178,7 +178,9 @@ use serde::{Deserialize, Serialize};
 // v39 (ADR 0127): `CredentialMintSource` gains the trailing `Federated`
 // variant. Every existing encoding is unchanged, but a v38 host cannot decode
 // a policy that carries the new variant, so the roll is lockstep.
-pub const WIRE_VERSION: u32 = 39;
+// v40: `EgressInjectEntry` gains the trailing `purpose`, for the git host
+// credential the egress proxy injects. Lockstep coordinator and host roll.
+pub const WIRE_VERSION: u32 = 40;
 
 /// Whether a host-agent build can adopt the microVMs the previous build left
 /// running (ADR 0126). Two builds with the same number can reattach each
@@ -190,8 +192,10 @@ pub const WIRE_VERSION: u32 = 39;
 /// the hot-set fields, a snapshot create always sends `defer_sync`, and a
 /// migration item always carries its hash. 3: a session disk hydrates
 /// behind the running guest from a ublk device the host-agent serves,
-/// which an earlier build cannot serve again after a restart.
-pub const REATTACH_GENERATION: u32 = 3;
+/// which an earlier build cannot serve again after a restart. 4: a
+/// session's git credential is injected at the host proxy; a VM from an
+/// earlier build holds a policy with no git-host entries.
+pub const REATTACH_GENERATION: u32 = 4;
 
 /// gRPC metadata (header) key carrying the caller's [`WIRE_VERSION`] on
 /// every coord→host request (issue #229). ASCII, lowercase — tonic

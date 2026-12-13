@@ -181,9 +181,10 @@ pub fn harness_uds_for(base_vsock_uds: &Path) -> PathBuf {
     per_port_uds(base_vsock_uds, engram_harness_proto::HARNESS_VSOCK_PORT)
 }
 
-/// ADR 0023: host-side UDS Firecracker proxies the in-guest forge
-/// helper's `FORGE_VSOCK_PORT` dials through.
-fn forge_uds_for(base_vsock_uds: &Path) -> PathBuf {
+/// ADR 0023: host-side UDS Firecracker proxies the in-guest credential
+/// client's `FORGE_VSOCK_PORT` dials through. `pub` so the loopback
+/// integration test can dial it the way Firecracker does.
+pub fn forge_uds_for(base_vsock_uds: &Path) -> PathBuf {
     per_port_uds(base_vsock_uds, engram_harness_proto::FORGE_VSOCK_PORT)
 }
 
@@ -2637,10 +2638,10 @@ impl FirecrackerBackend {
         }
     }
 
-    /// ADR 0023: per-sandbox accept loop for the in-guest forge helper
-    /// (`FORGE_VSOCK_PORT`). Mirrors `spawn_harness_listener` — binds
-    /// `<vsock_uds>_<FORGE_VSOCK_PORT>` and fires `forge_sink` for each
-    /// guest dial. Re-stood-up on resume alongside the harness listener.
+    /// ADR 0023: per-sandbox accept loop for the in-guest credential
+    /// client (`FORGE_VSOCK_PORT`). Mirrors `spawn_harness_listener` —
+    /// binds `<vsock_uds>_<FORGE_VSOCK_PORT>` and fires `forge_sink` with
+    /// this sandbox's id for each guest dial. Re-stood-up on resume alongside the harness listener.
     async fn spawn_forge_listener(
         &self,
         sandbox_id: SandboxId,
@@ -2664,9 +2665,12 @@ impl FirecrackerBackend {
                 match listener.accept().await {
                     Ok((stream, _peer)) => match sink_slot.read().clone() {
                         Some(sink) => {
-                            sink(Self::wrap_inbound_vsock_stream(
-                                &sandboxes, sandbox_id, stream, "forge",
-                            ));
+                            sink(
+                                sandbox_id,
+                                Self::wrap_inbound_vsock_stream(
+                                    &sandboxes, sandbox_id, stream, "forge",
+                                ),
+                            );
                         }
                         None => {
                             tracing::warn!(
@@ -2713,9 +2717,12 @@ impl FirecrackerBackend {
                 match listener.accept().await {
                     Ok((stream, _peer)) => match sink_slot.read().clone() {
                         Some(sink) => {
-                            sink(Self::wrap_inbound_vsock_stream(
-                                &sandboxes, sandbox_id, stream, "upload",
-                            ));
+                            sink(
+                                sandbox_id,
+                                Self::wrap_inbound_vsock_stream(
+                                    &sandboxes, sandbox_id, stream, "upload",
+                                ),
+                            );
                         }
                         None => {
                             tracing::warn!(

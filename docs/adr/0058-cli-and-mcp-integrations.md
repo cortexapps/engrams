@@ -264,8 +264,9 @@ P1 shipped on `adr-0058-p1-cli-integrations`. What landed, and where it simplifi
 - **`dummyFiles` is modeled but unused by the built-ins** (`gh`/`datadog-ci` are satisfied by
   `dummyEnv`); it's a connector-authoring option for config-file-only CLIs.
 - **`create-pull-request` fully retired** — replaced by `gh` from the bundle (its PR/issue
-  guidance moved to `github.json`'s `cli.doc`); every code reference swept. Git push stays
-  brokered via the skills bundle's askpass/gitconfig.
+  guidance moved to `github.json`'s `cli.doc`); every code reference swept. (Amended: git
+  push no longer uses the skills bundle's askpass; the egress proxy injects git
+  credentials, ADR 0056.)
 - **Commit chain:** `docs(adr-0058)` (Proposed) · `feat` cli-facet+credentialDelivery ·
   `docs` simplify · `feat` tasks.ts wiring · `feat` bundle+connector-facets · `refactor`
   retire create-pull-request · `ci` build/publish/stage the bundle.

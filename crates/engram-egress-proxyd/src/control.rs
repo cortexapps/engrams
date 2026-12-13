@@ -283,6 +283,7 @@ pub(crate) fn register_policy(
             // WS4: a minted entry (non-empty provider) carries a TTL the proxy
             // re-mints against near expiry; a static secret has neither.
             mint_source: i.mint_source,
+            purpose: i.purpose,
             cred: engram_egress_proxy::RefreshableCred::new(i.secret, i.expires_at),
         });
     }

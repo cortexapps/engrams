@@ -14,13 +14,11 @@ name = "engram-harness-codex"
 path = "src/main.rs"
 
 [dependencies]
-engram-tls.workspace = true
 clap.workspace = true
 engram-core.workspace = true
 engram-harness-proto.workspace = true
 engram-harness-sdk.workspace = true
 engram-transport.workspace = true
-reqwest.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "signal", "sync", "time"] }
@@ -28,3 +26,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+[dev-dependencies]
+async-trait.workspace = true

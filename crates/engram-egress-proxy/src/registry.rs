@@ -16,7 +16,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use engram_core::types::egress::AppEndpoint;
-use engram_core::types::integration::{CredentialMintSource, GuestService, SessionTunnel};
+use engram_core::types::integration::{
+    CredentialMintSource, CredentialPurpose, GuestService, SessionTunnel,
+};
 use engram_core::SessionId;
 use parking_lot::RwLock;
 
@@ -99,7 +101,7 @@ impl std::fmt::Debug for SecretEntry {
 /// ADR 0056 (Plane B): a credential the proxy injects host-side. The
 /// guest holds no placeholder; on an outbound request matching `allow`
 /// (SNI) AND `policy` (method + path), the proxy adds
-/// `header_name: <header_template with "{}" → secret>`. The secret lives
+/// `header_name: <header_template rendered around secret>`. The secret lives
 /// only in this struct, on the host.
 ///
 /// The credential is refreshable. A minted entry (`mint_source` present)
@@ -110,7 +112,7 @@ impl std::fmt::Debug for SecretEntry {
 #[derive(Clone, Debug)]
 pub struct InjectEntry {
     pub header_name: String,
-    /// `{}` is replaced by the current secret (e.g. `"Bearer {}"`, or `"{}"`).
+    /// Rendered by [`InjectEntry::rendered_value`].
     pub header_template: String,
     /// Hosts (SNI) this injection applies to.
     pub allow: HostList,
@@ -120,6 +122,8 @@ pub struct InjectEntry {
     /// `None` marks a static, non-refreshable secret. A source makes the proxy
     /// re-mint `cred` through [`InjectRefresher`] near expiry.
     pub mint_source: Option<CredentialMintSource>,
+    /// What the minted credential is for; a refresh asks for the same purpose.
+    pub purpose: CredentialPurpose,
     /// WS4: the refreshable credential cell. [`Self::secret`] reads the current
     /// value; [`Self::refresh_if_stale`] re-mints it (single-flighted) when a
     /// near-expiry request arrives. The secret lives only here, on the host.
@@ -132,11 +136,55 @@ impl InjectEntry {
         self.cred.secret()
     }
 
+    /// Whether this entry, registered again, takes over `old`'s credential: it
+    /// arrives with no credential (a git host entry mints on first use), and
+    /// `old` is the same credential (hosts, header, template, purpose and mint
+    /// source). An entry that arrives with a credential (an API entry the
+    /// coordinator minted for this registration) keeps its own.
+    pub fn keeps_credential_of(&self, old: &InjectEntry) -> bool {
+        self.mint_source.is_some()
+            && self.secret().is_empty()
+            && self.mint_source == old.mint_source
+            && self.purpose == old.purpose
+            && self.allow == old.allow
+            && self.header_name == old.header_name
+            && self.header_template == old.header_template
+    }
+
+    /// A minted entry with no credential, or one past a hard expiry
+    /// ([`CredentialMintSource::expiry_is_hard`]). Its requests are refused:
+    /// sending them without the header would reach the upstream
+    /// unauthenticated, and an expired token authenticates nothing.
+    pub fn credential_unavailable(&self) -> bool {
+        self.mint_source
+            .as_ref()
+            .is_some_and(|source| !self.cred.usable(source.expiry_is_hard()))
+    }
+
+    /// The header value: the template rendered around the current secret for
+    /// this entry's purpose.
+    pub fn rendered_value(&self) -> String {
+        engram_core::types::header_template::render(
+            &self.header_template,
+            &self.secret(),
+            &self.purpose,
+        )
+    }
+
+    /// Every form of the current secret the rendered header carries.
+    pub fn secret_forms(&self) -> Vec<String> {
+        engram_core::types::header_template::secret_forms(
+            &self.header_template,
+            &self.secret(),
+            &self.purpose,
+        )
+    }
+
     /// WS4: if this is a refreshable (minted) entry within 5 min of expiry,
     /// re-mint it via `refresher`, single-flighted so concurrent connections
-    /// re-mint at most once. On refresh failure the STALE secret is kept — a
-    /// request under a stale token 401s (recoverable), whereas dropping the
-    /// request is not — and further attempts back off briefly so a dead
+    /// re-mint at most once. On refresh failure the stale secret is kept while
+    /// it has not expired (it still authenticates); past its expiry the entry
+    /// is unavailable. Further attempts back off briefly so a dead
     /// credential (e.g. a revoked connector OAuth grant) doesn't turn every
     /// guest request into a coordinator round-trip. A no-op for a static
     /// entry (no `mint_source`) or one still inside its validity window.
@@ -153,7 +201,10 @@ impl InjectEntry {
         if self.cred.fresh_enough() || self.cred.in_failure_backoff() {
             return; // another connection refreshed (or failed) while we waited
         }
-        match refresher.refresh(session_id, mint_source).await {
+        match refresher
+            .refresh(session_id, mint_source, self.purpose.clone())
+            .await
+        {
             Some(fresh) => {
                 *self.cred.current.write() = CredState {
                     secret: fresh.secret,
@@ -184,8 +235,8 @@ impl InjectEntry {
                 tracing::warn!(
                     source = ?mint_source,
                     %session_id,
-                    "egress inject refresh failed; keeping the stale credential \
-                     (a 401 is recoverable; a dropped request is not)",
+                    "egress inject refresh failed; the entry keeps its current \
+                     credential, which is not sent past a hard expiry",
                 );
             }
         }
@@ -246,6 +297,17 @@ impl RefreshableCred {
         self.current.read().secret.clone()
     }
 
+    /// Is there a secret to send? With `hard_expiry`, it must also be before
+    /// `expires_at`.
+    fn usable(&self, hard_expiry: bool) -> bool {
+        let state = self.current.read();
+        !state.secret.is_empty()
+            && (!hard_expiry
+                || state
+                    .expires_at
+                    .is_none_or(|exp| exp > crate::time_source::wall_now()))
+    }
+
     /// Is the credential comfortably inside its validity window? A static secret
     /// (no TTL) is always fresh; a minted one is fresh until 5 min before expiry —
     /// the same window the coordinator's own token cache re-mints on
@@ -265,18 +327,21 @@ impl RefreshableCred {
 /// the proxy AWAITS the fresh secret before injecting it.
 #[async_trait]
 pub trait InjectRefresher: Send + Sync {
-    /// Re-mint the credential for `mint_source` on `session_id`. `None` means the
-    /// refresh failed (the caller keeps the stale secret).
+    /// Re-mint the credential for `mint_source` on `session_id`, in the form
+    /// `purpose` takes. `None` means the refresh failed: the entry keeps its
+    /// current secret (see [`InjectEntry::credential_unavailable`]).
     async fn refresh(
         &self,
         session_id: SessionId,
         mint_source: &CredentialMintSource,
+        purpose: CredentialPurpose,
     ) -> Option<RefreshedInject>;
 }
 
-/// WS4: the result of an [`InjectRefresher::refresh`] — the fresh rendered header
-/// value + its new expiry. `header_name` is unchanged across a refresh (same
-/// scheme), so it isn't carried here.
+/// WS4: the result of an [`InjectRefresher::refresh`]: the fresh secret the
+/// entry's template renders (a pre-rendered header value for an API-purpose
+/// `Connection` mint, else the raw token) and its new expiry. `header_name` is
+/// unchanged across a refresh, so it isn't carried here.
 #[derive(Clone)]
 pub struct RefreshedInject {
     pub secret: String,
@@ -559,12 +624,32 @@ impl Registry {
         Self::default()
     }
 
-    /// Replace prior registrations for this session or guest IP.
-    pub fn register(&self, state: SessionState) {
+    /// Replace prior registrations for this session or guest IP. A policy
+    /// registered again for the same VM keeps the credential that a minted
+    /// entry arriving without one already holds
+    /// ([`InjectEntry::keeps_credential_of`]), so a re-registration does not
+    /// cost the session a new mint.
+    pub fn register(&self, mut state: SessionState) {
         let guest_ip = state.guest_ip;
         let session_id = state.session_id;
-        let arc = Arc::new(state);
         let mut g = self.inner.write();
+        let previous = g
+            .by_guest_ip
+            .get(&guest_ip)
+            .filter(|old| old.session_id == session_id && old.sandbox_id == state.sandbox_id)
+            .cloned();
+        if let Some(previous) = previous {
+            for entry in &mut state.injects {
+                if let Some(old) = previous
+                    .injects
+                    .iter()
+                    .find(|old| entry.keeps_credential_of(old))
+                {
+                    entry.cred = old.cred.clone();
+                }
+            }
+        }
+        let arc = Arc::new(state);
         // A session can move to a different guest IP.
         if let Some(old_ip) = g.by_session.insert(session_id, guest_ip) {
             if old_ip != guest_ip {
@@ -756,6 +841,7 @@ mod tests {
                     graphql: None,
                 },
                 mint_source: None,
+                purpose: Default::default(),
                 cred: RefreshableCred::new("dd-secret".into(), None),
             }],
             observes: vec![ObserveEntry {
@@ -973,6 +1059,7 @@ mod tests {
     struct StubRefresher {
         calls: std::sync::atomic::AtomicUsize,
         result: Option<RefreshedInject>,
+        purposes: parking_lot::Mutex<Vec<CredentialPurpose>>,
     }
 
     #[async_trait]
@@ -981,8 +1068,10 @@ mod tests {
             &self,
             _s: SessionId,
             _source: &CredentialMintSource,
+            purpose: CredentialPurpose,
         ) -> Option<RefreshedInject> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.purposes.lock().push(purpose);
             self.result.clone()
         }
     }
@@ -1017,6 +1106,7 @@ mod tests {
                 connection_id: "github-default".into(),
                 provider: "github".into(),
             }),
+            purpose: Default::default(),
             cred: RefreshableCred::new(secret.into(), expires_at),
         }
     }
@@ -1030,6 +1120,7 @@ mod tests {
         };
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: Some(RefreshedInject {
                 secret: "fresh".into(),
                 expires_at: Utc::now() + Duration::hours(1),
@@ -1056,6 +1147,7 @@ mod tests {
                 policy: RequestPolicy::default(),
                 mint_source: None,
                 cred: RefreshableCred::new(value.into(), None),
+                purpose: Default::default(),
             }],
             observes: Vec::new(),
             ..state()
@@ -1086,6 +1178,7 @@ mod tests {
         let e = mint_entry("current", Some(Utc::now() + Duration::hours(1)));
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: None,
         };
         e.refresh_if_stale(SessionId::new(), &r).await;
@@ -1108,6 +1201,7 @@ mod tests {
         };
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             // "Refreshed" value is the same stale token with its old expiry —
             // still inside the re-mint window.
             result: Some(RefreshedInject {
@@ -1128,6 +1222,7 @@ mod tests {
         *e.cred.failure_backoff_until.write() = Some(Utc::now() - Duration::seconds(1));
         let ok = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: Some(RefreshedInject {
                 secret: "fresh-token".into(),
                 expires_at: Utc::now() + Duration::hours(24),
@@ -1143,6 +1238,7 @@ mod tests {
         let e = mint_entry("stale", Some(Utc::now() + Duration::minutes(1)));
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: None,
         };
         // First attempt fails and arms the backoff; the immediate second
@@ -1158,6 +1254,7 @@ mod tests {
         *e.cred.failure_backoff_until.write() = Some(Utc::now() - Duration::seconds(1));
         let ok = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: Some(RefreshedInject {
                 secret: "recovered".into(),
                 expires_at: Utc::now() + Duration::hours(1),
@@ -1183,6 +1280,7 @@ mod tests {
         };
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: Some(RefreshedInject {
                 secret: "fresh-token".into(),
                 expires_at: Utc::now() + Duration::hours(24),
@@ -1191,9 +1289,178 @@ mod tests {
         e.refresh_if_stale(SessionId::new(), &r).await;
         assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(e.secret(), "fresh-token");
+        assert_eq!(e.rendered_value(), "Bearer fresh-token");
+        assert_eq!(*r.purposes.lock(), vec![CredentialPurpose::api()]);
+    }
+
+    /// A failed refresh keeps a token that has not expired; past a hard expiry
+    /// (an installation token) the entry is unavailable and the proxy refuses
+    /// its requests.
+    #[tokio::test]
+    async fn an_expired_token_is_unavailable_after_a_failed_refresh() {
+        let failing = StubRefresher {
+            calls: Default::default(),
+            purposes: Default::default(),
+            result: None,
+        };
+        let near = mint_entry("still-valid", Some(Utc::now() + Duration::minutes(1)));
+        near.refresh_if_stale(SessionId::new(), &failing).await;
+        assert!(!near.credential_unavailable());
+        let expired = mint_entry("expired", Some(Utc::now() - Duration::seconds(1)));
+        expired.refresh_if_stale(SessionId::new(), &failing).await;
+        assert!(expired.credential_unavailable());
+        assert_eq!(failing.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!format!("{:?}", expired.cred).contains("expired\""));
+    }
+
+    /// A policy registered again for the same VM keeps the git host entry's
+    /// minted token, so the next request makes no refresh call. A changed
+    /// source, or another sandbox (a resume or a teleport), starts empty; an
+    /// API entry that arrives with its own credential keeps that one.
+    #[tokio::test]
+    async fn a_re_registered_policy_keeps_a_minted_git_credential() {
+        let git_entry = |source: CredentialMintSource| InjectEntry {
+            header_template: "Basic {basic:x-access-token}".into(),
+            purpose: CredentialPurpose::git(),
+            mint_source: Some(source),
+            ..mint_entry("", Some(Utc::now()))
+        };
+        let github = CredentialMintSource::Connection {
+            connection_id: "github-default".into(),
+            provider: "github".into(),
+        };
+        let api = mint_entry("api-token-1", Some(Utc::now() + Duration::hours(1)));
+        let first = SessionState {
+            injects: vec![git_entry(github.clone()), api],
+            ..state()
+        };
+        let (session_id, sandbox_id, guest_ip) =
+            (first.session_id, first.sandbox_id, first.guest_ip);
+        let registry = Registry::new();
+        registry.register(first);
+        // The first request mints the git token.
+        let minted = RefreshedInject {
+            secret: "ghs_minted".into(),
+            expires_at: Utc::now() + Duration::hours(1),
+        };
+        let refresher = StubRefresher {
+            calls: Default::default(),
+            purposes: Default::default(),
+            result: Some(minted),
+        };
+        let registered = registry.lookup(guest_ip).unwrap();
+        registered.injects[0]
+            .refresh_if_stale(session_id, &refresher)
+            .await;
+        assert_eq!(registered.injects[0].secret(), "ghs_minted");
+
+        let again = |injects: Vec<InjectEntry>, sandbox_id| SessionState {
+            session_id,
+            sandbox_id,
+            guest_ip,
+            injects,
+            ..state()
+        };
+        let api = mint_entry("api-token-2", Some(Utc::now() + Duration::hours(1)));
+        registry.register(again(vec![git_entry(github.clone()), api], sandbox_id));
+        let registered = registry.lookup(guest_ip).unwrap();
+        assert_eq!(registered.injects[0].secret(), "ghs_minted");
+        assert_eq!(registered.injects[1].secret(), "api-token-2");
+        registered.injects[0]
+            .refresh_if_stale(session_id, &refresher)
+            .await;
+        assert_eq!(refresher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let federated = CredentialMintSource::Federated {
+            connection_id: "github-default".into(),
+            provider: "github".into(),
+        };
+        registry.register(again(vec![git_entry(federated)], sandbox_id));
+        assert!(registry.lookup(guest_ip).unwrap().injects[0]
+            .secret()
+            .is_empty());
+
+        registry.register(again(vec![git_entry(github.clone())], sandbox_id));
+        assert!(registry.lookup(guest_ip).unwrap().injects[0]
+            .secret()
+            .is_empty());
+        registry.lookup(guest_ip).unwrap().injects[0]
+            .refresh_if_stale(session_id, &refresher)
+            .await;
+        registry.register(again(
+            vec![git_entry(github)],
+            engram_core::SandboxId::new(),
+        ));
+        assert!(registry.lookup(guest_ip).unwrap().injects[0]
+            .secret()
+            .is_empty());
+    }
+
+    /// A user token's `expires_at` can be only the time to resolve it again
+    /// (a personal access token never expires). After a failed re-check the
+    /// entry keeps sending the token it has.
+    #[tokio::test]
+    async fn a_user_token_stays_in_use_after_a_failed_recheck() {
+        let failing = StubRefresher {
+            calls: Default::default(),
+            purposes: Default::default(),
+            result: None,
+        };
+        for source in [
+            CredentialMintSource::OauthUser {
+                user_id: "u1".into(),
+                connection_id: "github-default".into(),
+                provider: "github".into(),
+            },
+            CredentialMintSource::OauthConnector {
+                connection_id: "github-default".into(),
+                provider: "github".into(),
+            },
+        ] {
+            let e = InjectEntry {
+                mint_source: Some(source),
+                ..mint_entry("ghp_user", Some(Utc::now() - Duration::seconds(1)))
+            };
+            e.refresh_if_stale(SessionId::new(), &failing).await;
+            assert!(!e.credential_unavailable());
+            assert_eq!(e.secret(), "ghp_user");
+            // With no token at all, it is still unavailable.
+            let empty = InjectEntry {
+                cred: RefreshableCred::new(String::new(), Some(Utc::now())),
+                ..e
+            };
+            assert!(empty.credential_unavailable());
+        }
+    }
+
+    /// A git host entry holds the raw token and asks for the raw token again,
+    /// so the Basic form survives a refresh.
+    #[tokio::test]
+    async fn git_entry_refreshes_with_the_git_purpose() {
+        let e = InjectEntry {
+            header_template: "Basic {basic:x-access-token}".into(),
+            purpose: CredentialPurpose::git(),
+            ..mint_entry("", Some(Utc::now() - Duration::minutes(1)))
+        };
+        assert!(e.credential_unavailable());
+        let r = StubRefresher {
+            calls: Default::default(),
+            purposes: Default::default(),
+            result: Some(RefreshedInject {
+                secret: "ghs_fresh".into(),
+                expires_at: Utc::now() + Duration::hours(1),
+            }),
+        };
+        e.refresh_if_stale(SessionId::new(), &r).await;
+        assert_eq!(*r.purposes.lock(), vec![CredentialPurpose::git()]);
+        assert!(!e.credential_unavailable());
         assert_eq!(
-            e.header_template.replace("{}", &e.secret()),
-            "Bearer fresh-token"
+            e.secret_forms(),
+            engram_core::types::header_template::secret_forms(
+                "Basic {basic:x-access-token}",
+                "ghs_fresh",
+                &CredentialPurpose::git()
+            )
         );
     }
 
@@ -1208,6 +1475,7 @@ mod tests {
         };
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: Some(RefreshedInject {
                 secret: "revalidated".into(),
                 expires_at: Utc::now() + Duration::hours(1),
@@ -1232,6 +1500,7 @@ mod tests {
         };
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: None,
         };
         e.refresh_if_stale(SessionId::new(), &r).await;
@@ -1245,6 +1514,7 @@ mod tests {
         let e = mint_entry("stale", Some(Utc::now() + Duration::minutes(2)));
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: Some(RefreshedInject {
                 secret: "fresh".into(),
                 expires_at: Utc::now() + Duration::hours(1),
@@ -1265,6 +1535,7 @@ mod tests {
         let e = mint_entry("stale", Some(Utc::now() + Duration::minutes(1)));
         let r = StubRefresher {
             calls: Default::default(),
+            purposes: Default::default(),
             result: None,
         };
         e.refresh_if_stale(SessionId::new(), &r).await;

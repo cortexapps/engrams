@@ -430,7 +430,7 @@ validates each selected name against `builtins ∪ catalog`.
 ### P2 scope boundaries (deferred, documented)
 
 - **Markdown/file skills only.** An uploaded skill's `mount.json` declares no `bins` /
-  `requires_env` / `provides_askpass` — executable-wrapper skills (like the built-in
+  `requires_env` (`provides_askpass` is since removed) — executable-wrapper skills (like the built-in
   `share-file`/`create-pull-request`) stay the admin/baked domain (glibc-only binaries,
   ADR 0027). Declaring upload-time bins is a later refinement.
 - **Per-user-private skills + user-owned profiles** — the follow-up the `owner` column

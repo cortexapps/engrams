@@ -141,9 +141,9 @@ struct Cli {
     #[arg(long, env = "ENGRAM_GCP_PROJECT_ID")]
     gcp_project_id: Option<String>,
 
-    /// Git forge provider for the in-session forge seam (ADR 0023).
-    /// `none` (default) disables it; `github` enables the GitHub App
-    /// backend (requires `--github-app-id` + a private key).
+    /// Boot-env GitHub App mint engine. `none` (default) leaves
+    /// it to the org secrets; `github` configures it here (requires
+    /// `--github-app-id` + a private key).
     #[arg(long, env = "ENGRAM_GIT_FORGE", default_value = "none")]
     git_forge: String,
 

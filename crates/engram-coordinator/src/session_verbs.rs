@@ -1577,14 +1577,6 @@ async fn destroy(ctx: &OpCtx<'_>) -> OpOutcome {
                         },
                     )
                     .await;
-                // ADR 0023: drop the session's credential-broker token so
-                // a terminated session can no longer mint git credentials.
-                // ADR 0047: the PG row is the authority; the map is a cache.
-                state.git_broker_tokens.remove(&id);
-                if let Err(e) = state.services.meta.delete_broker_token(id).await {
-                    tracing::warn!(session_id = %id, error = %e,
-                        "delete_broker_token failed; ON DELETE CASCADE is the backstop");
-                }
             }
             Err(engram_core::MetaError::Conflict(msg)) if msg.starts_with("fenced:") => {
                 return OpOutcome::Failed("fenced at the terminal transition".into());
