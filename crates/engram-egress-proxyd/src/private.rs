@@ -518,12 +518,17 @@ mod tests {
         .await
         .unwrap();
     }
-    async fn handoff(c: &UnixStream) -> UnixStream {
+    async fn handoff(c: &mut UnixStream) -> UnixStream {
         use std::os::fd::AsFd;
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         let control = c.as_fd().try_clone_to_owned().unwrap();
         engram_egress_proto::send_fd(&std::os::unix::net::UnixStream::from(control), b.as_fd())
             .unwrap();
+        // Keep the sender's copy until the proxy accepts the descriptor, as
+        // both production adapters do. Closing it during transfer can cause
+        // the proxy's first read to report EOF on macOS.
+        assert_eq!(reply(c).await.state, "accepted");
+        drop(b);
         a.set_nonblocking(true).unwrap();
         UnixStream::from_std(a).unwrap()
     }
@@ -666,8 +671,7 @@ mod tests {
             },
         )
         .await;
-        let mut flow = handoff(&c).await;
-        assert_eq!(reply(&mut c).await.state, "accepted");
+        let mut flow = handoff(&mut c).await;
         flow.write_all(&[22, 3]).await.unwrap();
         let mut next = f.allocation.clone();
         next.attachment_generation = 2;
@@ -703,8 +707,7 @@ mod tests {
             },
         )
         .await;
-        let mut flow = handoff(&c).await;
-        reply(&mut c).await;
+        let mut flow = handoff(&mut c).await;
         let body = serde_json::to_vec(&Request {
             version: VERSION,
             sequence: 3,
@@ -804,8 +807,7 @@ mod tests {
             },
         )
         .await;
-        let mut flow = handoff(&c).await;
-        reply(&mut c).await;
+        let mut flow = handoff(&mut c).await;
         flow.write_all(&[0, 128, 0]).await.unwrap();
         let closed = tokio::spawn(async move {
             assert!(wire::read::<_, Reply>(&mut c).await.is_err());
@@ -854,8 +856,7 @@ mod tests {
             },
         )
         .await;
-        let mut flow = handoff(&c).await;
-        reply(&mut c).await;
+        let mut flow = handoff(&mut c).await;
         flow.write_all(b"GET / HTTP/1.1\r\nHost: mcp.example\r\n\r\n")
             .await
             .unwrap();
@@ -935,8 +936,7 @@ mod tests {
                         },
                     )
                     .await;
-                    let flow = handoff(&control).await;
-                    reply(&mut control).await;
+                    let flow = handoff(&mut control).await;
                     let mut trust = rustls::RootCertStore::empty();
                     for der in rustls_pemfile::certs(&mut f.ca.cert_pem.as_bytes()) {
                         trust.add(der.unwrap()).unwrap();
@@ -1046,8 +1046,7 @@ mod tests {
                 },
             )
             .await;
-            let mut dns = handoff(&c).await;
-            reply(&mut c).await;
+            let mut dns = handoff(&mut c).await;
             dns.write_u16(query.len() as u16).await.unwrap();
             dns.write_all(query).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(1), received)
@@ -1117,8 +1116,7 @@ mod tests {
             },
         )
         .await;
-        let mut dns = handoff(&second).await;
-        reply(&mut second).await;
+        let mut dns = handoff(&mut second).await;
         let query=b"\x00\x07\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03api\x07example\x00\x00\x01\x00\x01";
         dns.write_u16(query.len() as u16).await.unwrap();
         dns.write_all(query).await.unwrap();
