@@ -1,8 +1,9 @@
 //! Live test of the `host_startup` ruleset on real iptables: the owned
 //! guest chains are installed and jumped to from position 1 of each
 //! hook, even when another agent's rule is already there; re-applying
-//! does not double anything; the rules of the earlier ruleset shape are
-//! removed; the warm-path REDIRECT delivers a netns dial to the proxy
+//! does not double anything; every rule and chain an earlier build left
+//! is removed and no other component's rule is touched; the warm-path
+//! REDIRECT delivers a netns dial to the proxy
 //! port; and a reattached netns gets the current per-VM policy. `guest_net_isolation` proves the policy with real guests.
 //!
 //! Run with sudo on the dev VM:
@@ -15,7 +16,7 @@
 use engram_core::SandboxId;
 use engram_sandbox_firecracker::net::{
     harden_reattached_netns, host_startup, is_jump_to, netns_filter_script, netns_name_for,
-    parse_save, provision_netns, reassert_guest_policy, tap_name_for, teardown_netns,
+    parse_save, provision_netns, reassert_guest_policy, sweep, tap_name_for, teardown_netns,
     veth_names_for, Drift, Family, NetworkAllocator, VmCidr, GUEST_FORWARD_CHAIN,
     GUEST_INPUT_CHAIN, GUEST_LOCAL_CHAIN, GUEST_NAT_CHAIN, GUEST_RAW6_CHAIN, GUEST_TRANSIT6_CHAIN,
     GUEST_TRANSIT_CHAIN, OWNED_CHAINS,
@@ -94,43 +95,87 @@ fn save(family: Family) -> String {
     String::from_utf8(out.stdout).expect("utf8")
 }
 
-fn iptables_save() -> String {
-    save(Family::V4)
-}
+/// Comment on the rules these tests add as another component's.
+const TEST_COMMENT: &str = "test-other-agent";
 
-/// Comments of the rules these tests add themselves.
-const TEST_COMMENTS: [&str; 6] = [
-    "engram-test-other-agent",
-    "engram-default-deny",
-    "engram-proxy-input",
-    "engram-host-input",
-    "engram-masq",
-    "engram-proxy-redirect",
+/// Another component's chains and rules (kube-proxy, NodeLocal DNS,
+/// Docker), as `(table, chain-or-rule)`. None carries the owned prefix;
+/// one comment starts with it but is a kube-proxy `namespace/service`.
+const FOREIGN_CHAINS: [(&str, &str); 2] = [("nat", "KUBE-TEST-SVC"), ("filter", "DOCKER-TEST")];
+const FOREIGN_RULES: [(&str, &str); 5] = [
+    (
+        "raw",
+        "PREROUTING -d 169.254.20.10/32 -p udp -m udp --dport 53 \
+         -m comment --comment \"NodeLocal DNS Cache: skip conntrack\" -j NOTRACK",
+    ),
+    (
+        "nat",
+        "PREROUTING -d 10.96.0.10/32 -p tcp -m tcp --dport 80 \
+         -m comment --comment \"engram-system/engram-api:http cluster IP\" -j KUBE-TEST-SVC",
+    ),
+    (
+        "filter",
+        "INPUT -d 169.254.20.10/32 -p udp -m udp --dport 53 \
+         -m comment --comment \"NodeLocal DNS Cache: allow DNS traffic\" -j ACCEPT",
+    ),
+    ("filter", "FORWARD -j DOCKER-TEST"),
+    ("filter", "DOCKER-TEST -i tap-engr-+ -j RETURN"),
 ];
 
-/// Delete what these tests and `host_startup` add: the jumps to the
-/// owned chains, the owned chains, and the rules with a test comment.
+/// Apply `lines` to `table` with one `iptables-restore --noflush`, which
+/// keeps the quoting of a comment intact.
+fn restore(family: Family, table: &str, lines: &[String]) -> std::process::Output {
+    use std::io::Write;
+    let mut child = std::process::Command::new(format!("{}-restore", tool(family)))
+        .arg("--noflush")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn iptables-restore");
+    let script = format!("*{table}\n{}\nCOMMIT\n", lines.join("\n"));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Delete what these tests and `host_startup` add: every owned rule and
+/// chain (the same selection the install makes), the owned chains, the
+/// rules with the test comment, and the foreign test rules and chains.
 fn cleanup() {
     for family in [Family::V4, Family::V6] {
+        for (table, swept) in sweep(family, &save(family)) {
+            let mut lines: Vec<String> = swept
+                .rules
+                .iter()
+                .map(|l| l.replacen("-A ", "-D ", 1))
+                .collect();
+            for chain in &swept.chains {
+                lines.push(format!("-F {chain}"));
+                lines.push(format!("-X {chain}"));
+            }
+            let _ = restore(family, &table, &lines);
+        }
         for (table, lines) in parse_save(&save(family)) {
-            for line in lines {
-                let jump = OWNED_CHAINS
-                    .iter()
-                    .any(|c| c.family == family && c.table == table && is_jump_to(&line, c));
-                let tagged = TEST_COMMENTS
-                    .iter()
-                    .any(|m| line.split_whitespace().any(|w| w == *m));
-                if jump || tagged {
-                    let mut argv = vec!["-t", &table, "-D"];
-                    argv.extend(line["-A ".len()..].split_whitespace());
-                    let _ = xtables(family, &argv);
-                }
+            for line in lines.iter().filter(|l| l.contains(TEST_COMMENT)) {
+                let _ = restore(family, &table, &[line.replacen("-A ", "-D ", 1)]);
             }
         }
         for chain in OWNED_CHAINS.iter().filter(|c| c.family == family) {
             let _ = xtables(family, &["-t", chain.table, "-F", chain.name]);
             let _ = xtables(family, &["-t", chain.table, "-X", chain.name]);
         }
+    }
+    for (table, rule) in FOREIGN_RULES {
+        let _ = restore(Family::V4, table, &[format!("-D {rule}")]);
+    }
+    for (table, chain) in FOREIGN_CHAINS {
+        let _ = iptables(&["-t", table, "-F", chain]);
+        let _ = iptables(&["-t", table, "-X", chain]);
     }
 }
 
@@ -171,7 +216,7 @@ async fn guest_chains_jump_from_the_top_of_each_hook_and_reapply_cleanly() {
     // guest interfaces so the runner's own traffic is unaffected.
     for hook in ["INPUT", "FORWARD"] {
         must_iptables(&format!(
-            "-I {hook} 1 -i tap-engr-+ -j ACCEPT -m comment --comment engram-test-other-agent"
+            "-I {hook} 1 -i tap-engr-+ -j ACCEPT -m comment --comment test-other-agent"
         ));
     }
 
@@ -267,7 +312,7 @@ async fn reassert_repairs_what_other_components_change() {
 
     for hook in ["INPUT", "FORWARD"] {
         must_iptables(&format!(
-            "-I {hook} 1 -i tap-engr-+ -j ACCEPT -m comment --comment engram-test-other-agent"
+            "-I {hook} 1 -i tap-engr-+ -j ACCEPT -m comment --comment test-other-agent"
         ));
     }
     let flushed = xtables(Family::V6, &["-t", "raw", "-F", GUEST_RAW6_CHAIN.name]);
@@ -314,51 +359,108 @@ async fn reassert_repairs_what_other_components_change() {
     cleanup();
 }
 
+/// A node that ran earlier builds carries their rules: the last shape
+/// before the owned chains, the first build's per-VM chain, and an owned
+/// chain the current policy no longer defines. Beside them are other
+/// components' rules. Startup leaves only the current policy and every
+/// foreign rule, and a second startup changes nothing.
 #[tokio::test]
 #[ignore = "requires Linux + root (CAP_NET_ADMIN); run with sudo on the dev VM"]
-async fn host_startup_removes_the_earlier_ruleset_shape() {
+async fn host_startup_removes_every_rule_an_earlier_build_left() {
     if !require_root() {
         return;
     }
     cleanup();
 
-    // What an earlier build left in the hooks.
+    for (table, chain) in FOREIGN_CHAINS {
+        must_iptables(&format!("-t {table} -N {chain}"));
+    }
+    for (table, rule) in FOREIGN_RULES {
+        let out = restore(Family::V4, table, &[format!("-A {rule}")]);
+        assert!(out.status.success(), "{rule}: {out:?}");
+    }
     for line in [
+        "-I FORWARD 1 -s 10.200.0.0/16 -d 10.200.0.0/16 -j DROP \
+         -m comment --comment engram-isolate-vm-vm",
+        "-A FORWARD -s 10.200.0.0/16 -d 10.0.0.0/8 -j DROP -m comment --comment engram-host-lan",
         "-A FORWARD -s 10.200.0.0/16 -j DROP -m comment --comment engram-default-deny",
         "-I INPUT 1 -s 10.200.0.0/16 -p tcp --dport 8443 -j ACCEPT \
          -m comment --comment engram-proxy-input",
+        "-A INPUT -s 10.200.0.0/16 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT \
+         -m comment --comment engram-host-input-established",
         "-A INPUT -s 10.200.0.0/16 -j DROP -m comment --comment engram-host-input",
         "-t nat -A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE \
          -m comment --comment engram-masq",
         "-t nat -A PREROUTING -i tap-engr-+ -p tcp --dport 443 -j REDIRECT --to-ports 9443 \
          -m comment --comment engram-proxy-redirect",
+        "-N engram-sb-0123456789ab",
+        "-A engram-sb-0123456789ab -m comment --comment engram-sb-0123456789ab-deny -j DROP",
+        "-I FORWARD -s 10.200.0.4/30 -j engram-sb-0123456789ab \
+         -m comment --comment engram-sb-0123456789ab",
+        "-t mangle -N ENGRAM-GUEST-RETIRED",
+        "-t mangle -A ENGRAM-GUEST-RETIRED -j RETURN",
+        "-t mangle -I INPUT 1 -j ENGRAM-GUEST-RETIRED -m comment --comment engram-guest-isolation",
     ] {
         must_iptables(line);
     }
 
-    host_startup(None, None, None, None)
-        .await
-        .expect("host_startup");
-
-    let dump = iptables_save();
-    for gone in [
-        "engram-default-deny",
-        "engram-proxy-input",
-        "engram-host-input",
-        "engram-masq",
-        "engram-proxy-redirect",
-    ] {
-        assert!(
-            !dump.contains(gone),
-            "{gone} survived host_startup:\n{dump}"
-        );
+    for _ in 0..2 {
+        host_startup(Some(9443), Some(5353), None, None)
+            .await
+            .expect("host_startup");
+        for family in [Family::V4, Family::V6] {
+            for (table, swept) in sweep(family, &save(family)) {
+                assert!(swept.chains.is_empty(), "{family:?} {table}: {swept:?}");
+                for rule in &swept.rules {
+                    assert!(
+                        OWNED_CHAINS
+                            .iter()
+                            .any(|c| c.family == family && is_jump_to(rule, c)),
+                        "{family:?} {table}: an earlier build's rule survived: {rule}"
+                    );
+                }
+            }
+        }
+        assert_jump_on_top();
+        for (table, rule) in FOREIGN_RULES {
+            let mut argv = vec!["-t", table, "-C"];
+            // `-C` takes argv; a quoted comment is one word.
+            let words = shell_words(rule);
+            argv.extend(words.iter().map(String::as_str));
+            let out = iptables(&argv);
+            assert!(out.status.success(), "a foreign rule was removed: {rule}");
+        }
+        for (table, chain) in FOREIGN_CHAINS {
+            assert!(
+                iptables(&["-t", table, "-S", chain]).status.success(),
+                "{chain}"
+            );
+        }
     }
-    // No proxy: no REDIRECTs, and no pinholes in the guest INPUT chain.
-    assert!(!dump.contains("REDIRECT"), "{dump}");
-    assert_eq!(rules("filter", GUEST_INPUT_CHAIN.name).len(), 4);
-    assert_jump_on_top();
 
     cleanup();
+}
+
+/// Split a rule on spaces, keeping a double-quoted value as one word.
+fn shell_words(rule: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    for c in rule.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' if !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
 }
 
 /// The warm-path REDIRECT: from inside a per-VM netns, a dial to any

@@ -70,7 +70,7 @@ const UDP_PORT: u16 = 17006;
 const NODELOCAL_ADDR: &str = "169.254.20.10";
 const NODELOCAL_IFACE: &str = "gnitst-nl";
 /// Comment on every rule this test adds itself.
-const TEST_COMMENT: &str = "engram-test-other-agent";
+const TEST_COMMENT: &str = "test-other-agent";
 /// Listener behind the host, on every LAN address.
 const LAN_PORT: u16 = 17001;
 /// A Service-like address the host DNATs to the pod-like LAN address.
