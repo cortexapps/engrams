@@ -1,4 +1,5 @@
 //! Session checkpoint, eviction and resume operations.
+pub(crate) mod queue;
 use crate::placement::ScheduleContext;
 use crate::snapshot_artifacts::{
     portable_blob_keys, snapshot_artifacts_present, verify_snapshot_recoverable,

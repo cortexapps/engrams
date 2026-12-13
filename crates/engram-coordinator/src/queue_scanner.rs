@@ -33,20 +33,8 @@
 //! from a DIFFERENT class no longer inherits that head's wait. Within a
 //! class, FIFO order is unchanged.
 //!
-//! Image readiness is a separate, per-session concern layered on top of the
-//! class partition, NOT part of it: `resume_has_capacity` never sets
-//! `ScheduleContext::required_image_digest` (a resume places by snapshot
-//! affinity, not base-image residency — see its own doc comment), but
-//! `place_create` does (ADR 0036 amendment / issue #538, hardened by PR
-//! #565's live-only gate — see [`place_create`]'s doc comment). Two
-//! create-origin sessions with equal budgets but DIFFERENT images are
-//! therefore still one fit class — a class is a capacity dimension, not a
-//! placeability guarantee — but they aren't equi-placeable: one may have a
-//! candidate host set the other doesn't, and one may be terminally
-//! image-gone while the other isn't. `PlaceOutcome::ImageGone` accounts for
-//! this within a class: it only drops that one session and continues the
-//! sweep (unlike `NoCapacity`, which stops the whole class), so a
-//! digest-mismatched head never blocks a same-class session behind it.
+//! Image readiness is per session. Creates require the image digest, while
+//! resumes place by snapshot affinity. Both share the same budget classes.
 //!
 //! Resume-origin mirrors this per-class/global split (R3 #722): the check
 //! now does a HARD 2D fit (the same `placement_preview` the resume verb's
@@ -100,7 +88,7 @@ use engram_core::SessionId;
 use tokio::sync::Notify;
 
 #[cfg(feature = "durability")]
-use crate::durability::ResumeFit;
+use crate::durability::{queue, ResumeFit};
 use crate::state::{SessionEvent, SharedState};
 
 #[derive(Clone, Debug)]
@@ -254,6 +242,26 @@ impl RunSummary {
     }
 }
 
+/// Validate persisted work before timeouts or placement can change the session.
+enum QueueAction {
+    Create,
+    #[cfg(feature = "durability")]
+    Resume,
+}
+
+impl TryFrom<QueueOrigin> for QueueAction {
+    type Error = &'static str;
+    fn try_from(origin: QueueOrigin) -> Result<Self, Self::Error> {
+        match origin {
+            QueueOrigin::Create => Ok(Self::Create),
+            #[cfg(feature = "durability")]
+            QueueOrigin::Resume => Ok(Self::Resume),
+            #[cfg(not(feature = "durability"))]
+            QueueOrigin::Resume => Err("queued resume requires session durability"),
+        }
+    }
+}
+
 /// One sweep. `pub` (not `pub(crate)`) so live-PG integration tests in
 /// `tests/queue_scanner_live_pg.rs` can drive it deterministically against
 /// real Postgres — the per-class fit logic ultimately rests on
@@ -275,10 +283,7 @@ pub async fn run_once(
     let mut summary = RunSummary::default();
     for class in partition_queue(queued) {
         for q in class {
-            #[cfg(not(feature = "durability"))]
-            if q.origin == QueueOrigin::Resume {
-                return Err("queued resume requires session durability".into());
-            }
+            let action = QueueAction::try_from(q.origin)?;
             // Timeouts are checked first so a stuck head is failed out
             // rather than blocking its class forever.
             let now = state.services.clock.now_utc();
@@ -288,7 +293,7 @@ pub async fn run_once(
                 .unwrap_or_default()
                 > cfg.timeout
             {
-                time_out_session(state, &q).await;
+                time_out_session(state, &q, action).await;
                 continue;
             }
 
@@ -298,8 +303,8 @@ pub async fn run_once(
             // (a sibling replica's attempt returns NoCapacity/None); for
             // resumes, the `Queued → Idle` transition CAS + the enqueued
             // resume op serialize.
-            match q.origin {
-                QueueOrigin::Create => {
+            match action {
+                QueueAction::Create => {
                     match place_create(state, &q).await {
                         PlaceOutcome::Placed(host_id) => {
                             // The durable `queued → pending` flip IS the
@@ -336,35 +341,14 @@ pub async fn run_once(
                         }
                     }
                 }
-                #[cfg(not(feature = "durability"))]
-                QueueOrigin::Resume => unreachable!("checked before placement"),
                 #[cfg(feature = "durability")]
-                QueueOrigin::Resume => {
-                    // Only dequeue when a host actually FITS this session's
-                    // budget (R3 #722) — otherwise leave it queued (don't
-                    // churn Idle↔Queued, which would reset the timeout clock
-                    // AND, worse, leave the session stuck-Queued the instant
-                    // a host frees mid-churn). `NoFit` stops THIS class only
-                    // (strict FIFO, like create's NoCapacity — a
-                    // smaller-budget class may still place); `NoHost` (no
-                    // schedulable host fleet-wide) is the one legitimate
-                    // GLOBAL stop: no class's resume can dequeue.
-                    match resume_has_capacity(state, &q).await {
-                        ResumeCapacity::Fits => {
-                            dequeue_resume(state, &q).await;
-                        }
-                        ResumeCapacity::NoFit => {
-                            break;
-                        }
-                        ResumeCapacity::NoHost => {
-                            return Ok(summary);
-                        }
-                        ResumeCapacity::Error => {
-                            summary.errored += 1;
-                            continue; // transient read error; don't starve the rest
-                        }
-                    }
-                }
+                QueueAction::Resume => match queue::try_resume(state, &q).await {
+                    ResumeFit::Fits => {}
+                    // A smaller class can still fit. Only an empty fleet stops the sweep.
+                    ResumeFit::NoFit => break,
+                    ResumeFit::NoHost => return Ok(summary),
+                    ResumeFit::Error(_) => summary.errored += 1,
+                },
             }
         }
     }
@@ -409,7 +393,7 @@ async fn enqueue_boot_op(state: &SharedState, q: &QueuedSession, host_id: engram
 
 /// Wall-clock elapsed since `q` was queued (never negative). `now` is
 /// hoisted from the caller's injected clock (ADR 0098 D1).
-fn wait_duration(now: chrono::DateTime<Utc>, q: &QueuedSession) -> Duration {
+pub(crate) fn wait_duration(now: chrono::DateTime<Utc>, q: &QueuedSession) -> Duration {
     now.signed_duration_since(q.queued_at)
         .to_std()
         .unwrap_or_default()
@@ -576,108 +560,7 @@ async fn place_create(state: &SharedState, q: &QueuedSession) -> PlaceOutcome {
     }
 }
 
-/// Does a resume-origin session fit a host now? The verdict is the resume
-/// verb's own (`resume_context` + `resume_fit`, from the snapshot it
-/// restores), so the scanner never dequeues a session that the resume
-/// would queue again.
-#[cfg(feature = "durability")]
-async fn resume_has_capacity(state: &SharedState, q: &QueuedSession) -> ResumeCapacity {
-    let latest = match state
-        .services
-        .meta
-        .latest_snapshot_for_session(q.session.id)
-        .await
-    {
-        Ok(latest) => latest,
-        Err(e) => {
-            tracing::warn!(session_id = %q.session.id, error = %e,
-                "queue-scanner: resume snapshot lookup failed");
-            return ResumeCapacity::Error;
-        }
-    };
-    let ctx = crate::durability::resume_context(state, &q.session, latest.as_ref()).await;
-    let now = state.services.clock.now_utc();
-    match crate::durability::resume_fit(state, &ctx, now).await {
-        ResumeFit::Fits => ResumeCapacity::Fits,
-        ResumeFit::NoFit => ResumeCapacity::NoFit,
-        ResumeFit::NoHost => ResumeCapacity::NoHost,
-        ResumeFit::Error(e) => {
-            tracing::warn!(session_id = %q.session.id, error = %e,
-                "queue-scanner: resume fit check failed");
-            ResumeCapacity::Error
-        }
-    }
-}
-
-/// The resume-origin re-queue check's verdict (R3 #722). Distinguishes a
-/// per-session capacity miss (stay queued, try other classes) from a
-/// fleet-wide stall (global stop).
-#[cfg(feature = "durability")]
-enum ResumeCapacity {
-    /// A schedulable host FITS this session's budget — dequeue and resume.
-    Fits,
-    /// Hosts are schedulable but none fit THIS budget — stay queued; a
-    /// smaller-budget class may still place this sweep.
-    NoFit,
-    /// No schedulable host fleet-wide — no resume class can proceed.
-    NoHost,
-    /// Transient read error — skip this one, don't starve the rest.
-    Error,
-}
-
-/// Dequeue a resume-origin session: `Queued → Idle`, then enqueue the
-/// resume op (ADR 0079 — the op executor owns the pipeline). The resume
-/// verb owns its own placement + re-queues the session if it hits no
-/// capacity (ADR 0048 C7), so this is self-correcting.
-#[cfg(feature = "durability")]
-async fn dequeue_resume(state: &SharedState, q: &QueuedSession) {
-    let session_id = q.session.id;
-    match state
-        .services
-        .meta
-        .transition_session(
-            session_id,
-            SessionState::Idle,
-            BindingDisposition::RequireUnbound,
-        )
-        .await
-    {
-        Ok(prev) => {
-            emit_from(state, session_id, prev, SessionState::Idle).await;
-            ::metrics::histogram!(
-                crate::metrics::QUEUE_WAIT_SECONDS,
-                "origin" => "resume",
-                "outcome" => "placed",
-            )
-            .record(wait_duration(state.services.clock.now_utc(), q).as_secs_f64());
-        }
-        Err(e) => {
-            tracing::warn!(%session_id, error = %e,
-                "queue-scanner: Queued→Idle failed; leaving queued");
-            return;
-        }
-    }
-    // Best-effort resume op; a no-capacity result re-queues the session.
-    if let Err(e) = crate::session_ops::enqueue(
-        state,
-        session_id,
-        engram_core::types::session_op::OpKind::Resume,
-        serde_json::json!({}),
-        None,
-    )
-    .await
-    {
-        tracing::info!(%session_id, error = %e,
-            "queue-scanner: resume enqueue after dequeue failed (next sweep retries)");
-    }
-}
-
-/// Review finding 3 (PR #565): fail a queued create whose target image was
-/// disabled while it waited — a crisp image-shaped failure now, instead of
-/// silently degrading the digest gate (which would wedge candidates empty
-/// on every sweep until the much longer queue timeout). Mirrors
-/// `time_out_session`'s `Create` arm: user-visible event before the
-/// terminal flip.
+/// Fail a queued create if its target image was disabled while it waited.
 async fn fail_queued_create_image_gone(state: &SharedState, q: &QueuedSession) -> PlaceOutcome {
     let session_id = q.session.id;
     if let Err(e) = state
@@ -718,7 +601,7 @@ async fn fail_queued_create_image_gone(state: &SharedState, q: &QueuedSession) -
 
 /// Time out a head-of-queue session: create → `Failed` + a user-visible
 /// `queue_timeout` event; resume → back to `Idle` (durable, retryable).
-async fn time_out_session(state: &SharedState, q: &QueuedSession) {
+async fn time_out_session(state: &SharedState, q: &QueuedSession, action: QueueAction) {
     let session_id = q.session.id;
     let waited = state
         .services
@@ -727,8 +610,8 @@ async fn time_out_session(state: &SharedState, q: &QueuedSession) {
         .signed_duration_since(q.queued_at)
         .num_seconds()
         .max(0);
-    match q.origin {
-        QueueOrigin::Create => {
+    match action {
+        QueueAction::Create => {
             // Terminal flip FIRST: `transition_session` is the legality-
             // checked claim on this timeout. Appending the event before it
             // (the old order) double-emitted `queue_timeout` when the flip
@@ -818,20 +701,8 @@ async fn time_out_session(state: &SharedState, q: &QueuedSession) {
             }
             emit_from(state, session_id, prev, SessionState::Failed).await;
         }
-        QueueOrigin::Resume => match state
-            .services
-            .meta
-            .transition_session(
-                session_id,
-                SessionState::Idle,
-                BindingDisposition::RequireUnbound,
-            )
-            .await
-        {
-            Ok(prev) => emit_from(state, session_id, prev, SessionState::Idle).await,
-            Err(e) => tracing::warn!(%session_id, error = %e,
-                "queue-scanner: timeout Queued→Idle failed"),
-        },
+        #[cfg(feature = "durability")]
+        QueueAction::Resume => queue::timeout(state, session_id).await,
     }
     ::metrics::counter!(crate::metrics::QUEUE_OUTCOME_TOTAL, "outcome" => "timeout").increment(1);
     ::metrics::histogram!(
@@ -860,7 +731,12 @@ async fn sample_queue_metrics(state: &SharedState, queued: &[QueuedSession]) {
     ::metrics::gauge!(crate::metrics::QUEUE_HEAD_AGE_SECONDS).set(head_age);
 }
 
-async fn emit_from(state: &SharedState, id: SessionId, from: SessionState, to: SessionState) {
+pub(crate) async fn emit_from(
+    state: &SharedState,
+    id: SessionId,
+    from: SessionState,
+    to: SessionState,
+) {
     if let Err(e) = state
         .emit(
             id,
@@ -883,6 +759,19 @@ async fn emit_from(state: &SharedState, id: SessionId, from: SessionState, to: S
 mod tests {
     use super::*;
     use engram_core::types::session::{Session, SessionMode};
+
+    #[cfg(not(feature = "durability"))]
+    #[test]
+    fn reject_resume_before_timeout_or_placement() {
+        assert!(matches!(
+            QueueAction::try_from(QueueOrigin::Create),
+            Ok(QueueAction::Create)
+        ));
+        assert!(matches!(
+            QueueAction::try_from(QueueOrigin::Resume),
+            Err("queued resume requires session durability")
+        ));
+    }
 
     fn queued(id_seed: u8, mem: i64, cpu: i32, secs_ago: i64) -> QueuedSession {
         let id = SessionId::new();

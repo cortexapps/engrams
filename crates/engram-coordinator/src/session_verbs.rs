@@ -12,44 +12,38 @@ use crate::session_ops::{OpCtx, OpOutcome};
 
 pub async fn dispatch(ctx: &OpCtx<'_>) -> OpOutcome {
     match ctx.op.kind {
-        #[cfg(feature = "durability")]
-        OpKind::Resume => durable::resume(ctx).await,
-        #[cfg(feature = "durability")]
-        OpKind::Evict => durable::evict(ctx).await,
-        #[cfg(feature = "harness")]
-        OpKind::Deliver => delivery::deliver(ctx).await,
-        #[cfg(not(feature = "durability"))]
-        OpKind::Resume | OpKind::Evict | OpKind::CheckpointFinalize | OpKind::Teleport => {
-            OpOutcome::Failed("session durability is unavailable".into())
-        }
-        #[cfg(not(feature = "harness"))]
-        OpKind::Deliver => OpOutcome::Failed("agent execution is unavailable".into()),
         OpKind::CreateBoot => create_boot(ctx).await,
         OpKind::Destroy => destroy(ctx).await,
-        // Inline-claim kinds (session_ops::OpClaim): these rows are
-        // normally driven to a terminal state by their inline holder and
-        // only reach the executor when that holder died mid-pipeline and
-        // the reclaim sweep re-claimed the row. Neither pipeline is
-        // re-drivable from a step marker yet (they migrate to real verbs
-        // in follow-up phases), so terminally fail the row — this FREES
-        // the session's op lane (fence-then-free, the successor to the
-        // retired lease reaper) and the existing recovery machinery owns
-        // the rest (periodic checkpoints for a torn manual snapshot). A
-        // Teleport op is re-drivable: `teleport::drive` resumes from the
-        // `session_teleports` row (ADR 0123 B).
-        #[cfg(feature = "durability")]
-        OpKind::CheckpointFinalize => OpOutcome::Failed(
-            "manual snapshot claim abandoned (holder died); safe to retry the snapshot".into(),
-        ),
-        #[cfg(feature = "durability")]
-        OpKind::Teleport => crate::teleport::drive(ctx).await,
+        OpKind::Deliver => delivery::deliver(ctx).await,
+        OpKind::Resume => durable::resume(ctx).await,
+        OpKind::Evict => durable::evict(ctx).await,
+        OpKind::Teleport => durable::teleport(ctx).await,
+        OpKind::CheckpointFinalize => durable::checkpoint_finalize(ctx).await,
     }
 }
 
 #[cfg(feature = "harness")]
 pub(crate) mod delivery;
+#[cfg(not(feature = "harness"))]
+mod delivery {
+    use super::{OpCtx, OpOutcome};
+    pub(super) async fn deliver(_: &OpCtx<'_>) -> OpOutcome {
+        OpOutcome::Failed("agent execution is unavailable".into())
+    }
+}
 #[cfg(feature = "durability")]
 mod durable;
+#[cfg(not(feature = "durability"))]
+mod durable {
+    use super::{OpCtx, OpOutcome};
+    pub(super) async fn unavailable(_: &OpCtx<'_>) -> OpOutcome {
+        OpOutcome::Failed("session durability is unavailable".into())
+    }
+    pub(super) use unavailable as checkpoint_finalize;
+    pub(super) use unavailable as resume;
+    pub(super) use unavailable as evict;
+    pub(super) use unavailable as teleport;
+}
 
 /// How long a delivered row waits for its confirming event before it
 /// re-becomes due. Generous: covers a slow first token from the agent

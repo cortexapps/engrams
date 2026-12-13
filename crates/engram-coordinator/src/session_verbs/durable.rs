@@ -1,5 +1,14 @@
 use super::*;
+pub(super) use crate::teleport::drive as teleport;
 use crate::{error::ApiError, state::SessionEvent};
+
+// Only the inline holder can finish a manual snapshot. Release its lane after reclaim.
+pub(super) async fn checkpoint_finalize(_: &OpCtx<'_>) -> OpOutcome {
+    OpOutcome::Failed(
+        "manual snapshot claim abandoned (holder died); safe to retry the snapshot".into(),
+    )
+}
+
 /// Map a pipeline `ApiError` into the verb outcome. `Conflict` /
 /// `Unavailable` are retryable (requeue with backoff); `Gone` is
 /// terminal and tagged `gone:` so the bounded-observe entry points can
