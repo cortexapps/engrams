@@ -1,0 +1,19 @@
+*mangle
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:ENGRAM-GUEST-TRANSIT - [0:0]
+-A FORWARD -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-TRANSIT
+-A ENGRAM-GUEST-TRANSIT -o tap-engr-+ -j DROP
+-A ENGRAM-GUEST-TRANSIT -o vh-engr-+ -j DROP
+COMMIT
+*raw
+:PREROUTING ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:ENGRAM-GUEST-RAW - [0:0]
+-A PREROUTING -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-RAW
+-A ENGRAM-GUEST-RAW -i tap-engr-+ -j DROP
+-A ENGRAM-GUEST-RAW -i vh-engr-+ -j DROP
+COMMIT

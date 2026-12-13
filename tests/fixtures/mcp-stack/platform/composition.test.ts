@@ -2905,9 +2905,8 @@ test("native-host TLS qualification pins the actual first leaf and removes its p
   }
 });
 
-test("FC sysctls belong only to its C guard and actual firewall order stays production exact", async () => {
-  const { fcGuardSysctls, fcHostFirewall, verifyFcHostFirewall } =
-    await import("./engine.ts");
+test("FC sysctls belong only to its coordinator guard", async () => {
+  const { fcGuardSysctls } = await import("./engine.ts");
   expect(fcGuardSysctls("firecracker", "coordinator-guard")).toEqual({
     "net.ipv4.ip_forward": "1",
     "net.ipv4.conf.all.route_localnet": "1",
@@ -2921,254 +2920,177 @@ test("FC sysctls belong only to its C guard and actual firewall order stays prod
       ...(backend === "vz" ? ["coordinator-guard"] : []),
     ])
       expect(fcGuardSysctls(backend, role)).toEqual({});
-  const expected = fcHostFirewall(26000);
-  expect(expected.INPUT[0]).toContain("--dport 26003");
-  expect(expected.FORWARD.at(-1)).toContain("engram-default-deny");
-  expect(expected.PREROUTING[0]).toContain("-i vh-engr-+");
-  expect(expected.PREROUTING[2]).toContain("--dport 443");
-  const actual = Object.fromEntries(
-    Object.entries(expected).map(([chain, lines]) => [
-      chain,
-      [
-        `-P ${chain} ACCEPT`,
-        ...lines.map((line) =>
-          line
-            .replace("-p tcp", "-p tcp -m tcp")
-            .replace("-p udp", "-p udp -m udp")
-            .replace("--to-port ", "--to-ports ")
-            .replace(/--comment (\S+)/, '--comment "$1"'),
-        ),
-      ].join("\n") + "\n",
-    ]),
-  );
-  verifyFcHostFirewall(actual, 26000);
-  for (const current of [
-    {
-      ...actual,
-      INPUT: actual.INPUT!.replace("--dport 26003", "--dport 26004"),
-    },
-    { ...actual, INPUT: actual.INPUT!.replace(/-A INPUT[^\n]+\n/, "") },
-    {
-      ...actual,
-      FORWARD: actual.FORWARD!.replace(
-        "-P FORWARD ACCEPT\n",
-        "-P FORWARD ACCEPT\n-A FORWARD -j ACCEPT\n",
-      ),
-    },
-    {
-      ...actual,
-      PREROUTING: actual.PREROUTING!.replace("-i vh-engr-+", "-i tap-engr-+"),
-    },
-    { ...actual, POSTROUTING: "-P POSTROUTING ACCEPT\n" },
-    {
-      ...actual,
-      INPUT: actual
-        .INPUT!.split("\n")
-        .map((line, i, all) => (i === 1 ? all[5] : i === 5 ? all[1] : line))
-        .join("\n"),
-    },
-  ])
-    expect(() => verifyFcHostFirewall(current, 26000)).toThrow();
 });
 
-function dockerDnsFirewall(production: Record<string, string[]>): Record<
-  string,
-  string
-> & {
-  POSTROUTING: string;
-  OUTPUT: string;
-  DOCKER_OUTPUT: string;
-  DOCKER_POSTROUTING: string;
-} {
-  return {
-    ...Object.fromEntries(
-      Object.entries(production).map(([chain, rules]) => [
-        chain,
-        [`-P ${chain} ACCEPT`, ...rules].join("\n") + "\n",
-      ]),
-    ),
-    POSTROUTING:
-      [
-        "-P POSTROUTING ACCEPT",
-        "-A POSTROUTING -d 127.0.0.11/32 -j DOCKER_POSTROUTING",
-        ...production.POSTROUTING!,
-      ].join("\n") + "\n",
-    OUTPUT: "-P OUTPUT ACCEPT\n-A OUTPUT -d 127.0.0.11/32 -j DOCKER_OUTPUT\n",
-    DOCKER_OUTPUT:
-      [
-        "-N DOCKER_OUTPUT",
-        "-A DOCKER_OUTPUT -d 127.0.0.11/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.11:35285",
-        "-A DOCKER_OUTPUT -d 127.0.0.11/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.11:52990",
-      ].join("\n") + "\n",
-    DOCKER_POSTROUTING:
-      [
-        "-N DOCKER_POSTROUTING",
-        "-A DOCKER_POSTROUTING -s 127.0.0.11/32 -p tcp -m tcp --sport 35285 -j SNAT --to-source :53",
-        "-A DOCKER_POSTROUTING -s 127.0.0.11/32 -p udp -m udp --sport 52990 -j SNAT --to-source :53",
-      ].join("\n") + "\n",
-  };
+const firewallPort = 30000;
+
+async function readFcFirewall() {
+  const [ipv4, ipv6] = await Promise.all([
+    readFile(new URL("./fixtures/firewall-v4.txt", import.meta.url), "utf8"),
+    readFile(new URL("./fixtures/firewall-v6.txt", import.meta.url), "utf8"),
+  ]);
+  return { ipv4, ipv6 };
 }
 
-test("FC firewall accepts the exact Docker loopback DNS graph", async () => {
-  const { fcHostFirewall, verifyFcHostFirewall } = await import("./engine.ts");
-  const actual = dockerDnsFirewall(fcHostFirewall(30000));
-  expect(() => verifyFcHostFirewall(actual, 30000)).not.toThrow();
-  const otherPorts = Object.fromEntries(
-    Object.entries(actual).map(([chain, rules]) => [
-      chain,
-      rules.replaceAll("35285", "1").replaceAll("52990", "65535"),
-    ]),
-  );
-  expect(() => verifyFcHostFirewall(otherPorts, 30000)).not.toThrow();
-});
+function withoutDockerDns(ipv4: string) {
+  return ipv4.replace(/^.*DOCKER_(?:POSTROUTING|OUTPUT).*\n/gm, "");
+}
 
-test("FC firewall rejects any changed Docker DNS graph or production rule", async () => {
-  const { fcHostFirewall, verifyFcHostFirewall } = await import("./engine.ts");
-  const actual = dockerDnsFirewall(fcHostFirewall(30000));
-  const mutations: Record<string, string>[] = [];
-  for (const chain of [
-    "OUTPUT",
-    "DOCKER_OUTPUT",
-    "DOCKER_POSTROUTING",
-  ] as const) {
-    const missing: Record<string, string> = { ...actual };
-    delete missing[chain];
-    mutations.push(missing);
-    mutations.push({
-      ...actual,
-      [chain]: actual[chain].replaceAll("127.0.0.11", "127.0.0.12"),
-    });
-    mutations.push({
-      ...actual,
-      [chain]: actual[chain] + "-A " + chain + " -d 203.0.113.1/32 -j ACCEPT\n",
-    });
-    const lines = actual[chain].trim().split("\n");
-    mutations.push({
-      ...actual,
-      [chain]: [...lines, lines[1]].join("\n") + "\n",
-    });
+test("FC firewall accepts the installed guest chains with and without IPv6 and Docker DNS", async () => {
+  const { verifyFcHostFirewall } = await import("./engine.ts");
+  const actual = await readFcFirewall();
+  const noDns = withoutDockerDns(actual.ipv4);
+  expect(noDns).not.toBe(actual.ipv4);
+  for (const ipv4 of [actual.ipv4, noDns]) {
+    verifyFcHostFirewall({ ipv4, ipv6: actual.ipv6 }, firewallPort);
+    verifyFcHostFirewall({ ipv4 }, firewallPort);
   }
-  for (const port of ["0", "65536", "035285", "-1", "1:2"])
-    mutations.push({
-      ...actual,
-      DOCKER_OUTPUT: actual.DOCKER_OUTPUT.replace(
-        "127.0.0.11:35285",
-        "127.0.0.11:" + port,
-      ),
-    });
-  mutations.push(
-    {
-      ...actual,
-      DOCKER_OUTPUT: actual.DOCKER_OUTPUT.replace("--dport 53", "--dport 54"),
-    },
-    {
-      ...actual,
-      DOCKER_OUTPUT: actual.DOCKER_OUTPUT.replace("-p tcp", "-p udp"),
-    },
-    {
-      ...actual,
-      DOCKER_OUTPUT: actual.DOCKER_OUTPUT.replace("-j DNAT", "-j REDIRECT"),
-    },
-    {
-      ...actual,
-      DOCKER_POSTROUTING: actual.DOCKER_POSTROUTING.replace(
-        "--sport 35285",
-        "--sport 35286",
-      ),
-    },
-    {
-      ...actual,
-      DOCKER_POSTROUTING: actual.DOCKER_POSTROUTING.replace(
-        "--to-source :53",
-        "--to-source :54",
-      ),
-    },
-    {
-      ...actual,
-      OUTPUT: actual.OUTPUT.replace("DOCKER_OUTPUT", "OTHER_OUTPUT"),
-    },
-    {
-      ...actual,
-      POSTROUTING: actual.POSTROUTING.replace("127.0.0.11/32", "127.0.0.0/8"),
-    },
-    {
-      ...actual,
-      POSTROUTING: actual.POSTROUTING.replace(
-        "DOCKER_POSTROUTING",
-        "OTHER_POSTROUTING",
-      ),
-    },
-    {
-      ...actual,
-      POSTROUTING: actual.POSTROUTING + "-A POSTROUTING -j MASQUERADE\n",
-    },
-    {
-      ...actual,
-      INPUT: actual.INPUT!.replace("--dport 30003", "--dport 30004"),
-    },
-    { ...actual, FORWARD: actual.FORWARD!.split("\n").reverse().join("\n") },
-    { ...actual, EXTRA: "-N EXTRA\n" },
-    {
-      ...actual,
-      DOCKER_OUTPUT: actual.DOCKER_OUTPUT.replace(
-        /-A DOCKER_OUTPUT[^\n]+\n/,
-        "",
-      ),
-    },
-    {
-      ...actual,
-      DOCKER_POSTROUTING: actual.DOCKER_POSTROUTING.replace(
-        /-A DOCKER_POSTROUTING[^\n]+\n/,
-        "",
-      ),
-    },
-  );
-  const forward = actual.FORWARD!.trim().split("\n");
-  mutations.push({
-    ...actual,
-    FORWARD:
-      [forward[0], forward[2], forward[1], ...forward.slice(3)].join("\n") +
-      "\n",
-  });
-  mutations.push({
-    ...actual,
-    DOCKER_OUTPUT: actual.DOCKER_OUTPUT.replace(
-      "--dport 53",
-      "--dport 53 --dport 53",
-    ),
-  });
-  mutations.push({
-    ...actual,
-    DOCKER_OUTPUT: actual.DOCKER_OUTPUT.replace(
-      "127.0.0.11/32",
-      "127.0.0.11/8",
-    ),
-  });
-  const swapped = actual.POSTROUTING.trim().split("\n");
-  mutations.push({
-    ...actual,
-    POSTROUTING: [swapped[0], swapped[2], swapped[1]].join("\n") + "\n",
-  });
-  mutations.push({
-    ...actual,
-    POSTROUTING: actual.POSTROUTING.replace(
-      "-P POSTROUTING ACCEPT\n",
-      "-P POSTROUTING ACCEPT\n-A POSTROUTING -d 127.0.0.11/32 -j DOCKER_POSTROUTING\n",
-    ),
-  });
-  for (const current of mutations)
-    expect(() => verifyFcHostFirewall(current, 30000)).toThrow();
+  // The run selects the registry port. Packet counters change between probes.
+  const remapped = actual.ipv4
+    .replaceAll("ACCEPT [0:0]", "ACCEPT [47:8380]")
+    .replace(/3000([123])\b/g, "2600$1");
+  verifyFcHostFirewall({ ...actual, ipv4: remapped }, 26000);
+  expect(() => verifyFcHostFirewall(actual, firewallPort + 1)).toThrow();
+  expect(() =>
+    verifyFcHostFirewall({ ...actual, ipv6: "" }, firewallPort),
+  ).toThrow();
 });
 
-test("FC qualification reads both actual namespace sysctls and production chains", async () => {
-  const { fcHostFirewall } = await import("./engine.ts");
+test("FC firewall rejects missing, extra, duplicate and reordered rules in each family", async () => {
+  const { verifyFcHostFirewall } = await import("./engine.ts");
+  const actual = await readFcFirewall();
+  for (const family of ["ipv4", "ipv6"] as const) {
+    const save = actual[family];
+    const reject = (value: string, reason: string) => {
+      expect(value).not.toBe(save);
+      expect(
+        () =>
+          verifyFcHostFirewall({ ...actual, [family]: value }, firewallPort),
+        family + " " + reason,
+      ).toThrow();
+    };
+    reject(save.replace("*raw", "*unknown"), "unknown table");
+    reject(save.replace("*raw", "*raw\n:EXTRA - [0:0]"), "extra chain");
+    reject(
+      save.replace(":PREROUTING ACCEPT", ":PREROUTING DROP"),
+      "wrong hook policy",
+    );
+    reject(save.replace("COMMIT", ""), "truncated table");
+    reject(save + save, "repeated tables");
+    const lines = save.split("\n");
+    for (const [index, line] of lines.entries()) {
+      if (!line.startsWith("-A ")) continue;
+      const chain = line.split(" ")[1]!;
+      const edit = (...rules: string[]) => {
+        const changed = [...lines];
+        changed.splice(index, 1, ...rules);
+        return changed.join("\n");
+      };
+      reject(edit(), "missing " + line);
+      reject(edit(line, line), "duplicate " + line);
+      reject(edit("-A " + chain + " -j ACCEPT", line), "early accept " + chain);
+      const next = lines[index + 1];
+      if (next?.startsWith("-A " + chain + " ")) {
+        const changed = [...lines];
+        changed.splice(index, 2, next, line);
+        reject(changed.join("\n"), "swapped " + line);
+      }
+    }
+  }
+});
+
+test("FC firewall rejects broad guest access, wrong redirects and the old inline policy", async () => {
+  const { verifyFcHostFirewall } = await import("./engine.ts");
+  const actual = await readFcFirewall();
+  const { ipv4, ipv6 } = actual;
+  for (const changed of [
+    ipv4.replace("-i vh-engr-+", "-i tap-engr-+"),
+    ipv4.replace("-o tap-engr-+", "-i tap-engr-+"),
+    ipv4.replace("-m rpfilter --invert", "-m rpfilter"),
+    ipv4.replace("--dst-type BROADCAST", "--dst-type LOCAL"),
+    ipv4.replace("-j RETURN", "-j ACCEPT"),
+    ipv4.replace("--ctstate DNAT", "--ctstate NEW"),
+    ipv4.replace("--ctorigdstport 443", "--ctorigdstport 80"),
+    ipv4.replace("--ctorigdst 169.254.169.254", "--ctorigdst 169.254.169.253"),
+    ipv4.replace("--dport 30003", "--dport 30004"),
+    ipv4.replace("--to-ports 30001", "--to-ports 30002"),
+    ipv4.replace("--dport 443", "--dport 443 --dport 443"),
+    ipv4.replace(
+      /^-A FORWARD .+-j ENGRAM-GUEST-FORWARD$/m,
+      "-A FORWARD -s 10.200.0.0/16 -m comment --comment engram-default-deny -j DROP",
+    ),
+    ipv4.replace(
+      /^(-A POSTROUTING .+)$/m,
+      "$1\n-A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -m comment --comment engram-masq -j MASQUERADE",
+    ),
+  ]) {
+    expect(changed).not.toBe(ipv4);
+    expect(() =>
+      verifyFcHostFirewall({ ipv4: changed, ipv6 }, firewallPort),
+    ).toThrow();
+  }
+  for (const changed of [
+    ipv6.replace("-j DROP", "-j RETURN"),
+    ipv6.replace("-o vh-engr-+", "-i vh-engr-+"),
+  ]) {
+    expect(changed).not.toBe(ipv6);
+    expect(() =>
+      verifyFcHostFirewall({ ipv4, ipv6: changed }, firewallPort),
+    ).toThrow();
+  }
+});
+
+test("FC firewall accepts only the exact Docker loopback DNS graph with paired ephemeral ports", async () => {
+  const { verifyFcHostFirewall } = await import("./engine.ts");
+  const { ipv4, ipv6 } = await readFcFirewall();
+  const otherPorts = ipv4.replaceAll("35285", "1").replaceAll("52990", "65535");
+  expect(otherPorts).not.toBe(ipv4);
+  verifyFcHostFirewall({ ipv4: otherPorts, ipv6 }, firewallPort);
+  for (const changed of [
+    ...["0", "65536", "035285", "-1", "1:2"].map((port) =>
+      ipv4.replaceAll("35285", port),
+    ),
+    ipv4.replaceAll("127.0.0.11", "127.0.0.12"),
+    ipv4.replace("127.0.0.11/32", "127.0.0.11/8"),
+    ipv4.replace("-j DOCKER_OUTPUT", "-j OTHER_OUTPUT"),
+    ipv4.replace("-j DOCKER_POSTROUTING", "-j OTHER_POSTROUTING"),
+    ipv4.replace(
+      "-A POSTROUTING -d 127.0.0.11/32",
+      "-A POSTROUTING -d 127.0.0.0/8",
+    ),
+    ipv4.replace(
+      "-A DOCKER_OUTPUT -d 127.0.0.11/32",
+      "-A DOCKER_OUTPUT -d 127.0.0.11/8",
+    ),
+    ipv4.replace(/^(-A DOCKER_OUTPUT .*)--dport 53/m, "$1--dport 54"),
+    ipv4.replace(
+      /^(-A DOCKER_OUTPUT .*)--dport 53/m,
+      "$1--dport 53 --dport 53",
+    ),
+    ipv4.replace(/^(-A DOCKER_OUTPUT .*)-p tcp/m, "$1-p udp"),
+    ipv4.replace("-j DNAT", "-j REDIRECT"),
+    ipv4.replace("--sport 35285", "--sport 35286"),
+    ipv4.replace("--to-source :53", "--to-source :54"),
+    ipv4.replace(/^:DOCKER_OUTPUT .*\n/m, ""),
+    ipv4.replace(/^:DOCKER_POSTROUTING .*\n/m, ""),
+  ]) {
+    expect(changed).not.toBe(ipv4);
+    expect(() =>
+      verifyFcHostFirewall({ ipv4: changed, ipv6 }, firewallPort),
+    ).toThrow();
+  }
+});
+
+test("FC qualification reads both namespace sysctls and complete host firewall saves", async () => {
+  const { existsSync } = await import("node:fs");
+  const { ipv4, ipv6 } = await readFcFirewall();
   const root = await mkdtemp(
     join(process.cwd(), "var/mcp-platform-composition/fc-net-"),
   );
   const calls: string[][] = [];
   let badNamespace = false,
     badSysctl = false,
-    dockerDns = false;
+    save = ipv4;
   class FcProbe extends Engine {
     override async call(args: string[]) {
       calls.push(args);
@@ -3177,53 +3099,30 @@ test("FC qualification reads both actual namespace sysctls and production chains
           badNamespace && args[1] === "host" ? "net:[456]\n" : "net:[123]\n",
         );
       if (args[2] === "/bin/cat") return Buffer.from(badSysctl ? "0\n" : "1\n");
-      if (args[2] === "/usr/sbin/iptables") {
-        const chain = args[6]!;
-        if (dockerDns) {
-          const actual: Record<string, string> = dockerDnsFirewall(
-            fcHostFirewall(26000),
-          );
-          const output = actual[chain];
-          if (output === undefined) throw Error("unexpected DNS chain");
-          return Buffer.from(output);
-        }
-        return Buffer.from(
-          [`-P ${chain} ACCEPT`, ...fcHostFirewall(26000)[chain]!].join("\n") +
-            "\n",
-        );
-      }
+      if (args[2] === "/usr/sbin/iptables-save") return Buffer.from(save);
+      if (args[2] === "/usr/sbin/ip6tables-save") return Buffer.from(ipv6);
       throw new Error("unexpected FC qualification command");
     }
   }
   try {
     const engine = new FcProbe(
-      { backend: "firecracker", registryPort: 26000 } as Inputs,
+      { backend: "firecracker", registryPort: firewallPort } as Inputs,
       root,
       "controlled",
     );
     engine.guardIds.set("coordinator", "guard");
     await engine.qualifyFcHost("host");
     expect(calls.filter((args) => args[2] === "/bin/cat")).toHaveLength(4);
-    expect(
-      calls.filter((args) => args[2] === "/usr/sbin/iptables"),
-    ).toHaveLength(4);
-    calls.length = 0;
-    dockerDns = true;
-    await engine.qualifyFcHost("host");
-    expect(
-      calls
-        .filter((args) => args[2] === "/usr/sbin/iptables")
-        .map((args) => args.slice(4)),
-    ).toEqual([
-      ["filter", "-S", "INPUT"],
-      ["filter", "-S", "FORWARD"],
-      ["nat", "-S", "PREROUTING"],
-      ["nat", "-S", "POSTROUTING"],
-      ["nat", "-S", "OUTPUT"],
-      ["nat", "-S", "DOCKER_OUTPUT"],
-      ["nat", "-S", "DOCKER_POSTROUTING"],
+    expect(calls.filter((args) => args[2]?.endsWith("tables-save"))).toEqual([
+      ["exec", "host", "/usr/sbin/iptables-save"],
+      ...(existsSync("/proc/sys/net/ipv6")
+        ? [["exec", "host", "/usr/sbin/ip6tables-save"]]
+        : []),
     ]);
-    dockerDns = false;
+    save = withoutDockerDns(ipv4);
+    await engine.qualifyFcHost("host");
+    save = ipv4.replace("--ctstate DNAT", "--ctstate NEW");
+    await expect(engine.qualifyFcHost("host")).rejects.toThrow();
     badNamespace = true;
     await expect(engine.qualifyFcHost("host")).rejects.toThrow(
       "fc_host_namespace",

@@ -193,195 +193,189 @@ type NativeHostTls = {
   serverCertificate: Pin;
 };
 
-// Match the fixed production host_startup rules in net.rs. Per-VM SNAT
-// rules live in each VM's own netns and must not appear in these chains.
-export function fcHostFirewall(port: number): Record<string, string[]> {
-  const pool = "10.200.0.0/16";
-  const rule = (
-    chain: string,
-    match: string,
-    action: string,
-    comment: string,
-  ) => `-A ${chain} ${match} -j ${action} -m comment --comment ${comment}`;
-  const input = (protocol: string, p: number, comment: string) =>
-    rule("INPUT", `-s ${pool} -p ${protocol} --dport ${p}`, "ACCEPT", comment);
-  const redirect = (
-    i: string,
-    protocol: string,
-    p: number,
-    to: number,
-    comment: string,
-    dest = "",
-  ) =>
-    rule(
-      "PREROUTING",
-      `-i ${i} -p ${protocol} ${dest} --dport ${p}`,
-      `REDIRECT --to-port ${to}`,
-      comment,
+// Compare each chain in order. Table order and packet counters can change
+// between iptables-save probes. Reject extra tables, chains and rules.
+type Firewall = Record<string, Record<string, string[]>>;
+
+function verifySave(save: string, expected: Firewall) {
+  const tables = new Set(Object.keys(expected));
+  let table: string | undefined;
+  const chains = new Map<string, string[]>();
+  for (const line of save.split("\n")) {
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("*")) {
+      check(!table && tables.delete(line.slice(1)), "fc_firewall_table");
+      table = line.slice(1);
+      continue;
+    }
+    check(table, "fc_firewall_table");
+    if (line === "COMMIT") {
+      const policy = expected[table]!;
+      check(chains.size === Object.keys(policy).length, "fc_firewall_chains");
+      for (const [name, rules] of Object.entries(policy)) {
+        check(
+          JSON.stringify(chains.get(name)) === JSON.stringify(rules),
+          "fc_firewall_changed",
+        );
+      }
+      table = undefined;
+      chains.clear();
+      continue;
+    }
+    const declaration = /^:([^ ]+) (ACCEPT|-) \[\d+:\d+\]$/.exec(line);
+    if (declaration) {
+      const name = declaration[1]!;
+      check(!chains.has(name), "fc_firewall_chains");
+      chains.set(name, [declaration[2]!]);
+      continue;
+    }
+    const rule = /^-A ([^ ]+) (.+)$/.exec(line);
+    const chain = rule && chains.get(rule[1]!);
+    check(rule && chain, "fc_firewall_rule");
+    chain.push(
+      rule[2]!.replace(
+        '--comment "engram-guest-isolation"',
+        "--comment engram-guest-isolation",
+      ),
     );
+  }
+  check(!table && tables.size === 0, "fc_firewall_incomplete");
+}
+
+// Docker can add DNS to the shared namespace. Only the two paired
+// loopback ports vary. Verify both directions and both hooks.
+function dockerDns(save: string): Firewall[string] {
+  if (!/^:DOCKER_OUTPUT /m.test(save))
+    return { OUTPUT: ["ACCEPT"], POSTROUTING: ["ACCEPT"] };
+  const targets = [
+    ...save.matchAll(
+      /^-A DOCKER_OUTPUT .* --to-destination 127\.0\.0\.11:([1-9]\d{0,4})$/gm,
+    ),
+  ];
+  check(
+    targets.length === 2 && targets.every((m) => Number(m[1]) <= 65535),
+    "fc_dns_port",
+  );
+  const protocols = ["tcp", "udp"];
   return {
-    INPUT: [
-      input("tcp", port + 3, "engram-guest-gateway-input"),
-      input("tcp", port + 2, "engram-proxy-dns-input"),
-      input("udp", port + 2, "engram-proxy-dns-input"),
-      input("tcp", port + 1, "engram-proxy-input"),
-      rule(
-        "INPUT",
-        `-s ${pool} -m conntrack --ctstate ESTABLISHED,RELATED`,
-        "ACCEPT",
-        "engram-host-input-established",
-      ),
-      rule("INPUT", `-s ${pool}`, "DROP", "engram-host-input"),
-    ],
-    FORWARD: [
-      rule("FORWARD", `-s ${pool} -d ${pool}`, "DROP", "engram-isolate-vm-vm"),
-      ...[
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "169.254.0.0/16",
-        "127.0.0.0/8",
-      ].map((net) =>
-        rule("FORWARD", `-s ${pool} -d ${net}`, "DROP", "engram-host-lan"),
-      ),
-      rule("FORWARD", `-s ${pool}`, "DROP", "engram-default-deny"),
-    ],
-    PREROUTING: [
-      ...["vh-engr-+", "tap-engr-+"].map((i) =>
-        redirect(
-          i,
-          "tcp",
-          80,
-          port + 3,
-          "engram-guest-gateway-redirect",
-          "-d 169.254.169.254/32",
-        ),
-      ),
-      ...["tap-engr-+", "vh-engr-+"].map((i) =>
-        redirect(i, "tcp", 443, port + 1, "engram-proxy-redirect"),
-      ),
-      ...["udp", "tcp"].flatMap((proto) =>
-        ["tap-engr-+", "vh-engr-+"].map((i) =>
-          redirect(i, proto, 53, port + 2, "engram-dns-redirect"),
-        ),
+    OUTPUT: ["ACCEPT", "-d 127.0.0.11/32 -j DOCKER_OUTPUT"],
+    POSTROUTING: ["ACCEPT", "-d 127.0.0.11/32 -j DOCKER_POSTROUTING"],
+    DOCKER_OUTPUT: [
+      "-",
+      ...protocols.map(
+        (p, i) =>
+          `-d 127.0.0.11/32 -p ${p} -m ${p} --dport 53 -j DNAT --to-destination 127.0.0.11:${targets[i]![1]}`,
       ),
     ],
-    POSTROUTING: [
-      rule(
-        "POSTROUTING",
-        `-s ${pool} ! -d ${pool}`,
-        "MASQUERADE",
-        "engram-masq",
+    DOCKER_POSTROUTING: [
+      "-",
+      ...protocols.map(
+        (p, i) =>
+          `-s 127.0.0.11/32 -p ${p} -m ${p} --sport ${targets[i]![1]} -j SNAT --to-source :53`,
       ),
     ],
   };
 }
-function firewallFields(line: string): Record<string, string> {
-  const tokens = line.match(/"[^"\r\n]*"|[^\s]+/g) ?? [];
-  const fields: Record<string, string> = {};
-  let negate = false;
-  for (let i = 0; i < tokens.length; i++) {
-    let key = tokens[i]!;
-    if (key === "!") {
-      check(!negate, "fc_firewall_rule");
-      negate = true;
-      continue;
-    }
-    const value = tokens[++i]?.replace(/^"|"$/g, "");
-    check((value && !negate) || (value && key === "-d"), "fc_firewall_rule");
-    if (key === "-m") {
-      check(
-        ["comment", "tcp", "udp", "conntrack"].includes(value!),
-        "fc_firewall_rule",
-      );
-      continue;
-    }
-    if (key === "--to-ports") key = "--to-port";
-    check(
-      [
-        "-A",
-        "-s",
-        "-d",
-        "-i",
-        "-p",
-        "--dport",
-        "--sport",
-        "--to-destination",
-        "--to-source",
-        "-j",
-        "--to-port",
-        "--ctstate",
-        "--comment",
-      ].includes(key),
-      "fc_firewall_rule",
-    );
-    if (negate) key = "!" + key;
-    check(!(key in fields), "fc_firewall_rule");
-    fields[key] =
-      key === "--ctstate" ? value!.split(",").sort().join(",") : value!;
-    negate = false;
-  }
-  check(!negate, "fc_firewall_rule");
-  return fields;
-}
-function firewallRule(line: string): string {
-  return JSON.stringify(Object.entries(firewallFields(line)).sort());
-}
-function hasDockerDns(output: string): boolean {
-  const first = output.trim().split("\n")[1];
-  return (
-    first !== undefined &&
-    firewallRule(first) ===
-      firewallRule("-A POSTROUTING -d 127.0.0.11/32 -j DOCKER_POSTROUTING")
-  );
-}
+
+// Check the production policy in net/guest_policy.rs for a host without
+// an OTLP listener. Per-VM SNAT belongs in the VM's own namespace.
 export function verifyFcHostFirewall(
-  actual: Record<string, string>,
+  actual: { ipv4: string; ipv6?: string },
   port: number,
 ) {
-  const expected = fcHostFirewall(port);
-  if (hasDockerDns(actual.POSTROUTING ?? "")) {
-    const output = actual.DOCKER_OUTPUT?.trim().split("\n") ?? [];
-    const ports = ["tcp", "udp"].map((protocol, index) => {
-      const target = firewallFields(output[index + 1] ?? "")[
-        "--to-destination"
-      ];
-      const match = /^127\.0\.0\.11:([1-9][0-9]{0,4})$/.exec(target ?? "");
-      check(match && Number(match[1]) <= 65535, "fc_dns_port");
-      return { protocol, port: match[1]! };
+  const interfaces = ["tap-engr-+", "vh-engr-+"];
+  const hook = (name: string) => [
+    "ACCEPT",
+    `-m comment --comment engram-guest-isolation -j ENGRAM-GUEST-${name}`,
+  ];
+  const redirects = [
+    { protocol: "tcp", original: 443, listener: port + 1 },
+    { protocol: "udp", original: 53, listener: port + 2 },
+    { protocol: "tcp", original: 53, listener: port + 2 },
+    {
+      protocol: "tcp",
+      original: 80,
+      listener: port + 3,
+      dst: "169.254.169.254",
+    },
+  ];
+  const input = (action: "RETURN" | "ACCEPT") => [
+    "-",
+    ...interfaces.flatMap((i) => [
+      `-i ${i} -m conntrack --ctstate RELATED,ESTABLISHED -j ${action}`,
+      ...redirects.map(
+        ({ protocol, original, listener, dst }) =>
+          `-i ${i} -p ${protocol} -m ${protocol} --dport ${listener} -m conntrack --ctstate DNAT${dst ? " --ctorigdst " + dst : ""} --ctorigdstport ${original} -j ${action}`,
+      ),
+      `-i ${i} -j DROP`,
+    ]),
+  ];
+  const ingress = interfaces.map((i) => `-i ${i} -j DROP`);
+  const egress = interfaces.map((i) => `-o ${i} -j DROP`);
+  const transit = ["-", ...ingress, ...egress];
+  verifySave(actual.ipv4, {
+    raw: {
+      PREROUTING: hook("RAW"),
+      OUTPUT: ["ACCEPT"],
+      "ENGRAM-GUEST-RAW": [
+        "-",
+        ...interfaces.flatMap((i) => [
+          `-d 127.0.0.0/8 -i ${i} -j DROP`,
+          `-i ${i} -m addrtype --dst-type BROADCAST -j DROP`,
+          `-i ${i} -m addrtype --dst-type MULTICAST -j DROP`,
+          `-i ${i} -m rpfilter --invert -j DROP`,
+        ]),
+      ],
+    },
+    nat: {
+      PREROUTING: hook("NAT"),
+      INPUT: ["ACCEPT"],
+      ...dockerDns(actual.ipv4),
+      "ENGRAM-GUEST-NAT": [
+        "-",
+        ...interfaces.flatMap((i) =>
+          redirects.map(
+            ({ protocol, original, listener, dst }) =>
+              `${dst ? "-d " + dst + "/32 " : ""}-i ${i} -p ${protocol} -m ${protocol} --dport ${original} -j REDIRECT --to-ports ${listener}`,
+          ),
+        ),
+      ],
+    },
+    mangle: {
+      PREROUTING: ["ACCEPT"],
+      INPUT: hook("LOCAL"),
+      FORWARD: hook("TRANSIT"),
+      OUTPUT: ["ACCEPT"],
+      POSTROUTING: ["ACCEPT"],
+      "ENGRAM-GUEST-LOCAL": input("RETURN"),
+      "ENGRAM-GUEST-TRANSIT": transit,
+    },
+    filter: {
+      INPUT: hook("INPUT"),
+      FORWARD: hook("FORWARD"),
+      OUTPUT: ["ACCEPT"],
+      "ENGRAM-GUEST-INPUT": input("ACCEPT"),
+      "ENGRAM-GUEST-FORWARD": transit,
+    },
+  });
+  if (actual.ipv6 !== undefined)
+    verifySave(actual.ipv6, {
+      raw: {
+        PREROUTING: hook("RAW"),
+        OUTPUT: ["ACCEPT"],
+        "ENGRAM-GUEST-RAW": ["-", ...ingress],
+      },
+      mangle: {
+        PREROUTING: ["ACCEPT"],
+        INPUT: ["ACCEPT"],
+        FORWARD: hook("TRANSIT"),
+        OUTPUT: ["ACCEPT"],
+        POSTROUTING: ["ACCEPT"],
+        "ENGRAM-GUEST-TRANSIT": ["-", ...egress],
+      },
     });
-    expected.POSTROUTING!.unshift(
-      "-A POSTROUTING -d 127.0.0.11/32 -j DOCKER_POSTROUTING",
-    );
-    expected.OUTPUT = ["-A OUTPUT -d 127.0.0.11/32 -j DOCKER_OUTPUT"];
-    expected.DOCKER_OUTPUT = ports.map(
-      ({ protocol, port }) =>
-        `-A DOCKER_OUTPUT -d 127.0.0.11/32 -p ${protocol} --dport 53 -j DNAT --to-destination 127.0.0.11:${port}`,
-    );
-    expected.DOCKER_POSTROUTING = ports.map(
-      ({ protocol, port }) =>
-        `-A DOCKER_POSTROUTING -s 127.0.0.11/32 -p ${protocol} --sport ${port} -j SNAT --to-source :53`,
-    );
-  }
-  check(
-    Object.keys(actual).sort().join(",") ===
-      Object.keys(expected).sort().join(","),
-    "fc_firewall_chains",
-  );
-  for (const [chain, lines] of Object.entries(expected)) {
-    const current = actual[chain]!.trim().split("\n");
-    check(
-      current.shift() ===
-        (chain.startsWith("DOCKER_") ? `-N ${chain}` : `-P ${chain} ACCEPT`),
-      "fc_firewall_policy",
-    );
-    check(
-      JSON.stringify(current.map(firewallRule)) ===
-        JSON.stringify(lines.map(firewallRule)),
-      "fc_firewall_changed",
-    );
-  }
 }
+
 export const fcGuardSysctls = (
   backend: Inputs["backend"],
   role: string,
@@ -400,20 +394,17 @@ export class Engine {
   private nativeNetworkId: string | undefined;
   private nativeNetworkName: string | undefined;
   private nativeLink:
-    | (NativeRoute & { subnet: string; mac: string })
-    | undefined;
+    (NativeRoute & { subnet: string; mac: string }) | undefined;
   readonly guardIds = new Map<GuardRole, string>();
   private readonly generation = randomBytes(16).toString("hex");
   private baseline: string | undefined;
   private configState:
-    | Awaited<ReturnType<typeof validateEngineConfig>>
-    | undefined;
+    Awaited<ReturnType<typeof validateEngineConfig>> | undefined;
   private socketState: { ino: number; dev: number } | undefined;
   private resolver: Pin | undefined;
   private resolverVolume: string | undefined;
   private nativeHostProjection:
-    | { volume: string; identity: string }
-    | undefined;
+    { volume: string; identity: string } | undefined;
   private readonly specifications = new Map<
     string,
     {
@@ -1626,32 +1617,21 @@ export class Engine {
           ).toString() === "1\n",
           "fc_host_sysctl",
         );
-    const actual: Record<string, string> = {};
-    for (const chain of ["INPUT", "FORWARD", "PREROUTING", "POSTROUTING"])
-      actual[chain] = (
-        await this.call([
-          "exec",
-          id,
-          "/usr/sbin/iptables",
-          "-t",
-          ["INPUT", "FORWARD"].includes(chain) ? "filter" : "nat",
-          "-S",
-          chain,
-        ])
-      ).toString();
-    if (hasDockerDns(actual.POSTROUTING!))
-      for (const chain of ["OUTPUT", "DOCKER_OUTPUT", "DOCKER_POSTROUTING"])
-        actual[chain] = (
-          await this.call([
-            "exec",
-            id,
-            "/usr/sbin/iptables",
-            "-t",
-            "nat",
-            "-S",
-            chain,
-          ])
-        ).toString();
+    const save = async (binary: string) =>
+      (await this.call(["exec", id, "/usr/sbin/" + binary])).toString();
+    // The native runner and the host agent use the same kernel. Match
+    // the host's IPv6 capability check and fail on probe errors.
+    const ipv6 = await lstat("/proc/sys/net/ipv6").then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
+    );
+    const actual = {
+      ipv4: await save("iptables-save"),
+      ...(ipv6 ? { ipv6: await save("ip6tables-save") } : {}),
+    };
     verifyFcHostFirewall(actual, this.inputs.registryPort);
     await put(
       join(

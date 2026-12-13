@@ -1,0 +1,90 @@
+*mangle
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:ENGRAM-GUEST-LOCAL - [0:0]
+:ENGRAM-GUEST-TRANSIT - [0:0]
+-A INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-LOCAL
+-A FORWARD -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-TRANSIT
+-A ENGRAM-GUEST-LOCAL -i tap-engr-+ -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A ENGRAM-GUEST-LOCAL -i tap-engr-+ -p tcp -m tcp --dport 30001 -m conntrack --ctstate DNAT --ctorigdstport 443 -j RETURN
+-A ENGRAM-GUEST-LOCAL -i tap-engr-+ -p udp -m udp --dport 30002 -m conntrack --ctstate DNAT --ctorigdstport 53 -j RETURN
+-A ENGRAM-GUEST-LOCAL -i tap-engr-+ -p tcp -m tcp --dport 30002 -m conntrack --ctstate DNAT --ctorigdstport 53 -j RETURN
+-A ENGRAM-GUEST-LOCAL -i tap-engr-+ -p tcp -m tcp --dport 30003 -m conntrack --ctstate DNAT --ctorigdst 169.254.169.254 --ctorigdstport 80 -j RETURN
+-A ENGRAM-GUEST-LOCAL -i tap-engr-+ -j DROP
+-A ENGRAM-GUEST-LOCAL -i vh-engr-+ -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A ENGRAM-GUEST-LOCAL -i vh-engr-+ -p tcp -m tcp --dport 30001 -m conntrack --ctstate DNAT --ctorigdstport 443 -j RETURN
+-A ENGRAM-GUEST-LOCAL -i vh-engr-+ -p udp -m udp --dport 30002 -m conntrack --ctstate DNAT --ctorigdstport 53 -j RETURN
+-A ENGRAM-GUEST-LOCAL -i vh-engr-+ -p tcp -m tcp --dport 30002 -m conntrack --ctstate DNAT --ctorigdstport 53 -j RETURN
+-A ENGRAM-GUEST-LOCAL -i vh-engr-+ -p tcp -m tcp --dport 30003 -m conntrack --ctstate DNAT --ctorigdst 169.254.169.254 --ctorigdstport 80 -j RETURN
+-A ENGRAM-GUEST-LOCAL -i vh-engr-+ -j DROP
+-A ENGRAM-GUEST-TRANSIT -i tap-engr-+ -j DROP
+-A ENGRAM-GUEST-TRANSIT -i vh-engr-+ -j DROP
+-A ENGRAM-GUEST-TRANSIT -o tap-engr-+ -j DROP
+-A ENGRAM-GUEST-TRANSIT -o vh-engr-+ -j DROP
+COMMIT
+*raw
+:PREROUTING ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:ENGRAM-GUEST-RAW - [0:0]
+-A PREROUTING -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-RAW
+-A ENGRAM-GUEST-RAW -d 127.0.0.0/8 -i tap-engr-+ -j DROP
+-A ENGRAM-GUEST-RAW -i tap-engr-+ -m addrtype --dst-type BROADCAST -j DROP
+-A ENGRAM-GUEST-RAW -i tap-engr-+ -m addrtype --dst-type MULTICAST -j DROP
+-A ENGRAM-GUEST-RAW -i tap-engr-+ -m rpfilter --invert -j DROP
+-A ENGRAM-GUEST-RAW -d 127.0.0.0/8 -i vh-engr-+ -j DROP
+-A ENGRAM-GUEST-RAW -i vh-engr-+ -m addrtype --dst-type BROADCAST -j DROP
+-A ENGRAM-GUEST-RAW -i vh-engr-+ -m addrtype --dst-type MULTICAST -j DROP
+-A ENGRAM-GUEST-RAW -i vh-engr-+ -m rpfilter --invert -j DROP
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:ENGRAM-GUEST-FORWARD - [0:0]
+:ENGRAM-GUEST-INPUT - [0:0]
+-A INPUT -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-INPUT
+-A FORWARD -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-FORWARD
+-A ENGRAM-GUEST-FORWARD -i tap-engr-+ -j DROP
+-A ENGRAM-GUEST-FORWARD -i vh-engr-+ -j DROP
+-A ENGRAM-GUEST-FORWARD -o tap-engr-+ -j DROP
+-A ENGRAM-GUEST-FORWARD -o vh-engr-+ -j DROP
+-A ENGRAM-GUEST-INPUT -i tap-engr-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i tap-engr-+ -p tcp -m tcp --dport 30001 -m conntrack --ctstate DNAT --ctorigdstport 443 -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i tap-engr-+ -p udp -m udp --dport 30002 -m conntrack --ctstate DNAT --ctorigdstport 53 -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i tap-engr-+ -p tcp -m tcp --dport 30002 -m conntrack --ctstate DNAT --ctorigdstport 53 -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i tap-engr-+ -p tcp -m tcp --dport 30003 -m conntrack --ctstate DNAT --ctorigdst 169.254.169.254 --ctorigdstport 80 -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i tap-engr-+ -j DROP
+-A ENGRAM-GUEST-INPUT -i vh-engr-+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i vh-engr-+ -p tcp -m tcp --dport 30001 -m conntrack --ctstate DNAT --ctorigdstport 443 -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i vh-engr-+ -p udp -m udp --dport 30002 -m conntrack --ctstate DNAT --ctorigdstport 53 -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i vh-engr-+ -p tcp -m tcp --dport 30002 -m conntrack --ctstate DNAT --ctorigdstport 53 -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i vh-engr-+ -p tcp -m tcp --dport 30003 -m conntrack --ctstate DNAT --ctorigdst 169.254.169.254 --ctorigdstport 80 -j ACCEPT
+-A ENGRAM-GUEST-INPUT -i vh-engr-+ -j DROP
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:DOCKER_OUTPUT - [0:0]
+:DOCKER_POSTROUTING - [0:0]
+:ENGRAM-GUEST-NAT - [0:0]
+-A PREROUTING -m comment --comment engram-guest-isolation -j ENGRAM-GUEST-NAT
+-A OUTPUT -d 127.0.0.11/32 -j DOCKER_OUTPUT
+-A POSTROUTING -d 127.0.0.11/32 -j DOCKER_POSTROUTING
+-A DOCKER_OUTPUT -d 127.0.0.11/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.11:35285
+-A DOCKER_OUTPUT -d 127.0.0.11/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.11:52990
+-A DOCKER_POSTROUTING -s 127.0.0.11/32 -p tcp -m tcp --sport 35285 -j SNAT --to-source :53
+-A DOCKER_POSTROUTING -s 127.0.0.11/32 -p udp -m udp --sport 52990 -j SNAT --to-source :53
+-A ENGRAM-GUEST-NAT -i tap-engr-+ -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 30001
+-A ENGRAM-GUEST-NAT -i tap-engr-+ -p udp -m udp --dport 53 -j REDIRECT --to-ports 30002
+-A ENGRAM-GUEST-NAT -i tap-engr-+ -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 30002
+-A ENGRAM-GUEST-NAT -d 169.254.169.254/32 -i tap-engr-+ -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 30003
+-A ENGRAM-GUEST-NAT -i vh-engr-+ -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 30001
+-A ENGRAM-GUEST-NAT -i vh-engr-+ -p udp -m udp --dport 53 -j REDIRECT --to-ports 30002
+-A ENGRAM-GUEST-NAT -i vh-engr-+ -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 30002
+-A ENGRAM-GUEST-NAT -d 169.254.169.254/32 -i vh-engr-+ -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 30003
+COMMIT
