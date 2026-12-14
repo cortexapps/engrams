@@ -776,8 +776,8 @@ process is a shell fixture. The pinned client probe tests real harness
 protocol behavior separately.
 
 The live VZ egress test passed locally with the staged test image. The
-Linux Firecracker test passed cross-target Clippy. The KVM run remains
-a release requirement. Both targets already run in the VM lanes.
+Firecracker proxy test passed on Linux with KVM in 3.47 seconds. Both
+checks use existing VM boots. The test time includes the checkpoint.
 
 ### Discovery and authoring
 
@@ -819,7 +819,7 @@ requirement. A tool inventory does not prove OAuth compatibility.
    Exclude credentials, arguments and bodies. Remove the write switch
    only after the rollback window closes.
 
-Implementation chain through authoring: `cab98247f`, `09dadecbf`,
+The implementation commits are `cab98247f`, `09dadecbf`,
 `a4c32faf7`, `c00d4a144`, `da0ed61db`, `dd99ac61b`, `b1c64cc60`,
-`e59e423c2`. Record the built-in release commit and canary evidence
+`e59e423c2`, `285bdbb22` and `4810311db`. Record the canary evidence
 before acceptance.
