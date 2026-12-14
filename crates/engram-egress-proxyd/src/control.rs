@@ -71,6 +71,9 @@ async fn serve_conn(
                 FromProxyd::HelloAck(state.hello.clone())
             }
             ToProxyd::SyncPolicies(policies) => sync_policies(&state, policies),
+            ToProxyd::ApplyPolicy(policy) if policy.requires_mcp_enforcement() => {
+                FromProxyd::Err("unsupported MCP policy".into())
+            }
             ToProxyd::ApplyPolicy(policy) => match register_policy(&state.registry, *policy) {
                 Ok(()) => FromProxyd::Ok,
                 Err(e) => FromProxyd::Err(format!("translate egress policy: {e}")),
@@ -134,6 +137,9 @@ fn sync_policies(
     state: &ControlState,
     policies: Vec<engram_core::types::egress::SessionEgressPolicy>,
 ) -> FromProxyd {
+    if policies.iter().any(|p| p.requires_mcp_enforcement()) {
+        return FromProxyd::Err("unsupported MCP policy".into());
+    }
     let mut keep = std::collections::HashSet::with_capacity(policies.len());
     let mut failed = 0usize;
     let mut applied = 0usize;
@@ -360,6 +366,8 @@ mod tests {
 
     fn policy(session_id: SessionId, ip: Ipv4Addr) -> SessionEgressPolicy {
         SessionEgressPolicy {
+            mcp_injects: vec![],
+            gates: vec![],
             session_id,
             sandbox_id: SandboxId::new(),
             guest_ip: ip,
@@ -391,6 +399,21 @@ mod tests {
                 coord_url: "http://coord".into(),
             },
         }
+    }
+
+    #[test]
+    fn unsupported_mcp_replay_preserves_the_live_registry() {
+        let state = state();
+        let ip = Ipv4Addr::new(10, 200, 0, 2);
+        register_policy(&state.registry, policy(SessionId::new(), ip)).unwrap();
+        let mut unsupported = policy(SessionId::new(), Ipv4Addr::new(10, 200, 0, 3));
+        unsupported.gates.push(Default::default());
+        assert!(matches!(
+            sync_policies(&state, vec![unsupported]),
+            FromProxyd::Err(_)
+        ));
+        assert!(state.registry.lookup(ip).is_some());
+        assert_eq!(state.registry.live_count(), 1);
     }
 
     #[test]

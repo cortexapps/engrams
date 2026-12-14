@@ -56,7 +56,7 @@ pub(crate) fn take(
         return Ok(None);
     };
     let mut values = BTreeMap::new();
-    for (index, inject) in policy.injects.iter().enumerate() {
+    for (index, inject) in policy.all_injects().enumerate() {
         let Some(key) = &inject.session_value else {
             continue;
         };
@@ -86,12 +86,13 @@ pub(crate) fn take(
         }
         engram_egress_proxy::inject::check_static_header_name(&inject.header_name)
             .map_err(|e| bad(format!("{field}: {e}")))?;
-        if let Some(other) = policy
-            .injects
-            .iter()
-            .enumerate()
-            .position(|(i, other)| i != index && sets_same_header(inject, other))
-        {
+        if let Some(other) = policy.all_injects().enumerate().position(|(i, other)| {
+            i != index
+                && sets_same_header(inject, other)
+                && (inject.mcp_tool.is_empty()
+                    || other.mcp_tool.is_empty()
+                    || other.session_value != inject.session_value)
+        }) {
             return Err(bad(format!(
                 "{field} sets header `{}` for a host that injects[{other}] also sets it \
                  for; the proxy would refuse every such request",
@@ -192,6 +193,7 @@ mod tests {
 
     fn inject(hosts: &[&str], name: &str) -> IntegrationInject {
         IntegrationInject {
+            mcp_tool: String::new(),
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             header_name: name.into(),
             header_template: "{}".into(),
@@ -235,6 +237,23 @@ mod tests {
             Err(ApiError::BadRequest(message)) => message,
             other => panic!("expected BadRequest, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_session_value_is_sealed_once_for_multiple_tools() {
+        let mut policy = policy(vec![]);
+        for tool in ["list", "read"] {
+            let mut rule = inject(&["mcp.example.test"], "Authorization");
+            rule.mcp_tool = tool.into();
+            rule.path_globs = vec!["/mcp".into()];
+            policy.mcp_injects.push(rule);
+        }
+        let mut map = secrets(&[("GIT_AUTH", "Bearer fixture")]);
+        let values = take(Some(&policy), &mut map).unwrap().unwrap();
+        assert_eq!(values.get("GIT_AUTH"), Some("Bearer fixture"));
+        assert!(!map.unwrap_or_default().contains_key("GIT_AUTH"));
+        policy.mcp_injects[1].session_value = Some("OTHER".into());
+        assert!(take_err(&policy, "fixture").contains("sets header"));
     }
 
     #[test]
