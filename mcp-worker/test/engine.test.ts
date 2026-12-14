@@ -50,6 +50,94 @@ for (const version of ["2026-07-28", "2025-11-25", "2025-06-18"] as const)
           fixture.requests.find((r) => r.method === "tools/call")?.sessionId,
         );
     });
+for (const version of ["2026-07-28", "2025-11-25"] as const) {
+  test(`only tool methods run when a server advertises more capabilities (${version})`, async (t) => {
+    const fixture = await startMcpFixture({
+      version,
+      capabilities: {
+        tools: { listChanged: true },
+        prompts: { listChanged: true },
+        resources: { subscribe: true },
+        logging: {},
+        extensions: { "example.org/extra": {} },
+      },
+    });
+    t.after(() => fixture.close());
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      for (const name of ["authorization", "api-key", "x-api-key", "cookie"])
+        assert.equal(headers.has(name), false);
+      return fixture.fetch(input, init);
+    };
+    const endpoint = fixture.url;
+    const tools = await runOperation(
+      { kind: "discover", endpoint },
+      fetch,
+      AbortSignal.timeout(10000),
+    );
+    assert.ok(Array.isArray(tools));
+    assert.deepEqual(
+      tools.map((tool) => tool.name),
+      ["read_counter", "write_counter"],
+    );
+    const result = await runOperation(
+      {
+        kind: "execute",
+        endpoint,
+        tool: "read_counter",
+        arguments: {},
+        inputSchema: tools[0].inputSchema,
+        argumentConstraintDocuments: [],
+        classification: "read",
+      },
+      fetch,
+      AbortSignal.timeout(10000),
+    );
+    assert.ok(
+      typeof result === "object" && result !== null && "outcome" in result,
+    );
+    assert.equal(result.outcome, "succeeded");
+    const setup =
+      version === "2026-07-28"
+        ? ["server/discover"]
+        : ["server/discover", "initialize", "notifications/initialized"];
+    assert.deepEqual(
+      fixture.requests.map((r) => r.method),
+      [...setup, "tools/list", "tools/list", ...setup, "tools/call"],
+    );
+    assert.equal(fixture.reads, 1);
+    assert.equal(fixture.writes, 0);
+  });
+}
+test("a server without tools cannot receive tool requests", async (t) => {
+  const fixture = await startMcpFixture({
+    capabilities: { resources: {}, prompts: {} },
+  });
+  t.after(() => fixture.close());
+  await assert.rejects(
+    runOperation(
+      { kind: "discover", endpoint: fixture.url },
+      fixture.fetch,
+      AbortSignal.timeout(10000),
+    ),
+    /discovery_failed/,
+  );
+  const result = await runOperation(
+    execute(fixture.url),
+    fixture.fetch,
+    AbortSignal.timeout(10000),
+  );
+  assert.deepEqual(result, {
+    outcome: "failed",
+    delivery: "unavailable",
+    reason: "upstream_failure",
+  });
+  assert.equal(
+    fixture.requests.some((r) => r.method.startsWith("tools/")),
+    false,
+  );
+});
+
 for (const version of ["2025-11-25", "2025-06-18", "2026-07-28"] as const)
   test(`worker releases only its authenticated legacy session ${version}`, async (t) => {
     const fixture = await startMcpFixture({

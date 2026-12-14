@@ -173,11 +173,8 @@ export async function runOperation(
     const version = client.getNegotiatedProtocolVersion();
     if (!PROTOCOL_VERSIONS.some((v) => v === version))
       throw Error("protocol_denied");
-    const capabilities = client.getServerCapabilities();
-    if (
-      !capabilities?.tools ||
-      Object.keys(capabilities).some((k) => !["tools"].includes(k))
-    )
+    // Servers can advertise other features. Only scopedFetch authorizes RPCs.
+    if (!object(client.getServerCapabilities()?.tools))
       throw Error("capability_denied");
     if (operation.kind === "discover") {
       const tools: UpstreamTool[] = [];

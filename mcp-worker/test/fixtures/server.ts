@@ -17,6 +17,7 @@ export type FixtureResponse =
   | "resource_link"
   | "error";
 export interface FixtureOptions {
+  capabilities?: Record<string, unknown>;
   version?: FixtureVersion;
   reply?: "json" | "sse";
   response?: FixtureResponse;
@@ -234,7 +235,7 @@ export async function startMcpFixture(options: FixtureOptions = {}) {
       res.setHeader("mcp-session-id", id);
       sendResult(res, message, {
         protocolVersion: version,
-        capabilities: { tools: { listChanged: true } },
+        capabilities: options.capabilities ?? { tools: { listChanged: true } },
         serverInfo: { name: "mcp-fixture", version: "1" },
       });
       return;
@@ -271,7 +272,7 @@ export async function startMcpFixture(options: FixtureOptions = {}) {
       case "server/discover":
         sendResult(res, message, {
           supportedVersions: [version],
-          capabilities: { tools: {} },
+          capabilities: options.capabilities ?? { tools: {} },
           _meta: {
             "io.modelcontextprotocol/serverInfo": {
               name: "mcp-fixture",
