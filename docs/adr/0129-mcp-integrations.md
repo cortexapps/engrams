@@ -766,3 +766,16 @@ Codex writes its provider and server tables to one private file. It sends
 the pinned client cannot express that selection. HTTP still has the host
 gate. A stdio server with a wildcard selection can show all its tools in
 Codex. Use exact names for that model guardrail. No relay runs in the guest.
+
+### VM validation
+
+The existing Firecracker proxy test and VZ egress test use one TLS fixture.
+The fixture checks public and authenticated lists, direct denials, allowed
+calls and a local stdio process with and without an outbound API call.
+It repeats the checks after a checkpoint in the same boot. The stdio
+process is a shell fixture. The pinned client probe tests real harness
+protocol behavior separately.
+
+The live VZ egress test passed locally with the staged test image. The
+Linux Firecracker test passed cross-target Clippy. The KVM run remains
+a release requirement. Both targets already run in the VM lanes.
