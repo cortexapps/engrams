@@ -718,8 +718,7 @@ fixture returned 404 for an expired HTTP session.
 - Codex accepts the TOML entries next to a custom Responses provider.
   Its app-server inventory included only the first page in this probe.
   `enabled_tools = ["echo"]` selected the tool. `["ech*"]` selected none.
-  Use exact stdio names with Codex. Reject unsupported filtered patterns
-  before launch. No relay is required for exact names.
+  Use exact stdio names for native filtering. No relay is required for exact names.
 - Codex probed OAuth metadata even on a server that accepted requests.
   Deny unrelated paths and allow the MCP client to continue. Neither
   client required interactive login. The probe does not exercise real
@@ -779,3 +778,16 @@ protocol behavior separately.
 The live VZ egress test passed locally with the staged test image. The
 Linux Firecracker test passed cross-target Clippy. The KVM run remains
 a release requirement. Both targets already run in the VM lanes.
+
+### Discovery and authoring
+
+Only administrators can start discovery. A draft must supply its own
+header values. Save the connector before using a managed credential.
+A profile identity cannot be used for sessionless discovery. The coordinator
+pins one public IPv4 address and prohibits redirects. The exchange has
+a 20 second deadline, a 2 MiB total response budget, a 16 page limit,
+and a 1024 tool limit. The editor treats only an explicit read-only hint
+as read access. An administrator reviews the proposed powers before save.
+
+Session Overview uses the task launch snapshot. It receives names and
+powers without server URLs, arguments, or environment values.

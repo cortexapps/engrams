@@ -426,6 +426,7 @@ export function SessionDetail() {
               >
                 <SheetTitle className="sr-only">Session work pane</SheetTitle>
                 <WorkPane
+                  mcpIntegrations={task?.mcpIntegrations}
                   sessionId={id}
                   taskId={taskId}
                   session={session}
@@ -510,6 +511,7 @@ export function SessionDetail() {
               className="min-w-0 overflow-hidden"
             >
               <WorkPane
+                mcpIntegrations={task?.mcpIntegrations}
                 sessionId={id}
                 taskId={taskId}
                 session={session}

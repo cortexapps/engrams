@@ -205,6 +205,7 @@ export interface WorkPaneProps {
   /** Owning task resolved by SessionDetail; null for orphan sessions. */
   taskId: string | null;
   /** The session row, for the Overview and Diagnostics views. */
+  mcpIntegrations?: import("../gen/engram/app/v1/task_pb").McpIntegration[];
   session: Session | undefined;
   /** The event stream for summaries, changes, the work dock, and diagnostics. */
   events: IndexedEvent[];
@@ -238,6 +239,7 @@ export interface WorkPaneProps {
 export function WorkPane({
   sessionId,
   taskId,
+  mcpIntegrations,
   session,
   events,
   profile,
@@ -458,7 +460,12 @@ export function WorkPane({
         )}
         {open && effectiveTab === "diagnostics" && (
           <div className="absolute inset-0 overflow-hidden">
-            <DiagnosticsPanel session={session} sessionId={sessionId} events={events} />
+            <DiagnosticsPanel
+              mcpIntegrations={mcpIntegrations}
+              session={session}
+              sessionId={sessionId}
+              events={events}
+            />
           </div>
         )}
       </div>

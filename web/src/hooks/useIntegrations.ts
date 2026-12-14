@@ -19,6 +19,7 @@ import {
   setMintCredential,
   uploadConnectorLogo,
   testConnector,
+  discoverMcpTools,
   setConnectorSettings,
   listConnections,
   createConnection,
@@ -120,6 +121,10 @@ export function useSetConnectorSettings() {
 /** Test a connector's credential (admin). Draft values test an about-to-be-saved
  * credential before sealing; empty tests the stored one. A federated connector
  * with the "profile" subject scope also needs `profileId`. Returns {ok, message}. */
+export function useDiscoverMcpTools() {
+  return useMutation(discoverMcpTools, { gcTime: 0, retry: false });
+}
+
 export function useTestConnector() {
   return useMutation(testConnector);
 }

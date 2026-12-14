@@ -91,8 +91,10 @@ export function derivePolicy(
       ? [...harnessEgress.allowHosts, ...harnessEgress.allowHostPatterns]
       : [];
 
-  const credentials: DerivedCredential[] = providers.map((p): DerivedCredential => {
+  const credentials: DerivedCredential[] = providers.flatMap((p): DerivedCredential | [] => {
     switch (p.view.credentialSource) {
+      case "none":
+        return [];
       case "mint":
         return {
           provider: p.view.provider,
