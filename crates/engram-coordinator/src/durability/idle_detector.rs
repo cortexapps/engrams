@@ -249,7 +249,7 @@ async fn nominate(
     c: &engram_core::traits::metadata::IdleScanCandidate,
     kind: IdleKind,
 ) {
-    if let Err(error) = crate::managed_boot::gate(state, c.session_id, false).await {
+    if let Err(error) = crate::admission::check_managed_boot(state, c.session_id, false).await {
         tracing::debug!(session_id=%c.session_id, error=%error, "idle nomination authority is closed");
         return;
     }
@@ -355,6 +355,8 @@ mod tests {
             created_at: Utc::now() - chrono::Duration::seconds(30_000),
             last_active_at: Utc::now() - chrono::Duration::seconds(30_000),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -405,6 +407,8 @@ mod tests {
             created_at: now - chrono::Duration::seconds(3_600),
             last_active_at: now - chrono::Duration::seconds(3_600),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,

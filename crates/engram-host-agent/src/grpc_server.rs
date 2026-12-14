@@ -121,11 +121,11 @@ impl HostServiceImpl {
     ///   — restore/start_agent/teardown-destroy); only the QUEUED-create
     ///   path rides the create_boot op. Sound: the session is brand new,
     ///   no competing executor can exist before its first op claim.
-    /// - the rung-1/2 ascent from the wire (`ensure_active` →
+    /// - the rung-1/2 ascent from the wire (`wake_session` →
     ///   `try_cancel_nominated_eviction` → `ascend_evicting_to_active`),
     ///   which un-pauses only after proving no op is running.
     /// - the admin in-place `pause`/`resume` debug endpoints
-    ///   (`api/admin.rs`) — operator tools, no lifecycle writes.
+    ///   (`durability/admin.rs`) — operator tools, no lifecycle writes.
     ///
     /// TODO(#543): flip 0 to reject once those paths migrate onto ops /
     /// fenced enqueues (the ADR 0079 divergence log records the deferral).
@@ -477,6 +477,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<FencedSandboxRequest>,
     ) -> Result<Response<SnapshotResponse>, Status> {
+        require_durability()?;
         let span = tracing::info_span!("host.snapshot");
         link_remote_parent(&span, &req);
         check_wire_version(&req)?;
@@ -501,6 +502,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<FencedSandboxRequest>,
     ) -> Result<Response<SnapshotResponse>, Status> {
+        require_durability()?;
         let span = tracing::info_span!("host.snapshot_hold");
         link_remote_parent(&span, &req);
         check_wire_version(&req)?;
@@ -525,6 +527,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<FencedSandboxRequest>,
     ) -> Result<Response<SnapshotBeginResponse>, Status> {
+        require_durability()?;
         let span = tracing::info_span!("host.snapshot_begin");
         link_remote_parent(&span, &req);
         check_wire_version(&req)?;
@@ -552,7 +555,10 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<MigrationFetchRequest>,
     ) -> Result<Response<Self::MigrationFetchStream>, Status> {
+        // A peer on the wrong wire version must receive the skew marker even
+        // when this host does not support session migration.
         check_wire_version(&req)?;
+        require_durability()?;
         let req = req.into_inner();
         let items: Vec<engram_core::types::snapshot::MigrationItem> = req
             .items
@@ -668,6 +674,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<MigrationExportRef>,
     ) -> Result<Response<Empty>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let req = req.into_inner();
         let id = decode_sandbox_id(&req.sandbox_id)?;
@@ -683,6 +690,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<MigrationExportRef>,
     ) -> Result<Response<Empty>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let req = req.into_inner();
         let id = decode_sandbox_id(&req.sandbox_id)?;
@@ -698,6 +706,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<MigrationExportRef>,
     ) -> Result<Response<MigrationAbortUnservedResponse>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let req = req.into_inner();
         let id = decode_sandbox_id(&req.sandbox_id)?;
@@ -714,6 +723,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<FencedSandboxRequest>,
     ) -> Result<Response<MigrationPresetupResponse>, Status> {
+        require_durability()?;
         let span = tracing::info_span!("host.migration_presetup");
         link_remote_parent(&span, &req);
         check_wire_version(&req)?;
@@ -747,6 +757,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<MigrationExportRef>,
     ) -> Result<Response<PostCopyCaptureResponse>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let req = req.into_inner();
         let id = decode_sandbox_id(&req.sandbox_id)?;
@@ -773,6 +784,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<SandboxIdMessage>,
     ) -> Result<Response<DrainOutcomeResponse>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let id = decode_sandbox_id(&req.into_inner().uuid)?;
         let out = self
@@ -812,6 +824,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<FencedSandboxRequest>,
     ) -> Result<Response<Empty>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let r = req.into_inner();
         let fence = self.check_session_epoch(&r.session_id, r.fencing_epoch)?;
@@ -827,6 +840,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<FencedSandboxRequest>,
     ) -> Result<Response<Empty>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let r = req.into_inner();
         let fence = self.check_session_epoch(&r.session_id, r.fencing_epoch)?;
@@ -843,6 +857,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<FencedSandboxRequest>,
     ) -> Result<Response<Empty>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let r = req.into_inner();
         let fence = self.check_session_epoch(&r.session_id, r.fencing_epoch)?;
@@ -858,6 +873,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<FencedSandboxRequest>,
     ) -> Result<Response<Empty>, Status> {
+        require_durability()?;
         check_wire_version(&req)?;
         let r = req.into_inner();
         let fence = self.check_session_epoch(&r.session_id, r.fencing_epoch)?;
@@ -873,6 +889,7 @@ impl HostService for HostServiceImpl {
         &self,
         req: Request<RestoreRequest>,
     ) -> Result<Response<SandboxIdMessage>, Status> {
+        require_durability()?;
         let span = tracing::info_span!("host.restore");
         link_remote_parent(&span, &req);
         check_wire_version(&req)?;
@@ -1996,6 +2013,13 @@ fn sandbox_to_status(err: SandboxError) -> Status {
     }
 }
 
+fn require_durability() -> Result<(), Status> {
+    if cfg!(feature = "durability") {
+        Ok(())
+    } else {
+        Err(Status::unimplemented("session persistence is unavailable"))
+    }
+}
 #[cfg(test)]
 mod wire_version_tests {
     use super::*;
@@ -2193,6 +2217,7 @@ mod wire_version_tests {
         req
     }
 
+    #[cfg(feature = "durability")]
     #[tokio::test]
     async fn cold_assets_route_requires_authenticated_mode_and_wire_match() {
         let work = tempfile::tempdir().unwrap();
@@ -2279,6 +2304,25 @@ mod wire_version_tests {
         assert!(engram_protocol::wire::parse_wire_skew_message(status.message()).is_some());
     }
 
+    #[cfg(not(feature = "durability"))]
+    #[tokio::test]
+    async fn migration_fetch_rejects_matching_peer_without_durability() {
+        let work = tempfile::tempdir().unwrap();
+        let backend = Arc::new(engram_sandbox_process::ProcessBackend::new(work.path()));
+        let host = Arc::new(crate::host_client::LocalHostClient::with_noop_hub(backend));
+        let service = HostServiceImpl::new(host, crate::session_epochs::ephemeral());
+        let mut req = Request::new(MigrationFetchRequest::default());
+        req.metadata_mut().insert(
+            WIRE_VERSION_METADATA_KEY,
+            engram_protocol::WIRE_VERSION.to_string().parse().unwrap(),
+        );
+        let Err(status) = service.migration_fetch(req).await else {
+            panic!("a host without durability must not serve migration artifacts");
+        };
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
+
+    #[cfg(feature = "durability")]
     #[tokio::test]
     async fn migration_fetch_rejects_retired_and_unspecified_kinds() {
         let work = tempfile::tempdir().unwrap();

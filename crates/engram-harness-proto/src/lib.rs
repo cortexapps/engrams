@@ -35,8 +35,12 @@
 pub mod attach_token;
 pub mod tool_result;
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+pub use engram_transport::relay::{
+    read_msg, write_msg, RelayAck, RelayConnect, MAX_MSG_BYTES, PROXY_PORT_VSOCK_PORT,
+};
+#[cfg(test)]
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use engram_ids::{SandboxId, SessionId};
 
@@ -45,11 +49,6 @@ use engram_ids::{SandboxId, SessionId};
 /// time. Direction: guest-to-host (host listens on a UDS at
 /// `<vsock_uds>_<port>.sock`; guest dials AF_VSOCK CID=2 port=1026).
 pub const HARNESS_VSOCK_PORT: u32 = 1026;
-
-/// Single-frame size cap. Same as `engram-agentd::proto::MAX_MSG_BYTES`.
-/// `transcript_delta` payloads are typically a few KB (one JSONL line
-/// per tool call); 16 MiB gives plenty of headroom for outliers.
-pub const MAX_MSG_BYTES: usize = 16 * 1024 * 1024;
 
 /// Reserved env key carrying the harness's working directory from
 /// coord → agentd. The cwd rides the *existing* `SpawnHarnessRequest.env`
@@ -855,78 +854,6 @@ pub enum UploadResponse {
     /// size cap / quota, or a storage error — `message` is safe to
     /// surface to the guest.
     Error { message: String },
-}
-
-// ---- ADR 0066: port relay (host→guest) ---------------------------------
-//
-// Unlike the forge (1028) / upload (1029) bridges — guest→host dials by an
-// untrusted guest, so token-gated — the port relay is host→guest: the
-// host-agent dials the in-guest agentd on `PROXY_PORT_VSOCK_PORT`, sends one
-// [`RelayConnect`] frame naming the guest TCP port, reads one [`RelayAck`],
-// then the connection carries the raw dev-server bytes (no further framing).
-// agentd dials `127.0.0.1:target_port` INSIDE the guest — reaching loopback-
-// bound dev servers (Vite, Tilt, `next dev`) a direct dial_ip dial
-// cannot. One vsock connection per forwarded TCP connection (no muxing) →
-// no head-of-line blocking (ADR 0066).
-
-/// Vsock port the in-guest agentd relay listener binds (host→guest).
-/// Distinct from agentd exec (1024), harness (1026), agentd ready (1027),
-/// forge (1028), and upload (1029) so the guest can demux at accept time.
-pub const PROXY_PORT_VSOCK_PORT: u32 = 1030;
-
-/// First frame the host-agent sends on a relay connection: the guest TCP
-/// port to dial on `127.0.0.1`. [`read_msg`] consumes exactly this frame
-/// (via `read_exact`), so the raw byte stream that follows is untouched.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RelayConnect {
-    pub target_port: u16,
-}
-
-/// agentd's reply after attempting the `127.0.0.1:target_port` dial, sent
-/// before any bytes are spliced. `ok: false` (with `error`) lets the host
-/// surface "dev server unreachable" as a synchronous `proxy_port` error →
-/// a clean 502, preserving ADR 0064's fail-fast contract.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RelayAck {
-    pub ok: bool,
-    pub error: Option<String>,
-}
-
-// ---- Framing -----------------------------------------------------------
-
-/// Read one length-prefixed bincode frame.
-pub async fn read_msg<R, T>(r: &mut R) -> std::io::Result<T>
-where
-    R: AsyncReadExt + Unpin,
-    T: DeserializeOwned,
-{
-    let body = engram_transport::framing::read(r, MAX_MSG_BYTES, |len| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("harness frame length {len} exceeds MAX_MSG_BYTES ({MAX_MSG_BYTES})"),
-        )
-    })
-    .await?;
-    bincode::deserialize(&body)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bincode: {e}")))
-}
-
-/// Bincode-encode `msg` and write as a length-prefixed frame.
-pub async fn write_msg<W, T>(w: &mut W, msg: &T) -> std::io::Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-    T: Serialize,
-{
-    let body = bincode::serialize(msg).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bincode: {e}"))
-    })?;
-    engram_transport::framing::write(w, &body, MAX_MSG_BYTES, |len| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("encoded harness frame {len} exceeds MAX_MSG_BYTES ({MAX_MSG_BYTES})"),
-        )
-    })
-    .await
 }
 
 #[cfg(test)]

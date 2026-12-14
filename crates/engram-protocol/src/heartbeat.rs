@@ -604,3 +604,47 @@ mod tests {
         assert_eq!(v["ready_images"], serde_json::json!(["sha256:deadbeef"]));
     }
 }
+
+/// Only matching hosts can register or renew a lease. The full fleet keeps
+/// its original paths so that older servers also reject reduced hosts.
+pub struct FleetCapabilities {
+    pub durability: bool,
+    pub harness: bool,
+    pub integrations: bool,
+}
+
+impl FleetCapabilities {
+    pub fn host_path(&self, endpoint: &str) -> String {
+        if self.durability && self.harness && self.integrations {
+            return format!("/hosts/{endpoint}");
+        }
+        let mut profile = String::from("vm");
+        if self.durability {
+            profile.push_str("-durable");
+        }
+        if self.harness {
+            profile.push_str("-harness");
+        }
+        if self.integrations {
+            profile.push_str("-integrations");
+        }
+        format!("/fleets/{profile}/hosts/{endpoint}")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_matching_fleets_share_lease_routes() {
+    let mut paths = std::collections::HashSet::new();
+    for mask in 0..8 {
+        let profile = FleetCapabilities {
+            durability: mask & 1 != 0,
+            harness: mask & 2 != 0,
+            integrations: mask & 4 != 0,
+        };
+        assert!(paths.insert(profile.host_path("register")));
+        assert!(paths.insert(profile.host_path("{id}/heartbeat")));
+    }
+    assert!(paths.contains("/hosts/register"));
+    assert!(paths.contains("/hosts/{id}/heartbeat"));
+}

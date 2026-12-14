@@ -587,7 +587,7 @@ impl SessionPolicyService for PolicyControl {
             .map_err(err)?;
         if let Some(state) = &self.state {
             crate::outbox_delivery::enqueue_deliver_op(state, sid).await;
-            state.outbox_wake.notify_one();
+            state.agent.outbox_wake.notify_one();
         }
         Ok(Response::new(wire::AcceptPlanExitResponse {
             policy: Some(policy(p)),
@@ -724,7 +724,7 @@ async fn read_managed_policy(
         .map_err(|_| Status::failed_precondition("host policy unavailable"))?;
     // Read after host I/O so a concurrent desired commit is retained. No SQL
     // transaction crosses host I/O, and persisted bytes never become an ACK.
-    let retained = crate::api::sessions::load_session_policy(state, target.session_id)
+    let retained = crate::egress::load_session_policy(state, target.session_id)
         .await
         .map_err(|_| Status::failed_precondition("retained policy unavailable"))?
         .and_then(|policy| policy.managed_deny);
@@ -788,10 +788,10 @@ async fn apply_managed_policy(
             .prepared
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("managed guest identity unavailable"))?;
-        let policy = crate::api::sessions::load_session_policy(state, target.session_id)
+        let policy = crate::egress::load_session_policy(state, target.session_id)
             .await
             .map_err(|_| Status::failed_precondition("managed egress source unavailable"))?;
-        crate::api::sessions::build_egress_policy_for_guest(
+        crate::egress::build_egress_policy_for_guest(
             state,
             target.session_id,
             target.sandbox_id,
@@ -802,7 +802,7 @@ async fn apply_managed_policy(
         .await
         .map_err(|_| Status::failed_precondition("managed egress source unavailable"))?
     } else {
-        crate::api::sessions::build_resume_egress_policy(
+        crate::egress::build_resume_egress_policy(
             state,
             target.session_id,
             target.sandbox_id,

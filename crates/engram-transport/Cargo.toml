@@ -11,6 +11,8 @@ description = "In-guest host↔guest byte-stream transport over virtio-vsock (Fi
 workspace = true
 
 [dependencies]
+bincode.workspace = true
+serde.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 tracing.workspace = true

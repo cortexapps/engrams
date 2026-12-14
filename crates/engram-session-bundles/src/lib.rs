@@ -69,11 +69,13 @@ impl Layout {
     }
 }
 
-/// Wire whatever skill bundles are mounted under `root`'s reserved slots into
-/// the harness's discovery paths, gated by `session_env`. Idempotent (recreates
-/// symlinks, overwrites config) so it's safe to call on every resume. Never
-/// errors — see the module docs on best-effort behavior.
-pub fn activate(root: &Path, session_env: &HashMap<String, String>) -> ActivationReport {
+struct GuestTools {
+    layout: Layout,
+    bundles: Vec<(PathBuf, MountManifest)>,
+    report: ActivationReport,
+}
+
+fn prepare_guest(root: &Path, session_env: &HashMap<String, String>) -> GuestTools {
     let mut report = ActivationReport::default();
     let layout = Layout::under(root);
 
@@ -150,6 +152,33 @@ pub fn activate(root: &Path, session_env: &HashMap<String, String>) -> Activatio
         }
     }
 
+    GuestTools {
+        layout,
+        bundles,
+        report,
+    }
+}
+
+/// Install guest tools without creating harness discovery paths.
+pub fn activate_guest(root: &Path, session_env: &HashMap<String, String>) -> ActivationReport {
+    let GuestTools {
+        layout,
+        bundles,
+        mut report,
+    } = prepare_guest(root, session_env);
+    for (slot, manifest) in bundles {
+        wire_bins(&layout, &slot, &manifest.bins, &mut report);
+    }
+    report
+}
+
+/// Install guest tools and the skills available to the session.
+pub fn activate(root: &Path, session_env: &HashMap<String, String>) -> ActivationReport {
+    let GuestTools {
+        layout,
+        bundles,
+        mut report,
+    } = prepare_guest(root, session_env);
     if bundles.is_empty() {
         // Plain image with no skills selected. Not an error.
         report
@@ -352,6 +381,18 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn guest_tools_leave_skill_discovery_paths_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        stage_browser_slot(dir.path(), 0);
+        let layout = Layout::under(dir.path());
+        let report = activate_guest(dir.path(), &env(&[]));
+        assert!(report.warnings.is_empty());
+        assert!(!layout.agents_skills.exists());
+        assert!(!layout.claude_skills.is_symlink());
+        assert!(!layout.usr_local_bin.join("playwright-cli").exists());
     }
 
     #[test]

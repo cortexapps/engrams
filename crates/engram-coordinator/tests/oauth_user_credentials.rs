@@ -1,3 +1,4 @@
+#![cfg(feature = "integrations")]
 //! ADR 0115: user-scoped connector credentials in the sealed store —
 //! static tokens (PATs) under `user_connector` subjects, the deliberate
 //! PAT↔OAuth replacement semantics, sweep coverage for user-subject OAuth,

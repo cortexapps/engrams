@@ -1,7 +1,4 @@
-//! Per-host daemon. Wraps a [`SandboxBackend`], composes the
-//! chunked-OCI image cache / session volumes / egress proxy, runs the
-//! snapshot manager and resource governor, and heartbeats the
-//! coordinator with capacity + local-snapshot state.
+//! Host daemon for VM reattachment, capacity reporting and sandbox operations.
 
 use std::sync::Arc;
 
@@ -31,31 +28,11 @@ async fn probe_pool(
     }
 }
 
-/// Purge released sandboxes' kept checkpoint volumes until the pool
-/// holds twice the placement floor free, so the host stays placeable
-/// before the coordinator stops choosing it.
-async fn reap_kept_checkpoints(volumes: &engram_host_core::SessionVolumes) {
-    match volumes
-        .reap(2 * engram_core::types::host::pool_data_floor_bytes())
-        .await
-    {
-        Ok(report) => {
-            if !report.deleted.is_empty() {
-                tracing::info!(
-                    deleted = report.deleted.len(),
-                    "reaped kept checkpoint volumes for pool space"
-                );
-            }
-            for (name, error) in &report.failed {
-                tracing::warn!(volume = %name, %error, "kept checkpoint reap: purge failed");
-            }
-        }
-        Err(error) => tracing::warn!(%error, "kept checkpoint reap failed"),
-    }
-}
+mod session_disks;
+use session_disks::{Disks, SessionDiskPolicy};
 
 pub mod base_shm_gc;
-pub mod bindings;
+pub use engram_host_core::bindings;
 pub mod bundles;
 pub mod capabilities;
 pub mod capture_job;
@@ -64,13 +41,16 @@ pub mod checkpoint;
 pub mod config;
 pub mod coord_client;
 pub mod dirty_map;
-pub mod durable_envelope;
+#[cfg(feature = "durability")]
+mod durability;
+pub use engram_host_core::durable_envelope;
 pub mod durable_record;
 pub mod egress;
 pub mod eviction_finalize;
 pub mod grpc_server;
 pub mod guest_net_policy;
-pub mod harness;
+pub use engram_host_core::harness;
+mod health;
 pub mod host_client;
 pub mod migrate_peer;
 pub mod migration;
@@ -107,6 +87,7 @@ pub use config::{HostAgentConfig, DEFAULT_DISK_HYDRATION_WINDOW_CHUNKS};
 pub struct HostAgent {
     pub cfg: HostAgentConfig,
     managed_ownership: Option<Arc<managed_policy::ManagedOwnership>>,
+    #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
     managed_backend: Option<managed_boot::ManagedBackend>,
     pub sandbox: Arc<dyn SandboxBackend>,
     pub cloud: Arc<dyn CloudBackend>,
@@ -147,6 +128,7 @@ impl HostAgent {
         Self {
             cfg,
             managed_ownership: None,
+            #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
             managed_backend: None,
             sandbox,
             cloud,
@@ -214,6 +196,7 @@ impl HostAgent {
         self
     }
 
+    #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
     pub fn with_managed_backend(mut self, backend: managed_boot::ManagedBackend) -> Self {
         self.managed_backend = Some(backend);
         self
@@ -230,6 +213,17 @@ impl HostAgent {
     /// Run until ctrl-c: the reattach pass, the background drivers, and
     /// the coordinator dialer when `coordinator_endpoint` is set.
     pub async fn run(self) -> Result<(), HostAgentError> {
+        #[cfg(not(feature = "durability"))]
+        if self.cfg.migrate_peer_listen_addr.is_some()
+            || !live_attach::scan_migration_roles(&self.cfg.work_dir).is_empty()
+        {
+            return Err(HostAgentError::Config(
+                "a migration listener or retained migration requires durability".into(),
+            ));
+        }
+        if self.cfg.managed_tls.is_some() {
+            managed_tls::require_support().map_err(HostAgentError::Config)?;
+        }
         let managed_ownership = match self.managed_ownership.clone() {
             Some(owner) => Some(owner),
             None => managed_policy::ManagedOwnership::for_mode(
@@ -275,7 +269,12 @@ impl HostAgent {
                         tracing::info!("{}", report.summary());
                         // Sandboxes mid-post-copy when the previous generation
                         // died; their fences re-arm once the pooled backend exists.
-                        (true, live_attach::scan_migration_roles(&self.cfg.work_dir))
+                        let roles = if cfg!(feature = "durability") {
+                            live_attach::scan_migration_roles(&self.cfg.work_dir)
+                        } else {
+                            Vec::new()
+                        };
+                        (true, roles)
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -380,35 +379,13 @@ impl HostAgent {
                     p = p.with_oci_client(ic.oci_client());
                     p = p.with_image_cache(ic);
                 }
-                // ADR 0028 Fix A: checkpoint chains (rolling memory
-                // images + durable records) live under the work dir.
-                // Gated on (a) a chunk store being wired — nothing
-                // durable to chain without it — AND (b) the backend
-                // actually producing coherent memory checkpoints (FC
-                // with dirty tracking). The latter keeps a split-mode
-                // VZ / Process host (which the Tilt local setup runs)
-                // from ever engaging the chain or the periodic driver
-                // below — VZ has no guest-memory snapshot, so a
-                // checkpoint there is just a wasteful VM pause.
-                let checkpoints_supported = self.sandbox.supports_diff_checkpoints();
-                if self.chunk_store.is_some() && checkpoints_supported {
-                    p = p.with_checkpoint_dir(self.cfg.work_dir.join("checkpoints"));
-                }
+                #[cfg(feature = "durability")]
+                let p = durability::configure(p, &self);
                 let arc = Arc::new(p);
-                // Issue #529: must run before anything spawns a finalize
-                // job against this backend (the checkpoint driver, an
-                // incoming snapshot_begin, or resume_pending_finalizes
-                // below all rely on it for the terminal destroy call).
+                // Finalizers need the backend reference before any job can start.
                 arc.set_self_ref(&arc);
-                // Re-seed checkpoint chains for pidfd-reattached
-                // survivors from their durable chain-head records (and
-                // GC records for sandboxes that didn't survive). Must
-                // run before the checkpoint driver, the eviction
-                // redrive, and coordinator registration — the first
-                // post-roll capture of every survivor rides the diff
-                // path instead of a FULL multi-GiB memory re-chunk
-                // (2026-07-13 incident: a survivor's evict capture ran
-                // 40+ minutes).
+                // Survivors need their chain heads before a checkpoint or eviction can run.
+                #[cfg(feature = "durability")]
                 arc.rehydrate_chain_heads().await;
                 let bindings =
                     crate::bindings::BindingStore::open(self.cfg.work_dir.join("bindings"))
@@ -444,80 +421,15 @@ impl HostAgent {
                 fc_snapshot_version,
             );
             capture_jobs.rehydrate().await;
-            // ADR 0045: the migration export TTL sweep — the
-            // dumb-host rule. An export past EXPORT_TTL means the
-            // coordinator never sent commit/abort (it died mid-move):
-            // ask it who owns the sandbox now and abort-in-place /
-            // destroy / stay-paused per `migration::ttl_verdict`.
-            {
-                let pooled_for_ttl = pooled.clone();
-                let coord_for_ttl: Arc<dyn CoordControlPlane> =
-                    Arc::new(coord_client::HttpCoordClient::new(
-                        coord_url.clone(),
-                        self.cfg.coordinator_token.clone(),
-                    ));
-                let host_id_for_ttl = host_id;
-                tokio::spawn(async move {
-                    let mut tick = engram_core::periodic(std::time::Duration::from_secs(30));
-                    loop {
-                        tick.tick().await;
-                        for (sandbox_id, session, export_id) in
-                            pooled_for_ttl.expired_migration_exports()
-                        {
-                            // Panic containment for the TTL safety net: a
-                            // panic anywhere in a single export's verdict
-                            // execution must NOT propagate and abort this
-                            // spawned task — that would silently kill the
-                            // dumb-host sweep for the rest of the process
-                            // lifetime, leaking every later abandoned
-                            // export. Wrap each per-export iteration in
-                            // `catch_unwind` so one poisoned export is
-                            // logged at error! and the loop keeps ticking.
-                            use futures::future::FutureExt as _;
-                            let pooled_iter = pooled_for_ttl.clone();
-                            let coord_iter = &coord_for_ttl;
-                            let export_id_iter = export_id.clone();
-                            let outcome = std::panic::AssertUnwindSafe(async move {
-                                let ownership = match session {
-                                    Some(session_id) => coord_iter
-                                        .sandbox_ownership(host_id_for_ttl, session_id, sandbox_id)
-                                        .await
-                                        .ok(),
-                                    None => None,
-                                };
-                                let state_served = pooled_iter.migration_state_served(sandbox_id);
-                                let verdict = migration::ttl_verdict(
-                                    session.is_some(),
-                                    ownership,
-                                    state_served,
-                                );
-                                tracing::warn!(
-                                    %sandbox_id,
-                                    ?session,
-                                    ?verdict,
-                                    "migration export exceeded TTL with no commit/abort",
-                                );
-                                if let Err(e) = pooled_iter
-                                    .run_export_ttl_verdict(sandbox_id, &export_id_iter, verdict)
-                                    .await
-                                {
-                                    tracing::warn!(%sandbox_id, error = %e,
-                                        "export TTL verdict failed");
-                                }
-                            })
-                            .catch_unwind()
-                            .await;
-                            if outcome.is_err() {
-                                tracing::error!(
-                                    %sandbox_id,
-                                    "migration TTL sweep iteration panicked; \
-                                     contained — sweep continues",
-                                );
-                            }
-                        }
-                    }
-                });
-            }
+            #[cfg(feature = "durability")]
+            durability::spawn_export_sweep(
+                pooled.clone(),
+                host_id,
+                coord_client::HttpCoordClient::new(
+                    coord_url.clone(),
+                    self.cfg.coordinator_token.clone(),
+                ),
+            );
 
             // ADR 0050 E: host-local teardown reconcile. The coordinator
             // drives every destroy as a best-effort RPC; when that RPC
@@ -665,78 +577,18 @@ impl HostAgent {
                 }
             }
 
-            // ADR 0028 Fix A: the periodic checkpoint driver. No-ops
-            // when ENGRAM_CHECKPOINT_INTERVAL_SECS=0, the backend has
-            // no checkpoint dir, or the backend can't do diff
-            // checkpoints (VZ / Process — never pauses their VMs).
-            let _checkpoint_driver = if self.sandbox.supports_diff_checkpoints() {
-                checkpoint::spawn_checkpoint_driver(
-                    pooled.clone(),
-                    checkpoint::CheckpointConfig::from_env(),
-                )
-            } else {
-                None
-            };
-
-            // Issue #529: re-drive every un-acked eviction finalize
-            // record left on disk by a prior host-agent process (crash /
-            // OOM / rolling update mid-upload) — the crash-recovery half
-            // of the host-durable finalize redesign. No-ops when there
-            // are none (the common case).
-            {
-                let pooled_for_finalize_redrive = pooled.clone();
-                tokio::spawn(async move {
-                    pooled_for_finalize_redrive.resume_pending_finalizes().await;
-                });
-            }
-            // ADR 0013: every harness event POSTs to the coord via
-            // HTTP. Any coord pod can serve the POST (the
-            // `state.emit` path on the receiving pod handles
-            // session_events persistence + SSE fan-out via
-            // pg_listener). Per-event POSTs are slightly chattier
-            // than the old WS-frame approach but eliminate the
-            // pod-pinning required for a long-lived stream and the
-            // back-to-back duplicate `harness_idle` de-dup at the
-            // coord side already protects against the few extra
-            // events that might land out-of-order across pods.
-            let coord_client_for_events = coord_client::HttpCoordClient::new(
-                coord_url.clone(),
-                self.cfg.coordinator_token.clone(),
-            );
-            // ADR 0098 D1: the harness-event timestamp is read through the
-            // injected production clock, constructed once for this sink.
-            let events_clock: Arc<dyn engram_core::traits::Clock> =
-                Arc::new(engram_core::traits::SystemClock::new());
-            let pooled_for_events = pooled.clone();
-            let event_sink =
-                crate::harness::event_sink_to(move |session_id, sandbox_id, ev, delivery| {
-                    pooled_for_events.note_harness_event(sandbox_id, &ev);
-                    let cc = coord_client_for_events.clone();
-                    let events_clock = events_clock.clone();
-                    async move {
-                        let req = coord_client::HarnessEventRequest {
-                            sandbox_id,
-                            event: ev,
-                            at: events_clock.now_utc(),
-                            delivery,
-                        };
-                        cc.harness_event(session_id, &req)
-                            .await
-                            .map_err(|e| crate::harness::SinkError(e.to_string()))
-                    }
-                });
+            #[cfg(feature = "durability")]
+            durability::start_workers(pooled.clone(), self.sandbox.as_ref());
+            #[cfg(not(feature = "durability"))]
+            let _health = health::spawn(pooled.clone());
             let bindings = crate::bindings::BindingStore::open(self.cfg.work_dir.join("bindings"))
                 .expect("open binding store under work_dir (ADR 0073)");
-            let harness_hub = std::sync::Arc::new(crate::harness::HarnessHub::new(
-                event_sink,
-                bindings.clone(),
-            ));
             let managed_policy = if self.cfg.managed_tls.is_some() {
                 use engram_core::traits::Entropy;
                 let managed = crate::managed_policy::ManagedPolicyHost::new(
                     host_id,
                     engram_core::traits::OsEntropy.uuid().to_string(),
-                    harness_hub.binding_store(),
+                    bindings.clone(),
                     pooled.clone(),
                     self.egress.clone().expect("managed configuration checked"),
                     managed_ownership
@@ -754,15 +606,49 @@ impl HostAgent {
                     .map_err(|e| HostAgentError::Config(e.to_string()))?;
             }
 
-            // Plumb the hub into the FC/VZ backend's vsock-accept
-            // sink so inbound harness connections land on the local
-            // hub's adapter loop. Without this the FC backend drops
-            // every dial with "no sink registered" — the bug Phase 2
-            // closes.
-            let sink_hub = harness_hub.clone();
-            let sink: engram_core::traits::HarnessSink =
-                std::sync::Arc::new(move |stream| sink_hub.accept_via_session_lookup(stream));
-            pooled.set_harness_sink(sink);
+            #[cfg(feature = "harness")]
+            let harness_hub = {
+                let coord_client_for_events = coord_client::HttpCoordClient::new(
+                    coord_url.clone(),
+                    self.cfg.coordinator_token.clone(),
+                );
+                // ADR 0098 D1: the harness-event timestamp is read through the
+                // injected production clock, constructed once for this sink.
+                let events_clock: Arc<dyn engram_core::traits::Clock> =
+                    Arc::new(engram_core::traits::SystemClock::new());
+                let pooled_for_events = pooled.clone();
+                let event_sink =
+                    crate::harness::event_sink_to(move |session_id, sandbox_id, ev, delivery| {
+                        pooled_for_events.note_harness_event(sandbox_id, &ev);
+                        let cc = coord_client_for_events.clone();
+                        let events_clock = events_clock.clone();
+                        async move {
+                            let req = coord_client::HarnessEventRequest {
+                                sandbox_id,
+                                event: ev,
+                                at: events_clock.now_utc(),
+                                delivery,
+                            };
+                            cc.harness_event(session_id, &req)
+                                .await
+                                .map_err(|e| crate::harness::SinkError(e.to_string()))
+                        }
+                    });
+                let harness_hub = std::sync::Arc::new(crate::harness::HarnessHub::new(
+                    event_sink,
+                    bindings.clone(),
+                ));
+                // Plumb the hub into the FC/VZ backend's vsock-accept
+                // sink so inbound harness connections land on the local
+                // hub's adapter loop. Without this the FC backend drops
+                // every dial with "no sink registered" — the bug Phase 2
+                // closes.
+                let sink_hub = harness_hub.clone();
+                let sink: engram_core::traits::HarnessSink =
+                    std::sync::Arc::new(move |stream| sink_hub.accept_via_session_lookup(stream));
+                pooled.set_harness_sink(sink);
+                harness_hub
+            };
 
             // ADR 0111 + ADR 0121: sync the node-local egress daemon
             // from the policies persisted beside the binding records.
@@ -772,7 +658,7 @@ impl HostAgent {
             // with THIS generation's live set either way (a fresh
             // daemon gets the full replay; an adopted one gets pruned
             // of entries whose VM died with the old pod).
-            match harness_hub.persisted_egress_policies() {
+            match bindings.list_policies() {
                 Ok(policies) => pooled.rebuild_egress_from_policies(policies).await,
                 Err(e) => {
                     if self.cfg.managed_tls.is_some() {
@@ -796,11 +682,11 @@ impl HostAgent {
                 // daemon's exit event, respawn + re-sync from the
                 // persisted policies. Not armed until here because the
                 // replay needs the pooled backend.
-                let hub_for_replay = harness_hub.clone();
+                let policies = bindings.clone();
                 let managed_for_replay = managed_policy.clone();
                 let pooled_for_replay = pooled.clone();
                 egress.spawn_supervisor(std::sync::Arc::new(move || {
-                    let hub = hub_for_replay.clone();
+                    let bindings = policies.clone();
                     let managed = managed_for_replay.clone();
                     let pooled = pooled_for_replay.clone();
                     Box::pin(async move {
@@ -810,7 +696,7 @@ impl HostAgent {
                                 return;
                             }
                         }
-                        match hub.persisted_egress_policies() {
+                        match bindings.list_policies() {
                             Ok(policies) => pooled.rebuild_egress_from_policies(policies).await,
                             Err(e) => {
                                 tracing::warn!(error = %e, "list persisted egress policies failed on daemon respawn");
@@ -819,21 +705,21 @@ impl HostAgent {
                     })
                 }));
             }
-
-            // ADR 0023 split-mode forge forwarding. The forge sink can't
-            // live on the host (it needs the coord's OAuth store), so —
-            // exactly like the harness event forwarding above — the host
-            // proxies each in-guest dial to the coord over HTTP: read the
-            // `ForgeRequest` off the vsock stream, POST it with the calling
-            // sandbox and the session this host's binding store holds for
-            // it, and write the `ForgeResponse` back.
-            let coord_client_for_forge = coord_client::HttpCoordClient::new(
-                coord_url.clone(),
-                self.cfg.coordinator_token.clone(),
-            );
-            let forge_bindings = bindings.clone();
-            let forge_sink: engram_core::traits::ForgeSink = std::sync::Arc::new(
-                move |sandbox_id, mut stream| {
+            #[cfg(feature = "integrations")]
+            let forge_sink: engram_core::traits::ForgeSink = {
+                // ADR 0023 split-mode forge forwarding. The forge sink can't
+                // live on the host (it needs the coord's OAuth store), so —
+                // exactly like the harness event forwarding above — the host
+                // proxies each in-guest dial to the coord over HTTP: read the
+                // `ForgeRequest` off the vsock stream, POST it with the calling
+                // sandbox and the session this host's binding store holds for
+                // it, and write the `ForgeResponse` back.
+                let coord_client_for_forge = coord_client::HttpCoordClient::new(
+                    coord_url.clone(),
+                    self.cfg.coordinator_token.clone(),
+                );
+                let forge_bindings = bindings.clone();
+                std::sync::Arc::new(move |sandbox_id, mut stream| {
                     let cc = coord_client_for_forge.clone();
                     let bindings = forge_bindings.clone();
                     tokio::spawn(async move {
@@ -865,8 +751,9 @@ impl HostAgent {
                             tracing::debug!(error = %e, "forge: response write to guest failed");
                         }
                     });
-                },
-            );
+                })
+            };
+            #[cfg(feature = "integrations")]
             pooled.set_forge_sink(forge_sink.clone());
 
             // The coordinator owns blob storage. Relay the artifact body
@@ -875,7 +762,7 @@ impl HostAgent {
                 coord_url.clone(),
                 self.cfg.coordinator_token.clone(),
             );
-            let upload_bindings = bindings;
+            let upload_bindings = bindings.clone();
             let upload_sink: engram_core::traits::UploadSink = std::sync::Arc::new(
                 move |sandbox_id, stream| {
                     let cc = coord_client_for_upload.clone();
@@ -929,18 +816,20 @@ impl HostAgent {
                 },
             );
             pooled.set_upload_sink(upload_sink);
-            // ADR 0015 M5: warm-pool retired. LocalHostClient is just
-            // the cold-create dispatch wrapper now.
-            let mut local = crate::host_client::LocalHostClient::new(
+            #[cfg(feature = "harness")]
+            let local = crate::host_client::LocalHostClient::new(
                 pooled.clone(),
                 harness_hub.clone(),
                 self.cfg.idle_eviction_harness,
             );
-            if let Some(managed) = managed_policy {
-                local = local.with_managed_policy(managed);
-            }
-            let mut managed_boot_host = None;
-            if self.cfg.managed_tls.is_some() {
+            #[cfg(not(feature = "harness"))]
+            let local = crate::host_client::LocalHostClient::plain(pooled.clone(), bindings);
+            let local = match managed_policy {
+                Some(managed) => local.with_managed_policy(managed),
+                None => local,
+            };
+            #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
+            let (local, managed_boot_host) = if self.cfg.managed_tls.is_some() {
                 use engram_core::traits::Entropy;
                 let backend = self.managed_backend.clone().ok_or_else(|| {
                     HostAgentError::Config("managed backend is not installed".into())
@@ -967,9 +856,10 @@ impl HostAgent {
                 )
                 .map_err(|e| HostAgentError::Config(e.to_string()))?;
                 let boot = Arc::new(boot);
-                managed_boot_host = Some(boot.clone());
-                local = local.with_managed_boot(boot);
-            }
+                (local.with_managed_boot(boot.clone()), Some(boot))
+            } else {
+                (local, None)
+            };
             let tombstone_host = Arc::new(local);
             let local_host: Arc<dyn engram_core::traits::HostClient> = tombstone_host.clone();
             // The coordinator compares known inventory against active sessions.
@@ -1178,6 +1068,7 @@ impl HostAgent {
             // the per-export token, so the listener is inert until a C2
             // capture registers an export. The handle rides on the pooled
             // backend so the capture path can reach the registry.
+            #[cfg(feature="durability")]
             let _migrate_peer_task = self.cfg.migrate_peer_listen_addr.map(|addr| {
                 let server = migrate_peer::PeerServer::new(addr.port());
                 pooled.set_migrate_peer_server(server.clone());
@@ -1323,6 +1214,7 @@ impl HostAgent {
             // which the supervisor diffs against the local ready set.
             let heartbeat_interval = self.cfg.heartbeat_interval;
             let coord_for_heartbeat = coord_client.clone();
+            #[cfg(feature = "harness")]
             let harness_hub_for_heartbeat = harness_hub.clone();
             let pooled_for_heartbeat = pooled.clone();
             let checkpoint_recorded = pooled.checkpoint_recorded();
@@ -1495,7 +1387,7 @@ impl HostAgent {
                     let mut utilization = util_probe.sample(&util_work_dir, &ram_snapshot);
                     let mut probe_inputs = probe_inputs_for_heartbeat.clone();
                     if let Some(volumes) = session_volumes_for_heartbeat.as_deref() {
-                        reap_kept_checkpoints(volumes).await;
+                        Disks::maintain(volumes).await;
                     }
                     let (pool_state, pool) =
                         probe_pool(session_volumes_for_heartbeat.as_deref().map(|v| v.disk()))
@@ -1558,7 +1450,10 @@ impl HostAgent {
                             .unwrap_or(0),
                         // ADR 0073 phase 4: harness-attach liveness for the
                         // coordinator's disagreement alarm.
+                        #[cfg(feature = "harness")]
                         harness_attached: harness_hub_for_heartbeat.attached_sandboxes(),
+                        #[cfg(not(feature = "harness"))]
+                        harness_attached: Vec::new(),
                         // Issue #229: report our bincode wire version so the
                         // coordinator drains us off scheduling on a skew
                         // (mixed-version fleet mid rolling deploy).
@@ -1770,6 +1665,7 @@ impl HostAgent {
             // exact post-bitmap failure this quiesce exists to prevent.
             // In-flight captures are drained (bounded) below instead.
             pooled.quiesce_captures_for_shutdown();
+            #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
             if let Some(boot) = &managed_boot_host {
                 boot.shutdown().await;
             }
@@ -2025,8 +1921,8 @@ impl From<std::io::Error> for HostAgentError {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, feature = "harness"))]
+mod harness_tests {
     use super::*;
     use engram_core::SessionId;
 
@@ -2037,12 +1933,7 @@ mod tests {
         )
     }
 
-    /// ADR 0073 replacement for the retired `rebind_survivor_sessions`
-    /// coverage (#447): a host-agent restart must
-    /// accept a survivor harness's re-dial with ZERO rebuild pass. The
-    /// binding record on disk IS the routing — a hub constructed fresh
-    /// over a pre-populated bindings dir (what a restarted process
-    /// sees) resolves the survivor immediately.
+    /// A restarted hub accepts survivor connections before any coordinator calls.
     #[test]
     fn fresh_hub_over_surviving_bindings_dir_routes_survivors() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2064,15 +1955,17 @@ mod tests {
         );
     }
 
-    /// An empty bindings dir routes nothing — parity with the old
-    /// empty-list no-op behavior.
     #[test]
     fn fresh_hub_over_empty_bindings_dir_routes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hub = noop_hub_over(dir.path());
         assert!(hub.bound_sandbox(SessionId::new()).is_none());
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
     /// The image-prefetch supervisor only spawns (and this host only
     /// reports `stages_images: true`) when BOTH a chunk_store and a
     /// chunk_cache are configured — a dev `Process` backend missing
@@ -2140,10 +2033,17 @@ pub mod managed_policy;
 
 pub mod managed_tls;
 
+#[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
 mod managed_assets;
+#[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
 pub mod managed_boot;
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "durability",
+    feature = "harness",
+    feature = "integrations"
+))]
 mod managed_startup_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -32,6 +32,28 @@ path = "src/lib.rs"
 name = "engram-host-agent"
 path = "src/main.rs"
 
+[[test]]
+name = "harness_loopback"
+required-features = ["harness"]
+
+[[test]]
+name = "rehome_retained_harness"
+required-features = ["harness"]
+
+[[test]]
+name = "managed_cold_assets_tls"
+required-features = ["durability", "harness", "integrations"]
+
+[[test]]
+name = "managed_tls"
+required-features = ["durability", "harness", "integrations"]
+
+[features]
+default = ["durability", "harness", "integrations"]
+durability = []
+harness = ["engram-host-core/harness"]
+integrations = ["engram-egress-proxyd/integrations"]
+
 [dependencies]
 engram-heap-profile.workspace = true
 engram-tls.workspace = true

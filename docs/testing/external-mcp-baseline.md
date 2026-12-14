@@ -87,9 +87,16 @@ assertion and unfiltered suite invocation remain intact.
 
 ## Unreleased migration numbering
 
-Upstream uses migrations 0126–0128 for session-disk storage. The original MCP
-migrations use 0129–0138, in their original order with unchanged SQL checksums.
-Forward migration 0139 preserves managed boot history after host deletion.
+On fresh databases, upstream migrations 0129–0133 add labels, change credential
+storage and track session lifetime. Migrations 0134–0141 store managed session
+authority and host history. Migrations 0142–0144 store MCP reservations, OAuth
+authority and write policy.
+
+The coordinator checks the installed SQL checksums under the SQLx migration
+lock. If migration 0132 already stores managed creation authority, the two
+lifetime migrations run at 0143 and 0144. Earlier assignments at 0129–0131
+remain valid only for the known checksums. The upgrade tests check partial
+and complete histories, repeat runs and rejection of unexpected checksums.
 The migration-version test rejects duplicate numbers after later merges.
 
 An earlier development build applied the MCP migrations as 0126–0135. A database

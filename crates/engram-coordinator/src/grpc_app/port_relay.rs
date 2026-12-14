@@ -1,21 +1,7 @@
-//! `PortRelayService` over gRPC (ADR 0064).
-//!
-//! The orchestrator uses this bidi-streaming RPC to bridge a vanity-
-//! subdomain preview connection through the coordinator into an
-//! arbitrary guest TCP port. It is the raw-byte sibling of
-//! [`super::shell_relay`]: the first inbound frame MUST be
-//! `open { session_id, port }`; subsequent frames are opaque `data`
-//! byte chunks (or `close`).
-//!
-//! The session-lifecycle contract is identical to the shell relay:
-//! `ensure_active` auto-resumes Idle/Evacuating sessions; the
-//! interactive-attachment pin (`acquire_shell`/`release_shell`, shared
-//! with the shell — see ADR 0064) holds the sandbox against idle
-//! eviction while a preview connection is live; `proxy_port` opens the
-//! host-agent tunnel; the pin is released on every exit path, including
-//! a tonic mid-bridge cancel (via the RAII guard, exactly as
-//! `shell_relay` does it).
+//! A preview stream opens with a session ID and a port. Each connection
+//! holds a concurrency permit and an idle eviction pin until the tunnel closes.
 
+use crate::availability::{acquire_live_sandbox, WakePolicy};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -104,21 +90,14 @@ impl app::port_relay_service_server::PortRelayService for AppPortRelayService {
             })?;
 
         // ---- 2. Session lifecycle: ensure active (auto-resume Idle) --
-        crate::api::snapshot::ensure_active(&self.state, session_id)
-            .await
-            .map_err(into_status)?;
-
-        // ADR 0047: PG is the routing authority — resolve the bound
-        // sandbox from the session row (works on any replica).
-        let sandbox_id = self
-            .state
-            .resolve_sandbox(session_id)
-            .await
-            .ok_or_else(|| {
-                into_status(crate::error::ApiError::Conflict(
-                    "session has no live sandbox after auto-resume; try again".into(),
-                ))
-            })?;
+        let sandbox_id = acquire_live_sandbox(
+            &self.state,
+            session_id,
+            WakePolicy::AllowWake,
+            "session has no live sandbox after auto-resume; try again",
+        )
+        .await
+        .map_err(into_status)?;
 
         // ---- 3. Pin against idle eviction (ADR 0073: a PG column the
         // idle detector reads; no host RPC, no refcount) --------------

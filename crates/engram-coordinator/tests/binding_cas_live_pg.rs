@@ -245,3 +245,43 @@ async fn guarded_clear_fires_on_the_matching_sandbox() {
     let row = meta.get_session(id).await.expect("get_session");
     assert_eq!(row.sandbox_id, None, "binding cleared");
 }
+
+#[tokio::test]
+#[ignore = "requires ENGRAM_TEST_DATABASE_URL"]
+async fn legacy_session_keeps_unknown_activation_on_recovery() {
+    let db = engram_testkit::pg::fresh_db().await.expect("test database");
+    let meta = &db.store;
+    let id = meta
+        .create_session(SessionSpec {
+            image: "test:v1".into(),
+            mode: SessionMode::DevVm,
+        })
+        .await
+        .unwrap();
+    meta.transition_session_created(id, SandboxId::new())
+        .await
+        .unwrap();
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    meta.transition_session(id, SessionState::Unreachable, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    // This is the state of a running session that predates activation tracking.
+    sqlx::query(
+        "UPDATE sessions SET track_first_activation = false, first_active_at = NULL WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .execute(meta.pool())
+    .await
+    .unwrap();
+    meta.transition_session(id, SessionState::Active, BindingDisposition::Retain)
+        .await
+        .unwrap();
+    meta.transition_session(id, SessionState::Completed, BindingDisposition::Detach)
+        .await
+        .unwrap();
+    let row = meta.get_session(id).await.unwrap();
+    assert_eq!(row.first_active_at, None);
+    assert!(row.terminated_at.is_some());
+}

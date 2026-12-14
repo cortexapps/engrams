@@ -474,7 +474,7 @@ pub trait HostClient: Send + Sync {
     /// `PromptDequeued` events). `mode` (ADR 0107) is the optional
     /// session-mode directive riding this prompt, forwarded verbatim on
     /// `HarnessCommand::Prompt.mode`. `SandboxError::NotFound` if no
-    /// harness is bound (call `ensure_active` upstream to auto-resume).
+    /// harness is bound (resolve the live binding before dispatch).
     /// Other errors come from the underlying writer dropping or the
     /// harness disconnecting mid-send.
     async fn send_prompt(

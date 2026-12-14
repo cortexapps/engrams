@@ -10,8 +10,8 @@ use engram_agentd::exec_journal::{
     AttachOrStart, AttachState, ExecJournal, ExitRecord, JournalEntry, RequestRecord,
 };
 use engram_agentd::{
-    read_msg, serve_connection_with_journal, write_msg, CaCertInstaller, CaCertPaths,
-    HarnessSupervisor, WireExecEvent, WireExecRequest, WireRequest,
+    read_msg, serve_connection_with_journal, write_msg, CaCertInstaller, CaCertPaths, GuestSession,
+    WireExecEvent, WireExecRequest, WireRequest,
 };
 use proptest::prelude::*;
 
@@ -163,7 +163,7 @@ async fn command_mismatch_is_loud_before_any_recorded_output_is_replayed() {
     let server_task = tokio::spawn(serve_connection_with_journal(
         server,
         None,
-        HarnessSupervisor::new(),
+        GuestSession::new(),
         Arc::new(ca),
         Arc::new(ExecJournal::new(temp.path())),
     ));
@@ -210,7 +210,7 @@ async fn attach_only_missing_journal_never_authorizes_a_second_spawn() {
     let server_task = tokio::spawn(serve_connection_with_journal(
         server,
         None,
-        HarnessSupervisor::new(),
+        GuestSession::new(),
         Arc::new(ca),
         Arc::new(ExecJournal::new(temp.path())),
     ));
@@ -274,7 +274,7 @@ async fn nonzero_offsets_against_vacant_journal_refuse_without_spawn_or_leak() {
     let server_task = tokio::spawn(serve_connection_with_journal(
         server,
         None,
-        HarnessSupervisor::new(),
+        GuestSession::new(),
         Arc::new(ca),
         Arc::new(ExecJournal::new(temp.path().join("journal"))),
     ));
@@ -304,7 +304,7 @@ async fn nonzero_offsets_against_vacant_journal_refuse_without_spawn_or_leak() {
     let server_task = tokio::spawn(serve_connection_with_journal(
         server,
         None,
-        HarnessSupervisor::new(),
+        GuestSession::new(),
         Arc::new(ca),
         Arc::new(ExecJournal::new(temp.path().join("journal"))),
     ));
@@ -486,7 +486,7 @@ async fn died_attach_drains_the_full_journal_before_exit_none() {
     let server_task = tokio::spawn(serve_connection_with_journal(
         server,
         None,
-        HarnessSupervisor::new(),
+        GuestSession::new(),
         Arc::new(ca),
         Arc::new(ExecJournal::new(temp.path())),
     ));
@@ -610,7 +610,7 @@ fn replay_case(stdout: Vec<u8>, stderr: Vec<u8>, out_seed: u16, err_seed: u16) {
         let server_task = tokio::spawn(serve_connection_with_journal(
             server,
             None,
-            HarnessSupervisor::new(),
+            GuestSession::new(),
             Arc::new(ca),
             Arc::new(ExecJournal::new(temp.path())),
         ));

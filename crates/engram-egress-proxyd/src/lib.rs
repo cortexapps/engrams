@@ -14,6 +14,7 @@
 //! manifest → serve.
 
 mod control;
+#[cfg(feature = "integrations")]
 mod coord;
 mod dialback;
 mod private;
@@ -126,33 +127,45 @@ pub async fn run(args: DaemonArgs) -> i32 {
 
     let registry = Arc::new(Registry::new());
     let mint = Arc::new(CertMint::new(Arc::new(ca)));
-    let coord = coord::SlimCoordClient::new(args.coord_url.clone(), args.coord_token.clone());
+    #[cfg(feature = "integrations")]
+    let (coord, guest_gateway, _cloud_sql_reaper) = {
+        let coord = coord::SlimCoordClient::new(args.coord_url.clone(), args.coord_token.clone());
 
-    let cloud_sql_pool = Arc::new(engram_egress_proxy::TunnelPool::new(
-        coord::CloudSqlEndpointFactory::new(coord.clone(), args.host_id),
-        engram_egress_proxy::PoolConfig::default(),
-    ));
-    let _cloud_sql_reaper = cloud_sql_pool.spawn_reaper(std::time::Duration::from_secs(30));
-    let cloud_sql_connector: Arc<dyn engram_egress_proxy::TunnelUpstream> = cloud_sql_pool;
-    let guest_gateway = Arc::new(engram_egress_proxy::GuestGatewayRegistry::new(
-        [Arc::new(engram_egress_proxy::GceMetadataService)
-            as Arc<dyn engram_egress_proxy::GuestServiceAdapter>],
-        [cloud_sql_connector],
-    ));
+        let cloud_sql_pool = Arc::new(engram_egress_proxy::TunnelPool::new(
+            coord::CloudSqlEndpointFactory::new(coord.clone(), args.host_id),
+            engram_egress_proxy::PoolConfig::default(),
+        ));
+        let _cloud_sql_reaper = cloud_sql_pool.spawn_reaper(std::time::Duration::from_secs(30));
+        let cloud_sql_connector: Arc<dyn engram_egress_proxy::TunnelUpstream> = cloud_sql_pool;
+        let gateway = Arc::new(engram_egress_proxy::GuestGatewayRegistry::new(
+            [Arc::new(engram_egress_proxy::GceMetadataService)
+                as Arc<dyn engram_egress_proxy::GuestServiceAdapter>],
+            [cloud_sql_connector],
+        ));
 
+        (coord, gateway, _cloud_sql_reaper)
+    };
+    #[cfg(not(feature = "integrations"))]
+    let guest_gateway = Arc::new(engram_egress_proxy::GuestGatewayRegistry::new([], []));
     let bind = |port: u16| -> std::net::SocketAddr {
         std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port))
     };
     let mut proxy_cfg = ProxyConfig::new(bind(args.proxy_port), registry.clone(), mint);
     proxy_cfg.dns_bind_addr = Some(bind(args.dns_port));
-    proxy_cfg.guest_gateway_bind_addr = Some(bind(args.gateway_port));
+    #[cfg(feature = "integrations")]
+    {
+        proxy_cfg.guest_gateway_bind_addr = Some(bind(args.gateway_port));
+    }
     proxy_cfg.dns_upstream = args.dns_upstream;
     proxy_cfg.guest_gateway = guest_gateway.clone();
-    proxy_cfg.observe_sink = Some(coord::observe_sink(coord.clone()));
-    proxy_cfg.inject_refresher = Some(Arc::new(coord::CoordInjectRefresher::new(
-        coord.clone(),
-        args.host_id,
-    )));
+    #[cfg(feature = "integrations")]
+    {
+        proxy_cfg.observe_sink = Some(coord::observe_sink(coord.clone()));
+        proxy_cfg.inject_refresher = Some(Arc::new(coord::CoordInjectRefresher::new(
+            coord.clone(),
+            args.host_id,
+        )));
+    }
     proxy_cfg.guest_port_dialer = Some(Arc::new(dialback::DialbackGuestPortDialer::new(
         args.work_dir.join(engram_egress_proto::DIALBACK_SOCK_NAME),
     )));
@@ -165,6 +178,11 @@ pub async fn run(args: DaemonArgs) -> i32 {
         proxy_cfg.resolver = Arc::new(resolver);
     }
 
+    // Report zero only when there is no gateway listener. This lets the
+    // host distinguish integrations builds with identical source fingerprints.
+    let gateway_port = proxy_cfg
+        .guest_gateway_bind_addr
+        .map_or(0, |addr| addr.port());
     let proxy = Proxy::new(proxy_cfg);
 
     // Control UDS before the listeners: the spawning host-agent's
@@ -210,7 +228,7 @@ pub async fn run(args: DaemonArgs) -> i32 {
         source_fingerprint: SOURCE_FINGERPRINT.map(str::to_string),
         proxy_port: args.proxy_port,
         dns_port: args.dns_port,
-        gateway_port: args.gateway_port,
+        gateway_port,
         ca_fingerprint,
         coord_url: args.coord_url.clone(),
     };
@@ -222,7 +240,7 @@ pub async fn run(args: DaemonArgs) -> i32 {
         source_fingerprint: hello.source_fingerprint.clone(),
         proxy_port: args.proxy_port,
         dns_port: args.dns_port,
-        gateway_port: args.gateway_port,
+        gateway_port,
         control_sock: control_sock.clone(),
     };
     if let Err(e) = engram_egress_proto::manifest::write_manifest(&args.work_dir, &manifest) {
@@ -234,7 +252,7 @@ pub async fn run(args: DaemonArgs) -> i32 {
         pid = identity.pid,
         proxy_port = args.proxy_port,
         dns_port = args.dns_port,
-        gateway_port = args.gateway_port,
+        gateway_port,
         fingerprint = ?SOURCE_FINGERPRINT,
         "engram-egress-proxyd serving"
     );

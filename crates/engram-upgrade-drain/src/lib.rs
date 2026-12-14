@@ -1,6 +1,6 @@
 //! The drain before an upgrade whose host agents cannot adopt the VMs that
 //! run now (ADR 0126). It cordons every live host on an older reattach
-//! generation and evicts each session there to a checkpoint. Both charts run
+//! generation. The deployment decides whether to evict residents or wait. Both charts run
 //! it as a `pre-upgrade` hook: the coordinator image runs
 //! `engram-coordinator upgrade-drain`, the host-operator image runs
 //! `engram-host-operator upgrade-drain`.
@@ -90,8 +90,29 @@ pub enum DrainStep {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainPolicy {
+    EvictResidents,
+    WaitForResidents,
+}
+
+impl DrainPolicy {
+    pub const fn for_durability(enabled: bool) -> Self {
+        if enabled {
+            Self::EvictResidents
+        } else {
+            Self::WaitForResidents
+        }
+    }
+}
+
 /// One drain step over the coordinator's view of the fleet.
-pub fn plan(target: u32, hosts: &[UpgradeHost], sessions: &[UpgradeSession]) -> DrainStep {
+pub fn plan(
+    policy: DrainPolicy,
+    target: u32,
+    hosts: &[UpgradeHost],
+    sessions: &[UpgradeSession],
+) -> DrainStep {
     let old: BTreeSet<_> = hosts
         .iter()
         .filter(|h| h.live && h.reattach_generation < target)
@@ -108,6 +129,10 @@ pub fn plan(target: u32, hosts: &[UpgradeHost], sessions: &[UpgradeSession]) -> 
     let (mut waiting, mut unreachable) = (Vec::new(), Vec::new());
     for s in sessions {
         if !s.host_id.is_some_and(|h| old.contains(&h)) {
+            continue;
+        }
+        if policy == DrainPolicy::WaitForResidents {
+            waiting.push(s.id.clone());
             continue;
         }
         use SessionState::*;
@@ -146,6 +171,7 @@ pub enum DrainOutcome {
 /// Repeat [`plan`] until it is done, or fail at `deadline` with the sessions
 /// still left and the last error of each.
 pub async fn drain(
+    policy: DrainPolicy,
     coord: &Coordinator,
     target: u32,
     deadline: Duration,
@@ -156,7 +182,7 @@ pub async fn drain(
     loop {
         let hosts = coord.list_hosts().await?;
         let sessions = coord.list_sessions().await?;
-        let (actions, waiting) = match plan(target, &hosts, &sessions) {
+        let (actions, waiting) = match plan(policy, target, &hosts, &sessions) {
             DrainStep::NotNeeded => return Ok(DrainOutcome::NotNeeded),
             DrainStep::Done { unreachable } => {
                 return Ok(DrainOutcome::Drained { unreachable });
@@ -233,7 +259,7 @@ pub fn coordinator_from_env() -> Result<(String, Option<String>), DrainError> {
 
 /// The hook: drain toward this build's reattach generation, with the
 /// budget in `ENGRAM_UPGRADE_TIMEOUT_SECS` (default an hour).
-pub async fn run_from_env() -> Result<DrainOutcome, DrainError> {
+pub async fn run_from_env(policy: DrainPolicy) -> Result<DrainOutcome, DrainError> {
     let (url, token) = coordinator_from_env()?;
     let budget = Duration::from_secs(match std::env::var("ENGRAM_UPGRADE_TIMEOUT_SECS") {
         Ok(v) => v
@@ -242,7 +268,14 @@ pub async fn run_from_env() -> Result<DrainOutcome, DrainError> {
         Err(_) => 3600,
     });
     let target = engram_protocol::REATTACH_GENERATION;
-    let outcome = drain(&Coordinator::new(&url, token, budget), target, budget, POLL).await?;
+    let outcome = drain(
+        policy,
+        &Coordinator::new(&url, token, budget),
+        target,
+        budget,
+        POLL,
+    )
+    .await?;
     match &outcome {
         DrainOutcome::NotNeeded => tracing::info!(
             target,
@@ -288,17 +321,79 @@ mod tests {
     }
 
     #[test]
+    fn only_durable_sessions_can_be_evicted() {
+        assert_eq!(
+            DrainPolicy::for_durability(true),
+            DrainPolicy::EvictResidents
+        );
+        assert_eq!(
+            DrainPolicy::for_durability(false),
+            DrainPolicy::WaitForResidents
+        );
+    }
+
+    #[test]
+    fn retirement_waits_for_residents() {
+        let old = host(0, false);
+        let sessions = [
+            session("s1", "active", &old),
+            session("s2", "unreachable", &old),
+            session("s3", "parked", &old),
+        ];
+        assert_eq!(
+            plan(
+                DrainPolicy::WaitForResidents,
+                1,
+                std::slice::from_ref(&old),
+                &sessions
+            ),
+            DrainStep::Work {
+                actions: vec![DrainAction::Cordon(old.id)],
+                waiting: vec!["s1".into(), "s2".into(), "s3".into()]
+            }
+        );
+        let cordoned = UpgradeHost {
+            cordoned: true,
+            ..old
+        };
+        assert_eq!(
+            plan(
+                DrainPolicy::WaitForResidents,
+                1,
+                std::slice::from_ref(&cordoned),
+                &sessions
+            ),
+            DrainStep::Work {
+                actions: vec![],
+                waiting: vec!["s1".into(), "s2".into(), "s3".into()]
+            }
+        );
+        assert_eq!(
+            plan(DrainPolicy::WaitForResidents, 1, &[cordoned], &[]),
+            DrainStep::Done {
+                unreachable: vec![]
+            }
+        );
+    }
+
+    #[test]
     fn a_fleet_on_the_target_generation_needs_no_drain() {
         let h = host(1, false);
         let sessions = [session("s1", "active", &h)];
-        assert_eq!(plan(1, &[h], &sessions), DrainStep::NotNeeded);
+        assert_eq!(
+            plan(DrainPolicy::EvictResidents, 1, &[h], &sessions),
+            DrainStep::NotNeeded
+        );
     }
 
     #[test]
     fn dead_hosts_do_not_need_a_drain() {
         let mut h = host(0, false);
         h.live = false;
-        assert_eq!(plan(1, &[h], &[]), DrainStep::NotNeeded);
+        assert_eq!(
+            plan(DrainPolicy::EvictResidents, 1, &[h], &[]),
+            DrainStep::NotNeeded
+        );
     }
 
     #[test]
@@ -315,7 +410,12 @@ mod tests {
             session("on-new-host", "active", &new),
         ];
         assert_eq!(
-            plan(1, &[old.clone(), new], &sessions),
+            plan(
+                DrainPolicy::EvictResidents,
+                1,
+                &[old.clone(), new],
+                &sessions
+            ),
             DrainStep::Work {
                 actions: vec![
                     DrainAction::Cordon(old.id),
@@ -335,7 +435,7 @@ mod tests {
             session("stuck", "unreachable", &old),
         ];
         assert_eq!(
-            plan(1, &[old], &sessions),
+            plan(DrainPolicy::EvictResidents, 1, &[old], &sessions),
             DrainStep::Done {
                 unreachable: vec!["stuck".into()]
             }

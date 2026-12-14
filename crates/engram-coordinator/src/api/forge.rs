@@ -17,10 +17,13 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
+#[cfg(feature = "embedded-host")]
 use engram_core::traits::HarnessByteStream;
 use engram_core::types::ids::SessionId;
 use engram_core::{HostId, SandboxId};
-use engram_harness_proto::{read_msg, write_msg, ForgeOp, ForgeRequest, ForgeResponse};
+#[cfg(feature = "embedded-host")]
+use engram_harness_proto::{read_msg, write_msg};
+use engram_harness_proto::{ForgeOp, ForgeRequest, ForgeResponse};
 
 use crate::state::SharedState;
 
@@ -42,6 +45,7 @@ pub async fn forge_forward(
 /// Errors (including a refusal) come back as `ForgeResponse::Error`
 /// rather than dropping the connection, so the guest gets a usable
 /// message.
+#[cfg(feature = "embedded-host")]
 pub async fn handle_vsock_connection(
     state: SharedState,
     host_id: HostId,
@@ -88,20 +92,23 @@ async fn process_request(
         ForgeOp::FetchCredential { .. } => ForgeResponse::Error {
             message: "git credentials are injected by the egress proxy".into(),
         },
-        ForgeOp::FetchOAuthCredential => match state.oauth.fetch_session(session_id).await {
-            Ok((provider, version, opaque_bundle)) => ForgeResponse::OAuthCredential {
-                provider,
-                version,
-                opaque_bundle,
-            },
-            Err(error) => ForgeResponse::Error {
-                message: error.code().into(),
-            },
-        },
+        ForgeOp::FetchOAuthCredential => {
+            match state.providers.oauth.fetch_session(session_id).await {
+                Ok((provider, version, opaque_bundle)) => ForgeResponse::OAuthCredential {
+                    provider,
+                    version,
+                    opaque_bundle,
+                },
+                Err(error) => ForgeResponse::Error {
+                    message: error.code().into(),
+                },
+            }
+        }
         ForgeOp::UpdateOAuthCredential {
             expected_version,
             opaque_bundle,
         } => match state
+            .providers
             .oauth
             .update_session(session_id, expected_version, &opaque_bundle)
             .await
@@ -123,6 +130,7 @@ async fn process_request(
             // compromised guest cannot write unbounded text into the row.
             let reason: String = reason.chars().take(200).collect();
             match state
+                .providers
                 .oauth
                 .report_session_broken(session_id, expected_version, &reason)
                 .await

@@ -11,11 +11,11 @@ workspace = true
 
 [dependencies]
 engram-chunk-store.workspace = true
-engram-agentd.workspace = true
+engram-agentd = { workspace = true, features = ["harness"] }
 engram-coordinator.workspace = true
 engram-core.workspace = true
 engram-crypto.workspace = true
-engram-host-agent.workspace = true
+engram-host-agent = { workspace = true, features = ["harness", "integrations", "durability"] }
 engram-host-core.workspace = true
 engram-fill.workspace = true
 engram-oci.workspace = true

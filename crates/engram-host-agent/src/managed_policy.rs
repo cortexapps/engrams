@@ -4,109 +4,15 @@ use crate::{bindings::BindingStore, egress::HostEgress};
 use engram_core::{
     traits::SandboxBackend, types::managed_deny::*, HostId, SandboxError, SessionId,
 };
-use serde::{Deserialize, Serialize};
-use std::{io::Write, sync::Arc};
+use engram_host_core::managed_policy::{persist, read_record, ManagedRecord};
+use std::sync::Arc;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct ManagedRecord {
-    version: u32,
-    context: ManagedPolicyContext,
-    pub(crate) egress: engram_core::types::egress::SessionEgressPolicy,
-    applied: Option<ManagedAppliedState>,
-    expected: Option<ManagedAppliedState>,
-    accepted_host_incarnation: String,
-    accepted_proxy_incarnation: String,
-}
 fn invalid(e: impl std::fmt::Display) -> SandboxError {
     SandboxError::InvalidSpec(e.to_string())
 }
 fn io_invalid(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
 }
-fn write_atomic(
-    store: &BindingStore,
-    sid: SessionId,
-    suffix: &str,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    let path = store.directory().join(format!("{sid}.{suffix}"));
-    let temp = path.with_extension(format!("{suffix}.partial"));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(temp, path)?;
-    std::fs::File::open(store.directory())?.sync_all()
-}
-fn persist(store: &BindingStore, record: &ManagedRecord) -> std::io::Result<()> {
-    let sid = record.context.target.session_id;
-    // This completeness marker makes a missing record distinguishable from no policy.
-    write_atomic(store, sid, "managed-required", b"1")?;
-    let body = serde_json::to_string(record).map_err(io_invalid)?;
-    write_atomic(
-        store,
-        sid,
-        "managed",
-        &crate::durable_envelope::seal(&sid.to_string(), &body),
-    )
-}
-pub(crate) fn read_record(
-    store: &BindingStore,
-    sid: SessionId,
-) -> std::io::Result<Option<ManagedRecord>> {
-    let path = store.directory().join(format!("{sid}.managed"));
-    let bytes = match std::fs::read(path) {
-        Ok(v) => v,
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && !store
-                    .directory()
-                    .join(format!("{sid}.managed-required"))
-                    .exists() =>
-        {
-            return Ok(None)
-        }
-        Err(e) => return Err(e),
-    };
-    if std::fs::read(store.directory().join(format!("{sid}.managed-required")))? != b"1" {
-        return Err(io_invalid("invalid managed completeness marker"));
-    }
-    let body = crate::durable_envelope::open(&bytes, &sid.to_string()).map_err(io_invalid)?;
-    let record: ManagedRecord = serde_json::from_slice(&body).map_err(io_invalid)?;
-    record.context.validate().map_err(io_invalid)?;
-    if record.version != 1
-        || record.context.target.session_id != sid
-        || record.egress.session_id != sid
-        || record.egress.sandbox_id != record.context.target.sandbox_id
-    {
-        return Err(io_invalid("invalid managed record identity"));
-    }
-    record
-        .egress
-        .managed_deny
-        .as_ref()
-        .ok_or_else(|| io_invalid("missing managed deny"))?
-        .validate()
-        .map_err(io_invalid)?;
-    if let Some(applied) = &record.applied {
-        applied.validate().map_err(io_invalid)?;
-        if applied.context != record.context
-            || Some(&applied.policy) != record.egress.managed_deny.as_ref()
-        {
-            return Err(io_invalid(
-                "managed applied marker differs from desired policy",
-            ));
-        }
-    }
-    Ok(Some(record))
-}
-
 /// Exclusive ownership of this directory. The stable lock file is also the
 /// durable marker that prevents a later plaintext host from reopening it.
 pub struct ManagedOwnership {

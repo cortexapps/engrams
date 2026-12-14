@@ -1,3 +1,4 @@
+#![cfg(feature = "integrations")]
 //! The egress-proxy refresh route over the connector-OAuth arm
 //! (`POST /api/v1/hosts/:id/sessions/:sid/inject/refresh` with an
 //! `oauth_connector` mint source): the coordinator resolves the sealed

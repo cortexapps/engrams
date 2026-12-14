@@ -497,6 +497,12 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Vec<crate::types::managed_boot::ManagedBootKey>, MetaError> {
         unimplemented!("list_managed_boots")
     }
+    /// Include held reservations that never enter the ordinary placement queue.
+    /// A reduced coordinator cannot adopt a database with any live managed session.
+    async fn has_live_managed_creations(&self) -> Result<bool, MetaError> {
+        unimplemented!("has_live_managed_creations")
+    }
+
     /// None is ordinary. Some(false) is managed and closed, including no claim.
     async fn managed_boot_open(&self, _session_id: SessionId) -> Result<Option<bool>, MetaError> {
         unimplemented!("managed_boot_open")
@@ -648,6 +654,20 @@ pub trait MetadataStore: Send + Sync {
     async fn list_active_sessions(&self) -> Result<Vec<Session>, MetaError> {
         self.list_active_sessions_with_labels(&crate::types::labels::SessionLabels::default())
             .await
+    }
+
+    /// Ephemeral sessions that exceeded the lifetime or lost guest control.
+    async fn sessions_due_for_teardown(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<SessionId>, MetaError> {
+        Ok(self
+            .list_active_sessions()
+            .await?
+            .into_iter()
+            .filter(|s| s.due_for_teardown(cutoff))
+            .map(|s| s.id)
+            .collect())
     }
 
     /// The [`Self::list_active_sessions`] set, narrowed to sessions whose
@@ -2312,6 +2332,23 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<(), MetaError> {
         let _ = (session_id, spec);
         Ok(())
+    }
+
+    /// The harness column remains authoritative, including for sessions without a runtime spec.
+    async fn get_session_workload(
+        &self,
+        session_id: SessionId,
+    ) -> Result<
+        (
+            Option<crate::types::runtime_spec::RuntimeSpec>,
+            Option<String>,
+        ),
+        MetaError,
+    > {
+        Ok((
+            self.get_session_runtime_spec(session_id).await?,
+            self.get_session_harness(session_id).await?,
+        ))
     }
 
     /// ADR 0077 phase 3: read a session's persisted RuntimeSpec. `None` =

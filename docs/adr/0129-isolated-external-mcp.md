@@ -1,4 +1,4 @@
-# ADR 0128 — Isolated external MCP tools
+# ADR 0129 — Isolated external MCP tools
 
 Status: Proposed (2026-11-01)
 
@@ -547,7 +547,7 @@ resolves every candidate byte from operator-owned configuration. There is no
 manual publish endpoint. The pinned orchestrator service has only a read-only
 published projection. Rollout and registry flags remain separate admission gates.
 
-Migration 0137 stores immutable generation records and per-session requirements
+Migration 0139 stores immutable generation records and per-session requirements
 and readiness. The participant query unions managed creations, registered boots,
 and retained managed policies; it does not filter by active executions or terminal
 status. The scanner commits the historical deny union before host I/O, including
@@ -769,7 +769,7 @@ protobuf methods preserve protocol and WIRE versions. These contracts alone do
 not enable creation or prove physical host execution.
 
 The coordinator now commits approved image digest, base manifest, ordered bundle
-hashes, and resource selection with the held reservation. Migration 0138 stores
+hashes, and resource selection with the held reservation. Migration 0140 stores
 these immutable inputs and one pending boot intent per session. Initial and
 recovery operation keys are unique; revision CAS preserves the chosen sandbox,
 epoch, capture ID, and private manifest reference across retries. The shared
@@ -798,5 +798,5 @@ original session environment in the existing session-secrets row. Finalization a
 explicit recovery use those saved launch inputs, without resolving a newer image,
 harness catalog generation, or creation secret. Live write authorization, operator
 generation, retained denies, and exact applied binding still gate finalization and
-start. Frozen launch metadata grants no permission. Migration 0138 is unchanged;
-selection records without the required launch authority remain closed.
+start. Frozen launch metadata grants no permission. Migration 0140 is unchanged.
+Selection records without the required launch authority remain closed.

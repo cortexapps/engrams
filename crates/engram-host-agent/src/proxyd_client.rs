@@ -69,7 +69,13 @@ impl ProxydSpawnConfig {
             source_fingerprint: HOST_SIDE_FINGERPRINT,
             proxy_port: self.proxy_port,
             dns_port: self.dns_port,
-            gateway_port: self.gateway_port,
+            // The CLI always passes a nonzero port. Only an integrations
+            // build may report a gateway listener at that port.
+            gateway_port: if cfg!(feature = "integrations") {
+                self.gateway_port
+            } else {
+                0
+            },
             ca_fingerprint: "", // filled per call — lifetime helper below
             coord_url: &self.coord_url,
         }
@@ -462,6 +468,14 @@ async fn await_process_gone(pid: u32, budget: Duration) {
     }
 }
 
+fn matches_spawn_config(info: &HelloInfo, expected: &ExpectedProxyd<'_>) -> bool {
+    info.proxy_port == expected.proxy_port
+        && info.dns_port == expected.dns_port
+        && info.gateway_port == expected.gateway_port
+        && info.ca_fingerprint == expected.ca_fingerprint
+        && info.coord_url == expected.coord_url
+}
+
 /// Spawn the daemon and confirm it serves: manifest present, `Hello`
 /// matches the expected config, accept-loop probe passes. The child
 /// is spawned WITHOUT `kill_on_drop` (ADR 0044 K2 — it must survive
@@ -527,12 +541,7 @@ async fn spawn_and_confirm(
                 // Config must match what we asked for. Fingerprints are
                 // NOT compared here: the spawned binary IS the deploy's
                 // binary (and dev builds have none to compare).
-                if info.proxy_port != expected.proxy_port
-                    || info.dns_port != expected.dns_port
-                    || info.gateway_port != expected.gateway_port
-                    || info.ca_fingerprint != expected.ca_fingerprint
-                    || info.coord_url != expected.coord_url
-                {
+                if !matches_spawn_config(&info, expected) {
                     return Err(ProxydError(format!(
                         "freshly spawned daemon reports foreign config: {info:?}"
                     )));
@@ -654,6 +663,89 @@ async fn await_exit(process: &mut ProxydProcess) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn spawn_and_adoption_require_matching_integrations() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let temp = tempfile::tempdir().unwrap();
+            let ca = engram_egress_proxy::Ca::load_or_generate(&temp.path().join("ca")).unwrap();
+            let [proxy_port, dns_port, gateway_port] = engram_testkit::net::free_tcp_udp_ports();
+            let cfg = ProxydSpawnConfig {
+                bin: PathBuf::new(),
+                work_dir: temp.path().to_owned(),
+                proxy_port,
+                dns_port,
+                gateway_port,
+                cgroup_dir: None,
+                ca_cert_pem: ca.cert_pem,
+                ca_key_pem: ca.key_pair.serialize_pem(),
+                coord_url: "http://127.0.0.1:1".into(),
+                coord_token: None,
+                host_id: HostId::new(),
+            };
+            let mut args = engram_egress_proxyd::DaemonArgs::new(
+                cfg.work_dir.clone(),
+                cfg.ca_cert_pem.clone(),
+                cfg.ca_key_pem.clone(),
+                cfg.coord_url.clone(),
+                None,
+                cfg.host_id,
+            );
+            [args.proxy_port, args.dns_port, args.gateway_port] =
+                [proxy_port, dns_port, gateway_port];
+            let daemon = tokio::spawn(engram_egress_proxyd::run(args));
+            let handle = ProxydHandle::new(cfg.control_sock());
+            let mut hello = loop {
+                if let Ok(info) = handle.hello().await {
+                    break info;
+                }
+                assert!(!daemon.is_finished(), "daemon stopped");
+                tokio::task::yield_now().await;
+            };
+            let manifest = read_manifest(&cfg.work_dir).unwrap();
+            let ca_fingerprint = sha256_hex(cfg.ca_cert_pem.as_bytes());
+            let mut expected = cfg.expected();
+            expected.ca_fingerprint = &ca_fingerprint;
+            assert_eq!(manifest.gateway_port, hello.gateway_port);
+            assert_eq!(
+                hello.gateway_port,
+                if cfg!(feature = "integrations") {
+                    gateway_port
+                } else {
+                    0
+                }
+            );
+
+            // Simulate two production builds with the same source fingerprint.
+            expected.source_fingerprint = Some("same-source");
+            hello.source_fingerprint = Some("same-source".into());
+            let evidence = LiveEvidence {
+                identity: None,
+                hello: Some(hello.clone()),
+                probe_ok: true,
+            };
+            assert!(matches_spawn_config(&hello, &expected));
+            assert_eq!(
+                decide_adopt(Some(&manifest), &evidence, &expected),
+                AdoptPlan::Adopt
+            );
+
+            expected.gateway_port = if hello.gateway_port == 0 {
+                gateway_port
+            } else {
+                0
+            };
+            assert!(!matches_spawn_config(&hello, &expected));
+            assert_eq!(
+                decide_adopt(Some(&manifest), &evidence, &expected),
+                AdoptPlan::RestartForUpgrade
+            );
+            handle.shutdown().await.unwrap();
+            assert_eq!(daemon.await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn closed_handoff_does_not_block_independent_control() {

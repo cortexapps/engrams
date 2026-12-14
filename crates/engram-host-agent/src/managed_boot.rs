@@ -399,7 +399,7 @@ impl ManagedBootHost {
             backend,
             ordinary,
             egress,
-            bindings: hub.binding_store(),
+            bindings: hub.bindings().clone(),
             hub,
             forge,
             directory,

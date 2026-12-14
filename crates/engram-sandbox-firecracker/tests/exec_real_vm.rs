@@ -30,6 +30,16 @@ use common::{drain, fc_preflight, require_bin};
 #[tokio::test]
 #[ignore = "requires Linux + KVM + firecracker + Docker; bakes a rootfs and boots a microVM"]
 async fn exec_runs_inside_baked_microvm() {
+    exercise_guest(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires KVM, Docker and a minimal musl guest"]
+async fn plain_guest_replays_exec_without_dirty_tracking() {
+    exercise_guest(false).await;
+}
+
+async fn exercise_guest(track_dirty_pages: bool) {
     let env = match fc_preflight() {
         Some(e) => e,
         None => return,
@@ -53,7 +63,18 @@ async fn exec_runs_inside_baked_microvm() {
     let agent = target_root
         .join("x86_64-unknown-linux-musl")
         .join("release")
-        .join("engram-agentd");
+        .join(if track_dirty_pages {
+            "engram-agentd"
+        } else {
+            "engram-agentd-minimal"
+        });
+    if !track_dirty_pages {
+        assert!(
+            agent.is_file(),
+            "missing minimal guest at {}",
+            agent.display()
+        );
+    }
     if !agent.exists() {
         eprintln!(
             "SKIP: static-musl engram-agentd not built at {}.\n  \
@@ -104,7 +125,7 @@ async fn exec_runs_inside_baked_microvm() {
     // would try to exec /sbin/init (debian's systemd) which we
     // don't have configured.
     cfg.default_boot_args = "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/engram-init".into();
-    cfg.track_dirty_pages = true;
+    cfg.track_dirty_pages = track_dirty_pages;
     let backend = FirecrackerBackend::new(work.path(), cfg);
 
     let spec = SandboxSpec {
@@ -180,6 +201,37 @@ async fn exec_runs_inside_baked_microvm() {
         String::from_utf8_lossy(&stderr),
     );
     assert_eq!(exit, Some(0), "expected clean exit");
+
+    if !track_dirty_pages {
+        let ticket = ExecRequest {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "mkdir /tmp/once && echo completed".into(),
+            ],
+            exec_id: Some("plain-exec".into()),
+            stdout_offset: Some(0),
+            stderr_offset: Some(0),
+            ..req
+        };
+        for offset in [0, 3] {
+            let stream = backend
+                .exec_stream(
+                    sandbox_id,
+                    ExecRequest {
+                        stdout_offset: Some(offset),
+                        ..ticket.clone()
+                    },
+                )
+                .await
+                .unwrap();
+            let (stdout, _, exit) = drain(stream.events).await;
+            assert_eq!(exit, Some(0));
+            assert_eq!(stdout, &b"completed\n"[offset as usize..]);
+        }
+        backend.destroy(sandbox_id).await.unwrap();
+        return;
+    }
 
     // ADR 0103 end-to-end healing proof, sized to one severance: start one
     // short command, take a diff snapshot while it sleeps (which resets the

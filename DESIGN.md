@@ -365,9 +365,11 @@ checkpoint or evict a managed session. An unchanged reattach generation and wire
 version checks do not establish managed-session upgrade or adoption support.
 External MCP remains disabled pending its upgrade, recovery, and rollback gates,
 source-matched Firecracker and VZ qualification, current-head CI, and final
-acceptance review. A manual Firecracker matrix passed all 24 cases at
-`c5dc8e7b`, with verified cleanup. That result and the earlier VZ result at
-`b75b0d7f` qualify only their recorded source, not the later upstream integration.
+acceptance review. Both physical matrices passed all 24 cases on `6ea70ae5`.
+The later VM capability changes require new physical validation.
+Managed control requires durability, harness and integrations on the host and
+coordinator. A reduced build rejects managed control configuration and stored
+managed sessions. All builds check managed ownership before access to a VM.
 Ordinary coordinator/host traffic uses the version-40 policy contract. Its wire
 conversion refuses managed deny data. Dedicated managed RPCs additionally require
 the exact managed protocol-43 marker and pinned mTLS; neither the ordinary
@@ -375,7 +377,7 @@ version nor that marker supplies authority. The ordinary mixed-release path
 keeps its existing transport with managed creation disabled. A TLS-only managed
 listener cutover and managed-session rollback require separate qualification.
 Proxy replacement can preserve a VM while closing its active proxy streams.
-VZ parity is a separate gate. ADR 0128 records these limits.
+VZ parity is a separate gate. ADR 0129 records these limits.
 
 ### Snapshot manager (lives inside host agent)
 

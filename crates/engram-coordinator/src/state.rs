@@ -5,10 +5,8 @@ use dashmap::DashMap;
 use engram_core::types::{ExecRusage, SessionState};
 use engram_core::{HostId, SandboxId, SessionId, SnapshotId};
 use engram_harness_proto::{FileChange, HarnessEvent};
-use engram_host_agent::harness::{EventSink, HarnessHub};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use tracing::Instrument as _;
 
 use crate::config::CoordinatorConfig;
 use crate::host_registry::HostRegistry;
@@ -893,10 +891,8 @@ pub enum RunInterruptCause {
     HarnessReplaced,
 }
 
-/// The delivery identity the host hub forwards with a sequenced harness
-/// event (ADR 0123 C4): one type on both sides of the wire.
-pub use engram_host_agent::harness::EventDelivery;
-
+#[cfg(feature = "harness")]
+pub use crate::agent::{emit_harness_event, AgentRuntime, EventDelivery};
 /// Buffered [`AppState::op_finished`] ids per waiter before it lags.
 const OP_FINISHED_CAPACITY: usize = 1024;
 
@@ -908,7 +904,8 @@ pub struct AppState {
     /// to clone (`Arc` clone), so handlers freely take a reference and
     /// the listener task takes its own.
     pub events: Arc<SessionEventBus>,
-    harness_event_writer: Arc<HarnessEventWriter>,
+    #[cfg(feature = "harness")]
+    pub agent: AgentRuntime,
     /// Multi-host routing layer. In `--mode=all` this has exactly one
     /// entry registered at startup (the local backend, wrapped in
     /// `engram_host_agent::pooled_backend::PooledBackend` so the
@@ -916,48 +913,18 @@ pub struct AppState {
     /// production host-agents); `--mode=coordinator` fills it in as
     /// hosts dial `/api/hosts/connect`.
     pub host_registry: Arc<HostRegistry>,
-    /// Phase 4: harness ↔ host vsock channel hub. Holds one
-    /// connection per attached harness; routes inbound HarnessEvents
-    /// into the configured EventSink (which forwards them into
-    /// session_events). Constructed at AppState creation with a sink
-    /// that captures clones of `services.meta` + `events` — the
-    /// closure is intentionally short so AppState construction stays
-    /// non-circular.
-    ///
-    /// `--mode=all` and the dev `--mode=coordinator` both populate
-    /// this; multi-host production will additionally accept inbound
-    /// harness connections off a real vsock listener wired through
-    /// the same hub.
-    pub harness_hub: Arc<HarnessHub>,
     /// Issue #535 (a): per-enabled-image manifest/snapshot/budget cache +
     /// the fleet bundle-catalog cache, invalidated by `pg_listener` on
     /// `enabled_image_changed` / `fleet_catalog_changed` NOTIFYs. Shared
     /// with the listener task the same way `host_registry`/`integrations`
     /// are (an `Arc` clone at spawn time).
     pub boot_bundles: Arc<crate::boot_bundle::BootBundleCache>,
-    /// ADR 0073: wakes the outbox delivery driver on local enqueues.
-    pub outbox_wake: Arc<tokio::sync::Notify>,
-    /// ADR 0108 A4: sessions whose boot/resume op just completed — the
-    /// harness attach is expected within `ATTACH_GRACE_SECS`. Inside the
-    /// window, a `NotFound` from `send_prompt` means "not attached YET",
-    /// and the deliver verb defers briefly instead of firing the
-    /// destructive `start_agent` reattach (which SIGUSR1s the very
-    /// harness that is mid-attach — the 2026-07-31 boot race).
-    /// In-memory on purpose: pods are stateless, and losing a stamp on
-    /// restart only means one pre-fix-shaped reattach, not corruption.
-    pub attach_grace: Arc<DashMap<SessionId, chrono::DateTime<chrono::Utc>>>,
     /// ADR 0079: wakes the session-op executor on `pg_notify('session_ops', …)`.
     pub session_ops_wake: Arc<tokio::sync::Notify>,
     /// Ids of ops that reached a terminal state: sent by this replica's
     /// executor and by `pg_listener` for every replica's op. A lagged or
     /// lost id is safe: the waiters also re-read the op row on a timer.
     pub op_finished: tokio::sync::broadcast::Sender<i64>,
-    /// Bound address of the harness TCP listener (set by `lib::run`
-    /// once the listener has accepted a port from the OS — `127.0.0.1:0`
-    /// becomes e.g. `127.0.0.1:54123`). The session-create handler
-    /// reads this to plumb `ENGRAM_HARNESS_ADDR` into the spawned
-    /// agent's env. `None` until the listener is up.
-    pub harness_listen_addr: parking_lot::Mutex<Option<std::net::SocketAddr>>,
     /// ADR 0009 reconciliation pass. Holds the per-coord strikes
     /// counter and the policy knob (`grace_ticks`). Invoked on
     /// every inbound `NotifyKind::Heartbeat` in `api/hosts.rs`.
@@ -966,19 +933,8 @@ pub struct AppState {
     /// (port-forward) connections. Kept here (not on `Services`) so the many
     /// test `Services` literals don't need touching.
     pub preview_conns: Arc<PreviewConnLimiter>,
-    /// ADR 0056: the configured provider integrations (GitHub App, etc) —
-    /// subsumes the old single `forge`. Set on `main`'s run path via
-    /// `run_with_registry_and_local`; empty in tests and when `--git-forge`
-    /// is unset (the forge endpoints then 501). Kept here rather than on
-    /// `Services` so the many test `Services` literals don't need touching.
-    pub integrations: crate::integrations::IntegrationBroker,
-    /// ADR 0106: shared provider registry, sealed store, and active flow owner.
-    pub oauth: Arc<crate::oauth::OAuthManager>,
-    // ADR 0051: the per-user auth runtime (`auth: Option<Arc<AuthRuntime>>`)
-    // is removed. The coordinator no longer resolves human principals — the
-    // orchestrator owns auth/authz and calls the coordinator over the trusted
-    // app-gRPC surface. Session attribution lives in the orchestrator's task
-    // model, not a coordinator-side `sessions.user_id` column.
+    #[cfg(feature = "integrations")]
+    pub providers: crate::providers::CredentialProviders,
     /// ADR 0050 B: graceful-shutdown fanout. Flipped to `true` once
     /// `run`'s SIGTERM/ctrl-c handler fires, BEFORE axum starts draining
     /// connections. Long-lived response handlers (SSE `/events`,
@@ -1017,60 +973,25 @@ impl AppState {
         host_registry: Arc<HostRegistry>,
     ) -> Self {
         let events = Arc::new(SessionEventBus::default());
-        // ADR 0073: the coordinator's own hub replays remote-host events
-        // (emit_external) and serves mode=all in-process attaches. Its
-        // binding records live under the coordinator's local state dir —
-        // ephemeral per process is correct here: mode=all sandboxes
-        // (Process backend) do not survive a coordinator restart, so
-        // there are no survivor re-dials for a fresh store to validate.
-        let bindings_dir =
-            std::env::temp_dir().join(format!("engram-coord-bindings-{}", std::process::id()));
-        let bindings = engram_host_agent::bindings::BindingStore::open(bindings_dir)
-            .expect("open coordinator binding store");
-        // Created before the hub: the harness event sink wakes the
-        // outbox shim on attach signals (ADR 0108 A3).
-        let outbox_wake = Arc::new(tokio::sync::Notify::new());
-        let harness_event_writer = Arc::new(HarnessEventWriter {
-            events: events.clone(),
-            meta: services.meta.clone(),
-            clock: services.clock.clone(),
-            outbox_wake: outbox_wake.clone(),
-            last_kind: DashMap::new(),
-        });
-        let harness_hub = Arc::new(HarnessHub::new(
-            harness_event_writer.clone().sink(),
-            bindings,
-        ));
         let reconciler =
             crate::reconcile::Reconciler::new(crate::reconcile::grace_ticks_from_env());
         let boot_bundles = Arc::new(crate::boot_bundle::BootBundleCache::new(
             services.clock.clone(),
         ));
         Self {
-            oauth: crate::oauth::OAuthManager::new(
-                services.meta.clone(),
-                services.kek.clone(),
-                services.clock.clone(),
-                services.entropy.clone(),
-                services.secrets.clone(),
-            ),
+            #[cfg(feature = "integrations")]
+            providers: crate::providers::CredentialProviders::new(&services),
+            #[cfg(feature = "harness")]
+            agent: AgentRuntime::new(&services, &events),
             cfg,
             services,
             events,
             host_registry,
-            harness_hub,
-            harness_event_writer,
             boot_bundles,
-            // ADR 0073: local fast-path wake for the outbox delivery
-            // driver (the PG NOTIFY covers cross-pod).
-            outbox_wake,
-            attach_grace: Arc::new(DashMap::new()),
             session_ops_wake: Arc::new(tokio::sync::Notify::new()),
             op_finished: tokio::sync::broadcast::channel(OP_FINISHED_CAPACITY).0,
-            harness_listen_addr: parking_lot::Mutex::new(None),
             reconciler,
             preview_conns: Arc::new(PreviewConnLimiter::from_env()),
-            integrations: crate::integrations::IntegrationBroker::new(),
             shutdown_tx: tokio::sync::watch::channel(false).0,
             heartbeat_fleet: Default::default(),
         }
@@ -1116,17 +1037,27 @@ impl AppState {
     /// `services.host` land on the same hub that
     /// `lib.rs::set_harness_sink` plumbs vsock dials into. Used by
     /// `--mode=all`'s startup wiring after AppState is built.
+    #[cfg(feature = "embedded-host")]
     pub fn register_local_host(
         &self,
         host_id: engram_core::HostId,
         sandbox: Arc<dyn engram_core::traits::SandboxBackend>,
     ) {
+        #[cfg(feature = "harness")]
         let client: Arc<dyn engram_core::traits::HostClient> =
             Arc::new(engram_host_agent::LocalHostClient::new(
                 sandbox,
-                self.harness_hub.clone(),
+                self.agent.hub.clone(),
                 engram_host_agent::IdleEvictionHarness::default(),
             ));
+        #[cfg(not(feature = "harness"))]
+        let client = Arc::new(engram_host_agent::LocalHostClient::plain(
+            sandbox,
+            engram_host_agent::bindings::BindingStore::open(
+                std::env::temp_dir().join(format!("engram-coord-bindings-{}", std::process::id())),
+            )
+            .expect("open local bindings"),
+        ));
         self.host_registry.register(host_id, client);
     }
 
@@ -1345,511 +1276,6 @@ pub(crate) fn outbox_ack_id(session_id: SessionId, event: &SessionEvent) -> Opti
 
 pub type SharedState = Arc<AppState>;
 
-/// Persist a remote harness event and publish it. Delivery metadata advances
-/// readiness and supplies the durable replay key. Errors reach the HTTP caller.
-pub async fn emit_harness_event(
-    state: &SharedState,
-    session_id: SessionId,
-    sandbox_id: engram_core::SandboxId,
-    event: engram_harness_proto::HarnessEvent,
-    _at: chrono::DateTime<chrono::Utc>,
-    delivery: Option<EventDelivery>,
-) -> Result<(), crate::error::ApiError> {
-    state
-        .harness_event_writer
-        .ingest(session_id, sandbox_id, event, delivery)
-        .await
-}
-
-/// Build an event sink with its own duplicate-event state for tests.
-#[cfg(test)]
-fn harness_event_sink(
-    events: Arc<SessionEventBus>,
-    meta: Arc<dyn engram_core::traits::MetadataStore>,
-    clock: Arc<dyn engram_core::traits::Clock>,
-    outbox_wake: Arc<tokio::sync::Notify>,
-) -> EventSink {
-    Arc::new(HarnessEventWriter {
-        events,
-        meta,
-        clock,
-        outbox_wake,
-        last_kind: DashMap::new(),
-    })
-    .sink()
-}
-
-/// A step span under the current `coord.ingest_harness_event` span, or no
-/// span when the ingest has none (an unsampled chunk), so that the steps
-/// of an untraced event do not become root spans.
-macro_rules! ingest_step_span {
-    ($name:literal) => {
-        if tracing::Span::current().is_disabled() {
-            tracing::Span::none()
-        } else {
-            tracing::info_span!($name)
-        }
-    };
-}
-
-struct HarnessEventWriter {
-    events: Arc<SessionEventBus>,
-    meta: Arc<dyn engram_core::traits::MetadataStore>,
-    clock: Arc<dyn engram_core::traits::Clock>,
-    outbox_wake: Arc<tokio::sync::Notify>,
-    last_kind: DashMap<SessionId, &'static str>,
-}
-
-impl HarnessEventWriter {
-    /// The hub's sink. An append failure is returned, not logged: the hub
-    /// withholds the acknowledgement and drops the connection, so the
-    /// harness replays the event (ADR 0123 C4).
-    fn sink(self: Arc<Self>) -> EventSink {
-        Arc::new(move |session, sandbox, event, delivery| {
-            let writer = self.clone();
-            Box::pin(async move {
-                writer
-                    .ingest(session, sandbox, event, delivery)
-                    .await
-                    .map_err(|e| engram_host_agent::harness::SinkError(e.to_string()))
-            })
-        })
-    }
-
-    async fn wake_waiting_harness(&self, session_id: SessionId, kind: &str) {
-        if matches!(kind, "harness_idle" | "harness_parked" | "harness_busy") {
-            let attach_wake = ingest_step_span!("coord.harness_event.attach_wake");
-            // ADR 0108 A8: a harness that just announced Idle can
-            // take a prompt NOW — a row waiting out ACK_TIMEOUT
-            // from a forward into a dead link has no reason to
-            // keep waiting. Without this recall the wake below
-            // finds nothing due and no-ops; the row then sits out
-            // the full timeout after a fast reattach.
-            if let Err(e) = self
-                .meta
-                .outbox_make_due(session_id)
-                .instrument(attach_wake.clone())
-                .await
-            {
-                tracing::debug!(
-                    session_id = %session_id,
-                    error = %e,
-                    "outbox make-due on attach signal failed (ack timeout backstops)",
-                );
-            }
-            if let Err(e) = self
-                .meta
-                .op_wake_queued_kind(session_id, engram_core::types::session_op::OpKind::Deliver)
-                .instrument(attach_wake)
-                .await
-            {
-                tracing::debug!(
-                    session_id = %session_id,
-                    error = %e,
-                    "deliver wake on attach signal failed (poll backstops)",
-                );
-            }
-            // The shim scan enqueues a Deliver op when rows are due
-            // and none is queued; a wake with nothing due is a
-            // no-op.
-            self.outbox_wake.notify_one();
-        }
-    }
-
-    async fn ingest(
-        &self,
-        session: SessionId,
-        sandbox: engram_core::SandboxId,
-        event: engram_harness_proto::HarnessEvent,
-        delivery: Option<EventDelivery>,
-    ) -> Result<(), crate::error::ApiError> {
-        let managed_target = if let Some(open) = self.meta.managed_boot_open(session).await? {
-            let target = self.meta.managed_policy_target(session).await?;
-            if !open
-                || target.sandbox_id != sandbox
-                || delivery.as_ref().map(|d| d.binding_epoch) != Some(target.binding_epoch)
-            {
-                return Err(engram_core::MetaError::Conflict(
-                    "managed event authority is closed".into(),
-                )
-                .into());
-            }
-            Some(target)
-        } else {
-            None
-        };
-        self.emit(session, event, delivery, managed_target).await
-    }
-
-    async fn emit(
-        &self,
-        session_id: SessionId,
-        ev: engram_harness_proto::HarnessEvent,
-        delivery: Option<EventDelivery>,
-        managed_target: Option<engram_core::types::managed_deny::ManagedPolicyTarget>,
-    ) -> Result<(), crate::error::ApiError> {
-        let Self {
-            events,
-            meta,
-            clock,
-            outbox_wake: _,
-            last_kind,
-        } = self;
-        if let Some(delivery) = delivery.filter(|_| managed_target.is_none()) {
-            // ADR 0123 C5: the first event of a new generation settles the
-            // open runs of older generations, except the run this event
-            // itself continues (a re-attached harness keeps running it).
-            let continued: Vec<String> = ev.run_id().map(str::to_owned).into_iter().collect();
-            let settled_at = clock.now_utc();
-            let settled = meta
-                .settle_harness_generation(
-                    session_id,
-                    delivery.binding_epoch,
-                    &continued,
-                    settled_at,
-                )
-                .instrument(ingest_step_span!("coord.harness_event.settle"))
-                .await?;
-            if settled.is_some() {
-                if let Err(e) = meta
-                    .op_wake_queued_kind(
-                        session_id,
-                        engram_core::types::session_op::OpKind::Teleport,
-                    )
-                    .await
-                {
-                    tracing::debug!(%session_id, error = %e,
-                        "teleport wake on harness generation failed (poll backstops)");
-                }
-            }
-            for run in settled.into_iter().flatten() {
-                events.publish(
-                    session_id,
-                    IndexedEvent {
-                        idx: run.idx,
-                        event: SessionEvent::HarnessRunInterrupted {
-                            run_id: run.run_id,
-                            at: settled_at,
-                            cause: Some(RunInterruptCause::HarnessReplaced),
-                        },
-                        ephemeral: false,
-                    },
-                );
-            }
-        }
-        let session_event = SessionEvent::from_harness(ev, clock.now_utc());
-        let kind = session_event.kind();
-
-        // Issue #527 Phase 1: a run-started with a client prompt_id is
-        // the consuming end of the `prompt_received` receipt — captured
-        // here (before `session_event` moves into the published
-        // `IndexedEvent` below) so the post-append lookup below can join
-        // it against the receipt row and record prompt→run-start
-        // latency. `None` for the env-seeded initial prompt, which
-        // never gets a receipt.
-        let run_started_prompt_id = if let SessionEvent::HarnessRunStarted {
-            prompt_id: Some(pid),
-            ..
-        } = &session_event
-        {
-            Some(pid.clone())
-        } else {
-            None
-        };
-
-        // Managed events retire their outbox row in the append transaction.
-        // Ordinary events acknowledge after publication so the write does not
-        // delay the live frame. Unknown or acknowledged ids are no-ops.
-        let ack_id = outbox_ack_id(session_id, &session_event);
-
-        // Session titles: a harness-suggested title is materialized onto
-        // `sessions.suggested_title` (in real time, at ingestion) so the
-        // orchestrator can read it as the session's display title without
-        // walking the log. Captured before `session_event` moves into the
-        // published frame; the write happens after `publish` (below) so it
-        // never sits in front of the live SSE frame.
-        let suggested_title =
-            if let SessionEvent::HarnessTitleSuggested { title, .. } = &session_event {
-                Some(title.clone())
-            } else {
-                None
-            };
-
-        // Ordinary attach signals wake delivery before duplicate suppression.
-        // Managed signals must pass the atomic target check at append first.
-        if managed_target.is_none() {
-            self.wake_waiting_harness(session_id, kind).await;
-        }
-
-        // Drop a back-to-back duplicate waiting-state marker. The
-        // upstream TTL bookkeeping in HarnessHub::reader_loop
-        // already saw the event, so suppressing it here only
-        // affects the persisted log + SSE bus.
-        if delivery.is_none()
-            && matches!(kind, "harness_idle" | "harness_parked" | "harness_busy")
-            && last_kind
-                .get(&session_id)
-                .map(|v| *v == kind)
-                .unwrap_or(false)
-        {
-            return Ok(());
-        }
-
-        let mut payload = serde_json::to_value(&session_event).map_err(|e| {
-            crate::error::ApiError::Internal(format!("harness event serialize: {e}"))
-        })?;
-        // Postgres `jsonb` cannot represent U+0000 anywhere in a
-        // string (SQLSTATE 22P05), and this payload carries raw guest
-        // tool output — an `xxd` of a binary file puts literal NULs
-        // into `result_summary`, the insert fails, and the event
-        // vanishes from the session log (incident 2026-07-10: exactly
-        // the two hexdumps of the corrupted files were the events
-        // that dropped). Replace NUL with U+FFFD before PG sees it,
-        // and rebuild the in-memory event from the sanitized payload
-        // so the SSE surface serves the same bytes as the durable log.
-        let mut session_event = session_event;
-        if strip_jsonb_nul(&mut payload) {
-            tracing::debug!(
-                session_id = %session_id,
-                kind,
-                "harness event contained U+0000; sanitized for jsonb",
-            );
-            match serde_json::from_value::<SessionEvent>(payload.clone()) {
-                Ok(ev) => session_event = ev,
-                // Persisted payload is the authority; a rebuild
-                // failure only leaves the live SSE copy with the
-                // original NULs (legal JSON), never drops the event.
-                Err(e) => {
-                    tracing::warn!(error = %e, "sanitized event rebuild failed; SSE keeps original")
-                }
-            }
-        }
-
-        // Legacy token chunks are ephemeral and are not appended
-        // to `session_events`. Fan them out cross-replica on the dedicated
-        // `session_event_deltas` NOTIFY channel; every replica's
-        // pg_listener re-broadcasts to its local bus, so a client on a
-        // replica WITHOUT the harness connection still streams. The
-        // producing replica also LISTENs that channel, so the NOTIFY echo
-        // is the single delivery path — we do NOT publish locally here
-        // (that would double-emit to this replica's own subscribers).
-        // Best-effort: a dropped NOTIFY costs only animation, never
-        // correctness — the durable `agent_message` (same message_id) is
-        // the authoritative record and supersedes every chunk.
-        if delivery.is_none() && kind == "agent_message_chunk" {
-            if let Err(e) = meta
-                .notify_session_delta(session_id, &payload)
-                .instrument(ingest_step_span!("coord.harness_event.notify_delta"))
-                .await
-            {
-                tracing::debug!(
-                    session_id = %session_id,
-                    error = %e,
-                    "notify_session_delta failed; dropping ephemeral chunk",
-                );
-            }
-            return Ok(());
-        }
-
-        let managed = managed_target.is_some();
-        let idx = if let Some(target) = managed_target {
-            let delivery = delivery.ok_or_else(|| {
-                engram_core::MetaError::Conflict("managed event sequence is missing".into())
-            })?;
-            let accepted = meta
-                .append_managed_harness_event(&engram_core::types::event::ManagedHarnessEvent {
-                    target,
-                    incarnation: delivery.incarnation,
-                    seq: delivery.seq,
-                    kind: kind.into(),
-                    payload,
-                    ack_id: ack_id.clone(),
-                })
-                .instrument(ingest_step_span!("coord.harness_event.append"))
-                .await?;
-            if accepted.outbox_acked {
-                metrics::counter!(crate::metrics::OUTBOX_ACKED_TOTAL).increment(1);
-            }
-            self.wake_waiting_harness(session_id, kind).await;
-            accepted.idx
-        } else if let Some(delivery) = delivery {
-            meta.append_session_event_idempotent(
-                session_id,
-                &format!(
-                    "harness:{}:{}:{}",
-                    delivery.binding_epoch, delivery.incarnation, delivery.seq
-                ),
-                kind,
-                payload,
-            )
-            .instrument(ingest_step_span!("coord.harness_event.append"))
-            .await?
-        } else {
-            Some(
-                meta.append_session_event(session_id, kind, payload)
-                    .instrument(ingest_step_span!("coord.harness_event.append"))
-                    .await?,
-            )
-        };
-        if let Some(idx) = idx {
-            last_kind.insert(session_id, kind);
-
-            // PR #556 review finding #2: publish FIRST. This is the
-            // live SSE frame the ADR-0052 held user-echo waits on to
-            // un-hold and render — the metric join below is a
-            // synchronous PG round-trip that must never sit in front
-            // of it (worst case: the query's full timeout delays
-            // every run_started delivery, precisely when a
-            // contended Postgres makes that delay most costly).
-            let _publish = ingest_step_span!("coord.harness_event.publish").entered();
-            events.publish(
-                session_id,
-                IndexedEvent {
-                    idx,
-                    event: session_event,
-                    ephemeral: false,
-                },
-            );
-        }
-
-        // ADR 0073 fix: retire the durable outbox row this harness
-        // event confirms. Placed AFTER `publish` so the ack's PG
-        // write never sits in front of the live SSE frame (same
-        // rationale as the metric join below). Managed sessions already
-        // acknowledged atomically with the accepted event. Without this, the
-        // delivery driver never learns the prompt was consumed and
-        // redelivers it on every resume forever. The ack runs for a
-        // replayed duplicate too (idx None): the first delivery may
-        // have stored the event and died before this ack, and the
-        // replay is the only retry there is. A failed ack withholds the
-        // harness ack so the event is replayed again.
-        if let Some(ack_id) = ack_id.as_ref().filter(|_| !managed) {
-            match meta
-                .outbox_ack(ack_id)
-                .instrument(ingest_step_span!("coord.harness_event.outbox_ack"))
-                .await
-            {
-                Ok(true) => {
-                    metrics::counter!(crate::metrics::OUTBOX_ACKED_TOTAL).increment(1);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        ack_id = %ack_id,
-                        error = %e,
-                        "outbox ack from harness event failed",
-                    );
-                    return Err(e.into());
-                }
-            }
-        }
-
-        if let Some(idx) = idx {
-            let _ = idx;
-
-            // Session titles: materialize the latest harness-suggested
-            // title onto the session row (idempotent). Best-effort — a
-            // failure only means the display title lags the log; the
-            // event itself is already durably appended above.
-            if let Some(title) = &suggested_title {
-                if let Err(e) = meta.set_session_suggested_title(session_id, title).await {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %e,
-                        "set_session_suggested_title failed",
-                    );
-                }
-            }
-
-            // Issue #527 Phase 1: join this run-start against its
-            // `prompt_received` receipt (one PG lookup per run-start —
-            // runs are low-rate, acceptable per-event cost) and
-            // record the true prompt→run-start latency. Skip
-            // silently when there's no receipt (env-seeded initial
-            // prompt) rather than treating it as an error.
-            //
-            // PR #556 review finding #1: the elapsed seconds come
-            // back already computed PG-side (`NOW() - created_at`,
-            // one clock) — no coordinator-process `Utc::now()` is
-            // mixed in, so there's no coordinator/Postgres (or
-            // cross-replica) clock skew to bias or drop samples.
-            if let Some(pid) = &run_started_prompt_id {
-                match meta
-                    .prompt_received_seconds_ago(session_id, pid)
-                    .instrument(ingest_step_span!("coord.harness_event.run_started_metric"))
-                    .await
-                {
-                    Ok(Some(secs)) if secs >= 0.0 => {
-                        metrics::histogram!(crate::metrics::PROMPT_TO_RUN_STARTED_SECONDS)
-                            .record(secs);
-                    }
-                    Ok(Some(secs)) => {
-                        // PG-side computation makes this all but
-                        // unreachable in practice (would require
-                        // Postgres's own clock to step backward
-                        // between the two reads in one query) — kept
-                        // as a defensive guard, not a routine branch.
-                        tracing::warn!(
-                            session_id = %session_id,
-                            prompt_id = %pid,
-                            secs,
-                            "prompt_received_seconds_ago went negative; \
-                             skipping implausible sample",
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!(
-                        session_id = %session_id,
-                        prompt_id = %pid,
-                        error = %e,
-                        "prompt_received_seconds_ago lookup failed",
-                    ),
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Replace every U+0000 in the JSON tree's strings (values AND object
-/// keys) with U+FFFD, returning whether anything changed. Postgres
-/// `jsonb` rejects NUL outright (SQLSTATE 22P05) — see the caller in
-/// `harness_event_sink`; guest tool output is the only producer of NULs
-/// in practice, but the sweep is total so no future field regresses.
-fn strip_jsonb_nul(v: &mut serde_json::Value) -> bool {
-    use serde_json::Value;
-    match v {
-        Value::String(s) if s.contains('\0') => {
-            *s = s.replace('\0', "\u{FFFD}");
-            true
-        }
-        Value::String(_) => false,
-        Value::Array(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= strip_jsonb_nul(item);
-            }
-            changed
-        }
-        Value::Object(map) => {
-            let mut changed = false;
-            for (_, val) in map.iter_mut() {
-                changed |= strip_jsonb_nul(val);
-            }
-            if map.keys().any(|k| k.contains('\0')) {
-                let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
-                for (k, val) in entries {
-                    map.insert(k.replace('\0', "\u{FFFD}"), val);
-                }
-                changed = true;
-            }
-            changed
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 // tests drive a live system; wall clock/OS entropy here is input, not a decision source (ADR 0098 D1)
 #[allow(clippy::disallowed_methods)]
@@ -1874,36 +1300,6 @@ pub(crate) mod tests {
         assert_eq!(json["name"], "remote_inventory");
         assert!(json.get("ok").is_none());
         assert!(json.get("result_json").is_none());
-    }
-
-    /// Incident 2026-07-10: PG jsonb rejects U+0000, so a
-    /// `tool_call_completed` whose `result_summary` carried raw binary
-    /// (an `xxd` of a corrupted file) failed the insert and silently
-    /// vanished from the session log. The sink now sanitizes first.
-    #[test]
-    fn strip_jsonb_nul_replaces_nul_everywhere_and_reports_change() {
-        let mut v = serde_json::json!({
-            "result_summary": "before\u{0000}after",
-            "nested": { "arr": ["ok", "x\u{0000}y"], "clean": "fine" },
-        });
-        assert!(strip_jsonb_nul(&mut v));
-        assert_eq!(v["result_summary"], "before\u{FFFD}after");
-        assert_eq!(v["nested"]["arr"][1], "x\u{FFFD}y");
-        assert_eq!(v["nested"]["clean"], "fine");
-
-        // Untouched payloads report no change (the sink skips the
-        // event rebuild on this path).
-        let mut clean = serde_json::json!({"a": ["b"], "n": 3});
-        assert!(!strip_jsonb_nul(&mut clean));
-
-        // NUL in an object KEY is also scrubbed.
-        let mut keyed = serde_json::Value::Object(
-            [("k\u{0000}ey".to_string(), serde_json::json!("v"))]
-                .into_iter()
-                .collect(),
-        );
-        assert!(strip_jsonb_nul(&mut keyed));
-        assert!(keyed.get("k\u{FFFD}ey").is_some());
     }
 
     fn evicted() -> SessionEvent {
@@ -2399,7 +1795,6 @@ pub(crate) mod tests {
     // ---------------------------------------------------------------
     use async_trait::async_trait;
     use engram_core::traits::MetadataStore;
-    use engram_core::types::session::SessionMode;
     use engram_core::types::{
         HostRecord, HostStatus, PersistedEvent, Session, SessionSpec, SnapshotRecord,
     };
@@ -2542,11 +1937,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Shared `AppState` fixture for tests that need a full `Services`
-    /// wiring backed by [`MiniMeta`] — same-crate unit test modules
-    /// (`api::snapshot`, `api::prompt`, …) share `pub(crate)` fns fine, so
-    /// this retires what used to be a per-file ~60-line copy of the same
-    /// wiring (finding #4, PR #556 review).
+    /// Shared coordinator fixture backed by [`MiniMeta`].
+    #[cfg(any(feature = "durability", feature = "harness"))]
     pub(crate) fn build_state_for_session(
         session: Session,
     ) -> (
@@ -2610,6 +2002,7 @@ pub(crate) mod tests {
     /// backend is the post-capture settle window and correctly refuses
     /// to ascend — a fixture with a phantom `SandboxId::new()` models
     /// THAT, not the live nomination window.
+    #[cfg(feature = "durability")]
     pub(crate) async fn bind_live_sandbox(
         state: &crate::state::SharedState,
         mini: &Arc<MiniMeta>,
@@ -3750,328 +3143,343 @@ pub(crate) mod tests {
         }
     }
 
-    /// A storage failure must reach the hub as an error, so the harness
-    /// gets no ack and replays the event. Returning Ok here would make the
-    /// SDK drop an event the transcript never received.
-    #[tokio::test]
-    async fn harness_event_sink_reports_a_failed_append_instead_of_acking() {
-        let session_id = engram_core::SessionId::new();
-        let session = Session {
-            id: session_id,
-            status: engram_core::types::SessionState::Active,
-            host_id: None,
-            sandbox_id: None,
-            image: "test/repo:sink-err".into(),
-            mode: SessionMode::Agent,
-            created_at: chrono::Utc::now(),
-            last_active_at: chrono::Utc::now(),
-            last_event_at: None,
-            park_rung: 0,
-            parked_at: None,
-            suggested_title: None,
-            labels: Default::default(),
-        };
-        let mini = Arc::new(MiniMeta::new(session));
-        let meta: Arc<dyn MetadataStore> = mini.clone();
-        let sink = super::harness_event_sink(
-            Arc::new(SessionEventBus::default()),
-            meta,
-            Arc::new(engram_core::traits::SystemClock::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        );
-        let event = HarnessEvent::RunStarted {
-            run_id: "run-1".into(),
-            prompt_summary: None,
-            prompt_id: None,
-        };
-        *mini.fail_next_append_event.lock() = true;
-        let error = sink(
-            session_id,
-            engram_core::SandboxId::new(),
-            event.clone(),
-            None,
-        )
-        .await
-        .expect_err("a failed append is not acked");
-        assert!(error.to_string().contains("injected failure"));
-        assert!(mini.events.lock().is_empty());
+    #[cfg(feature = "harness")]
+    mod sink_tests {
+        use super::*;
+        use crate::agent::harness_event_sink;
+        use engram_core::types::session::SessionMode;
 
-        // The replay lands once storage is back.
-        sink(session_id, engram_core::SandboxId::new(), event, None)
+        /// A storage failure must reach the hub as an error, so the harness
+        /// gets no ack and replays the event. Returning Ok here would make the
+        /// SDK drop an event the transcript never received.
+        #[tokio::test]
+        async fn harness_event_sink_reports_a_failed_append_instead_of_acking() {
+            let session_id = engram_core::SessionId::new();
+            let session = Session {
+                id: session_id,
+                status: engram_core::types::SessionState::Active,
+                host_id: None,
+                sandbox_id: None,
+                image: "test/repo:sink-err".into(),
+                mode: SessionMode::Agent,
+                created_at: chrono::Utc::now(),
+                last_active_at: chrono::Utc::now(),
+                last_event_at: None,
+                first_active_at: None,
+                terminated_at: None,
+                park_rung: 0,
+                parked_at: None,
+                suggested_title: None,
+                labels: Default::default(),
+            };
+            let mini = Arc::new(MiniMeta::new(session));
+            let meta: Arc<dyn MetadataStore> = mini.clone();
+            let sink = harness_event_sink(
+                Arc::new(SessionEventBus::default()),
+                meta,
+                Arc::new(engram_core::traits::SystemClock::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let event = HarnessEvent::RunStarted {
+                run_id: "run-1".into(),
+                prompt_summary: None,
+                prompt_id: None,
+            };
+            *mini.fail_next_append_event.lock() = true;
+            let error = sink(
+                session_id,
+                engram_core::SandboxId::new(),
+                event.clone(),
+                None,
+            )
+            .await
+            .expect_err("a failed append is not acked");
+            assert!(error.to_string().contains("injected failure"));
+            assert!(mini.events.lock().is_empty());
+
+            // The replay lands once storage is back.
+            sink(session_id, engram_core::SandboxId::new(), event, None)
+                .await
+                .unwrap();
+            assert_eq!(mini.events.lock().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn harness_event_sink_dedupes_back_to_back_idles_and_parked() {
+            // The claude harness re-emits Idle on every reconnect (e.g.
+            // after an evict/resume cycle on an already-idle session).
+            // Persisting each one would litter the timeline with redundant
+            // "awaiting prompt" markers; the sink drops the duplicates.
+            let session_id = engram_core::SessionId::new();
+            let session = Session {
+                id: session_id,
+                status: engram_core::types::SessionState::Active,
+                host_id: None,
+                sandbox_id: None,
+                image: "test/repo:idle-dedup".into(),
+                mode: SessionMode::Agent,
+                created_at: chrono::Utc::now(),
+                last_active_at: chrono::Utc::now(),
+                last_event_at: None,
+                first_active_at: None,
+                terminated_at: None,
+                park_rung: 0,
+                parked_at: None,
+                suggested_title: None,
+                labels: Default::default(),
+            };
+            let mini = Arc::new(MiniMeta::new(session));
+            let meta: Arc<dyn MetadataStore> = mini.clone();
+
+            let sandbox_id = engram_core::SandboxId::new();
+
+            let bus = Arc::new(SessionEventBus::default());
+            let sink = harness_event_sink(
+                bus.clone(),
+                meta.clone(),
+                Arc::new(engram_core::traits::SystemClock::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+
+            // Three back-to-back idles: only the first should land.
+            for _ in 0..3 {
+                sink(session_id, sandbox_id, HarnessEvent::Idle, None)
+                    .await
+                    .unwrap();
+            }
+            {
+                let events = mini.events.lock();
+                assert_eq!(events.len(), 1, "consecutive idles must collapse");
+                assert_eq!(events[0].kind, "harness_idle");
+            }
+
+            // A non-idle event resets the dedup state — the next Idle is
+            // a real transition and must persist.
+            sink(
+                session_id,
+                sandbox_id,
+                HarnessEvent::RunStarted {
+                    run_id: "run-1".into(),
+                    prompt_summary: None,
+                    prompt_id: None,
+                },
+                None,
+            )
             .await
             .unwrap();
-        assert_eq!(mini.events.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn harness_event_sink_dedupes_back_to_back_idles_and_parked() {
-        // The claude harness re-emits Idle on every reconnect (e.g.
-        // after an evict/resume cycle on an already-idle session).
-        // Persisting each one would litter the timeline with redundant
-        // "awaiting prompt" markers; the sink drops the duplicates.
-        let session_id = engram_core::SessionId::new();
-        let session = Session {
-            id: session_id,
-            status: engram_core::types::SessionState::Active,
-            host_id: None,
-            sandbox_id: None,
-            image: "test/repo:idle-dedup".into(),
-            mode: SessionMode::Agent,
-            created_at: chrono::Utc::now(),
-            last_active_at: chrono::Utc::now(),
-            last_event_at: None,
-            park_rung: 0,
-            parked_at: None,
-            suggested_title: None,
-            labels: Default::default(),
-        };
-        let mini = Arc::new(MiniMeta::new(session));
-        let meta: Arc<dyn MetadataStore> = mini.clone();
-
-        let sandbox_id = engram_core::SandboxId::new();
-
-        let bus = Arc::new(SessionEventBus::default());
-        let sink = super::harness_event_sink(
-            bus.clone(),
-            meta.clone(),
-            Arc::new(engram_core::traits::SystemClock::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        );
-
-        // Three back-to-back idles: only the first should land.
-        for _ in 0..3 {
             sink(session_id, sandbox_id, HarnessEvent::Idle, None)
                 .await
                 .unwrap();
-        }
-        {
-            let events = mini.events.lock();
-            assert_eq!(events.len(), 1, "consecutive idles must collapse");
-            assert_eq!(events[0].kind, "harness_idle");
-        }
+            sink(session_id, sandbox_id, HarnessEvent::Idle, None)
+                .await
+                .unwrap();
 
-        // A non-idle event resets the dedup state — the next Idle is
-        // a real transition and must persist.
-        sink(
-            session_id,
-            sandbox_id,
-            HarnessEvent::RunStarted {
-                run_id: "run-1".into(),
-                prompt_summary: None,
-                prompt_id: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        sink(session_id, sandbox_id, HarnessEvent::Idle, None)
+            let kinds: Vec<String> = mini.events.lock().iter().map(|e| e.kind.clone()).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    "harness_idle".to_string(),
+                    "run_started".to_string(),
+                    "harness_idle".to_string(),
+                ],
+            );
+
+            // Parked is also re-announced after reconnect while the agent's
+            // turn remains open. Consecutive markers collapse independently
+            // from Idle, while an intervening event permits the next marker.
+            for _ in 0..3 {
+                sink(session_id, sandbox_id, HarnessEvent::Parked, None)
+                    .await
+                    .unwrap();
+            }
+            sink(
+                session_id,
+                sandbox_id,
+                HarnessEvent::RunStarted {
+                    run_id: "run-2".into(),
+                    prompt_summary: None,
+                    prompt_id: None,
+                },
+                None,
+            )
             .await
             .unwrap();
-        sink(session_id, sandbox_id, HarnessEvent::Idle, None)
-            .await
-            .unwrap();
-
-        let kinds: Vec<String> = mini.events.lock().iter().map(|e| e.kind.clone()).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                "harness_idle".to_string(),
-                "run_started".to_string(),
-                "harness_idle".to_string(),
-            ],
-        );
-
-        // Parked is also re-announced after reconnect while the agent's
-        // turn remains open. Consecutive markers collapse independently
-        // from Idle, while an intervening event permits the next marker.
-        for _ in 0..3 {
             sink(session_id, sandbox_id, HarnessEvent::Parked, None)
                 .await
                 .unwrap();
+            sink(session_id, sandbox_id, HarnessEvent::Parked, None)
+                .await
+                .unwrap();
+
+            let kinds: Vec<String> = mini.events.lock().iter().map(|e| e.kind.clone()).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    "harness_idle",
+                    "run_started",
+                    "harness_idle",
+                    "harness_parked",
+                    "run_started",
+                    "harness_parked",
+                ],
+            );
         }
-        sink(
-            session_id,
-            sandbox_id,
-            HarnessEvent::RunStarted {
-                run_id: "run-2".into(),
-                prompt_summary: None,
-                prompt_id: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        sink(session_id, sandbox_id, HarnessEvent::Parked, None)
+
+        /// Issue #527 Phase 1: a `run_started{prompt_id}` whose matching
+        /// `prompt_received` receipt row doesn't exist (`MiniMeta`'s default
+        /// `prompt_received_seconds_ago` — see `MetadataStore`'s default impl —
+        /// returns `Ok(None)`, mirroring the env-seeded initial prompt, which
+        /// never gets a receipt) must not panic and must still append the
+        /// `run_started` event normally. The `engram_prompt_to_run_started_seconds`
+        /// join is best-effort telemetry, never load-bearing for delivery.
+        #[tokio::test]
+        async fn harness_event_sink_skips_metric_when_no_receipt_row_exists() {
+            let session_id = engram_core::SessionId::new();
+            let session = Session {
+                id: session_id,
+                status: engram_core::types::SessionState::Active,
+                host_id: None,
+                sandbox_id: None,
+                image: "test/repo:no-receipt".into(),
+                mode: SessionMode::Agent,
+                created_at: chrono::Utc::now(),
+                last_active_at: chrono::Utc::now(),
+                last_event_at: None,
+                first_active_at: None,
+                terminated_at: None,
+                park_rung: 0,
+                parked_at: None,
+                suggested_title: None,
+                labels: Default::default(),
+            };
+            let mini = Arc::new(MiniMeta::new(session));
+            let meta: Arc<dyn MetadataStore> = mini.clone();
+            let sandbox_id = engram_core::SandboxId::new();
+
+            let bus = Arc::new(SessionEventBus::default());
+            let sink = harness_event_sink(
+                bus,
+                meta,
+                Arc::new(engram_core::traits::SystemClock::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+
+            sink(
+                session_id,
+                sandbox_id,
+                HarnessEvent::RunStarted {
+                    run_id: "run-1".into(),
+                    prompt_summary: None,
+                    prompt_id: Some("p-missing".into()),
+                },
+                None,
+            )
             .await
             .unwrap();
-        sink(session_id, sandbox_id, HarnessEvent::Parked, None)
+
+            let events = mini.events.lock();
+            assert_eq!(
+                events.len(),
+                1,
+                "run_started must append even though its receipt lookup misses",
+            );
+            assert_eq!(events[0].kind, "run_started");
+        }
+
+        /// ADR 0073 ack-path regression: a harness `run_started{prompt_id}` MUST
+        /// retire the durable outbox row it confirms. These events ingest through
+        /// `harness_event_sink` (NOT `AppState::emit`, where the ack originally
+        /// lived), so the sink has to ack itself. The bug: it didn't — the row
+        /// stayed un-acked and the delivery driver re-resumed the session and
+        /// re-ran the prompt on every idle cycle (acked_at NULL, attempts
+        /// climbing), producing phantom re-runs and a duplicate-turn transcript
+        /// that crashed the web. This pins the ack so a future refactor that moves
+        /// the harness path off `emit` can't silently drop it again.
+        #[tokio::test]
+        async fn harness_run_started_with_prompt_id_acks_the_outbox_row() {
+            let session = Session {
+                id: SessionId::new(),
+                status: engram_core::types::SessionState::Active,
+                host_id: None,
+                sandbox_id: None,
+                image: "test/repo:ack".into(),
+                mode: SessionMode::Agent,
+                created_at: chrono::Utc::now(),
+                last_active_at: chrono::Utc::now(),
+                last_event_at: None,
+                first_active_at: None,
+                terminated_at: None,
+                park_rung: 0,
+                parked_at: None,
+                suggested_title: None,
+                labels: Default::default(),
+            };
+            let sid = session.id;
+            let mini = Arc::new(MiniMeta::new(session));
+            let meta: Arc<dyn MetadataStore> = mini.clone();
+            let events = Arc::new(SessionEventBus::new(8));
+            let sink = harness_event_sink(
+                events,
+                meta,
+                Arc::new(engram_core::traits::SystemClock::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let sandbox_id = engram_core::SandboxId::new();
+
+            // A run_started carrying the outbox row's prompt_id retires that row.
+            sink(
+                sid,
+                sandbox_id,
+                HarnessEvent::RunStarted {
+                    run_id: "run-1".into(),
+                    prompt_summary: None,
+                    prompt_id: Some("prompt-abc".into()),
+                },
+                None,
+            )
             .await
             .unwrap();
+            assert_eq!(
+                mini.acked_outbox.lock().as_slice(),
+                ["prompt-abc".to_string()],
+                "run_started{{prompt_id}} must ack the matching outbox row",
+            );
 
-        let kinds: Vec<String> = mini.events.lock().iter().map(|e| e.kind.clone()).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                "harness_idle",
-                "run_started",
-                "harness_idle",
-                "harness_parked",
-                "run_started",
-                "harness_parked",
-            ],
-        );
-    }
+            // A prompt_id-less run_started (there is no outbox row to confirm)
+            // acks nothing — it must not spuriously retire some other row.
+            sink(
+                sid,
+                sandbox_id,
+                HarnessEvent::RunStarted {
+                    run_id: "run-2".into(),
+                    prompt_summary: None,
+                    prompt_id: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mini.acked_outbox.lock().len(),
+                1,
+                "a run_started with no prompt_id must ack nothing",
+            );
 
-    /// Issue #527 Phase 1: a `run_started{prompt_id}` whose matching
-    /// `prompt_received` receipt row doesn't exist (`MiniMeta`'s default
-    /// `prompt_received_seconds_ago` — see `MetadataStore`'s default impl —
-    /// returns `Ok(None)`, mirroring the env-seeded initial prompt, which
-    /// never gets a receipt) must not panic and must still append the
-    /// `run_started` event normally. The `engram_prompt_to_run_started_seconds`
-    /// join is best-effort telemetry, never load-bearing for delivery.
-    #[tokio::test]
-    async fn harness_event_sink_skips_metric_when_no_receipt_row_exists() {
-        let session_id = engram_core::SessionId::new();
-        let session = Session {
-            id: session_id,
-            status: engram_core::types::SessionState::Active,
-            host_id: None,
-            sandbox_id: None,
-            image: "test/repo:no-receipt".into(),
-            mode: SessionMode::Agent,
-            created_at: chrono::Utc::now(),
-            last_active_at: chrono::Utc::now(),
-            last_event_at: None,
-            park_rung: 0,
-            parked_at: None,
-            suggested_title: None,
-            labels: Default::default(),
-        };
-        let mini = Arc::new(MiniMeta::new(session));
-        let meta: Arc<dyn MetadataStore> = mini.clone();
-        let sandbox_id = engram_core::SandboxId::new();
-
-        let bus = Arc::new(SessionEventBus::default());
-        let sink = super::harness_event_sink(
-            bus,
-            meta,
-            Arc::new(engram_core::traits::SystemClock::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        );
-
-        sink(
-            session_id,
-            sandbox_id,
-            HarnessEvent::RunStarted {
-                run_id: "run-1".into(),
-                prompt_summary: None,
-                prompt_id: Some("p-missing".into()),
-            },
-            None,
-        )
-        .await
-        .unwrap();
-
-        let events = mini.events.lock();
-        assert_eq!(
-            events.len(),
-            1,
-            "run_started must append even though its receipt lookup misses",
-        );
-        assert_eq!(events[0].kind, "run_started");
-    }
-
-    /// ADR 0073 ack-path regression: a harness `run_started{prompt_id}` MUST
-    /// retire the durable outbox row it confirms. These events ingest through
-    /// `harness_event_sink` (NOT `AppState::emit`, where the ack originally
-    /// lived), so the sink has to ack itself. The bug: it didn't — the row
-    /// stayed un-acked and the delivery driver re-resumed the session and
-    /// re-ran the prompt on every idle cycle (acked_at NULL, attempts
-    /// climbing), producing phantom re-runs and a duplicate-turn transcript
-    /// that crashed the web. This pins the ack so a future refactor that moves
-    /// the harness path off `emit` can't silently drop it again.
-    #[tokio::test]
-    async fn harness_run_started_with_prompt_id_acks_the_outbox_row() {
-        let session = Session {
-            id: SessionId::new(),
-            status: engram_core::types::SessionState::Active,
-            host_id: None,
-            sandbox_id: None,
-            image: "test/repo:ack".into(),
-            mode: SessionMode::Agent,
-            created_at: chrono::Utc::now(),
-            last_active_at: chrono::Utc::now(),
-            last_event_at: None,
-            park_rung: 0,
-            parked_at: None,
-            suggested_title: None,
-            labels: Default::default(),
-        };
-        let sid = session.id;
-        let mini = Arc::new(MiniMeta::new(session));
-        let meta: Arc<dyn MetadataStore> = mini.clone();
-        let events = Arc::new(SessionEventBus::new(8));
-        let sink = harness_event_sink(
-            events,
-            meta,
-            Arc::new(engram_core::traits::SystemClock::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        );
-        let sandbox_id = engram_core::SandboxId::new();
-
-        // A run_started carrying the outbox row's prompt_id retires that row.
-        sink(
-            sid,
-            sandbox_id,
-            HarnessEvent::RunStarted {
-                run_id: "run-1".into(),
-                prompt_summary: None,
-                prompt_id: Some("prompt-abc".into()),
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            mini.acked_outbox.lock().as_slice(),
-            ["prompt-abc".to_string()],
-            "run_started{{prompt_id}} must ack the matching outbox row",
-        );
-
-        // A prompt_id-less run_started (there is no outbox row to confirm)
-        // acks nothing — it must not spuriously retire some other row.
-        sink(
-            sid,
-            sandbox_id,
-            HarnessEvent::RunStarted {
-                run_id: "run-2".into(),
-                prompt_summary: None,
-                prompt_id: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            mini.acked_outbox.lock().len(),
-            1,
-            "a run_started with no prompt_id must ack nothing",
-        );
-
-        sink(
-            sid,
-            sandbox_id,
-            HarnessEvent::PromptSteered {
-                prompt_id: "prompt-steered".into(),
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            mini.acked_outbox.lock().as_slice(),
-            ["prompt-abc".to_string(), "prompt-steered".to_string()],
-            "prompt_steered must ack without opening a second run",
-        );
+            sink(
+                sid,
+                sandbox_id,
+                HarnessEvent::PromptSteered {
+                    prompt_id: "prompt-steered".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mini.acked_outbox.lock().as_slice(),
+                ["prompt-abc".to_string(), "prompt-steered".to_string()],
+                "prompt_steered must ack without opening a second run",
+            );
+        }
     }
 }

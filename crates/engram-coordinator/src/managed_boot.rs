@@ -2,7 +2,7 @@
 use crate::{error::ApiError, state::SharedState};
 use engram_core::{
     types::{managed_boot::*, managed_create::digest, mcp_policy::WriteEligibility},
-    SandboxError, SessionId,
+    SandboxError,
 };
 use engram_protocol::grpc_client::restore_rpc_timeout;
 use std::{future::Future, time::Duration};
@@ -18,19 +18,6 @@ pub(crate) async fn host_rpc<T>(
     })?
 }
 
-pub(crate) async fn gate(
-    state: &SharedState,
-    id: SessionId,
-    allow_started: bool,
-) -> Result<(), ApiError> {
-    match state.services.meta.managed_boot_open(id).await? {
-        None => Ok(()),
-        Some(true) if allow_started => Ok(()),
-        _ => Err(ApiError::Unavailable(
-            "managed session requires its registered boot authority".into(),
-        )),
-    }
-}
 /// Called by the trusted durable preparation driver after physical input verification.
 pub async fn register(
     state: &SharedState,
@@ -94,24 +81,21 @@ pub(crate) async fn finalize(
     {
         return Err(conflict().into());
     }
-    let mut session_env = crate::api::sessions::load_session_secrets(state, sid)
+    let mut session_env = crate::session_secrets::load_session_secrets(state, sid)
         .await?
         .ok_or_else(conflict)?;
     session_env.insert("ENGRAM_SESSION_ID".into(), sid.to_string());
     let mode = (policy.write_eligibility != WriteEligibility::WriteEligible).then_some("plan");
-    let resolved = crate::api::sessions::resolve_pinned_harness(
-        state,
-        selection.launch,
-        selection
-            .aux_ro_drives
-            .first()
-            .ok_or_else(conflict)?
-            .clone(),
-        sid,
-        session_env,
-        mode,
-    )?;
-    let mut agent = resolved.agent;
+    let mount = selection.aux_ro_drives.first().ok_or_else(conflict)?;
+    let descriptor = &selection.launch.descriptor;
+    let exec = format!("{}/{}", mount.guest_mount.display(), descriptor.exec_path());
+    let process = crate::workload::agent::resolve_process(state, descriptor, exec, sid, mode)?;
+    let mut agent = crate::workload::GuestConfig {
+        env: session_env,
+        workdir: selection.launch.workdir,
+        process: Some(process),
+    }
+    .into_bind_frame(input.key.context.target.binding_epoch);
     bind_agent_target(&mut agent, &input.key)?;
     agent.session_env.remove("ENGRAM_TOOLS");
     agent.env.insert(
@@ -368,7 +352,7 @@ async fn confirm_started(
                     ManagedBootAdvance::Started(intent),
                 )
                 .await?;
-            state.outbox_wake.notify_one();
+            state.agent.outbox_wake.notify_one();
             Ok(())
         }
         ManagedBootHostState::StartPending { intent } if Some(&intent) == row.start.as_ref() => {

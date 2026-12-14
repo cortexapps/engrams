@@ -23,15 +23,19 @@
 //!   enabled images staged and [`session_volumes`] owns every session's
 //!   volumes.
 
+pub mod bindings;
 pub mod checkpoint;
 pub mod coord;
 pub mod disk;
 pub mod disk_flows;
+pub mod durable_envelope;
 pub mod epoch_stream;
 pub mod finalize;
 pub mod fs;
 pub mod guest_client;
+pub mod harness;
 pub mod image_volumes;
+pub mod managed_policy;
 pub mod pidfd;
 pub mod session_volumes;
 pub mod shutdown;

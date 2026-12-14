@@ -28,3 +28,49 @@ pub async fn publish_empty(meta: &dyn MetadataStore) {
         .await
         .unwrap();
 }
+
+/// The reservation is held until the managed boot driver supplies its authority.
+pub fn managed_creation_ws(
+    id: engram_core::SessionId,
+) -> engram_core::traits::SessionCreateWriteSet {
+    use engram_core::types::{managed_create::*, mcp_policy::*, runtime_spec::RuntimeSpec};
+    let policy = McpPolicyCreation {
+        actor_id: "owner-a".into(),
+        input_id: format!("create:{id}"),
+        parent_session_id: None,
+        eligibility: WriteEligibility::ReadOnly,
+    };
+    let bytes = br#" [ {"name":"native","description":"all fields","inputSchema":{},"execution":"sync","nativeBindings":{"codex":"native"},"extra":true} ] "#.to_vec();
+    engram_core::traits::SessionCreateWriteSet {
+        labels: Default::default(),
+        sealed_credential_values: None,
+        managed_boot_selection: None,
+        managed_initial_prompt: None,
+        managed_creation: Some(ManagedCreation {
+            identity: ManagedCreateIdentity {
+                session_id: id,
+                task_id: "task-a".into(),
+                policy: policy.clone(),
+                input_digest: digest(b"exact original create input"),
+            },
+            native: FrozenNativeManifest {
+                version: 1,
+                digest: digest(&bytes),
+                bytes,
+            },
+        }),
+        mcp_policy: Some(policy),
+        session_id: id,
+        spec: engram_core::SessionSpec {
+            image: "test.invalid/managed:latest".into(),
+            mode: engram_core::session::SessionMode::Agent,
+        },
+        mem_budget_mib: 512,
+        cpu_budget_vcpus: 1,
+        sealed_secrets: None,
+        capabilities: Vec::new(),
+        integration_policy_json: None,
+        runtime_spec: RuntimeSpec::new(Vec::new(), Some("claude".into()), None, Vec::new()),
+        oauth_binding: None,
+    }
+}

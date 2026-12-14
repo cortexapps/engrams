@@ -39,6 +39,8 @@ pub(crate) fn session_to_proto(s: &engram_core::types::Session) -> app::Session 
         created_at,
         last_active_at,
         last_event_at,
+        first_active_at,
+        terminated_at,
         park_rung: _, // Internal parking-ladder state (ADR 0074); not on the wire shape.
         parked_at: _, // Internal parking-ladder state (ADR 0074); not on the wire shape.
         suggested_title,
@@ -54,6 +56,8 @@ pub(crate) fn session_to_proto(s: &engram_core::types::Session) -> app::Session 
         // ISO-8601, matching the JSON wire (chrono's Serialize is RFC3339).
         created_at: created_at.to_rfc3339(),
         last_active_at: last_active_at.to_rfc3339(),
+        first_active_at: first_active_at.map(|t| t.to_rfc3339()),
+        terminated_at: terminated_at.map(|t| t.to_rfc3339()),
         last_event_at: last_event_at.map(|t| t.to_rfc3339()),
         suggested_title: suggested_title.clone(),
         labels: labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -339,6 +343,7 @@ pub(crate) fn conversation_entry_to_proto(
 /// The exhaustive destructure below is the totality guard — if a field is
 /// added to `CheckpointSummary` without updating this converter, the build
 /// will fail here rather than silently drop the new field.
+#[cfg(feature = "durability")]
 pub(crate) fn checkpoint_summary_to_proto(
     s: crate::api::sessions_inspect::CheckpointSummary,
 ) -> app::CheckpointSummary {
@@ -984,6 +989,8 @@ mod tests {
             // crossed the two clocks fails this fixture instead of passing on
             // two identical `Utc::now()` values.
             last_event_at: Some(chrono::Utc::now() + chrono::Duration::seconds(61)),
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,
@@ -1081,6 +1088,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "durability")]
     fn checkpoint_summary_round_trips() {
         let now = chrono::Utc::now();
         let s = crate::api::sessions_inspect::CheckpointSummary {

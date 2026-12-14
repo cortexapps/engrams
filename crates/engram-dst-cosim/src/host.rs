@@ -37,9 +37,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use engram_agentd::exec_journal::{AttachOrStart, ExecJournal};
-use engram_agentd::{
-    serve_connection_with_journal, CaCertInstaller, CaCertPaths, HarnessSupervisor,
-};
+use engram_agentd::{serve_connection_with_journal, CaCertInstaller, CaCertPaths, GuestSession};
 use engram_chunk_store::manifest::{
     ChunkHash, ChunkRef, ChunkSize, Manifest, ManifestKind, MANIFEST_SCHEMA_VERSION,
 };
@@ -225,7 +223,7 @@ struct CosimSandbox {
 /// host a real EOF through the gate.
 struct CosimExecPlane {
     journal: Arc<ExecJournal>,
-    supervisor: Arc<HarnessSupervisor>,
+    supervisor: Arc<GuestSession>,
     cacerts: Arc<CaCertInstaller>,
     epoch: tokio::sync::watch::Sender<u64>,
     connection_tasks: Vec<tokio::task::AbortHandle>,
@@ -237,7 +235,7 @@ impl CosimExecPlane {
     fn new(root: std::path::PathBuf) -> Self {
         Self {
             journal: Arc::new(ExecJournal::new(root.join("journal"))),
-            supervisor: HarnessSupervisor::new(),
+            supervisor: GuestSession::new(),
             cacerts: Arc::new(CaCertInstaller::new(CaCertPaths {
                 bundle: root.join("cacerts/ca-bundle"),
                 extra_cert: root.join("cacerts/engram.crt"),

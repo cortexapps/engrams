@@ -8,7 +8,7 @@ use engram_core::{
         egress::SessionEgressPolicy, managed_cold::*, managed_create::*, managed_deny::*,
         mcp_policy::*, runtime_spec::RuntimeSpec, sandbox::*, snapshot::SnapshotMetadata,
     },
-    HostId, SandboxError, SandboxId,
+    HostId, SandboxError, SandboxId, SessionId,
 };
 use engram_sim::{ManualClock, MemBlobStorage, SimEntropy, SimMetadataStore};
 use std::sync::{
@@ -274,6 +274,28 @@ impl HostClient for LossyHost {
     }
 }
 
+fn creation_for(sid: SessionId) -> ManagedCreation {
+    let policy = McpPolicyCreation {
+        actor_id: "owner".into(),
+        input_id: "create".into(),
+        parent_session_id: None,
+        eligibility: WriteEligibility::ReadOnly,
+    };
+    ManagedCreation {
+        identity: ManagedCreateIdentity {
+            session_id: sid,
+            task_id: "task".into(),
+            policy,
+            input_digest: digest(b"input"),
+        },
+        native: FrozenNativeManifest {
+            version: 1,
+            bytes: b"[]".to_vec(),
+            digest: digest(b"[]"),
+        },
+    }
+}
+
 async fn fixture() -> (
     SharedState,
     Arc<SimMetadataStore>,
@@ -286,32 +308,14 @@ async fn fixture() -> (
     let sid = SessionId::from(uuid::Uuid::from_u128(700));
     let sbx = SandboxId::from(uuid::Uuid::from_u128(701));
     let host_id = HostId::from(uuid::Uuid::from_u128(702));
-    let policy = McpPolicyCreation {
-        actor_id: "owner".into(),
-        input_id: "create".into(),
-        parent_session_id: None,
-        eligibility: WriteEligibility::ReadOnly,
-    };
-    let creation = ManagedCreation {
-        identity: ManagedCreateIdentity {
-            session_id: sid,
-            task_id: "task".into(),
-            policy: policy.clone(),
-            input_digest: digest(b"input"),
-        },
-        native: FrozenNativeManifest {
-            version: 1,
-            bytes: b"[]".to_vec(),
-            digest: digest(b"[]"),
-        },
-    };
+    let creation = creation_for(sid);
     let ws = engram_core::traits::SessionCreateWriteSet {
         labels: Default::default(),
         sealed_credential_values: None,
         managed_boot_selection: None,
         managed_creation: Some(creation.clone()),
         managed_initial_prompt: None,
-        mcp_policy: Some(policy),
+        mcp_policy: Some(creation.identity.policy.clone()),
         session_id: sid,
         spec: engram_core::types::SessionSpec {
             image: "test.invalid/managed:latest".into(),
@@ -555,7 +559,11 @@ async fn managed_boot_lost_start_reply_is_read_only_reconciled() {
         meta.read_managed_boot(key).await.unwrap().phase,
         ManagedBootPhase::StartIssued
     );
-    assert!(gate(&state, key.creation.session_id, true).await.is_err());
+    assert!(
+        crate::admission::check_managed_boot(&state, key.creation.session_id, true)
+            .await
+            .is_err()
+    );
     // A new scanner step has no in-memory authority and recovers only the exact intent.
     run_once(&state).await.unwrap();
     assert_eq!(
@@ -564,8 +572,14 @@ async fn managed_boot_lost_start_reply_is_read_only_reconciled() {
     );
     run_once(&state).await.unwrap();
     assert_eq!(host.starts.load(Ordering::SeqCst), 1);
-    gate(&state, key.creation.session_id, true).await.unwrap();
-    assert!(gate(&state, key.creation.session_id, false).await.is_err());
+    crate::admission::check_managed_boot(&state, key.creation.session_id, true)
+        .await
+        .unwrap();
+    assert!(
+        crate::admission::check_managed_boot(&state, key.creation.session_id, false)
+            .await
+            .is_err()
+    );
     let retired = ManagedBootRetiredReceipt {
         prepared: row.prepared.unwrap(),
         retained_policy: ManagedDenyPolicy::new(2, ["tools.example".into(), "next.example".into()])
@@ -579,7 +593,11 @@ async fn managed_boot_lost_start_reply_is_read_only_reconciled() {
     let closed = meta.read_managed_boot(key).await.unwrap();
     assert_eq!(closed.phase, ManagedBootPhase::Interrupted);
     assert_eq!(closed.retired, Some(retired));
-    assert!(gate(&state, key.creation.session_id, true).await.is_err());
+    assert!(
+        crate::admission::check_managed_boot(&state, key.creation.session_id, true)
+            .await
+            .is_err()
+    );
     assert_eq!(host.starts.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
@@ -611,7 +629,11 @@ async fn managed_boot_missing_or_changed_host_state_never_reissues_start() {
         meta.read_managed_boot(key).await.unwrap().phase,
         ManagedBootPhase::StartIssued
     );
-    assert!(gate(&state, key.creation.session_id, true).await.is_err());
+    assert!(
+        crate::admission::check_managed_boot(&state, key.creation.session_id, true)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -620,17 +642,20 @@ async fn managed_boot_generic_entry_points_stay_closed() {
     let sid = row.request.key.creation.session_id;
     let sbx = row.request.key.context.target.sandbox_id;
     let fence = SessionFence::new(sid, 1);
-    assert!(crate::api::snapshot::ensure_active(&state, sid)
-        .await
-        .is_err());
-    assert!(crate::api::snapshot::snapshot_core(&state, sid)
-        .await
-        .is_err());
+    assert!(crate::availability::acquire_live_sandbox(
+        &state,
+        sid,
+        crate::availability::WakePolicy::AllowWake,
+        crate::availability::EXEC_UNBOUND
+    )
+    .await
+    .is_err());
+    assert!(crate::durability::snapshot_core(&state, sid).await.is_err());
     assert!(crate::api::snapshot::resume_core(&state, sid)
         .await
         .is_err());
     assert!(
-        crate::api::snapshot::reattach_harness_in_place(&state, sid, sbx, fence)
+        crate::workload::reattach::reattach_harness_in_place(&state, sid, sbx, fence)
             .await
             .is_err()
     );
@@ -803,7 +828,7 @@ async fn managed_boot_attach_environment_is_exact_and_sealed() {
 async fn managed_boot_event_entry_points_reject_interrupted_authority() {
     use crate::state::{emit_harness_event, SessionEvent};
     use engram_harness_proto::HarnessEvent;
-    use engram_host_agent::harness::EventDelivery;
+    use engram_host_core::harness::EventDelivery;
     let (state, meta, _, row) = fixture().await;
     let key = row.request.key.clone();
     let sid = key.creation.session_id;
@@ -840,7 +865,8 @@ async fn managed_boot_event_entry_points_reject_interrupted_authority() {
         .unwrap();
     // Replay through the other entry point uses the same transactional key.
     state
-        .harness_hub
+        .agent
+        .hub
         .emit_external(sid, sbx, run(), delivery)
         .await
         .unwrap();
@@ -874,7 +900,8 @@ async fn managed_boot_event_entry_points_reject_interrupted_authority() {
         .await
         .is_err());
     assert!(state
-        .harness_hub
+        .agent
+        .hub
         .emit_external(sid, sbx, late(), delivery)
         .await
         .is_err());
@@ -981,18 +1008,12 @@ async fn managed_boot_interruption_publishes_through_pg_listener() {
         .bind(sid.as_uuid()).bind(target.host_id.as_uuid()).bind(target.sandbox_id.as_uuid()).bind(target.binding_epoch as i64)
         .bind(&key.boot_attempt).bind(row.revision as i64).bind(row.phase.as_str()).bind(serde_json::to_value(&row).unwrap()).bind(now)
         .execute(meta.pool()).await.unwrap();
+    let state = crate::test_support::sim_state(meta.clone(), ManualClock::new());
     let mut live = state.events.subscribe(sid);
     let listener = crate::pg_listener::spawn(
         db.url.clone(),
-        meta.clone(),
-        state.events.clone(),
-        state.host_registry.clone(),
-        state.integrations.clone(),
-        state.boot_bundles.clone(),
+        state.clone(),
         Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-        state.op_finished.clone(),
     );
     // No local publish: receiving this marker proves LISTEN is established.
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1273,6 +1294,182 @@ async fn managed_bridge_driver_rechecks_pool_capacity() {
     managed_bridge_driver(true).await;
 }
 
+async fn register_bridge_host(
+    state: &SharedState,
+    host_id: HostId,
+    image_digest: &str,
+    bundles: Vec<AuxBundleRef>,
+) {
+    use engram_core::types::host::*;
+    let meta = &state.services.meta;
+    meta.upsert_host(HostRecord {
+        id: host_id,
+        hostname: "bridge-host".into(),
+        cloud_metadata: Default::default(),
+        capacity: HostCapacity {
+            total_gb: 10,
+            used_gb: 0,
+            total_mib: 8192,
+            used_mib: 0,
+            running_sandboxes: 0,
+        },
+        utilization: Default::default(),
+        status: HostStatus::Ready,
+        last_heartbeat_at: state.services.clock.now_utc(),
+        host_addr: None,
+        ready_images: vec![image_digest.to_owned()],
+        current_bundles: vec![],
+        sandbox_bundles: vec![],
+        cordoned: false,
+        cordon_owner: None,
+        cordon_reason: None,
+        retire_requested_at: None,
+        retired_at: None,
+        total_vcpus: 4,
+        wire_version: engram_protocol::WIRE_VERSION,
+        stages_images: true,
+        capabilities: HostCapabilities {
+            backend: "firecracker".into(),
+            ..Default::default()
+        },
+        lease_expires_at: None,
+        lease_state: Default::default(),
+        lease_epoch: 0,
+    })
+    .await
+    .unwrap();
+    let registered = meta.get_host(host_id).await.unwrap().unwrap();
+    meta.touch_host_heartbeat(
+        host_id,
+        HostHeartbeat {
+            status: HostStatus::Ready,
+            capacity: registered.capacity,
+            utilization: Default::default(),
+            ready_images: vec![image_digest.to_owned()],
+            current_bundles: bundles,
+            sandbox_bundles: vec![],
+            total_vcpus: 4,
+            wire_version: engram_protocol::WIRE_VERSION,
+            stages_images: true,
+            capabilities: registered.capabilities,
+            lease_renew_until: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn managed_create_pins_launch_and_holds_the_initial_prompt() {
+    use crate::{
+        api::sessions::{create_session_core, CreateSessionRequest},
+        boot_bundle::tests::{test_enabled_image, test_snapshot},
+        session_secrets::load_session_secrets,
+    };
+    use engram_core::types::managed_bridge::ManagedCreationQuery;
+    let clock = ManualClock::new();
+    let meta = SimMetadataStore::new(clock.clone(), Arc::new(SimEntropy::seeded(71)));
+    let state = crate::test_support::sim_state(meta.clone(), clock.clone());
+    engram_testkit::operator::publish_empty(meta.as_ref()).await;
+    let sid = SessionId::from(state.services.entropy.uuid());
+    let base = engram_core::SnapshotId::from(state.services.entropy.uuid());
+    let mut image = test_enabled_image(clock.as_ref(), state.services.entropy.as_ref(), base);
+    let mut snapshot = test_snapshot(clock.as_ref(), base);
+    let manifest = || engram_core::types::ManifestRef {
+        manifest_id: state.services.entropy.uuid(),
+        version: 1,
+    };
+    snapshot.disk_manifest = Some(manifest());
+    snapshot.memory_manifest = Some(manifest());
+    image.base_snapshot_disk_manifest = snapshot.disk_manifest;
+    image.base_snapshot_memory_manifest = snapshot.memory_manifest;
+    image.image_config.workdir = Some("/work".into());
+    image
+        .image_config
+        .env
+        .insert("IMAGE_ENV".into(), "original".into());
+    image.manifest_digest = digest(b"approved");
+    meta.record_snapshot(snapshot).await.unwrap();
+    meta.upsert_enabled_image(image.clone()).await.unwrap();
+    let bundles = [
+        "harness-claude",
+        AuxRoDrive::AGENTD_STAMP_KEY,
+        AuxRoDrive::GUEST_TOOLS_STAMP_KEY,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, key)| AuxBundleRef {
+        drive_id: key.into(),
+        sha256: index.to_string().repeat(64),
+    })
+    .collect();
+    register_bridge_host(
+        &state,
+        HostId::from(state.services.entropy.uuid()),
+        &image.manifest_digest,
+        bundles,
+    )
+    .await;
+    let creation = creation_for(sid);
+    let mut request: CreateSessionRequest = serde_json::from_value(serde_json::json!({
+        "image": image.image_uri, "mode":"agent", "selected_harness":"claude",
+        "prompt":"inspect", "harness_mode":"plan"
+    }))
+    .unwrap();
+    request.requested_session_id = Some(sid);
+    request.managed_creation = Some(creation.clone());
+    request.mcp_creation = Some(creation.identity.policy.clone());
+    let response = create_session_core(
+        &state,
+        [("IDENTITY_ENV".into(), "original".into())].into(),
+        request,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.kind, "queued");
+    assert_eq!(meta.managed_boot_open(sid).await.unwrap(), Some(false));
+    assert!(meta.list_queued_sessions_fifo().await.unwrap().is_empty());
+    let selection = meta
+        .read_managed_boot_selection(&ManagedCreationQuery {
+            identity: creation.identity,
+            native_version: creation.native.version,
+            native_digest: creation.native.digest,
+        })
+        .await
+        .unwrap();
+    assert_eq!(selection.launch.descriptor.name, "claude");
+    assert_eq!(selection.launch.workdir.as_deref(), Some("/work"));
+    assert_eq!(
+        Some(selection.base_manifest),
+        image.base_snapshot_disk_manifest
+    );
+    assert_eq!(selection.image_digest, image.manifest_digest);
+    for (i, drive) in selection.aux_ro_drives.iter().enumerate() {
+        assert_eq!(drive.sha256, Some(i.to_string().repeat(64)));
+    }
+    let env = load_session_secrets(&state, sid).await.unwrap().unwrap();
+    assert_eq!(env["IMAGE_ENV"], "original");
+    assert_eq!(env["IDENTITY_ENV"], "original");
+    let row = meta
+        .outbox_get(&format!("create:{sid}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.payload,
+        serde_json::json!({"text":"inspect","mode":"plan"})
+    );
+    assert!(row.delivered_at.is_none() && row.acked_at.is_none());
+    assert_eq!(
+        meta.read_mcp_write_policy(sid)
+            .await
+            .unwrap()
+            .write_eligibility,
+        WriteEligibility::ReadOnly
+    );
+}
+
 async fn managed_bridge_driver(pool_capacity: bool) {
     use engram_core::types::{host::*, managed_bridge::*};
     let (mut state, meta, host, row) = fixture().await;
@@ -1312,61 +1509,7 @@ async fn managed_bridge_driver(pool_capacity: bool) {
     *host.state.lock().unwrap() = Some(ManagedBootHostState::Missing {
         key: row.request.key.clone(),
     });
-    meta.upsert_host(HostRecord {
-        id: host_id,
-        hostname: "bridge-host".into(),
-        cloud_metadata: Default::default(),
-        capacity: HostCapacity {
-            total_gb: 10,
-            used_gb: 0,
-            total_mib: 8192,
-            used_mib: 0,
-            running_sandboxes: 0,
-        },
-        utilization: Default::default(),
-        status: HostStatus::Ready,
-        last_heartbeat_at: state.services.clock.now_utc(),
-        host_addr: None,
-        ready_images: vec![selection.image_digest.clone()],
-        current_bundles: vec![],
-        sandbox_bundles: vec![],
-        cordoned: false,
-        cordon_owner: None,
-        cordon_reason: None,
-        retire_requested_at: None,
-        retired_at: None,
-        total_vcpus: 4,
-        wire_version: engram_protocol::WIRE_VERSION,
-        stages_images: true,
-        capabilities: HostCapabilities {
-            backend: "firecracker".into(),
-            ..Default::default()
-        },
-        lease_expires_at: None,
-        lease_state: Default::default(),
-        lease_epoch: 0,
-    })
-    .await
-    .unwrap();
-    let registered = meta.get_host(host_id).await.unwrap().unwrap();
-    meta.touch_host_heartbeat(
-        host_id,
-        HostHeartbeat {
-            status: HostStatus::Ready,
-            capacity: registered.capacity,
-            utilization: Default::default(),
-            ready_images: vec![selection.image_digest.clone()],
-            current_bundles: vec![],
-            sandbox_bundles: vec![],
-            total_vcpus: 4,
-            wire_version: engram_protocol::WIRE_VERSION,
-            stages_images: true,
-            capabilities: registered.capabilities,
-            lease_renew_until: None,
-        },
-    )
-    .await
-    .unwrap();
+    register_bridge_host(&state, host_id, &selection.image_digest, vec![]).await;
     let free_host = HostId::from(uuid::Uuid::from_u128(705));
     let mut second = meta.get_host(host_id).await.unwrap().unwrap();
     second.id = free_host;
@@ -1404,25 +1547,23 @@ async fn managed_bridge_driver(pool_capacity: bool) {
             sha256: "a".repeat(64),
         }]
     });
-    let resolved = crate::api::sessions::resolve_harness(
-        &state,
-        Some("claude"),
-        Default::default(),
-        sid,
-        [("ORIGINAL_SECRET".into(), "original-value".into())].into(),
-        Some("/work".into()),
-        Some("plan"),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let resolved = crate::workload::agent::resolve_harness(&state, "claude", sid, Some("plan"))
+        .await
+        .unwrap();
     assert_eq!(resolved.mount, selection.aux_ro_drives[0]);
-    let original_argv = resolved.agent.argv.clone();
-    selection.launch = resolved.launch;
-    let sealed =
-        crate::api::sessions::seal_session_secrets(&state, sid, &resolved.agent.session_env)
-            .await
-            .unwrap();
+    let guest = crate::workload::GuestConfig {
+        env: [("ORIGINAL_SECRET".into(), "original-value".into())].into(),
+        workdir: Some("/work".into()),
+        process: Some(resolved.process),
+    };
+    selection.launch = engram_core::types::managed_bridge::ManagedHarnessLaunch {
+        descriptor: resolved.descriptor,
+        workdir: guest.workdir.clone(),
+    };
+    let sealed = crate::session_secrets::seal_session_secrets(&state, sid, &guest.env)
+        .await
+        .unwrap();
+    let original_argv = guest.into_bind_frame(1).argv;
     meta.with_db_mut(|db| {
         db.managed_boot_selections.insert(sid, selection.clone());
         db.session_secrets.insert(sid, sealed.clone());
@@ -1586,7 +1727,7 @@ async fn managed_bridge_driver(pool_capacity: bool) {
         db.hosts.get_mut(&host_id).unwrap().current_bundles[0].sha256 = "f".repeat(64)
     });
     state.boot_bundles.invalidate_fleet_catalog();
-    let (_, _, current_mount) = crate::api::sessions::resolve_harness_mount(&state, "claude")
+    let (_, _, current_mount) = crate::workload::agent::resolve_harness_mount(&state, "claude")
         .await
         .unwrap();
     assert_ne!(
@@ -1842,7 +1983,11 @@ async fn managed_boot_prepare_deadline_allows_next_row_without_replacing_attempt
         );
     }
     assert_eq!(host.starts.load(Ordering::SeqCst), 0);
-    assert!(gate(&state, key.creation.session_id, true).await.is_err());
+    assert!(
+        crate::admission::check_managed_boot(&state, key.creation.session_id, true)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -1861,7 +2006,11 @@ async fn managed_boot_start_deadline_reconciles_without_another_start() {
     let issued = meta.read_managed_boot(key).await.unwrap();
     assert_eq!(issued.phase, ManagedBootPhase::StartIssued);
     assert_eq!(issued.request, row.request);
-    assert!(gate(&state, key.creation.session_id, true).await.is_err());
+    assert!(
+        crate::admission::check_managed_boot(&state, key.creation.session_id, true)
+            .await
+            .is_err()
+    );
     drive_with_timeout(&state, key, RPC_TEST_BUDGET)
         .await
         .unwrap();
@@ -1870,7 +2019,9 @@ async fn managed_boot_start_deadline_reconciles_without_another_start() {
         ManagedBootPhase::Started
     );
     assert_eq!(host.starts.load(Ordering::SeqCst), 1);
-    gate(&state, key.creation.session_id, true).await.unwrap();
+    crate::admission::check_managed_boot(&state, key.creation.session_id, true)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1895,7 +2046,11 @@ async fn managed_boot_started_read_deadline_interrupts_without_releasing_owner()
     let session = meta.get_session(key.creation.session_id).await.unwrap();
     assert_eq!(session.host_id, Some(key.context.target.host_id));
     assert_eq!(session.sandbox_id, Some(key.context.target.sandbox_id));
-    assert!(gate(&state, key.creation.session_id, true).await.is_err());
+    assert!(
+        crate::admission::check_managed_boot(&state, key.creation.session_id, true)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

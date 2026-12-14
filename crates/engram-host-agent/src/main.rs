@@ -105,15 +105,11 @@ struct Cli {
     #[arg(long, env = "ENGRAM_GRPC_ADVERTISE_ADDR")]
     grpc_advertise_addr: Option<String>,
 
-    /// ADR 0045 C2: bind address for the post-copy page-server
-    /// listener. The DEST sandbox's uffd-handler dials it during a
-    /// live migration; per-export token auth keeps it inert
-    /// otherwise. `0.0.0.0:9102` by default; empty string or
-    /// `disabled` skips it.
+    /// Address of the live migration page server. Set to "disabled" to skip it.
     #[arg(
         long,
         env = "ENGRAM_MIGRATE_PEER_LISTEN_ADDR",
-        default_value = "0.0.0.0:9102"
+        default_value = if cfg!(feature = "durability") { "0.0.0.0:9102" } else { "disabled" }
     )]
     migrate_peer_listen_addr: String,
 
@@ -384,6 +380,7 @@ async fn main() -> Result<(), HostAgentError> {
     // for non-FC backends — the live-attach pass becomes a no-op
     // and the host-agent starts clean-slate.
     let fc_for_reattach: Option<Arc<engram_sandbox_firecracker::FirecrackerBackend>>;
+    #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
     let mut managed_backend = None;
     let sandbox: Arc<dyn SandboxBackend> = match cli.sandbox_backend {
         BackendChoice::Firecracker => {
@@ -413,9 +410,10 @@ async fn main() -> Result<(), HostAgentError> {
             // pause). Tied to the same env knob as the checkpoint driver —
             // tracking has a steady-state write-protect cost that's only
             // worth paying when diffs are actually taken.
-            fc_cfg.track_dirty_pages = engram_host_agent::checkpoint::CheckpointConfig::from_env()
-                .interval
-                .is_some();
+            fc_cfg.track_dirty_pages = cfg!(feature = "durability")
+                && engram_host_agent::checkpoint::CheckpointConfig::from_env()
+                    .interval
+                    .is_some();
             // ADR 0019: a guest-reachable OTLP collector endpoint (e.g. the
             // TAP gateway IP : the collector's port). When set, cold-boot
             // boot_args carry `engram_otel=<this>` so the in-guest agentd
@@ -534,6 +532,7 @@ async fn main() -> Result<(), HostAgentError> {
                     engram_sandbox_vz::VzBackend::new(cli.work_dir.clone(), vz_cfg)
                         .map_err(|e| HostAgentError::Config(format!("vz backend: {e}")))?,
                 );
+                #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
                 if cfg.managed_tls.is_some() {
                     let path = std::env::var_os("ENGRAM_MANAGED_NETSTACK_PATH")
                         .map(PathBuf::from)
@@ -622,6 +621,7 @@ async fn main() -> Result<(), HostAgentError> {
         }
     };
     #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
     if cfg.managed_tls.is_some() {
         if let Some(backend) = fc_for_reattach.as_ref() {
             managed_backend = Some(
@@ -739,6 +739,7 @@ async fn main() -> Result<(), HostAgentError> {
         .with_image_cache(image_cache)
         .with_host_id(host_id)
         .with_base_shm_protected(base_shm_protected);
+    #[cfg(all(feature = "durability", feature = "harness", feature = "integrations"))]
     if let Some(backend) = managed_backend {
         agent = agent.with_managed_backend(backend);
     }

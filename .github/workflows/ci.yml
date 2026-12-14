@@ -476,6 +476,8 @@ jobs:
           node --version
           openssl version
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       # Install protoc via apt: arduino/setup-protoc@v3 with a pinned
       # version *still* called the GH releases API to validate and
       # 401'd with "Bad credentials" on a not-rare-enough fraction
@@ -556,6 +558,25 @@ jobs:
       # pure Rust (mkext4).
       - name: Install squashfs-tools
         run: sudo apt-get install -y -qq --no-install-recommends squashfs-tools
+
+      - name: Check optional VM capabilities
+        run: |
+          packages=(-p engram-coordinator -p engram-host-agent -p engram-agentd
+                    -p engram-egress-proxyd -p engram-host-operator -p engram-upgrade-drain)
+          cargo clippy "${packages[@]}" --no-default-features --bins --lib -- -D warnings
+          cargo nextest run "${packages[@]}" --no-default-features --lib
+          # Build without the test-only local host and process backend.
+          cargo build -p engram-coordinator --bin engram-coordinator --no-default-features
+          ENGRAM_TEST_COORDINATOR_BIN="$PWD/target/debug/engram-coordinator" \
+            cargo nextest run -p engram-coordinator --no-default-features --lib \
+              --run-ignored ignored-only admission::stored_tests
+          # Cover all six feature pairs in three mixed builds.
+          for feature in durability harness integrations embedded-host \
+              durability,harness,integrations embedded-host,harness,integrations embedded-host,durability; do
+            cargo clippy -p engram-coordinator --no-default-features --features "$feature" --bins --lib -- -D warnings
+            cargo nextest run -p engram-coordinator --lib --no-default-features --features "$feature"
+          done
+          echo "VM capability checks took ${SECONDS}s." >> "$GITHUB_STEP_SUMMARY"
 
       # Default (non-ignored) tests across the entire workspace. Mirrors
       # `just check`'s nextest pass — same speedup, same coverage. The
@@ -1214,6 +1235,14 @@ jobs:
         with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
           rust-cache-shared-key: fc-unpriv
+
+      - name: Stage a guest without the agent runtime
+        run: |
+          dir=target/x86_64-unknown-linux-musl/release
+          cp "$dir/engram-agentd" "$dir/engram-agentd-full"
+          cargo build -p engram-agentd --no-default-features --release --target x86_64-unknown-linux-musl
+          mv "$dir/engram-agentd" "$dir/engram-agentd-minimal"
+          mv "$dir/engram-agentd-full" "$dir/engram-agentd"
 
       # Run the `#[ignore]`'d FC integration tests that don't need
       # root. `--no-fail-fast` so a regression in one test doesn't

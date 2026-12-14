@@ -13,6 +13,10 @@ workspace = true
 name = "engram-host-operator"
 path = "src/main.rs"
 
+[features]
+default = ["durability"]
+durability = []
+
 [dependencies]
 engram-core.workspace = true
 engram-cloud-aws.workspace = true

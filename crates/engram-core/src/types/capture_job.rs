@@ -265,7 +265,7 @@ pub struct CaptureJobSpec {
     /// The resolved capture-time env (secret refs already resolved
     /// through `SecretStore`) — see `resolve_capture_env`.
     pub resolved_env: std::collections::HashMap<String, String>,
-    /// Assembled via `session_boot::assemble_capture_egress_policy` with a
+    /// Assembled via `egress::assemble_capture_egress_policy` with a
     /// synthetic `session_id` derived deterministically from `job_id` (stable
     /// across a reassign/retry of the same job).
     pub capture_egress: Option<super::egress::SessionEgressPolicy>,

@@ -25,18 +25,18 @@
 //! body stay authoritative.
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use engram_core::types::host::{HostCapacity, HostHeartbeat, HostMetadata, HostRecord, HostStatus};
 use engram_core::types::BindingDisposition;
 use engram_core::{HostId, SandboxId, SessionId, SessionState};
-use engram_harness_proto::HarnessEvent;
 use engram_protocol::heartbeat::{EnabledImageRef, HostCapacityReport, ManifestDigest};
 use engram_protocol::HandoffMarker;
 use serde::{Deserialize, Serialize};
-use tracing::Instrument as _;
 
+#[cfg(feature = "harness")]
+pub use crate::agent::ingest::{harness_event_ingest, HarnessEventRequest};
 use crate::error::ApiError;
 use crate::state::{SessionEvent, SharedState};
 
@@ -498,6 +498,11 @@ pub async fn heartbeat(
     Path(host_id): Path<HostId>,
     Json(hb): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
+    if !crate::admission::FLEET.durability && !hb.checkpoints.is_empty() {
+        return Err(ApiError::BadRequest(
+            "session checkpoints are unavailable".into(),
+        ));
+    }
     // This replica dials the host at the address its heartbeat carries:
     // (re)warm and register when the host is unknown here (this pod
     // started after the host registered) or its address changed (a
@@ -649,6 +654,7 @@ pub async fn heartbeat(
     // handler. Best-effort and deliberately coarse: sessions
     // mid-create/resume legitimately have no attach yet, and the
     // repair only recalls rows that were already waiting.
+    #[cfg(feature = "harness")]
     if hb.running_sandboxes_known && !hb.running_sandboxes.is_empty() {
         let running: std::collections::BTreeSet<_> = hb.running_sandboxes.iter().copied().collect();
         let attached: std::collections::BTreeSet<_> = hb.harness_attached.iter().copied().collect();
@@ -709,7 +715,7 @@ pub async fn heartbeat(
             .latest_event_idx_at_or_before(adv.session_id, adv.paused_at)
             .await
             .unwrap_or_default();
-        let recoverable = crate::api::snapshot::verify_snapshot_recoverable(
+        let recoverable = crate::snapshot_artifacts::verify_snapshot_recoverable(
             state.services.blob.as_ref(),
             adv.disk_manifest.as_ref(),
             adv.memory_manifest.as_ref(),
@@ -1497,9 +1503,9 @@ pub async fn claim_capture_job(
         .as_ref()
         .and_then(|w| w.network.as_ref())
         .and_then(|n| {
-            crate::session_boot::assemble_capture_egress_policy(
+            crate::egress::assemble_capture_egress_policy(
                 n,
-                crate::session_boot::synthetic_capture_session_id(job_id),
+                crate::egress::synthetic_capture_session_id(job_id),
             )
         });
 
@@ -1521,69 +1527,6 @@ pub async fn claim_capture_job(
         capture_egress,
         cold_base_plan,
     }))
-}
-
-// ---- POST /api/sessions/:session_id/harness-events ----
-
-#[derive(Deserialize)]
-pub struct HarnessEventRequest {
-    #[serde(default)]
-    pub delivery: Option<crate::state::EventDelivery>,
-    pub sandbox_id: SandboxId,
-    pub event: HarnessEvent,
-    /// Host's wall-clock at observation time. Forwarded for future
-    /// per-event-timestamp work; today the persisted row stamps its
-    /// own `created_at`.
-    pub at: DateTime<Utc>,
-}
-
-pub async fn harness_event_ingest(
-    State(state): State<SharedState>,
-    Path(session_id): Path<SessionId>,
-    headers: HeaderMap,
-    Json(req): Json<HarnessEventRequest>,
-) -> Result<StatusCode, ApiError> {
-    let traceparent = headers.get("traceparent").and_then(|v| v.to_str().ok());
-    let span = ingest_span(session_id, &req, traceparent);
-    // Same call the WS supervisor makes
-    // (`api/hosts.rs:357-360`). Existing `state.emit` semantics
-    // de-dupe back-to-back duplicate harness-idle events; out-of-
-    // order arrival across coord pods is safe because session_event
-    // rows carry a monotonic `idx` from Postgres.
-    crate::state::emit_harness_event(
-        &state,
-        session_id,
-        req.sandbox_id,
-        req.event,
-        req.at,
-        req.delivery,
-    )
-    .instrument(span)
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// The `coord.ingest_harness_event` span, parented on the host's POST
-/// span. The host samples agent-message chunks and sends no trace
-/// context for the chunks it skips, so a chunk without one gets no span.
-fn ingest_span(
-    session_id: SessionId,
-    req: &HarnessEventRequest,
-    traceparent: Option<&str>,
-) -> tracing::Span {
-    if traceparent.is_none() && matches!(req.event, HarnessEvent::AgentMessageChunk { .. }) {
-        return tracing::Span::none();
-    }
-    let span = tracing::info_span!(
-        "coord.ingest_harness_event",
-        %session_id,
-        kind = req.event.kind(),
-        seq = req.delivery.as_ref().map(|d| d.seq),
-    );
-    if let Some(tp) = traceparent {
-        engram_telemetry::set_parent_from_traceparent(&span, tp);
-    }
-    span
 }
 
 // ---- POST /api/sessions/:session_id/integration-asset (ADR 0056 Phase 4) ----
@@ -1656,6 +1599,7 @@ pub struct RefreshInjectResponse {
 }
 
 /// Refresh a credential for a non-terminal session bound to the requesting host.
+#[cfg(feature = "integrations")]
 pub async fn refresh_inject(
     State(state): State<SharedState>,
     Path((host_id, session_id)): Path<(HostId, SessionId)>,
@@ -1675,9 +1619,9 @@ pub async fn refresh_inject(
             session.status.as_str()
         )));
     }
-    let policy = crate::api::sessions::load_session_policy(&state, session_id).await?;
-    if !crate::session_boot::policy_holds_source(
-        &state.integrations,
+    let policy = crate::egress::load_session_policy(&state, session_id).await?;
+    if !crate::providers::policy_holds_source(
+        &state.providers.integrations,
         policy.as_ref(),
         &req.mint_source,
         &req.purpose,
@@ -1694,7 +1638,7 @@ pub async fn refresh_inject(
             Source::Connection {
                 connection_id,
                 provider,
-            } if !state.integrations.has_local_provider(provider) => Some(connection_id),
+            } if !state.providers.integrations.has_local_provider(provider) => Some(connection_id),
             Source::Connection { .. }
             | Source::OauthConnector { .. }
             | Source::OauthUser { .. } => None,
@@ -1705,7 +1649,7 @@ pub async fn refresh_inject(
         req.purpose == Purpose::api() || req.purpose == Purpose::git()
     };
     let (header_name, secret, expires_at) = if inject_purpose {
-        let (header, expires_at) = crate::session_boot::refresh_inject_header(
+        let (header, expires_at) = crate::providers::refresh_inject_header(
             &state,
             session_id,
             &req.mint_source,
@@ -1720,7 +1664,7 @@ pub async fn refresh_inject(
         })?;
         (header.name, header.value, expires_at)
     } else if let Some(connection_id) = remote_connection {
-        let (token, expires_at) = crate::session_boot::mint_remote_connection_credential(
+        let (token, expires_at) = crate::providers::mint_remote_connection_credential(
             &state,
             session_id,
             connection_id,
@@ -1919,6 +1863,7 @@ mod tests {
 
     /// Store a session policy that holds `sources`: the refresh route mints
     /// only a source the session's policy holds.
+    #[cfg(feature = "integrations")]
     async fn hold_sources(
         meta: &engram_sim::SimMetadataStore,
         session: SessionId,
@@ -1947,6 +1892,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integrations")]
     async fn refresh_requires_a_bound_nonterminal_session() {
         use engram_core::traits::MetadataStore;
         use engram_core::types::integration::{CredentialMintSource, CredentialPurpose};
@@ -1959,7 +1905,7 @@ mod tests {
         let forge = Arc::new(engram_git_dev::StaticGitHubIntegration::github(
             "test-token",
         ));
-        Arc::get_mut(&mut state).unwrap().integrations =
+        Arc::get_mut(&mut state).unwrap().providers.integrations =
             crate::integrations::IntegrationBroker::with(forge.clone());
         let session = meta
             .create_session(engram_core::types::session::SessionSpec {
@@ -2080,6 +2026,7 @@ mod tests {
     /// for both remote sources, and is refused for a source the orchestrator
     /// does not mint.
     #[tokio::test]
+    #[cfg(feature = "integrations")]
     async fn a_host_only_purpose_mints_the_raw_token_for_remote_sources() {
         use crate::test_support::{FakeConnectionBroker, FAKE_BROKER_EXPIRY};
         use engram_core::traits::MetadataStore;
@@ -2091,7 +2038,7 @@ mod tests {
         );
         let mut state = sim_state(meta.clone(), clock);
         let broker = FakeConnectionBroker::start().await;
-        Arc::get_mut(&mut state).unwrap().integrations = broker.integrations();
+        Arc::get_mut(&mut state).unwrap().providers.integrations = broker.integrations();
         let session = meta
             .create_session(engram_core::types::session::SessionSpec {
                 image: "test/image:v1".into(),
@@ -2226,31 +2173,6 @@ mod tests {
             .expect("the failed read was not kept");
     }
 
-    /// The host decides which chunks are traced: a chunk without trace
-    /// context gets no ingest span, and every other event gets one.
-    #[test]
-    fn ingest_span_follows_the_host_chunk_sampling() {
-        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
-        let request = |event| HarnessEventRequest {
-            delivery: None,
-            sandbox_id: SandboxId::new(),
-            event,
-            at: Utc::now(),
-        };
-        let chunk = request(HarnessEvent::AgentMessageChunk {
-            run_id: "r1".into(),
-            message_id: "m1".into(),
-            chunk: "token".into(),
-        });
-        let idle = request(HarnessEvent::Idle);
-        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-        let session_id = SessionId::new();
-
-        assert!(ingest_span(session_id, &chunk, None).is_none());
-        assert!(!ingest_span(session_id, &chunk, Some(traceparent)).is_none());
-        assert!(!ingest_span(session_id, &idle, None).is_none());
-    }
-
     use engram_core::types::session::SessionMode;
     use engram_core::types::Session;
     use engram_core::types::SessionState;
@@ -2318,6 +2240,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,

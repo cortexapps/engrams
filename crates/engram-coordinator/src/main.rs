@@ -6,8 +6,9 @@ use engram_coordinator::{
     config::{RunMode, SandboxBackendChoice},
     CoordinatorConfig, CoordinatorError, HostRegistry, Services,
 };
-use engram_core::traits::{HostClient, MetadataStore, SandboxBackend, SecretStore};
-use engram_core::HostId;
+use engram_core::traits::{HostClient, SecretStore};
+#[cfg(feature = "embedded-host")]
+mod embedded;
 use engram_postgres::PostgresStore;
 use engram_secrets_dev::EnvSecretStore;
 
@@ -217,6 +218,7 @@ fn parse_secrets_choice(s: &str) -> Result<SecretsChoice, String> {
 /// minting working unchanged. Dropping the boot env (`ENGRAM_GITHUB_APP_*`) is
 /// the deliberate post-C4 cutover once the key is entered via the UI. The PEM is
 /// validated here so a bad key still fails boot (as before).
+#[cfg(feature = "integrations")]
 fn github_boot_fallback(
     cli: &Cli,
 ) -> Result<Option<std::collections::HashMap<String, String>>, CoordinatorError> {
@@ -285,51 +287,6 @@ fn parse_kek_choice(s: &str) -> Result<KekChoice, String> {
     }
 }
 
-fn in_process_heartbeat(
-    ready_images: Vec<String>,
-    current_bundles: Vec<engram_core::types::sandbox::AuxBundleRef>,
-) -> engram_core::types::host::HostHeartbeat {
-    engram_core::types::host::HostHeartbeat {
-        status: engram_core::types::host::HostStatus::Ready,
-        capacity: engram_core::types::host::HostCapacity {
-            total_gb: 0,
-            used_gb: 0,
-            total_mib: 0,
-            used_mib: 0,
-            running_sandboxes: 0,
-        },
-        utilization: Default::default(),
-        ready_images,
-        current_bundles,
-        // ADR 0035 amendment D2: the in-process (--mode=all) host never reports
-        // per-sandbox attachments; the Process backend keeps no
-        // attachment record.
-        sandbox_bundles: Vec::new(),
-        total_vcpus: 0,
-        wire_version: engram_protocol::WIRE_VERSION,
-        stages_images: false,
-        capabilities: engram_core::types::host::HostCapabilities::default(),
-        lease_renew_until: None,
-    }
-}
-
-async fn touch_in_process_host<M: MetadataStore + ?Sized>(
-    meta: &M,
-    host_id: HostId,
-    ready_images: Vec<String>,
-    current_bundles: Vec<engram_core::types::sandbox::AuxBundleRef>,
-) -> Result<(), engram_core::MetaError> {
-    match meta
-        .touch_host_heartbeat(host_id, in_process_heartbeat(ready_images, current_bundles))
-        .await?
-    {
-        engram_core::types::host::HeartbeatAck::Accepted => Ok(()),
-        engram_core::types::host::HeartbeatAck::Refused(status) => Err(
-            engram_core::MetaError::Conflict(format!("host is {}", status.as_str())),
-        ),
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), CoordinatorError> {
     // Held for the lifetime of `main`; its `Drop` flushes pending OTLP
@@ -338,7 +295,7 @@ async fn main() -> Result<(), CoordinatorError> {
 
     // The chart's pre-upgrade hook runs this image with `upgrade-drain`.
     if std::env::args().nth(1).as_deref() == Some("upgrade-drain") {
-        engram_upgrade_drain::run_from_env().await?;
+        engram_upgrade_drain::run_from_env(engram_coordinator::Coordinator::DRAIN_POLICY).await?;
         return Ok(());
     }
 
@@ -350,6 +307,22 @@ async fn main() -> Result<(), CoordinatorError> {
     let entropy: Arc<dyn engram_core::traits::Entropy> = Arc::new(engram_core::traits::OsEntropy);
 
     let cli = Cli::parse();
+    let lifecycle = engram_coordinator::Lifecycle::from_env()?;
+    if !cfg!(feature = "embedded-host") && matches!(cli.mode, RunMode::All) {
+        return Err(CoordinatorError::Config(
+            "mode all requires embedded host support".into(),
+        ));
+    }
+    if !cfg!(feature = "integrations")
+        && (cli.git_forge != "none"
+            || cli.github_app_id.is_some()
+            || cli.github_app_private_key_path.is_some()
+            || cli.github_app_private_key.is_some())
+    {
+        return Err(CoordinatorError::Config(
+            "GitHub configuration requires integrations".into(),
+        ));
+    }
 
     // Bring up the metrics exporter early so any later init step
     // (postgres connect, KEK load, etc.) can record startup
@@ -508,182 +481,8 @@ async fn main() -> Result<(), CoordinatorError> {
         });
     }
 
-    // ADR 0007 Phase 5: stable HostId for `--mode=all`. Hoisted
-    // up here (was computed below alongside the host_registry
-    // register) so the FC backend can stamp it on its config
-    // before construction. Cross-host trace replay (snapshot-on-
-    // host-A → restore-on-host-B reuses A's trace) keys off the
-    // matching id on both sides.
-    let in_proc_host: HostId = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000a11")
-        .expect("stable in-proc host UUID must parse")
-        .into();
-
-    // Captured inside the `--mode=all` branch; threaded to
-    // `run_with_registry_and_local` below so AppState's `HarnessHub`
-    // is in scope when we wrap it as a `LocalHostClient` and register
-    // it.
-    let mut in_proc_local_backend: Option<Arc<dyn SandboxBackend>> = None;
-
-    if matches!(cli.mode, RunMode::All) {
-        // `--mode=all` (single-binary, coordinator embeds a local
-        // sandbox backend) only ever ran the split topology's FC/VZ
-        // arms in a diverged near-copy of the host-agent binary's own
-        // backend construction (no `uffd_base_dir`, no `base_shm_gc`) —
-        // a live prod-parity footgun for any KVM dev box that selected
-        // it, and Tilt never actually exercises it (`dev_split =
-        // sandbox_backend != 'process'`: FC/VZ always run split).
-        // `process` is the only backend that legitimately collapses to
-        // one binary (ADR 0023 dev fallback, zero isolation); firecracker
-        // and vz now hard-error here instead of silently drifting from
-        // `engram-host-agent`'s wiring.
-        if !matches!(cli.sandbox_backend, SandboxBackendChoice::Process) {
-            return Err(CoordinatorError::Config(
-                "--mode=all supports --sandbox-backend=process only; run `engram-host-agent` \
-                 for firecracker/vz (split coordinator + host-agent topology, ENGRAM_MODE=coordinator \
-                 on this binary)"
-                    .into(),
-            ));
-        }
-        // ADR 0023: dev-only, un-isolated ProcessBackend, gated behind
-        // ENGRAM_ALLOW_INSECURE_PROCESS_BACKEND so it can't be selected
-        // by accident. Lets the product plane run without KVM (laptop,
-        // or inside an engrams session). ProcessBackend has no chunk
-        // store / egress / materialize wiring, so it's registered
-        // directly — no PooledBackend wrapper (that wrapper existed
-        // only for the now-deleted FC/VZ arms).
-        if std::env::var("ENGRAM_ALLOW_INSECURE_PROCESS_BACKEND").as_deref() != Ok("1") {
-            return Err(CoordinatorError::Config(
-                "--sandbox-backend=process is DEV-ONLY and provides NO isolation; set \
-                 ENGRAM_ALLOW_INSECURE_PROCESS_BACKEND=1 to acknowledge and enable it"
-                    .into(),
-            ));
-        }
-        tracing::warn!(
-            "⚠️  DEV-ONLY ProcessBackend: sessions run as un-isolated host subprocesses \
-             (ADR 0023). NEVER use with untrusted input or in production."
-        );
-        let process_backend = Arc::new(engram_sandbox_process::ProcessBackend::new(
-            cli.sandbox_work_dir.clone(),
-        ));
-        let local_backend: Arc<dyn SandboxBackend> = process_backend.clone();
-        let process_current_bundles = engram_sandbox_process::ProcessBackend::current_bundles();
-        let process_ready_images = engram_sandbox_process::ProcessBackend::ready_images();
-        // Use a stable HostId for `--mode=all` so a coordinator
-        // restart picks up the same `hosts` row (FK-safe — sessions
-        // / snapshots inserted in a prior run still reference a valid
-        // host row). The hostname column is UNIQUE; without a stable
-        // id, every restart would collide on `("in-process")` and
-        // the row's id would diverge from the in-memory id we route
-        // through, breaking snapshot inserts via FK.
-        //
-        // `in_proc_host` is computed at top of the function so the
-        // FC config (built earlier in this branch) can stamp the
-        // same id on `host_id` for trace replay.
-        //
-        // We defer the actual `host_registry.register` until after
-        // AppState is built (via `run_with_registry_and_local` below),
-        // because `LocalHostClient` needs the AppState's `HarnessHub`
-        // — and that hub doesn't exist until AppState is constructed.
-        in_proc_local_backend = Some(local_backend.clone());
-        // Persist a row in `hosts` so any FK-bearing insert (snapshots
-        // record the host that wrote them, sessions track host_id)
-        // doesn't trip on a phantom host. The dialer-driven multi-host
-        // path inserts via the WS hello frame; --mode=all does it
-        // synchronously here.
-        let host_record = engram_core::types::HostRecord {
-            id: in_proc_host,
-            hostname: "in-process".into(),
-            cloud_metadata: engram_core::types::host::HostMetadata::default(),
-            capacity: engram_core::types::host::HostCapacity {
-                total_gb: 0,
-                used_gb: 0,
-                total_mib: 0,
-                used_mib: 0,
-                running_sandboxes: 0,
-            },
-            utilization: Default::default(),
-            status: engram_core::types::host::HostStatus::Ready,
-            last_heartbeat_at: clock.now_utc(),
-            host_addr: None,
-            // Registration writes identity and capacity only. The heartbeat
-            // below owns all scheduling state, including these catalogs.
-            ready_images: Vec::new(),
-            current_bundles: Vec::new(),
-            sandbox_bundles: Vec::new(),
-            cordoned: false,
-            cordon_owner: None,
-            cordon_reason: None,
-            retire_requested_at: None,
-            retired_at: None,
-            total_vcpus: 0,
-            // Issue #229: the in-process host runs this very binary, so it
-            // is trivially on the coordinator's wire version.
-            wire_version: engram_protocol::WIRE_VERSION,
-            // ADR 0036 amendment (issue #538): the in-process Process
-            // backend never spawns the image-prefetch supervisor (no
-            // chunk_store/chunk_cache) — the enable scanner's prestage
-            // stage treats this host as ineligible, same posture as any
-            // dev/Process-backend host, and passes vacuously.
-            stages_images: false,
-            capabilities: engram_core::types::host::HostCapabilities::default(),
-            // ADR 0116 A-D3: the in-process host leases like any other —
-            // register replaces the deadline, the in-process heartbeat
-            // loop renews it.
-            lease_expires_at: Some(clock.now_utc() + engram_coordinator::config::host_lease_ttl()),
-            lease_state: Default::default(),
-            lease_epoch: 0,
-        };
-        if let Err(e) = engram_core::traits::MetadataStore::upsert_host(&pg, host_record).await {
-            return Err(CoordinatorError::Config(format!(
-                "register in-process host in postgres: {e}"
-            )));
-        }
-        touch_in_process_host(
-            &pg,
-            in_proc_host,
-            process_ready_images.clone(),
-            process_current_bundles,
-        )
-        .await
-        .map_err(|e| {
-            CoordinatorError::Config(format!(
-                "publish in-process host scheduling state in postgres: {e}"
-            ))
-        })?;
-        // Keep the row's `last_heartbeat_at` fresh so the dead-host
-        // detector doesn't reap our own in-process host. The
-        // multi-host path uses the WS dialer's heartbeat loop for
-        // this; --mode=all stamps the timestamp directly.
-        let pg_for_hb = pg.clone();
-        let ready_images_for_hb = process_ready_images;
-        tokio::spawn(async move {
-            let mut tick = engram_core::periodic(std::time::Duration::from_secs(5));
-            // Startup published a synchronous heartbeat. Wait one full
-            // interval before the recurring heartbeat.
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                if let Err(e) = touch_in_process_host(
-                    &pg_for_hb,
-                    in_proc_host,
-                    ready_images_for_hb.clone(),
-                    engram_sandbox_process::ProcessBackend::current_bundles(),
-                )
-                .await
-                {
-                    tracing::warn!(error = %e, "in-process heartbeat persist failed");
-                }
-            }
-        });
-        tracing::info!(
-            host_id = %in_proc_host,
-            "registered in-process host as LocalHostClient",
-        );
-    } else {
-        tracing::info!(
-            "coordinator started without a local backend; waiting for hosts on /api/hosts/connect"
-        );
-    }
+    #[cfg(feature = "embedded-host")]
+    let local = embedded::prepare(&cli, &pg, clock.as_ref()).await?;
 
     // SecretStore selection. `env` is dev-only (reads `$NAME` from
     // the coordinator's host shell); `gcp` resolves each image
@@ -713,37 +512,22 @@ async fn main() -> Result<(), CoordinatorError> {
         ),
     };
 
-    // ADR 0057: layer the admin-managed org-secret store ahead of the
-    // deployment backend. An admin-entered org secret (profile secret,
-    // integration inject cred, GitHub App mint key) resolves first; anything it
-    // doesn't hold falls through to the deployment backend (image/manifest env
-    // secrets, ops-provisioned refs). Resolution stays coordinator-side and
-    // PG-authoritative (ADR 0047) — resume re-resolves with no orchestrator hop.
-    let org_secret_backend =
-        engram_coordinator::org_secrets::OrgSecretBackend::new(meta_arc.clone(), kek.clone());
-    let mut secret_backends: Vec<Arc<dyn SecretStore>> =
-        vec![Arc::new(org_secret_backend) as Arc<dyn SecretStore>];
-    // ADR 0057 C2: the boot-env GitHub App key (if `--git-forge=github`) rides as a
-    // `StaticSecretStore` under canonical `github_app.*` names, layered AHEAD of the
-    // deployment backend. The order is load-bearing: the deployment backend (GCP SM)
-    // can't resolve the synthetic mint-key name — an empty repo + a `.` build an invalid
-    // Secret Manager id, which it maps to a `400`/`Err` that `LayeredSecretStore`
-    // PROPAGATES before reaching a later layer. A fallback placed *after* it would never
-    // be consulted and git minting would break on the coord roll. Placed first, the
-    // `github_app.*` names resolve here and never touch the deployment backend. The org
-    // store (layered first of all) still wins, so an admin-entered key takes precedence;
-    // dropping the boot env is the post-C4 cutover. The static layer holds ONLY
-    // `github_app.*`, so it can't shadow any real image/profile secret (those fall
-    // through to the deployment backend below).
-    if let Some(fallback) = github_boot_fallback(&cli)? {
-        secret_backends.push(
-            Arc::new(engram_core::traits::StaticSecretStore::new(fallback)) as Arc<dyn SecretStore>,
-        );
-    }
-    secret_backends.push(deployment_secrets);
-    let secrets: Arc<dyn SecretStore> = Arc::new(engram_core::traits::LayeredSecretStore::new(
-        secret_backends,
-    ));
+    #[cfg(not(feature = "integrations"))]
+    let secrets = deployment_secrets;
+    #[cfg(feature = "integrations")]
+    let secrets: Arc<dyn SecretStore> = {
+        let org =
+            engram_coordinator::org_secrets::OrgSecretBackend::new(meta_arc.clone(), kek.clone());
+        let mut layers: Vec<Arc<dyn SecretStore>> = vec![Arc::new(org)];
+        // Deployment backends can reject synthetic GitHub key names before a fallback runs.
+        if let Some(fallback) = github_boot_fallback(&cli)? {
+            layers.push(Arc::new(engram_core::traits::StaticSecretStore::new(
+                fallback,
+            )));
+        }
+        layers.push(deployment_secrets);
+        Arc::new(engram_core::traits::LayeredSecretStore::new(layers))
+    };
 
     // KEK + meta_arc + blob were constructed up-front so the OCI
     // auth resolver / chunk store could reference them. They flow
@@ -756,7 +540,7 @@ async fn main() -> Result<(), CoordinatorError> {
     // the same keyspace the GC sweeps.
     let chunk_store = engram_chunk_store::ChunkStore::new(blob.clone());
     // ADR 0013: per-pod gRPC pool. Empty at construction; populated
-    // on `/api/hosts/register` POSTs and (in `run_with_registry`) at
+    // on `/api/hosts/register` POSTs and (in `Coordinator::run`) at
     // startup from already-registered `hosts` rows.
     let mut host_pool = engram_protocol::grpc_pool::GrpcHostPool::new();
     if let Some(tls) =
@@ -783,102 +567,16 @@ async fn main() -> Result<(), CoordinatorError> {
         entropy,
     };
 
-    // ADR 0057 C2: the broker carries the static mint-kind registry; engines are
-    // built lazily from `services.secrets` (org store → deployment → the boot-env
-    // fallback layered above), so no eager GitHub App build at boot.
-    let integrations = engram_coordinator::integrations::IntegrationBroker::new()
-        .with_remote(engram_coordinator::integrations::RemoteConnectionBroker::from_env());
-
-    // ADR 0051: the coordinator no longer assembles a human auth runtime.
-    // The orchestrator owns auth/authz; the coordinator authenticates only
-    // machine callers (the deployment bearer on the internal HTTP routes and
-    // the app-gRPC bearer on the gRPC surface).
-
-    engram_coordinator::run_with_registry_and_local(
+    engram_coordinator::Coordinator {
         cfg,
         services,
         host_registry,
-        in_proc_local_backend.map(|b| (in_proc_host, b)),
-        integrations,
-    )
-    .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use engram_core::traits::Clock;
-    use engram_core::types::host::{HostCapacity, HostRecord, HostStatus};
-    use engram_core::types::sandbox::AuxBundleRef;
-
-    #[tokio::test(start_paused = true)]
-    async fn in_process_heartbeat_publishes_scheduling_catalogs() {
-        let clock = engram_sim::SimClock::new();
-        let meta = engram_sim::SimMetadataStore::new(
-            clock.clone(),
-            Arc::new(engram_sim::SimEntropy::seeded(0xB00D1E)),
-        );
-        let host_id: HostId = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000a11")
-            .expect("valid host id")
-            .into();
-        let ready_images = vec!["sha256:image".to_owned()];
-        let current_bundles = vec![AuxBundleRef {
-            drive_id: "harness-codex".to_owned(),
-            sha256: "sha256:bundle".to_owned(),
-        }];
-
-        meta.upsert_host(HostRecord {
-            id: host_id,
-            hostname: "in-process".to_owned(),
-            cloud_metadata: Default::default(),
-            capacity: HostCapacity {
-                total_gb: 0,
-                used_gb: 0,
-                total_mib: 0,
-                used_mib: 0,
-                running_sandboxes: 0,
-            },
-            utilization: Default::default(),
-            status: HostStatus::Ready,
-            last_heartbeat_at: clock.now_utc(),
-            host_addr: None,
-            // The registration contract ignores these fields. This mirrors
-            // the ProcessBackend startup sequence and proves that the
-            // heartbeat is the step that makes the catalogs schedulable.
-            ready_images: ready_images.clone(),
-            current_bundles: current_bundles.clone(),
-            sandbox_bundles: Vec::new(),
-            cordoned: false,
-            cordon_owner: None,
-            cordon_reason: None,
-            retire_requested_at: None,
-            retired_at: None,
-            total_vcpus: 0,
-            wire_version: engram_protocol::WIRE_VERSION,
-            stages_images: false,
-            capabilities: Default::default(),
-            lease_expires_at: None,
-            lease_state: Default::default(),
-            lease_epoch: 0,
-        })
-        .await
-        .expect("register host");
-
-        let registered = meta.list_active_hosts().await.expect("list hosts");
-        assert!(registered[0].ready_images.is_empty());
-        assert!(registered[0].current_bundles.is_empty());
-
-        touch_in_process_host(
-            meta.as_ref(),
-            host_id,
-            ready_images.clone(),
-            current_bundles.clone(),
-        )
-        .await
-        .expect("publish heartbeat");
-
-        let advertised = meta.list_active_hosts().await.expect("list hosts");
-        assert_eq!(advertised[0].ready_images, ready_images);
-        assert_eq!(advertised[0].current_bundles, current_bundles);
+        lifecycle,
+        #[cfg(feature = "embedded-host")]
+        local,
+        #[cfg(feature = "integrations")]
+        remote_broker: engram_coordinator::integrations::RemoteConnectionBroker::from_env(),
     }
+    .run()
+    .await
 }

@@ -60,14 +60,7 @@ const DRAIN_DETACH_SLACK: Duration = Duration::from_secs(3);
 /// `send_prompt` attach-wait loop; off the hot path (idle eviction).
 const DRAIN_DETACH_POLL: Duration = Duration::from_millis(50);
 
-/// Identity of a sequenced event within one binding generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EventDelivery {
-    pub binding_epoch: u64,
-    pub seq: u64,
-    /// The sending process (`HarnessFrame::SeqEvent::incarnation`).
-    pub incarnation: u64,
-}
+use super::EventDelivery;
 
 #[derive(Debug)]
 pub struct SinkError(pub String);
@@ -103,7 +96,7 @@ pub struct HarnessHub {
 /// Minted only after the host persists the exact StartPending intent. The
 /// private backend receives a weak sink, so a stream cannot keep its owner alive.
 /// Drop revokes admission and active registration under the registration mutex.
-pub(crate) struct ManagedHarnessOwner {
+pub struct ManagedHarnessOwner {
     hub: HarnessHub,
     state: Arc<ManagedAttachState>,
 }
@@ -127,7 +120,7 @@ impl ManagedAttachState {
     }
 }
 impl ManagedHarnessOwner {
-    pub(crate) fn sink(&self) -> engram_core::traits::HarnessSink {
+    pub fn sink(&self) -> engram_core::traits::HarnessSink {
         let state = Arc::downgrade(&self.state);
         let inner = self.hub.inner.clone();
         Arc::new(move |stream| {
@@ -269,27 +262,8 @@ impl HarnessHub {
             .map(|_| ())
     }
 
-    /// ADR 0111: persist the applied egress policy beside the binding
-    /// record, so a restarted host-agent rebuilds its proxy registry
-    /// from a local read. Called on the `start_agent` path AFTER the
-    /// in-memory registration succeeds and BEFORE the ack returns.
-    pub(crate) fn binding_store(&self) -> crate::bindings::BindingStore {
-        self.inner.bindings.clone()
-    }
-
-    pub fn persist_egress_policy(
-        &self,
-        policy: &engram_core::types::egress::SessionEgressPolicy,
-    ) -> std::io::Result<()> {
-        self.inner.bindings.store_policy(policy)
-    }
-
-    /// ADR 0111: every persisted egress policy, for the startup
-    /// registry rebuild pass.
-    pub fn persisted_egress_policies(
-        &self,
-    ) -> std::io::Result<Vec<engram_core::types::egress::SessionEgressPolicy>> {
-        self.inner.bindings.list_policies()
+    pub fn bindings(&self) -> &crate::bindings::BindingStore {
+        &self.inner.bindings
     }
 
     /// Drop the durable binding. Called from `destroy()` paths so a
@@ -314,7 +288,7 @@ impl HarnessHub {
             .map(|r| r.sandbox_id)
     }
 
-    pub(crate) fn managed_owner(
+    pub fn managed_owner(
         &self,
         intent: engram_core::types::managed_boot::ManagedBootStart,
     ) -> ManagedHarnessOwner {
@@ -474,12 +448,7 @@ impl HarnessHub {
             .ok_or(HarnessError::NotAttached)
     }
 
-    /// Push a prompt to the running adapter. Adapter starts a
-    /// fresh run (or queues if a run is in flight).
-    ///
-    /// Returns `NotAttached` if no harness is bound to `sandbox_id`
-    /// (e.g., session is `Idle` and needs auto-resume first — call
-    /// `ensure_active` upstream).
+    /// Returns `NotAttached` until the session has a live harness.
     pub async fn send_prompt(
         &self,
         sandbox_id: SandboxId,
@@ -624,11 +593,12 @@ impl HarnessHub {
                 return false;
             }
         }
-        let deadline = crate::time_source::metrics_now()
-            + Duration::from_secs(grace_secs as u64)
-            + DRAIN_DETACH_SLACK;
+        use engram_core::traits::{Clock, SystemClock};
+        let clock = SystemClock::new();
+        let deadline =
+            clock.now_mono() + Duration::from_secs(grace_secs as u64) + DRAIN_DETACH_SLACK;
         while self.is_attached(sandbox_id) {
-            if crate::time_source::metrics_now() >= deadline {
+            if clock.now_mono() >= deadline {
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     grace_secs,
@@ -1323,14 +1293,14 @@ mod tests {
         let sandbox_id = SandboxId::new();
         hub.bind_session(session_id, sandbox_id, 1).unwrap();
         std::fs::write(
-            hub.binding_store()
+            hub.bindings()
                 .directory()
                 .join(format!("{session_id}.managed-boot")),
             b"1",
         )
         .unwrap();
         std::fs::write(
-            hub.binding_store()
+            hub.bindings()
                 .directory()
                 .join(format!("{sandbox_id}.managed-sandbox")),
             b"1",
@@ -1833,7 +1803,7 @@ mod tests {
         hub.accept_connection(
             sandbox_id,
             Some(session_id),
-            engram_host_core::EpochSeveredStream::new(host_side, epoch_rx),
+            crate::EpochSeveredStream::new(host_side, epoch_rx),
         );
 
         let hub_for_harness = hub.clone();

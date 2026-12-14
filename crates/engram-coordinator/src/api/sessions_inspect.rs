@@ -79,6 +79,7 @@ pub(crate) async fn get_log_core(
 /// ADR 0028 A.log: one checkpoint in a session's chain — the data
 /// behind the durability timeline + the (future) fork-point picker.
 #[derive(Serialize)]
+#[cfg(feature = "durability")]
 pub struct CheckpointSummary {
     pub snapshot_id: String,
     pub created_at: chrono::DateTime<Utc>,
@@ -94,6 +95,7 @@ pub struct CheckpointSummary {
 }
 
 /// gRPC `ListCheckpoints` core. Newest-first checkpoint chain.
+#[cfg(feature = "durability")]
 pub(crate) async fn checkpoints_core(
     state: &SharedState,
     id: SessionId,
@@ -190,6 +192,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
             last_event_at: None,
+            first_active_at: None,
+            terminated_at: None,
             park_rung: 0,
             parked_at: None,
             suggested_title: None,

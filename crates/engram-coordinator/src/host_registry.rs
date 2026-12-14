@@ -129,7 +129,7 @@ impl HostRegistry {
             .map_err(|_| SandboxError::Unavailable("managed authority unavailable".into()))?
         {
             None => Ok(()),
-            Some(true) if allow_started => Ok(()),
+            Some(true) if crate::admission::MANAGED && allow_started => Ok(()),
             _ => Err(SandboxError::Unavailable("managed boot gate closed".into())),
         }
     }
@@ -1096,9 +1096,35 @@ mod tests {
     /// the slot with a richer entry.
     #[derive(Default)]
     struct StubMeta {
+        managed_started: Option<bool>,
         sandbox_to_session: PlMutex<std::collections::HashMap<SandboxId, (HostId, SessionState)>>,
         hosts: PlMutex<Vec<engram_core::types::host::HostRecord>>,
     }
+
+    #[tokio::test]
+    async fn managed_sandbox_requires_both_a_started_owner_and_full_capabilities() {
+        let id = SandboxId::new();
+        for started in [false, true] {
+            let registry = HostRegistry::new(Arc::new(StubMeta {
+                managed_started: Some(started),
+                ..StubMeta::default()
+            }));
+            assert!(registry.managed_sandbox_gate(id, false).await.is_err());
+            let access = registry.managed_sandbox_gate(id, true).await;
+            if started
+                && cfg!(all(
+                    feature = "harness",
+                    feature = "durability",
+                    feature = "integrations"
+                ))
+            {
+                access.unwrap();
+            } else {
+                assert!(matches!(access, Err(SandboxError::Unavailable(_))));
+            }
+        }
+    }
+
     #[allow(dead_code)]
     impl StubMeta {
         fn bind(&self, sb: SandboxId, host: HostId, status: SessionState) {
@@ -1159,7 +1185,7 @@ mod tests {
             &self,
             _id: SandboxId,
         ) -> Result<Option<bool>, engram_core::MetaError> {
-            Ok(None)
+            Ok(self.managed_started)
         }
         async fn managed_boot_open(
             &self,

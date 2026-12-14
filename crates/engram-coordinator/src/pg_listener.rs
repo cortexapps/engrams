@@ -16,18 +16,13 @@
 
 use std::sync::Arc;
 
-use engram_core::traits::MetadataStore;
 use engram_core::{HostId, SessionId};
 use engram_postgres::OP_FINISHED_CHANNEL;
 use serde::Deserialize;
 use sqlx::postgres::PgListener;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::Notify;
 
-use crate::boot_bundle::BootBundleCache;
-use crate::host_registry::HostRegistry;
-use crate::integrations::IntegrationBroker;
-use crate::state::{IndexedEvent, SessionEvent, SessionEventBus};
-
+use crate::state::{IndexedEvent, SessionEvent, SharedState};
 #[derive(Debug, Deserialize)]
 struct NotifyPayload {
     session_id: String,
@@ -44,62 +39,31 @@ struct DeltaNotifyPayload {
     event: SessionEvent,
 }
 
-/// Spawn the listener task. Returns immediately; the task runs until
-/// the connection drops, at which point it logs and exits. A future
-/// follow-up wraps this in an exp-backoff supervisor; for 3c the
-/// coordinator restarts on connection loss because there's nothing
-/// else useful to do without Postgres.
-#[allow(clippy::too_many_arguments)] // cohesive listener wiring: state caches + NOTIFY wakes
+/// Each replica listens for events and cache invalidations from its peers.
 pub fn spawn(
     database_url: String,
-    meta: Arc<dyn MetadataStore>,
-    events: Arc<SessionEventBus>,
-    host_registry: Arc<HostRegistry>,
-    integrations: IntegrationBroker,
-    boot_bundles: Arc<BootBundleCache>,
+    state: SharedState,
     queue_wake: Arc<Notify>,
-    outbox_wake: Arc<Notify>,
-    session_ops_wake: Arc<Notify>,
-    op_finished: broadcast::Sender<i64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(e) = run(
-            &database_url,
-            meta,
-            events,
-            host_registry,
-            integrations,
-            boot_bundles,
-            queue_wake,
-            outbox_wake,
-            session_ops_wake,
-            op_finished,
-        )
-        .await
-        {
+        if let Err(e) = run(&database_url, &state, &queue_wake).await {
             tracing::error!(error = %e, "pg listener task exited");
         }
     })
 }
 
-#[allow(clippy::too_many_arguments)] // cohesive listener wiring (mirrors spawn)
 async fn run(
     database_url: &str,
-    meta: Arc<dyn MetadataStore>,
-    events: Arc<SessionEventBus>,
-    host_registry: Arc<HostRegistry>,
-    integrations: IntegrationBroker,
-    boot_bundles: Arc<BootBundleCache>,
-    queue_wake: Arc<Notify>,
-    outbox_wake: Arc<Notify>,
-    session_ops_wake: Arc<Notify>,
-    op_finished: broadcast::Sender<i64>,
+    state: &SharedState,
+    queue_wake: &Notify,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let meta = &state.services.meta;
     let mut listener = PgListener::connect(database_url).await?;
     listener.listen("session_events").await?;
     listener.listen("session_event_deltas").await?;
     listener.listen("host_dead").await?;
     // ADR 0057 C2: org-secret writes/rotations invalidate the mint-engine cache.
+    #[cfg(feature = "integrations")]
     listener.listen("org_secret_changed").await?;
     // Issue #535 (a): boot-bundle cache invalidation. `enabled_image_changed`
     // fires on every enable/soft-delete/delete of an `enabled_images` row;
@@ -116,6 +80,7 @@ async fn run(
     // ADR 0073: every outbox enqueue (any replica) NOTIFYs this
     // channel; the delivery driver's poll interval is only the
     // crash-recovery fallback.
+    #[cfg(feature = "harness")]
     listener.listen("session_outbox").await?;
     // ADR 0079: `session_ops` wakes the op executor; the op-finished
     // channel wakes the RPCs that wait for an op to end.
@@ -129,14 +94,14 @@ async fn run(
             "session_ops" => {
                 // ADR 0079: wake the op executor (the enqueue's NOTIFY —
                 // the kernel's hot path; the 5s poll is fallback only).
-                session_ops_wake.notify_waiters();
+                state.session_ops_wake.notify_waiters();
                 continue;
             }
             OP_FINISHED_CHANNEL => {
                 match notification.payload().parse::<i64>() {
                     // No receivers is the normal case: no RPC is waiting.
                     Ok(op_id) => {
-                        let _ = op_finished.send(op_id);
+                        let _ = state.op_finished.send(op_id);
                     }
                     Err(e) => tracing::warn!(
                         error = %e,
@@ -146,8 +111,9 @@ async fn run(
                 }
                 continue;
             }
+            #[cfg(feature = "harness")]
             "session_outbox" => {
-                outbox_wake.notify_one();
+                state.agent.outbox_wake.notify_one();
                 continue;
             }
             "placement_changed" => {
@@ -164,7 +130,7 @@ async fn run(
                 // detector emits it as a plain text NOTIFY.
                 match notification.payload().parse::<HostId>() {
                     Ok(host_id) => {
-                        host_registry.unregister(host_id);
+                        state.host_registry.unregister(host_id);
                         tracing::debug!(
                             %host_id,
                             "pg_listener dropped host_registry entry on host_dead",
@@ -180,12 +146,13 @@ async fn run(
                 }
                 continue;
             }
+            #[cfg(feature = "integrations")]
             "org_secret_changed" => {
                 // ADR 0057 C2: an org secret was written or rotated (A1's write
                 // path NOTIFYs the secret name). Invalidate the broker's lazy
                 // mint-engine cache so the next mint rebuilds from the updated
                 // value. Fires on every replica, so each rebuilds independently.
-                integrations.invalidate();
+                state.providers.integrations.invalidate();
                 tracing::info!(
                     secret = notification.payload(),
                     "org secret changed; invalidated mint-engine cache",
@@ -195,7 +162,7 @@ async fn run(
             "enabled_image_changed" => {
                 // Issue #535 (a): the payload is the plain `image_uri` text
                 // (no JSON wrapper), matching `host_dead`'s convention.
-                boot_bundles.invalidate_image(notification.payload());
+                state.boot_bundles.invalidate_image(notification.payload());
                 tracing::debug!(
                     image_uri = notification.payload(),
                     "enabled image changed; invalidated boot-bundle cache entry",
@@ -207,7 +174,7 @@ async fn run(
                 // (a host roll) — invalidate the whole cached catalog rather
                 // than tracking which host the cached view came from (see
                 // `BootBundleCache::invalidate_fleet_catalog` docs).
-                boot_bundles.invalidate_fleet_catalog();
+                state.boot_bundles.invalidate_fleet_catalog();
                 tracing::debug!(
                     host_id = notification.payload(),
                     "fleet bundle stamp changed; invalidated fleet-catalog cache",
@@ -224,7 +191,7 @@ async fn run(
                 match serde_json::from_str::<DeltaNotifyPayload>(notification.payload()) {
                     Ok(p) => match p.session_id.parse::<SessionId>() {
                         Ok(session_id) => {
-                            events.publish(
+                            state.events.publish(
                                 session_id,
                                 IndexedEvent {
                                     idx: 0,
@@ -336,7 +303,7 @@ async fn run(
                 continue;
             }
         };
-        events.publish(
+        state.events.publish(
             session_id,
             IndexedEvent {
                 idx: row.idx,

@@ -24,14 +24,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use engram_postgres::MIGRATOR;
 use sha2::{Digest, Sha256};
-use sqlx::migrate::Migrator;
 use sqlx::{Connection, PgConnection};
-
-/// The same embedded migrator `PostgresStore::migrate` runs
-/// (`deploy/migrations`), so a template is byte-for-byte what a
-/// freshly-migrated database would be.
-static MIGRATOR: Migrator = sqlx::migrate!("../../deploy/migrations");
 
 /// Session-scoped advisory-lock key serializing template bootstrap and
 /// template clones across processes. Arbitrary but stable.

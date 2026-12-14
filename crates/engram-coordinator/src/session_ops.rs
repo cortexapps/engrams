@@ -319,6 +319,7 @@ pub(crate) async fn transition_with_fence(
 /// for lifecycle events); their only post-commit side effect is the
 /// in-process publish to live streams, done here with the committed
 /// indices.
+#[cfg(feature = "durability")]
 pub(crate) async fn transition_with_fence_emitting(
     state: &SharedState,
     session_id: SessionId,
@@ -398,6 +399,7 @@ pub(crate) async fn transition_with_fence_emitting(
 /// for the executor's reclaim sweep, whose verb arm terminally fails it
 /// (fence-then-free — the successor to the lease reaper's
 /// free-the-lock-and-hope).
+#[cfg(any(feature = "durability", feature = "harness"))]
 pub(crate) struct OpClaim {
     state: SharedState,
     op: SessionOp,
@@ -405,6 +407,7 @@ pub(crate) struct OpClaim {
     finished: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(any(feature = "durability", feature = "harness"))]
 impl OpClaim {
     pub(crate) async fn try_acquire(
         state: &SharedState,
@@ -449,6 +452,7 @@ impl OpClaim {
     /// View the claim as a verb-execution context, so an inline holder
     /// can drive a REAL step-recorded pipeline (`run_evict_pipeline`)
     /// synchronously under its claim — the admin evacuate/drain shape.
+    #[cfg(feature = "durability")]
     pub(crate) fn as_ctx(&self) -> OpCtx<'_> {
         OpCtx {
             state: &self.state,
@@ -462,6 +466,7 @@ impl OpClaim {
     /// running row's `heartbeat_at` fresh so the reclaim sweep (180s
     /// staleness) never fences a healthy holder. Dropping the returned
     /// handle aborts the loop (RAII, tied to the claim's scope).
+    #[cfg(feature = "durability")]
     pub(crate) fn spawn_heartbeat(&self, step: &'static str) -> OpClaimHeartbeat {
         let state = self.state.clone();
         let op_id = self.op.id;
@@ -511,6 +516,7 @@ impl OpClaim {
     }
 }
 
+#[cfg(any(feature = "durability", feature = "harness"))]
 impl Drop for OpClaim {
     fn drop(&mut self) {
         if self.finished.load(std::sync::atomic::Ordering::SeqCst) {
@@ -549,10 +555,12 @@ fn publish_op_finished(state: &SharedState, op_id: i64) {
 }
 
 /// RAII handle for an inline claim's heartbeat task.
+#[cfg(feature = "durability")]
 pub(crate) struct OpClaimHeartbeat {
     handle: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(feature = "durability")]
 impl Drop for OpClaimHeartbeat {
     fn drop(&mut self) {
         self.handle.abort();
@@ -887,6 +895,7 @@ async fn drive_one(state: &SharedState, op: SessionOp) {
     drop(heartbeat);
     let meta = &state.services.meta;
     let terminal = !matches!(outcome, OpOutcome::Retry(_) | OpOutcome::RetryAfter(_, _));
+    #[cfg(feature = "harness")]
     let finished_done = matches!(outcome, OpOutcome::Done);
     let teleport_attach_wait =
         op.kind == OpKind::Teleport && matches!(outcome, OpOutcome::RetryAfter(..));
@@ -968,58 +977,9 @@ async fn drive_one(state: &SharedState, op: SessionOp) {
             }
         }
     }
-    // ADR 0079 + ADR 0094: the initial-prompt DELIVER op is deferred
-    // while the session is still booting ("session is pending — not
-    // deliverable") and requeued on a growing backoff. Nothing else makes
-    // it ready when the boot completes, so the prompt would wait out the
-    // accumulated backoff (fresh create: ~36 s — the dominant TTFM cost,
-    // measured on the dev VM; claude answers in ~2 s once it has the
-    // prompt). The op that drives the row to Active wakes the sibling
-    // DELIVER on success, so the loop's next claim forwards the prompt in
-    // <100 ms. Two boot ops enqueue a sibling deliver:
-    //   - `Resume{flavor=for_delivery}` — prompt-after-idle (ADR 0079).
-    //   - `CreateBoot` — the fresh-create boot (ADR 0094; the original
-    //     "40 s = guest stampede" reading was wrong — it was this backoff).
-    //
-    // Gated on Done-or-session-terminal (re-review): a boot/resume that
-    // fails terminally while the session stays RESUMABLE (a deterministic
-    // non-`gone:` failure, e.g. a corrupt disk-only manifest) must NOT
-    // wake the deliver — the woken deliver would instantly enqueue a fresh
-    // boot/resume, whose failure wakes it again, resetting the deliver's
-    // growing backoff every cycle into an unpaced failure loop. The
-    // session-terminal arm keeps the `gone:`/failed path fast (session
-    // flipped terminal → the woken deliver drops its rows and completes).
-    // Never fired while the boot merely retries — the deliver stays
-    // backed off.
-    let wakes_sibling_deliver = match op.kind {
-        OpKind::CreateBoot => true,
-        OpKind::Resume => op.payload.get("flavor").and_then(|f| f.as_str()) == Some("for_delivery"),
-        _ => false,
-    };
-    if terminal && wakes_sibling_deliver {
-        let wake = if finished_done {
-            true
-        } else {
-            matches!(
-                meta.get_session(op.session_id).await,
-                Ok(s) if s.status.is_terminal()
-            )
-        };
-        if wake {
-            // ADR 0108 A4: the boot/resume just completed, so the
-            // harness attach is expected within the grace window. Stamp
-            // it BEFORE the wake — the woken deliver consults the stamp
-            // and must never observe the pre-stamp state.
-            state
-                .attach_grace
-                .insert(op.session_id, state.services.clock.now_utc());
-            if let Err(e) = meta
-                .op_wake_queued_kind(op.session_id, OpKind::Deliver)
-                .await
-            {
-                tracing::debug!(session_id = %op.session_id, kind = op.kind.as_str(), error = %e, "sibling deliver wake after boot failed (5s poll backstops)");
-            }
-        }
+    #[cfg(feature = "harness")]
+    if terminal {
+        crate::workload::prompt::wake_after_boot(state, &op, finished_done).await;
     }
 }
 

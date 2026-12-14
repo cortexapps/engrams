@@ -106,7 +106,7 @@ impl BindingStore {
         })
     }
 
-    pub(crate) fn managed_required(&self, session: SessionId) -> bool {
+    pub fn managed_required(&self, session: SessionId) -> bool {
         if self
             .dir
             .join(format!("{session}.managed-boot"))
@@ -127,7 +127,7 @@ impl BindingStore {
     }
     /// Check every durable managed association, including a record whose binding
     /// has been removed or moved. An unreadable association cannot prove ordinary.
-    pub(crate) fn managed_sandbox_required(&self, sandbox: SandboxId) -> std::io::Result<bool> {
+    pub fn managed_sandbox_required(&self, sandbox: SandboxId) -> std::io::Result<bool> {
         if self
             .dir
             .join(format!("{sandbox}.managed-sandbox"))
@@ -168,7 +168,7 @@ impl BindingStore {
         Ok(false)
     }
 
-    pub(crate) fn directory(&self) -> &std::path::Path {
+    pub fn directory(&self) -> &std::path::Path {
         &self.dir
     }
 

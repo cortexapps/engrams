@@ -68,6 +68,9 @@ const MAX_CONNECTIONS: u32 = 8;
 /// all [`MAX_CONNECTIONS`] are in use.
 const ACQUIRE_SLOW_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Shared by coordinator startup and the test database template.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../deploy/migrations");
+
 impl PostgresStore {
     pub async fn connect(url: &str) -> Result<Self, MetaError> {
         // Retry the initial connect with backoff. In prod PG (Cloud SQL)
@@ -1674,6 +1677,19 @@ impl MetadataStore for PostgresStore {
     ) -> Result<Vec<engram_core::types::managed_boot::ManagedBootKey>, MetaError> {
         self.boot_list(after, limit).await
     }
+    async fn has_live_managed_creations(&self) -> Result<bool, MetaError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM session_managed_creations c
+                JOIN sessions s ON s.id = c.session_id
+                WHERE s.status NOT IN ('completed', 'failed', 'dead')
+            )",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
     async fn managed_boot_open(&self, sid: SessionId) -> Result<Option<bool>, MetaError> {
         self.boot_open(sid).await
     }
@@ -3179,6 +3195,22 @@ impl MetadataStore for PostgresStore {
         ))
     }
 
+    /// Ephemeral sessions that exceeded the lifetime or lost guest control.
+    async fn sessions_due_for_teardown(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<SessionId>, MetaError> {
+        let ids = sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT id FROM sessions
+             WHERE status = 'unreachable' OR (status = 'active' AND first_active_at <= $1)",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(ids.into_iter().map(SessionId::from).collect())
+    }
+
     async fn list_active_sessions_with_labels(
         &self,
         selector: &SessionLabels,
@@ -4041,11 +4073,7 @@ impl MetadataStore for PostgresStore {
         prompt_id: &str,
         delay: std::time::Duration,
     ) -> Result<(), MetaError> {
-        // `attempts` counts every delivery *try*, deferred or delivered —
-        // `failure_backoff(attempts)` only grows if defers bump it too. (It
-        // used to bump only on mark_delivered, so a row failing before the
-        // forward — e.g. ensure_active erroring — retried at the floor
-        // backoff forever and read as attempts=0 in every investigation.)
+        // Deferred attempts count toward delivery backoff.
         sqlx::query(
             "UPDATE session_outbox
              SET not_before = $3 + make_interval(secs => $2),
@@ -5155,6 +5183,32 @@ impl MetadataStore for PostgresStore {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn get_session_workload(
+        &self,
+        session_id: SessionId,
+    ) -> Result<
+        (
+            Option<engram_core::types::runtime_spec::RuntimeSpec>,
+            Option<String>,
+        ),
+        MetaError,
+    > {
+        let row = sqlx::query("SELECT r.spec, s.harness FROM sessions s LEFT JOIN session_runtime_specs r ON r.session_id = s.id WHERE s.id = $1")
+            .bind(session_id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok((None, None));
+        };
+        let spec: Option<serde_json::Value> = row.try_get("spec").map_err(db_err)?;
+        let spec = spec
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| MetaError::Serialization(format!("runtime_spec decode: {e}")))?;
+        Ok((spec, row.try_get("harness").map_err(db_err)?))
     }
 
     async fn get_session_runtime_spec(
@@ -8655,7 +8709,7 @@ impl MetadataStore for PostgresStore {
         // the op executor was superseded and must stop silently.
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(
-            "SELECT status, current_epoch, sandbox_id FROM sessions WHERE id = $1 FOR UPDATE",
+            "SELECT status, current_epoch, host_id, sandbox_id FROM sessions WHERE id = $1 FOR UPDATE",
         )
         .bind(session_id.as_uuid())
         .fetch_optional(&mut *tx)
@@ -8703,6 +8757,15 @@ impl MetadataStore for PostgresStore {
                 "illegal binding disposition {disposition:?} into {} on a bound row",
                 to.as_str()
             )));
+        }
+        // A crash after detach must leave the heartbeat a teardown target.
+        if to.is_terminal() && matches!(disposition, BindingDisposition::Detach) {
+            let host: Option<uuid::Uuid> = row.try_get("host_id").map_err(db_err)?;
+            if let (Some(host), Some(sandbox)) = (host, arriving_bound) {
+                sqlx::query("INSERT INTO sandbox_tombstones (host_id,sandbox_id,session_id,created_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+                    .bind(host).bind(sandbox).bind(session_id.as_uuid()).bind(self.clock.now_utc())
+                    .execute(&mut *tx).await.map_err(db_err)?;
+            }
         }
         // The same UPDATE `transition_session` commits (counter resets
         // included), fenced by the epoch predicate.

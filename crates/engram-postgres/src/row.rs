@@ -22,7 +22,7 @@ pub(crate) fn col_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> Met
 /// Every column [`session_from_row`] decodes. Each SELECT that returns a
 /// `Session` projects this list, so all reads of one row agree.
 pub(crate) const SESSION_COLUMNS: &str = "id, status, host_id, sandbox_id, image_uri, mode, \
-     created_at, last_active_at, last_event_at, park_rung, parked_at, suggested_title, labels";
+     created_at, last_active_at, last_event_at, first_active_at, terminated_at, park_rung, parked_at, suggested_title, labels";
 
 pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
     let id: Uuid = row.try_get("id").map_err(col_err)?;
@@ -61,6 +61,8 @@ pub(crate) fn session_from_row(row: &PgRow) -> Result<Session, MetaError> {
         created_at,
         last_active_at,
         last_event_at,
+        first_active_at: row.try_get("first_active_at").map_err(col_err)?,
+        terminated_at: row.try_get("terminated_at").map_err(col_err)?,
         park_rung,
         parked_at,
         suggested_title,

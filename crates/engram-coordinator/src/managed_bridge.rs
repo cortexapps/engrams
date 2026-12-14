@@ -272,8 +272,7 @@ pub(crate) async fn drive(state: &SharedState, i: ManagedBootIntent) -> Result<(
         return Ok(());
     }
     let assets = i.assets.as_ref().ok_or_else(conflict)?;
-    let prior =
-        crate::api::sessions::load_session_policy(state, i.query.identity.session_id).await?;
+    let prior = crate::egress::load_session_policy(state, i.query.identity.session_id).await?;
     let old = prior
         .as_ref()
         .map(serde_json::to_string)
