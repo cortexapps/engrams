@@ -685,3 +685,25 @@ Record spike findings in this ADR before starting Phase 2.
 - Adopt the `mcp` facet on a split-coverage built-in connector (Datadog
   `profiling:read` alongside `pup` via `"both"`) and one dual-surface
   connector (for example, Linear), then flip this ADR to `Accepted`.
+
+### Phase 0 results — pinned client probe
+
+Run `python3 scripts/mcp-probe.py /path/to/claude /path/to/codex` with
+Claude Code 2.1.285 and Codex 0.161.0. The probe uses temporary homes, a
+local model stub, and local JSON, SSE, and stdio servers. Both clients called
+the echo tool over all three connections. Both completed calls after the
+fixture returned 404 for an expired HTTP session.
+
+- Claude accepts the strict JSON configuration above. With ToolSearch on,
+  the first request included the always-loaded bridge and omitted external
+  schemas. A PreToolUse hook denied `mcp__local__other` before execution.
+  Claude continued after GET returned 405 and discovered both tool pages.
+- Codex accepts the TOML entries next to a custom Responses provider.
+  Its app-server inventory included only the first page in this probe.
+  `enabled_tools = ["echo"]` selected the tool. `["ech*"]` selected none.
+  Use exact stdio names with Codex. Reject unsupported filtered patterns
+  before launch. No relay is required for exact names.
+- Codex probed OAuth metadata even on a server that accepted requests.
+  Deny unrelated paths and allow the MCP client to continue. Neither
+  client required interactive login. The probe does not exercise real
+  host injection, provider accounts, or the production VM network.

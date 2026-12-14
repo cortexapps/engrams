@@ -778,6 +778,7 @@ bundles-squashfs: dev-link-shared
         # re-fires id-stable, the MCP bridge serves the stash) and the
         # steering behavior (`python3 scripts/claude-steer-probe.py` must
         # report STEER — ADR 0052 2026-08-20 update).
+        # Before a pin change, run python3 scripts/mcp-probe.py <claude> <codex>.
         CLAUDE_VERSION=2.1.285
         case "$(uname -m)" in
             arm64 | aarch64) htarget=aarch64-unknown-linux-musl; carch=linux-arm64 ;;
