@@ -75,7 +75,7 @@ pub struct SessionEgressPolicy {
     /// straight back into the sibling's guest port instead of sending it out to
     /// the internet.
     ///
-    /// LAST on purpose. This type crosses the coord↔host wire as positional
+    /// This type crosses the coord↔host wire as positional
     /// bincode (ADR 0013), so field ORDER is the format: an inserted
     /// non-trailing field shifts every byte after it and desyncs a peer built
     /// from an older tree across a roll. A trailing field is the only wire-safe
@@ -87,6 +87,40 @@ pub struct SessionEgressPolicy {
     /// behaviour.
     #[serde(default)]
     pub apps: Vec<AppEndpoint>,
+    #[serde(default)]
+    pub mcp_injects: Vec<EgressInjectEntry>,
+    #[serde(default)]
+    pub gates: Vec<EgressGateEntry>,
+}
+
+impl SessionEgressPolicy {
+    pub fn requires_mcp_enforcement(&self) -> bool {
+        !self.mcp_injects.is_empty()
+            || !self.gates.is_empty()
+            || self.injects.iter().any(|i| !i.mcp_tool.is_empty())
+            || self
+                .observes
+                .iter()
+                .any(|o| !o.mcp_tool.is_empty() || o.success_no_mcp_error)
+    }
+}
+
+/// A request rule that never supplies credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressGateEntry {
+    pub allow_hosts: Vec<String>,
+    pub allow_host_patterns: Vec<String>,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub path_globs: Vec<String>,
+    #[serde(default)]
+    pub graphql_operation: String,
+    #[serde(default)]
+    pub graphql_field: String,
+    #[serde(default)]
+    pub mcp_tool: String,
 }
 
 /// ADR 0118: one app's resolved public address, as the egress proxy needs it.
@@ -171,6 +205,8 @@ pub struct EgressInjectEntry {
     /// renders.
     #[serde(default)]
     pub purpose: CredentialPurpose,
+    #[serde(default)]
+    pub mcp_tool: String,
 }
 
 /// `Debug` never shows `real_value`, so a logged policy holds no secret.
@@ -242,6 +278,10 @@ pub struct EgressObserveEntry {
     /// resume-safety.
     #[serde(default)]
     pub url_fallback: Option<crate::types::integration::ObserveUrlFallback>,
+    #[serde(default)]
+    pub mcp_tool: String,
+    #[serde(default)]
+    pub success_no_mcp_error: bool,
 }
 
 #[cfg(test)]
@@ -251,6 +291,7 @@ mod debug_tests {
     #[test]
     fn debug_output_never_shows_a_secret() {
         let inject = EgressInjectEntry {
+            mcp_tool: String::new(),
             secret: "inject-secret".into(),
             header_name: "Authorization".into(),
             header_template: "Bearer {}".into(),

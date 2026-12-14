@@ -20,10 +20,12 @@ pub(crate) const FLEET: engram_protocol::heartbeat::FleetCapabilities =
 
 fn validate_policy(policy: Option<&IntegrationPolicy>) -> Result<(), ApiError> {
     let Some(policy) = policy else { return Ok(()) };
+    policy
+        .validate_mcp()
+        .map_err(|e| ApiError::BadRequest(e.into()))?;
     if !FLEET.integrations
         && (policy
-            .injects
-            .iter()
+            .all_injects()
             .any(|entry| entry.mint_source.is_some() || entry.session_value.is_none())
             || !policy.secrets.is_empty()
             || !policy.tunnels.is_empty()
@@ -57,6 +59,15 @@ pub(crate) fn validate_create(
         return Err(ApiError::BadRequest(
             "credential providers are unavailable".into(),
         ));
+    }
+    if req.integration_policy.as_ref().is_some_and(|p| {
+        !p.gates.is_empty()
+            || !p.mcp_injects.is_empty()
+            || p.observes
+                .iter()
+                .any(|o| !o.mcp_tool.is_empty() || o.success_no_mcp_error)
+    }) {
+        return Err(ApiError::BadRequest("MCP policies are unavailable".into()));
     }
     validate_policy(req.integration_policy.as_ref())
 }

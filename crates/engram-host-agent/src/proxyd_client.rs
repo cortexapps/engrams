@@ -174,6 +174,9 @@ impl ProxydHandle {
         &self,
         policy: engram_core::types::egress::SessionEgressPolicy,
     ) -> Result<(), ProxydError> {
+        if policy.requires_mcp_enforcement() {
+            return Err(ProxydError("unsupported MCP policy".into()));
+        }
         self.expect_ok(&ToProxyd::ApplyPolicy(Box::new(policy)), "apply policy")
             .await
     }
@@ -187,6 +190,9 @@ impl ProxydHandle {
         &self,
         policies: Vec<engram_core::types::egress::SessionEgressPolicy>,
     ) -> Result<(), ProxydError> {
+        if policies.iter().any(|p| p.requires_mcp_enforcement()) {
+            return Err(ProxydError("unsupported MCP policy".into()));
+        }
         self.expect_ok(&ToProxyd::SyncPolicies(policies), "sync policies")
             .await
     }

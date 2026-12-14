@@ -239,6 +239,11 @@ pub trait SandboxBackend: Send + Sync {
     /// authenticate or intercept the guest caller. Other policies remain a
     /// no-op for Process and in-test fixtures. ADR 0006 and ADR 0109.
     async fn notify_session_policy(&self, policy: SessionEgressPolicy) -> Result<(), SandboxError> {
+        if policy.requires_mcp_enforcement() {
+            return Err(SandboxError::InvalidSpec(
+                "MCP policy requires an enforcing proxy".into(),
+            ));
+        }
         if !policy.guest_services.is_empty() || !policy.tunnels.is_empty() {
             return Err(SandboxError::InvalidSpec(
                 "guest services and tunnels require a session-scoped guest gateway".to_string(),

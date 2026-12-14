@@ -357,6 +357,11 @@ impl HostClient for LocalHostClient {
         policy: SessionEgressPolicy,
         _fence: SessionFence,
     ) -> Result<(), SandboxError> {
+        if policy.requires_mcp_enforcement() {
+            return Err(SandboxError::InvalidSpec(
+                "MCP policy requires an enforcing proxy".into(),
+            ));
+        }
         if !agent.argv.is_empty() {
             self.agent()?;
         }

@@ -206,6 +206,7 @@ fn egress_inject_entry() -> impl Strategy<Value = EgressInjectEntry> {
                 (graphql_operation, graphql_field),
                 (mint_source, expires_at, purpose),
             )| EgressInjectEntry {
+                mcp_tool: String::new(),
                 secret,
                 header_name,
                 header_template,
@@ -251,6 +252,8 @@ fn egress_observe_entry() -> impl Strategy<Value = EgressObserveEntry> {
                 (data, fetchable),
                 url_fallback,
             )| EgressObserveEntry {
+                mcp_tool: String::new(),
+                success_no_mcp_error: false,
                 allow_hosts,
                 allow_host_patterns,
                 methods,
@@ -314,6 +317,23 @@ pub fn session_egress_policy() -> impl Strategy<Value = SessionEgressPolicy> {
             proptest::collection::vec(egress_observe_entry(), 0..2),
         ),
         (
+            proptest::collection::vec(
+                (egress_inject_entry(), s()).prop_map(|(mut i, tool)| {
+                    i.mcp_tool = tool;
+                    i
+                }),
+                0..2,
+            ),
+            proptest::collection::vec(
+                (s(), s()).prop_map(|(host, mcp_tool)| {
+                    engram_core::types::egress::EgressGateEntry {
+                        allow_hosts: vec![host],
+                        mcp_tool,
+                        ..Default::default()
+                    }
+                }),
+                0..2,
+            ),
             guest_services(),
             secret_mode(),
             proptest::collection::vec(app_endpoint(), 0..3),
@@ -324,8 +344,10 @@ pub fn session_egress_policy() -> impl Strategy<Value = SessionEgressPolicy> {
                 (session, sandbox, ip),
                 (network_allow_hosts, network_allow_host_patterns, allow_all),
                 (secrets, injects, observes),
-                (guest_services, secret_mode, apps),
+                (mcp_injects, gates, guest_services, secret_mode, apps),
             )| SessionEgressPolicy {
+                mcp_injects,
+                gates,
                 session_id: SessionId::from(uuid::Uuid::from_u128(session)),
                 sandbox_id: SandboxId::from(uuid::Uuid::from_u128(sandbox)),
                 guest_ip: std::net::Ipv4Addr::from(ip),

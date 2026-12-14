@@ -238,11 +238,13 @@ async function compileChildInput(
   // entries); re-deriving from the toggle would wrongly block its spawns.
   const userStampedConnections = (() => {
     try {
+      type Entry = { mint_source?: { oauth_user?: { connection_id?: string } } | null };
       const parsed = JSON.parse(policy.integrationPolicyJson || "{}") as {
-        injects?: Array<{ mint_source?: { oauth_user?: { connection_id?: string } } | null }>;
+        injects?: Entry[];
+        mcp_injects?: Entry[];
       };
       return new Set(
-        (parsed.injects ?? [])
+        [...(parsed.injects ?? []), ...(parsed.mcp_injects ?? [])]
           .map((inject) => inject.mint_source?.oauth_user?.connection_id)
           .filter((id): id is string => typeof id === "string"),
       );

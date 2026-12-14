@@ -219,8 +219,35 @@ fn snapshot_metadata() -> SnapshotMetadata {
     }
 }
 
+fn session_egress_policy_mcp() -> SessionEgressPolicy {
+    let mut policy = session_egress_policy_minted();
+    let mut entry = policy.injects.remove(0);
+    entry.mcp_tool = "create_issue".into();
+    entry.graphql_operation.clear();
+    entry.graphql_field.clear();
+    entry.path_globs = vec!["/mcp".into()];
+    policy.mcp_injects.push(entry);
+    let observe = &mut policy.observes[0];
+    observe.mcp_tool = "create_issue".into();
+    observe.path_globs = vec!["/mcp".into()];
+    observe.success_status_class = None;
+    observe.success_no_mcp_error = true;
+    policy
+        .gates
+        .push(engram_core::types::egress::EgressGateEntry {
+            allow_hosts: vec!["docs.example.test".into()],
+            methods: vec!["POST".into()],
+            path_globs: vec!["/mcp".into()],
+            mcp_tool: "get_*".into(),
+            ..Default::default()
+        });
+    policy
+}
+
 fn session_egress_policy() -> SessionEgressPolicy {
     SessionEgressPolicy {
+        mcp_injects: vec![],
+        gates: vec![],
         session_id: SessionId::from(fixed_uuid(0x30)),
         sandbox_id: SandboxId::from(fixed_uuid(0x31)),
         guest_ip: Ipv4Addr::new(169, 254, 0, 21),
@@ -261,6 +288,7 @@ fn session_egress_policy() -> SessionEgressPolicy {
 fn session_egress_policy_minted() -> SessionEgressPolicy {
     SessionEgressPolicy {
         injects: vec![EgressInjectEntry {
+            mcp_tool: String::new(),
             secret: "ghs_minted".into(),
             header_name: "authorization".into(),
             header_template: "Bearer {}".into(),
@@ -278,6 +306,8 @@ fn session_egress_policy_minted() -> SessionEgressPolicy {
             purpose: CredentialPurpose::api(),
         }],
         observes: vec![EgressObserveEntry {
+            mcp_tool: String::new(),
+            success_no_mcp_error: false,
             allow_hosts: vec!["api.github.com".into()],
             allow_host_patterns: vec![],
             methods: vec!["POST".into()],
@@ -315,6 +345,7 @@ fn session_egress_policy_google() -> SessionEgressPolicy {
     SessionEgressPolicy {
         network_allow_hosts: vec!["compute.googleapis.com".into()],
         injects: vec![EgressInjectEntry {
+            mcp_tool: String::new(),
             secret: "ya29.minted".into(),
             header_name: "authorization".into(),
             header_template: "Bearer {}".into(),
@@ -356,6 +387,7 @@ fn session_egress_policy_google() -> SessionEgressPolicy {
 fn session_egress_policy_oauth() -> SessionEgressPolicy {
     SessionEgressPolicy {
         injects: vec![EgressInjectEntry {
+            mcp_tool: String::new(),
             secret: "linear-access-token".into(),
             header_name: "Authorization".into(),
             header_template: "Bearer {}".into(),
@@ -384,6 +416,7 @@ fn session_egress_policy_oauth() -> SessionEgressPolicy {
 fn session_egress_policy_oauth_user() -> SessionEgressPolicy {
     SessionEgressPolicy {
         injects: vec![EgressInjectEntry {
+            mcp_tool: String::new(),
             secret: "personal-access-token".into(),
             header_name: "Authorization".into(),
             header_template: "Bearer {}".into(),
@@ -412,6 +445,7 @@ fn session_egress_policy_oauth_user() -> SessionEgressPolicy {
 fn session_egress_policy_federated() -> SessionEgressPolicy {
     SessionEgressPolicy {
         injects: vec![EgressInjectEntry {
+            mcp_tool: String::new(),
             secret: "federated-access-token".into(),
             header_name: "Authorization".into(),
             header_template: "Bearer {}".into(),
@@ -437,6 +471,7 @@ fn session_egress_policy_federated() -> SessionEgressPolicy {
 fn session_egress_policy_git() -> SessionEgressPolicy {
     SessionEgressPolicy {
         injects: vec![EgressInjectEntry {
+            mcp_tool: String::new(),
             secret: "ghs_minted".into(),
             header_name: "Authorization".into(),
             header_template: "Basic {basic:x-access-token}".into(),
@@ -540,6 +575,7 @@ fn struct_payloads_golden() {
     );
     // SessionEgressPolicy doesn't derive `PartialEq`; pin its encoded
     // bytes (field-order regression catch).
+    assert_golden("session_egress_policy_mcp", &session_egress_policy_mcp());
     assert_golden_no_eq("session_egress_policy", &session_egress_policy());
     assert_golden_no_eq(
         "session_egress_policy_minted",
@@ -777,8 +813,9 @@ fn wire_version_pinned() {
     // 39 -> 40: `EgressInjectEntry` gains the trailing `purpose`. Every golden
     // with an inject entry changes bytes (lockstep roll); the git-policy
     // golden is ADDED.
+    // 40 -> 41: MCP matchers, separate MCP injects and credential-free gates.
     assert_eq!(
-        WIRE_VERSION, 40,
+        WIRE_VERSION, 41,
         "WIRE_VERSION changed — confirm payload goldens were regenerated too"
     );
 }
@@ -814,6 +851,7 @@ fn regen_golden() {
             sha256: "d".repeat(64),
         },
     );
+    write("session_egress_policy_mcp", &session_egress_policy_mcp());
     write("session_egress_policy", &session_egress_policy());
     write(
         "session_egress_policy_minted",

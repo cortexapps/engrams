@@ -58,6 +58,27 @@ pub struct IntegrationPolicy {
     /// configuration and mint authority cross the wire, never a credential.
     #[serde(default)]
     pub tunnels: Vec<SessionTunnel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_injects: Vec<IntegrationInject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<IntegrationGate>,
+}
+
+/// A request rule that never supplies credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationGate {
+    pub hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub graphql_operation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub graphql_field: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mcp_tool: String,
 }
 
 /// One session-local host tunnel. Shared layers route only by `id` and
@@ -263,6 +284,8 @@ pub struct IntegrationInject {
     /// `"mergePullRequest"`). Empty = a REST entry.
     #[serde(default)]
     pub graphql_field: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mcp_tool: String,
 }
 
 /// One response-observation spec. On an outbound request to `hosts` matching
@@ -317,6 +340,10 @@ pub struct IntegrationObserve {
     /// so pre-existing persisted policies decode without it.
     #[serde(default)]
     pub url_fallback: Option<ObserveUrlFallback>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mcp_tool: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub success_no_mcp_error: bool,
 }
 
 /// The URL-derived fallback of an [`IntegrationObserve`]: `pattern` is matched
@@ -331,6 +358,33 @@ pub struct ObserveUrlFallback {
 }
 
 impl IntegrationPolicy {
+    pub fn all_injects(&self) -> impl Iterator<Item = &IntegrationInject> + Clone {
+        self.injects.iter().chain(&self.mcp_injects)
+    }
+
+    pub fn validate_mcp(&self) -> Result<(), &'static str> {
+        if self.injects.iter().any(|i| !i.mcp_tool.is_empty()) {
+            return Err("MCP credentials belong in mcp_injects");
+        }
+        for i in &self.mcp_injects {
+            if i.mcp_tool.is_empty()
+                || i.header_name.trim().is_empty()
+                || [
+                    i.mint_source.is_some(),
+                    i.session_value.is_some(),
+                    !i.secret_ref.trim().is_empty(),
+                ]
+                .into_iter()
+                .filter(|b| *b)
+                .count()
+                    != 1
+            {
+                return Err("MCP injection requires a tool, header and one credential");
+            }
+        }
+        Ok(())
+    }
+
     /// Parse the JSON the orchestrator ships on `CreateSession`. An empty /
     /// whitespace-only string is an absent policy (`None`).
     pub fn parse(json: &str) -> Result<Option<Self>, serde_json::Error> {
@@ -383,6 +437,37 @@ pub fn merge_harness_egress(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn previous_reader_cannot_widen_mcp_to_an_http_inject() {
+        #[derive(serde::Deserialize)]
+        struct Previous {
+            injects: Vec<serde_json::Value>,
+            network: crate::types::image::NetworkPolicy,
+        }
+        let mut policy = super::IntegrationPolicy::parse(
+            r#"{"mcp_injects":[{
+            "hosts":["api.example.test"], "path_globs":["/mcp"], "methods":["POST"],
+            "header_name":"Authorization", "header_template":"{}", "secret_ref":"fixture",
+            "mcp_tool":"read"
+        }],"gates":[{"hosts":["docs.example.test"],"path_globs":["/mcp"],"mcp_tool":"search"}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        policy.validate_mcp().unwrap();
+        let json = serde_json::to_string(&policy).unwrap();
+        let previous: Previous = serde_json::from_str(&json).unwrap();
+        assert!(previous.injects.is_empty() && previous.network.allow_hosts.is_empty());
+        assert_eq!(
+            super::IntegrationPolicy::parse(&json).unwrap().unwrap(),
+            policy
+        );
+        policy.injects.append(&mut policy.mcp_injects);
+        assert!(policy.validate_mcp().is_err());
+        policy.mcp_injects.append(&mut policy.injects);
+        policy.mcp_injects[0].mcp_tool.clear();
+        assert!(policy.validate_mcp().is_err());
+    }
+
     use super::*;
 
     /// The previous build reads a policy that this build writes: its
@@ -418,6 +503,7 @@ mod tests {
         }
         let policy = IntegrationPolicy {
             injects: vec![IntegrationInject {
+                mcp_tool: String::new(),
                 hosts: vec!["git.example.test".into()],
                 header_name: "Authorization".into(),
                 header_template: "{}".into(),
@@ -458,6 +544,7 @@ mod tests {
     fn round_trips_an_inject() {
         let p = IntegrationPolicy {
             injects: vec![IntegrationInject {
+                mcp_tool: String::new(),
                 hosts: vec!["api.datadoghq.com".into()],
                 header_name: "DD-API-KEY".into(),
                 header_template: "{}".into(),
@@ -481,6 +568,7 @@ mod tests {
         // ADR 0059: a GraphQL inject (mint, gated by operation+field) + its observe.
         let p = IntegrationPolicy {
             injects: vec![IntegrationInject {
+                mcp_tool: String::new(),
                 hosts: vec!["api.github.com".into()],
                 header_name: String::new(),
                 header_template: String::new(),
@@ -496,6 +584,8 @@ mod tests {
                 graphql_field: "createIssue".into(),
             }],
             observes: vec![IntegrationObserve {
+                mcp_tool: String::new(),
+                success_no_mcp_error: false,
                 hosts: vec!["api.github.com".into()],
                 methods: vec!["POST".into()],
                 path_globs: vec!["/graphql".into()],
@@ -539,6 +629,8 @@ mod tests {
         let p = IntegrationPolicy {
             injects: vec![],
             observes: vec![IntegrationObserve {
+                mcp_tool: String::new(),
+                success_no_mcp_error: false,
                 hosts: vec!["api.github.com".into()],
                 methods: vec!["POST".into()],
                 path_globs: vec!["/repos/*/issues".into()],

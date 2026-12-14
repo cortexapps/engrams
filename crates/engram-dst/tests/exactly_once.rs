@@ -166,6 +166,8 @@ fn agent_spec_with_prompt(prompt_id: &str, text: &str) -> AgentSpec {
 
 fn egress_policy(session_id: SessionId, sandbox_id: SandboxId) -> SessionEgressPolicy {
     SessionEgressPolicy {
+        mcp_injects: vec![],
+        gates: vec![],
         session_id,
         sandbox_id,
         guest_ip: std::net::Ipv4Addr::UNSPECIFIED,
