@@ -152,6 +152,7 @@ fn inject_entry(secret: &str, methods: &[&str], paths: &[&str]) -> InjectEntry {
         header_template: "{}".into(),
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy {
+            mcp_tool: None,
             methods: methods.iter().map(|s| s.to_string()).collect(),
             path_globs: paths.iter().map(|s| s.to_string()).collect(),
             graphql: None,
@@ -241,6 +242,7 @@ async fn substitutes_placeholder_in_intercept_path() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &secrets,
@@ -336,6 +338,7 @@ async fn violation_returned_when_placeholder_targets_disallowed_host() {
     // this host disallow?" always got an empty answer. The detector could not
     // fire in production, and this test could not notice.
     let session = SessionState {
+        gates: vec![],
         session_id: SessionId::new(),
         sandbox_id: engram_core::SandboxId::new(),
         guest_ip: "10.200.0.2".parse().unwrap(),
@@ -365,6 +368,7 @@ async fn violation_returned_when_placeholder_targets_disallowed_host() {
     let resolver = Arc::new(StaticResolver::new().with("fake-upstream", upstream_addr));
     let proxy_task = tokio::spawn(async move {
         let Decision::Intercept {
+            gates,
             secrets,
             injects,
             observes,
@@ -383,6 +387,7 @@ async fn violation_returned_when_placeholder_targets_disallowed_host() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &gates,
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &secrets,
@@ -463,6 +468,7 @@ async fn injects_header_on_allowed_request() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -543,6 +549,7 @@ async fn run_one_request(
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -644,6 +651,7 @@ async fn keep_alive_second_request_cannot_bypass_the_gate() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -769,6 +777,7 @@ async fn guest_upgrade_header_cannot_reopen_the_bypass() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -878,6 +887,7 @@ async fn rejects_request_shape_outside_policy() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -944,6 +954,7 @@ async fn reject_answers_the_guest_with_a_403_that_names_the_request() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -1034,6 +1045,7 @@ async fn near_expiry_inject_is_reminted_before_forwarding() {
         header_template: "Bearer {}".into(),
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy {
+            mcp_tool: None,
             methods: vec!["GET".into()],
             path_globs: vec!["/user".into()],
             graphql: None,
@@ -1059,6 +1071,7 @@ async fn near_expiry_inject_is_reminted_before_forwarding() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -1199,6 +1212,7 @@ async fn observes_response_and_emits_asset() {
     let observe = ObserveEntry {
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy {
+            mcp_tool: None,
             methods: vec!["POST".into()],
             path_globs: vec!["/repos/*/issues".into()],
             graphql: None,
@@ -1229,6 +1243,7 @@ async fn observes_response_and_emits_asset() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -1306,6 +1321,7 @@ async fn failed_status_emits_no_asset() {
     let observe = ObserveEntry {
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy {
+            mcp_tool: None,
             methods: vec!["POST".into()],
             path_globs: vec!["/repos/*/issues".into()],
             graphql: None,
@@ -1332,6 +1348,7 @@ async fn failed_status_emits_no_asset() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -1380,6 +1397,7 @@ fn graphql_inject_entry(secret: &str, op: GraphqlOperation, field: &str) -> Inje
         header_template: "Bearer {}".into(),
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy {
+            mcp_tool: None,
             methods: vec!["POST".into()],
             path_globs: vec!["/graphql".into()],
             graphql: Some(GraphqlMatch {
@@ -1399,6 +1417,7 @@ fn graphql_observe_entry(op: GraphqlOperation, field: &str) -> ObserveEntry {
     ObserveEntry {
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy {
+            mcp_tool: None,
             methods: vec!["POST".into()],
             path_globs: vec!["/graphql".into()],
             graphql: Some(GraphqlMatch {
@@ -1453,6 +1472,7 @@ async fn run_graphql_inject(
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -1687,6 +1707,7 @@ async fn run_graphql_observe(
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -1750,6 +1771,7 @@ async fn graphql_observe_reaches_rest_parity_for_gh_pr_create() {
     let observe = ObserveEntry {
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy {
+            mcp_tool: None,
             methods: vec!["POST".into()],
             path_globs: vec!["/graphql".into()],
             graphql: Some(GraphqlMatch {
@@ -1938,6 +1960,7 @@ async fn h2_intercept_injects_and_redacts_across_headers_body_and_trailers() {
         header_template: "Bearer {}".into(),
         allow: HostList::from_manifest(&["fake-upstream".into()], &[]).unwrap(),
         policy: RequestPolicy {
+            mcp_tool: None,
             methods: vec!["POST".into()],
             path_globs: vec!["/engrams.test.v1.Echo/*".into()],
             graphql: None,
@@ -1954,6 +1977,7 @@ async fn h2_intercept_injects_and_redacts_across_headers_body_and_trailers() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -2068,6 +2092,7 @@ async fn h2_intercept_denies_a_grpc_credential_method() {
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "iam.googleapis.com",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -2178,6 +2203,7 @@ async fn run_h1(
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -2298,6 +2324,7 @@ async fn run_h2_get(
             Vec::new(),
             resolver,
             intercept::StreamContext {
+                gates: &[],
                 sni: "fake-upstream",
                 port: upstream_addr.port(),
                 secrets: &[],
@@ -2781,6 +2808,7 @@ impl GitThroughProxy {
                         Vec::new(),
                         resolver,
                         intercept::StreamContext {
+                            gates: &[],
                             sni: "fake-upstream",
                             port: upstream.port(),
                             secrets: &[],
@@ -2938,4 +2966,69 @@ async fn the_first_git_requests_mint_the_credential_once() {
     }
     assert_eq!(refresher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     git.assert_every_request_carried_the_credential();
+}
+
+#[tokio::test]
+async fn mcp_list_filters_chunked_json_after_host_authentication() {
+    let ca = ca();
+    let config = build_server_config(Arc::new(CertMint::new(ca.clone())));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let list = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"get"},{"name":"delete"}],"nextCursor":"page2"}}"#;
+    let response=format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nMcp-Session-Id: fixture\r\n\r\n{:x}\r\n{list}\r\n0\r\n\r\n",list.len());
+    let addr = fake_upstream_resp(captured.clone(), response.into_bytes()).await;
+    let resolver = Arc::new(StaticResolver::new().with("fake-upstream", addr));
+    let (client, proxy) = tokio::io::duplex(65536);
+    let task = tokio::spawn(async move {
+        let mut entry = inject_entry("host-secret", &["POST"], &["/mcp"]);
+        entry.policy.mcp_tool = Some("get".into());
+        intercept::run(
+            proxy,
+            vec![],
+            resolver,
+            intercept::StreamContext {
+                gates: &[],
+                sni: "fake-upstream",
+                port: 443,
+                secrets: &[],
+                injects: &[&entry],
+                observes: &[],
+                foreign_placeholders: &[],
+                session_id: SessionId::new(),
+                sink: None,
+                refresher: None,
+            },
+            config,
+            build_client_config(),
+        )
+        .await
+    });
+    let mut client = tls_client_to(&ca, client).await;
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    client
+        .write_all(
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: fake-upstream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.read_to_string(&mut reply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    task.await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&captured.lock()).contains("host-secret"));
+    assert!(
+        reply.contains("fixture") && reply.contains("page2") && reply.contains("get"),
+        "{reply}"
+    );
+    assert!(
+        !reply.contains("delete") && !reply.contains("host-secret") && !reply.contains("chunked")
+    );
 }

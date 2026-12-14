@@ -137,6 +137,19 @@ impl ProxydHandle {
         }
         let stream = guard.as_mut().expect("connection just ensured");
         let result: Result<FromProxyd, std::io::Error> = async {
+            let gated = match msg {
+                ToProxyd::ApplyPolicy(p) => p.requires_mcp_enforcement(),
+                ToProxyd::SyncPolicies(ps) => ps.iter().any(|p| p.requires_mcp_enforcement()),
+                _ => false,
+            };
+            if gated {
+                let proto_version = engram_egress_proto::PROTO_VERSION;
+                engram_egress_proto::write_frame(stream, &ToProxyd::Hello { proto_version }).await?;
+                let reply = engram_egress_proto::read_frame(stream).await?;
+                if !matches!(reply, FromProxyd::HelloAck(info) if info.proto_version == proto_version) {
+                    return Err(std::io::Error::other("daemon cannot enforce this policy"));
+                }
+            }
             engram_egress_proto::write_frame(stream, msg).await?;
             engram_egress_proto::read_frame(stream).await
         }
@@ -174,9 +187,6 @@ impl ProxydHandle {
         &self,
         policy: engram_core::types::egress::SessionEgressPolicy,
     ) -> Result<(), ProxydError> {
-        if policy.requires_mcp_enforcement() {
-            return Err(ProxydError("unsupported MCP policy".into()));
-        }
         self.expect_ok(&ToProxyd::ApplyPolicy(Box::new(policy)), "apply policy")
             .await
     }
@@ -190,9 +200,6 @@ impl ProxydHandle {
         &self,
         policies: Vec<engram_core::types::egress::SessionEgressPolicy>,
     ) -> Result<(), ProxydError> {
-        if policies.iter().any(|p| p.requires_mcp_enforcement()) {
-            return Err(ProxydError("unsupported MCP policy".into()));
-        }
         self.expect_ok(&ToProxyd::SyncPolicies(policies), "sync policies")
             .await
     }
@@ -571,5 +578,46 @@ async fn await_exit(process: &mut ProxydProcess) {
                 tracing::warn!("adopted daemon on a non-Linux host (unexpected); respawning");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn incompatible_daemon_never_receives_gated_credentials() {
+        use engram_egress_proto::{read_frame, write_frame};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let client = ProxydHandle::new(path);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                read_frame::<_, ToProxyd>(&mut stream).await.unwrap(),
+                ToProxyd::Hello { .. }
+            ));
+            let info = HelloInfo {
+                proto_version: engram_egress_proto::PROTO_VERSION - 1,
+                source_fingerprint: None,
+                proxy_port: 8443,
+                dns_port: 5353,
+                gateway_port: 13338,
+                ca_fingerprint: "fixture".into(),
+                coord_url: "http://coord".into(),
+            };
+            write_frame(&mut stream, &FromProxyd::HelloAck(info))
+                .await
+                .unwrap();
+            assert!(read_frame::<_, ToProxyd>(&mut stream).await.is_err());
+        });
+        let policy = serde_json::from_value(serde_json::json!({
+            "session_id":"00000000-0000-0000-0000-000000000001","sandbox_id":"00000000-0000-0000-0000-000000000002",
+            "guest_ip":"10.0.0.2","network_allow_hosts":[],"network_allow_host_patterns":[],"secrets":[],"secret_mode":"broker",
+            "gates":[{"allow_hosts":["docs.example.test"],"allow_host_patterns":[],"mcp_tool":"read","path_globs":["/mcp"]}]
+        })).unwrap();
+        assert!(client.apply_policy(policy).await.is_err());
+        server.await.unwrap();
     }
 }

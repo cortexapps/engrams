@@ -3848,24 +3848,18 @@ impl PooledBackend {
         let Some(egress) = self.egress.as_ref() else {
             return;
         };
-        let live: std::collections::HashSet<SandboxId> =
-            self.list().await.unwrap_or_default().into_iter().collect();
-        if policies
-            .iter()
-            .any(SessionEgressPolicy::requires_mcp_enforcement)
-        {
-            tracing::error!("refusing replay of unsupported MCP policies");
+        let Ok(live) = self.list().await else {
+            tracing::error!("cannot list sandboxes for egress replay");
             return;
-        }
+        };
+        let live: std::collections::HashSet<_> = live.into_iter().collect();
         let mut survivors = Vec::new();
+        let mut bindings = Vec::new();
         for policy in policies {
             if !live.contains(&policy.sandbox_id) {
                 continue;
             }
-            // The sandbox→session map the Phase B publisher resolver
-            // reads must repopulate exactly as a live apply would.
-            self.session_bindings
-                .insert(policy.sandbox_id, policy.session_id);
+            bindings.push((policy.sandbox_id, policy.session_id));
             tracing::info!(
                 session_id = %policy.session_id,
                 sandbox_id = %policy.sandbox_id,
@@ -3875,7 +3869,12 @@ impl PooledBackend {
         }
         let count = survivors.len();
         match egress.sync_policies(survivors).await {
-            Ok(()) => tracing::info!(count, "egress daemon synced from persisted policies"),
+            Ok(()) => {
+                for (sandbox, session) in bindings {
+                    self.session_bindings.insert(sandbox, session);
+                }
+                tracing::info!(count, "egress daemon synced from persisted policies");
+            }
             Err(e) => tracing::warn!(
                 count,
                 error = %e,
@@ -6875,7 +6874,7 @@ impl SandboxBackend for PooledBackend {
     }
 
     async fn notify_session_policy(&self, policy: SessionEgressPolicy) -> Result<(), SandboxError> {
-        if policy.requires_mcp_enforcement() {
+        if self.egress.is_none() && policy.requires_mcp_enforcement() {
             return Err(SandboxError::InvalidSpec(
                 "MCP policy requires an enforcing proxy".into(),
             ));
@@ -6883,16 +6882,13 @@ impl SandboxBackend for PooledBackend {
         let sandbox_id = policy.sandbox_id;
         let session_id = policy.session_id;
 
-        // The sandbox→session binding is recorded whether or not an
-        // egress proxy is attached.
-        self.session_bindings.insert(sandbox_id, session_id);
-
         let Some(egress) = self.egress.as_ref() else {
             if !policy.guest_services.is_empty() || !policy.tunnels.is_empty() {
                 return Err(SandboxError::InvalidSpec(
                     "guest services and tunnels require a host egress proxy".into(),
                 ));
             }
+            self.session_bindings.insert(sandbox_id, session_id);
             // No proxy attached: egress is unfiltered. The coordinator
             // still sends policy frames (it does not know whether a host
             // has a proxy); the sandbox→session binding above is what
@@ -6911,6 +6907,7 @@ impl SandboxBackend for PooledBackend {
             .apply_policy(policy)
             .await
             .map_err(|e| SandboxError::InvalidSpec(format!("apply egress policy: {e}")))?;
+        self.session_bindings.insert(sandbox_id, session_id);
         tracing::debug!(
             %sandbox_id,
             %session_id,
@@ -10942,7 +10939,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn mcp_policy_is_refused_before_binding_and_on_replay() {
+        async fn mcp_policy_requires_a_proxy_and_survives_replay() {
             let (egress, handle, _dir) = spawn_test_egress().await;
             let pooled = PooledBackend::new(Arc::new(NoopInner) as Arc<dyn SandboxBackend>)
                 .with_egress(Arc::new(egress));
@@ -10957,10 +10954,12 @@ mod tests {
                     mcp_tool: "read".into(),
                     ..Default::default()
                 });
-            assert!(pooled.notify_session_policy(policy.clone()).await.is_err());
-            assert!(!pooled.session_bindings.contains_key(&id));
-            assert!(handle.sync_policies(vec![policy]).await.is_err());
-            assert!(handle.lookup_guest(ip).await.unwrap().is_none());
+            let bare = PooledBackend::new(Arc::new(NoopInner) as Arc<dyn SandboxBackend>);
+            assert!(bare.notify_session_policy(policy.clone()).await.is_err());
+            assert!(!bare.session_bindings.contains_key(&id));
+            pooled.notify_session_policy(policy.clone()).await.unwrap();
+            handle.sync_policies(vec![policy]).await.unwrap();
+            assert!(handle.lookup_guest(ip).await.unwrap().is_some());
         }
 
         /// The destination host-agent, on receiving the teleported
