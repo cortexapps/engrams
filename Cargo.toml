@@ -381,7 +381,15 @@ aws-smithy-http-client = { version = "1.4", default-features = false, features =
 aws-smithy-types = { version = "1", default-features = false }
 
 # tls + cert mint (host-side egress proxy)
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+#
+# Pinned at `=0.23.47`: 0.23.48 deprecates `crypto::ring::default_provider`
+# ("no support for post-quantum algorithms") and leaves no non-deprecated way
+# to construct the ring provider (its components are private). The workspace
+# is ring by design — musl cross-compile + a single provider (see engram-tls
+# and the jsonwebtoken note above) — so 0.23.47 holds the last un-deprecated
+# ring. Revisit if ring moves to a separate crate or the workspace migrates to
+# aws-lc-rs.
+rustls = { version = "=0.23.47", default-features = false, features = ["std", "tls12", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
 rustls-pemfile = "2"
