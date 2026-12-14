@@ -16,7 +16,7 @@
     "@astrojs/starlight": "^0.43.2",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource-variable/saira": "5.3.1",
-    "astro": "^7.4.14",
+    "astro": "^7.5.0",
     "sharp": "^0.35.6",
     "starlight-links-validator": "^0.27.2"
   },
