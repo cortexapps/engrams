@@ -1,0 +1,687 @@
+# ADR 0129: First-class MCP integrations
+
+Status: Proposed (2026-12-14)
+
+Builds on **ADR 0056** (egress proxy as universal gate, injector, and asset
+observer), **ADR 0057** (profiles as session policy and the runtime-managed
+connector catalog), **ADR 0058** (CLI integration facet and uploaded binary
+bundles — this ADR replaces its deferred P3/P4 MCP sketch), **ADR 0059**
+(body-parsed GraphQL gating in the egress proxy), **ADR 0089** (generic tool
+protocol), **ADR 0106** / **ADR 0115** (sealed org and user-scoped OAuth/PAT
+credentials), **ADR 0127** (generic federated credentials), and **ADR 0128**
+(build-time VM capabilities).
+
+## Summary
+
+Engrams will support Model Context Protocol (MCP) servers as a first-class
+surface inside the existing connector and integration-power model. Both remote
+Streamable HTTP MCP servers (authenticated or public no-auth) and local stdio
+MCP servers (running inside the isolated microVM) declare an `mcp` facet on a
+built-in or custom connector. Individual MCP tools slot into connector
+`operations` and existing powers through a third match shape (`{ mcpTool }`)
+alongside REST and GraphQL.
+
+The host egress proxy enforces remote MCP tool allowlists fail-closed on
+`POST` JSON-RPC 2.0 requests, filters `tools/list` responses so the model sees
+only granted tools, injects credentials host-side (or applies credential-free
+gates for public servers), and observes `tools/call` responses for
+`IntegrationAsset` events. Harnesses (`engram-harness-claude` and
+`engram-harness-codex`) consume one environment variable (`ENGRAM_MCP_SERVERS`)
+containing no secrets. Checkpoint, idle eviction, resume, teleport, ephemeral
+sessions, and Firecracker/VZ parity remain unchanged.
+
+## Context
+
+Sessions currently access third-party integrations through raw HTTP, GraphQL,
+and native CLIs (`cli` facet, ADR 0058). Many SaaS providers, internal
+services, and documentation hosts now expose their primary agent interface as
+an MCP server — either a remote Streamable HTTP endpoint (with bearer, OAuth,
+or no authentication) or a local stdio server binary.
+
+ADR 0058 outlined an MCP facet (P3/P4) but left four design questions open:
+
+1. **Power gating for MCP tools.** A single remote MCP server often exposes
+   both read and destructive write tools on one `POST /mcp` endpoint. Method
+   and path matching cannot separate `list_issues` from `delete_issue`, just
+   as `POST /graphql` could not separate a query from a mutation before
+   ADR 0059.
+2. **Public no-auth integrations.** `Connector.credential` currently requires
+   `"inject"`, `"mint"`, or `"federated"`. Public documentation MCP servers and
+   purely local stdio MCP servers have no credential, yet they still need a
+   connector identity, egress host entry, and tool allowlist. Furthermore,
+   `engram-coordinator/src/egress/injections.rs` and
+   `engram-egress-proxy/src/inject.rs` enforce that every `IntegrationInject`
+   carries a real credential source (`secret_ref`, `mint_source`, or
+   `session_value`) and a valid non-empty header name.
+3. **Dual-surface connectors.** Providers such as Datadog, Linear, and GitHub
+   offer both CLI/REST/GraphQL and MCP surfaces. Exposing both surfaces
+   unconditionally bloats model context and causes conflicting instructions in
+   the mounted `integrations` skill, while forcing a strict exclusive choice
+   breaks split-coverage providers (for example, Datadog `pup` covers logs and
+   metrics while Continuous Profiler is MCP-only).
+4. **Control-plane vs. egress-proxy execution.** An alternative design puts an
+   MCP client worker outside the microVM and tunnels tool calls over
+   `ENGRAM_TOOLS` (ADR 0089). That design duplicates credential and HTTP
+   plumbing already built in `engram-egress-proxy`, cannot safely execute
+   third-party stdio MCP binaries without a second sandbox, and creates a
+   second session lifecycle that conflicts with VM checkpoint, eviction, and
+   resume.
+
+Engrams already has the right primitives:
+
+- **The microVM is the sandbox** for untrusted guest code, including stdio MCP
+  subprocesses.
+- **The host egress proxy** (`engram-egress-proxyd`) already MITMs HTTP/1.1 and
+  HTTP/2, parses request bodies fail-closed (GraphQL), injects static, OAuth,
+  user-scoped, minted, federated, and per-session `session_value` headers,
+  redacts credentials from responses, and emits `IntegrationAsset` events.
+- **Both built-in harnesses already speak MCP**: `engram-harness-claude` writes
+  `--mcp-config` with `--strict-mcp-config` and headlessly permits
+  non-`mcp__engrams__*` tools in its PreToolUse hook; `engram-harness-codex`
+  writes `CODEX_HOME/config.toml` and already translates `mcpToolCall` items to
+  session events.
+
+## Goals and Non-Goals
+
+### Goals
+
+- Represent remote Streamable HTTP MCP servers and local stdio MCP servers as
+  first-class built-in and custom connectors using the existing admin-only
+  `upsertConnector` trust boundary.
+- Slot MCP tools directly into connector `operations` and existing integration
+  powers using `*`-glob matching (exact names by default, `*`-globs as an
+  explicit admin opt-in).
+- Support public and local no-auth connectors (`credential: { source: "none" }`)
+  without weakening `IntegrationInject`'s credential invariants.
+- Enforce remote MCP tool allowlists fail-closed at `engram-egress-proxy` and
+  filter `tools/list` responses so models see only granted tools.
+- Reuse every existing credential rail (static org secrets, OAuth, user-scoped
+  OAuth/PAT, mint tokens, federated tokens, and per-session `session_value`
+  headers) with zero real secrets inside the guest VM.
+- Let profiles choose `cli`, `mcp`, or `both` per dual-surface integration,
+  avoiding unnecessary `integrations-cli` mounts in `mcp` mode.
+- Work across both `engram-harness-claude` and `engram-harness-codex`, both
+  Firecracker and VZ, all ADR 0128 build capability profiles (including
+  `--no-default-features`), and all VM lifecycle operations (checkpoint,
+  eviction, resume, teleport, ephemeral sessions).
+
+### Non-Goals
+
+- **Non-HTTP stdio secrets in v1.** Delivering a real credential into a guest
+  stdio subprocess that speaks a non-HTTP protocol (for example, direct
+  database wire auth or local request signing) is deferred. In v1, stdio MCP
+  servers either use no auth (`source: "none"`) or use harmless `dummyEnv`
+  placeholders whose outbound HTTPS requests are authenticated host-side by the
+  egress proxy.
+- **Non-admin custom connector authoring.** Creating or editing custom MCP
+  connectors stays admin-only (`upsertConnector`), matching all other custom
+  connectors. Non-admin members continue to supply personal credentials under
+  `Settings -> Credentials` (ADR 0115) for connectors declaring
+  `userCredential`.
+- **MCP resources, prompts, sampling, and elicitation in v1.** The egress proxy
+  denies `resources/*`, `prompts/*`, `logging/*`, and unknown JSON-RPC methods
+  fail-closed in v1. The match-shape design leaves room to add `mcpResource` or
+  `mcpPrompt` later.
+- **Legacy HTTP+SSE (2024-11-05) transport.** Remote HTTP MCP targets MCP
+  Streamable HTTP (single endpoint path).
+- **MCP dynamic client registration (RFC 7591 / RFC 9728).** OAuth-protected
+  MCP servers use the existing `oauth` facet (ADR 0106 / ADR 0115). Automatic
+  metadata discovery and DCR are a future extension of `OauthFacet`.
+- **Interactive per-tool write approval gates.** Integrations enforce authority
+  through profile power grants, matching REST, GraphQL, and CLI integrations.
+
+## Decision
+
+### 1. Connector model (`orchestrator/src/connectors/registry.ts`)
+
+#### A. Credential source `none`
+
+Add `NoneCredential` to `Credential`:
+
+```ts
+export interface NoneCredential {
+  source: "none";
+}
+
+export type Credential =
+  | InjectCredential
+  | MintCredential
+  | FederatedCredential
+  | NoneCredential;
+```
+
+- `connectorStatus()` returns `"connected"` as soon as required `settings` are
+  complete (no secret or OAuth row is needed).
+- A `source: "none"` connector cannot declare `oauth` or `userCredential`.
+- At policy compile time, `source: "none"` opens its effective `hosts` in
+  `policy.network.allow_hosts` and emits entries in `policy.gates` (§3), never
+  in `policy.injects`.
+
+#### B. Third `Operation.match` shape: `McpToolMatch`
+
+Extend `Operation.match` alongside `HttpMatch` and `GraphqlMatch`:
+
+```ts
+export interface McpToolMatch {
+  /** Exact MCP tool name or `*`-only glob (e.g., "list_issues", "get_*", "*"). */
+  mcpTool: string;
+  /** Optional catalog display hint; defaults to "write" (fail-conservative). */
+  access?: "read" | "write";
+}
+```
+
+- One connector mixes REST, GraphQL, and MCP operations under shared `grants`
+  power names (for example, `issues:read` unlocks `GET /repos/*/issues`,
+  `query.repository`, and `mcpTool: "list_issues"`).
+- **Matching semantics**: `mcpTool` uses the egress proxy's existing
+  linear-time `*`-only `glob_match` (`crates/engram-egress-proxy/src/registry.rs`,
+  no regex and no exponential backtracking). A pattern with no `*` matches the
+  whole tool name exactly. Bare `"*"` matches every tool name.
+- **Validation**: `parseConnector()` rejects an empty `mcpTool`, whitespace or
+  control characters, and patterns longer than 128 bytes.
+- **Default to exact names; globs are opt-in**: built-in connectors and the
+  setup-time **Discover tools** flow (§5) emit exact tool names. Patterns with
+  `*` (such as `"get_*"` or `"*"`) are an explicit admin opt-in. Because a
+  glob trusts the upstream server's naming convention (a server could name a
+  destructive tool `get_and_delete`), any pattern containing `*` defaults
+  `CatalogCapability.access` to `"write"` unless the connector explicitly marks
+  `access: "read"`.
+- **Observation**: an `McpToolMatch` operation may carry an `asset` spec with
+  `success: { noMcpToolError: true }` and `$.resp.*` / `$.args.*` extractors.
+  `parseConnector()` rejects `*` globs on `asset`-bearing MCP operations so an
+  extractor cannot fire on unrelated tools.
+
+#### C. `McpFacet` on `Connector`
+
+```ts
+export type McpFacet =
+  | {
+      transport: "http";
+      /** Endpoint path on the target host (e.g., "/mcp" or "/api/v1/mcp?toolsets=profiling"). */
+      endpoint: string;
+      /** Optional host within connector.hosts when REST and MCP use separate hosts. */
+      host?: string;
+      /** Optional short guidance surfaced when the profile enables `both` surfaces. */
+      doc?: string;
+    }
+  | {
+      transport: "stdio";
+      /** Executable name or path inside the guest. */
+      command: string;
+      args?: string[];
+      /** Binary provenance, reusing ADR 0058. */
+      binSource: "bundled" | "uploaded" | "image" | "npx";
+      /** Required when binSource === "uploaded" (mount_catalog bundle name). */
+      bundle?: string;
+      /** Harmless placeholder env values satisfying local auth gates; proxy overwrites on egress. */
+      dummyEnv?: Record<string, string>;
+      /** Extra non-secret literal env vars. */
+      env?: Record<string, string>;
+      /** Optional short guidance surfaced when the profile enables `both` surfaces. */
+      doc?: string;
+    };
+```
+
+Parse invariants in `parseConnector()` (admin-trust boundary):
+
+- `connector.provider` serves as the MCP server name; `"engrams"` is reserved
+  (already owned by the ADR 0089 harness bridge) and rejected for connectors
+  declaring `mcp`.
+- `transport: "http"` requires `endpoint` to start with `/`, requires the
+  resolved MCP host to be covered by the connector's `hosts` or `host`
+  settings, and requires at least one `McpToolMatch` operation.
+- `transport: "stdio"` requires a non-empty `command`, requires `bundle` if and
+  only if `binSource === "uploaded"`, and rejects `dummyEnv`/`env` keys that
+  collide with reserved harness environment variables (`ENGRAM_*`, `CODEX_*`,
+  `ANTHROPIC_*`, `OPENAI_*`).
+- A `transport: "stdio"` connector with `credential.source !== "none"` must
+  declare at least one HTTP/GraphQL operation (its outbound HTTPS calls are
+  what the egress proxy authenticates and gates). A `source: "none"` stdio
+  connector may declare `hosts: []` and one or more symbolic powers (or
+  `McpToolMatch` operations for guest-side tool filtering).
+
+### 2. Profile surface selection and `integrations` skill mounting
+
+Extend `ProfileIntegrationGrant` in `orchestrator/src/db/schema.ts` (stored in
+JSONB — **zero database migration**, riding `task.launch_policy`,
+`task_session`, and `integrationSnapshotHash` identically to `credentialScope`
+in ADR 0115):
+
+```ts
+export interface ProfileIntegrationGrant {
+  connectionId: string;
+  operation: string;
+  resourceConstraints: string[];
+  credentialScope?: "org" | "user";
+  /** Agent surface when a connector supports both CLI/HTTP and MCP. */
+  surface?: "cli" | "mcp" | "both";
+}
+```
+
+#### Validation and defaults
+
+- All grants for one connection in a profile must carry the same `surface`.
+- `"mcp"` or `"both"` requires `connector.mcp` to be defined.
+- `"cli"` or `"both"` requires the connector to declare REST/GraphQL operations
+  or `connector.cli`.
+- When `surface` is omitted:
+  - Connectors that declare only `mcp` (no `cli`, no REST/GraphQL ops) default
+    to `"mcp"`.
+  - Dual-surface connectors default to `"cli"`. Existing profiles experience
+    zero behavior change.
+
+#### Compilation and `integrations-cli` skill interaction
+
+| Effective surface | Egress policy compiled | `ENGRAM_CLI_INTEGRATIONS` & `integrations` skill | `ENGRAM_MCP_SERVERS` |
+| --- | --- | --- | --- |
+| `"cli"` | REST + GraphQL ops only | Included (mounts `integrations-cli` if `cli` facet exists) | Omitted |
+| `"mcp"` (HTTP) | `mcpTool` ops + MCP host/endpoint only (raw API stays closed) | Omitted (`integrations-cli` bundle and `integrations` skill do **not** mount) | Included |
+| `"mcp"` (stdio) | Connector REST/GraphQL ops (for the stdio subprocess's outbound HTTPS) | Omitted (`integrations` skill stays un-wired even if a `bundled` stdio binary mounts `integrations-cli`, because `mount.json` gates the skill on `requires_env: "ENGRAM_CLI_INTEGRATIONS"`) | Included (+ `dummyEnv` + bundle) |
+| `"both"` | REST + GraphQL + `mcpTool` ops | Included, annotated with `mcpServer` (and `mcpDoc`) | Included |
+
+When a provider is compiled in `"both"` mode, its `ENGRAM_CLI_INTEGRATIONS`
+entry carries `mcpServer: "<provider>"` (and optional `mcpDoc`). The
+`engrams-integrations` helper and `deploy/bundles/integrations-cli/skills/integrations/SKILL.md`
+print a short note stating that both the CLI and the named MCP server are
+active for that provider, so the agent uses each surface cleanly (for example,
+`pup` for REST/CLI workflows and the `datadog` MCP server for Continuous
+Profiler) instead of choosing conflicting surfaces.
+
+On a mixed profile where Connector A uses `"cli"` and Connector B uses `"mcp"`,
+`ENGRAM_CLI_INTEGRATIONS` contains only A and `ENGRAM_MCP_SERVERS` contains
+only B.
+
+### 3. Host-side MCP protocol gating (`engram-egress-proxy` and wire types)
+
+#### A. Wire types and dedicated `gates` (`engram-core`, `engram-protocol`, `engram-coordinator`)
+
+On `main`, `engram-coordinator/src/egress/injections.rs` treats an
+`IntegrationInject` with no credential source (`secret_ref`, `mint_source`, or
+`session_value`) as a policy-shape defect, and
+`engram-egress-proxy/src/inject.rs::check_static_header_name` rejects empty
+header names. We keep that invariant intact:
+
+1. **Append trailing MCP fields to existing inject and observe structs** (all
+   `#[serde(default)]` for persisted JSON compatibility; positional bincode
+   evolution covered by a `WIRE_VERSION` bump and
+   `engram-protocol/tests/wire_golden.rs`):
+   - `IntegrationInject` and `EgressInjectEntry`: trailing `pub mcp_tool: String`
+     (empty = REST/GraphQL; non-empty = MCP tool name or `*`-glob).
+   - `IntegrationObserve` and `EgressObserveEntry`: trailing
+     `pub mcp_tool: String` and `pub success_no_mcp_error: bool`.
+2. **Add a dedicated credential-free gate type** as a trailing
+   `#[serde(default)] pub gates: Vec<...>` field on `IntegrationPolicy` and
+   `SessionEgressPolicy` (sibling of `injects` and `observes`):
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationGate {
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub path_globs: Vec<String>,
+    #[serde(default)]
+    pub graphql_operation: String,
+    #[serde(default)]
+    pub graphql_field: String,
+    #[serde(default)]
+    pub mcp_tool: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressGateEntry {
+    pub allow_hosts: Vec<String>,
+    pub allow_host_patterns: Vec<String>,
+    pub methods: Vec<String>,
+    pub path_globs: Vec<String>,
+    #[serde(default)]
+    pub graphql_operation: String,
+    #[serde(default)]
+    pub graphql_field: String,
+    #[serde(default)]
+    pub mcp_tool: String,
+}
+```
+
+- `engram-coordinator/src/egress.rs` copies `policy.gates` straight through to
+  `SessionEgressPolicy.gates` (identical to `observes`) with no secret
+  resolution and no `#[cfg(feature = "integrations")]` dependency, so no-auth
+  gating and MCP protocol gating work in every ADR 0128 build profile including
+  `--no-default-features`.
+- Direct API callers using per-session `session_value` headers can also set
+  `mcp_tool` on an `IntegrationInject` to gate a session-scoped MCP server
+  without creating an org connector.
+- Conflict rule: `compileIntegrationPolicy()` and proxy evaluation reject a
+  host+path combination that mixes a `gate` entry with an `inject` entry, so a
+  no-auth gate can never silently bypass credential injection on an
+  authenticated endpoint.
+
+#### B. Request gating and `tools/list` filtering (`crates/engram-egress-proxy/src/mcp.rs`)
+
+`RequestPolicy` gains `pub mcp_tool: Option<String>`. `SessionState` gains
+`pub gates: Vec<GateEntry>`, and `Registry::decide()` returns `Intercept` when
+a host matches `secrets`, `injects`, `gates`, or `observes`.
+
+An endpoint is MCP-gated (`is_mcp_endpoint`) when any matching `inject`,
+`gate`, or `observe` entry on that SNI host has `policy.mcp_tool.is_some()` and
+`policy.path_matches(path)`.
+
+**Fail-closed request gating (both HTTP/1.1 and HTTP/2 `run_h2`):**
+
+- **`POST <mcpEndpoint>`**:
+  - Buffer the full request body up to a strict cap (`MCP_REQUEST_BODY_BUDGET =
+    512 KiB`). Reject over-cap bodies, unbounded framing, unsupported
+    `Content-Encoding`, non-UTF8, malformed JSON, JSON-RPC batch arrays, and
+    non-`"2.0"` objects.
+  - Extract top-level `method` (must be a string):
+    - Lifecycle methods permitted automatically when >=1 MCP entry matches the
+      endpoint path: `"initialize"`, `"notifications/initialized"`, `"ping"`,
+      `"tools/list"`, `"notifications/cancelled"`.
+    - `"tools/call"`: require `params.name` to be a non-empty string. Permit if
+      and only if at least one active MCP entry (`inject` or `gate`) on that
+      endpoint satisfies `glob_match(entry.mcp_tool, name)`. Deny all other tool
+      names with `403 Forbidden` (and a clear message naming the denied tool).
+    - All other JSON-RPC methods (`resources/*`, `prompts/*`, `logging/*`,
+      unknown): deny with `403 Forbidden`.
+  - When matched via `injects`, run the normal refresh +
+    `CredentialUnavailable` (`503`) check and inject auth headers.
+- **`DELETE <mcpEndpoint>`**: permit when >=1 MCP entry matches the path
+  (Streamable HTTP session teardown, injecting auth if the endpoint uses
+  `injects`).
+- **`GET <mcpEndpoint>`**: permit on the exact `mcpEndpoint` path when >=1 MCP
+  entry matches (optional Streamable HTTP SSE notification stream; carries no
+  tool invocation; stateless servers answer `405 Method Not Allowed`, which MCP
+  clients ignore cleanly).
+- Any other method or unmapped path on an MCP-gated host: deny with `403`.
+
+**`tools/list` response filtering:**
+
+- When the gated request is `tools/list`:
+  - **Fast path**: if any active MCP entry on that endpoint has
+    `mcp_tool == "*"`, stream the response without buffering or rewriting.
+  - **Filtered path**: set `Accept-Encoding: identity` (matching the existing
+    response-inspection rule in `intercept.rs`) and buffer the response up to
+    `MCP_TOOLS_LIST_RESPONSE_BUDGET = 2 MiB`.
+  - Support both `application/json` (single JSON-RPC response) and
+    `text/event-stream` (`data:` SSE frames, rewriting the JSON-RPC response
+    frame containing `result.tools` while preserving SSE framing).
+  - Retain only entries in `result.tools` whose `name` matches at least one
+    active MCP entry via `glob_match`. Preserve `nextCursor` if present (the
+    next page is filtered identically).
+  - Rewrite `Content-Length` (or HTTP/2 data frames) with the filtered body.
+  - On parse error, unsupported encoding, or buffer overflow: fail closed with
+    `502 Bad Gateway` so ungranted tools never leak to the guest.
+
+**Asset observation (`observe.rs`):**
+
+- Add `SuccessRule::NoMcpToolError`: HTTP 2xx, no top-level JSON-RPC `error`,
+  and `result.isError != true`.
+- On a `tools/call` matching an `ObserveEntry` (exact `mcp_tool` name),
+  evaluate `$.resp.*` against JSON-RPC `result` (including `structuredContent`
+  when present) and `$.args.*` against `params.arguments`, emitting an
+  `IntegrationAsset` to the coordinator.
+
+### 4. Harness delivery (`ENGRAM_MCP_SERVERS`)
+
+`compileMcpIntegrations()` in `orchestrator/src/connectors/registry.ts` (peer
+of `compileCliIntegrations()`) produces:
+
+- `servers`: enabled MCP server descriptors, serialized into one `harness_env`
+  variable `ENGRAM_MCP_SERVERS` (zero secrets, zero `CreateSessionRequest`
+  schema change).
+- `dummyEnv` and `settingsEnv` for enabled stdio MCP servers (merged into
+  `harness_env`, respecting the same reserved-key guards as `cliPlan`).
+- `bundles`: any `mount_catalog` bundle (for `binSource: "uploaded"`) or
+  `integrations-cli` bundle (for `binSource: "bundled"`) unioned into
+  `selected_skills`.
+
+`ENGRAM_MCP_SERVERS` shape:
+
+```json
+[
+  {
+    "name": "docs_mcp",
+    "transport": "http",
+    "url": "https://docs.example.com/mcp",
+    "writeTools": []
+  },
+  {
+    "name": "ui_kit",
+    "transport": "http",
+    "url": "https://mcp.ui.example.com/mcp",
+    "writeTools": ["publish_component"]
+  },
+  {
+    "name": "local_ast",
+    "transport": "stdio",
+    "command": "ast-mcp",
+    "args": ["--workspace", "/workspace"],
+    "env": {},
+    "allowedTools": ["search_*", "get_definition"],
+    "writeTools": []
+  }
+]
+```
+
+#### Claude harness (`crates/engram-harness-claude/src/main.rs`)
+
+- Parse `ENGRAM_MCP_SERVERS` once at engine startup alongside `ENGRAM_TOOLS`.
+- `write_mcp_config()` writes `mcp-config.json` whenever either `ENGRAM_TOOLS`
+  has injected tools or `ENGRAM_MCP_SERVERS` is non-empty, passing
+  `--mcp-config <path> --strict-mcp-config`.
+- `"engrams"` keeps `"alwaysLoad": true`. External integration servers omit
+  `alwaysLoad` so Claude's native `ToolSearch` lazy-loads their schemas instead
+  of inflating every turn's prompt.
+- The existing PreToolUse hook already allows non-`mcp__engrams__*` tools
+  headlessly. In **plan mode** (ADR 0107), extend the hook's write-class
+  backstop to deny external MCP tool calls `mcp__<server>__<tool>` when
+  `<tool>` matches that server's `writeTools` patterns (consistent with denying
+  `Write`/`Edit` during plan mode).
+
+#### Codex harness (`crates/engram-harness-codex/src/main.rs`)
+
+- Generalize `write_router_config()` into `write_codex_config()` writing
+  `CODEX_HOME/config.toml` with mode `0600`, composing `[model_providers.*]`
+  (when a model router is active) and `[mcp_servers.<name>]` entries (when
+  `ENGRAM_MCP_SERVERS` is non-empty):
+  - HTTP: `url = "https://..."`
+  - Stdio: `command = "..."`, `args = [...]`, `env = { ... }`
+  - Include `enabled_tools` when supported by the pinned Codex CLI (verified in
+    Phase 0).
+- Existing `mcpToolCall` item translation already emits `ToolCallStarted` /
+  `ToolCallCompleted` events to the session transcript.
+
+#### Pluggable harnesses (ADR 0063)
+
+Any custom harness receives `ENGRAM_MCP_SERVERS` in its environment with the
+same stable JSON schema and needs no coordinator change.
+
+### 5. Authoring, tool discovery, and UI
+
+- **Admin-only custom connector authoring (`CustomConnectorModal` + `upsertConnector`)**:
+  - Form mode and JSON Import gain:
+    - Credential mode `No auth` (`credential: { source: "none" }`) alongside
+      bearer/header secrets, OAuth, and user-scoped PAT/OAuth.
+    - An **MCP** section (`HTTP` endpoint URL, or `stdio` command/args,
+      `binSource`, inline binary upload for `uploaded`, and `dummyEnv`).
+    - Operation row kind `MCP tool` alongside `REST` and `GraphQL`, supporting
+      exact tool names and opt-in `*`-globs.
+- **Setup-time tool discovery (`DiscoverMcpTools`)**:
+  - For remote HTTP MCP connectors, add an admin-only `DiscoverMcpTools` RPC on
+    `IntegrationService` backed by `IntegrationOpService`
+    (`engram-coordinator/src/providers/integration_ops.rs`) so sealed org or
+    draft credentials stay coordinator-side.
+  - The probe sends `initialize` + `tools/list` (bounded size and timeout) to
+    the connector's effective MCP URL and returns discovered tool names,
+    descriptions, and MCP `annotations.readOnlyHint`.
+  - The modal populates candidate exact-name `operations` rows grouped into
+    `read` (`readOnlyHint === true`) and `write` (all others, fail-conservative)
+    for the administrator to review, rename powers, or delete before saving.
+  - Because discovered tools are stored explicitly in `operations`, an upstream
+    server cannot silently introduce a new destructive tool that sessions gain
+    access to automatically.
+- **Profile editor and Session Overview**:
+  - MCP-only connectors display their powers identically to every other
+    connector.
+  - Dual-surface connectors display a `Surface: CLI | MCP | Both` control
+    beside `Credential scope: Org | User`.
+  - Session Overview reuses the existing integration provenance surface to list
+    active MCP connections and granted powers.
+
+## Security Model
+
+The guest microVM remains untrusted. Security boundaries depend on transport
+and are explicit:
+
+| Integration shape | Credential boundary | Tool / operation boundary |
+| --- | --- | --- |
+| **Remote HTTP MCP (authenticated)** | Host egress proxy injects static, OAuth, user-scoped, minted, federated, or `session_value` headers. Zero secrets enter the VM. Response redaction strips leaked credential bytes. | **Host-enforced (security boundary).** Egress proxy gates `POST` JSON-RPC `tools/call` fail-closed against granted `mcpTool` rules and filters `tools/list`. Raw non-MCP paths on that host are denied. |
+| **Remote HTTP MCP (`source: "none"`)** | No credential. | **Host-enforced (security boundary).** Dedicated `EgressGateEntry` MITMs the MCP host, gates `tools/call` fail-closed, and filters `tools/list`. |
+| **Stdio MCP calling external HTTPS API** | Host egress proxy injects real credentials onto the upstream API host; guest holds only harmless `dummyEnv`. | **Host-enforced on upstream API.** Egress proxy gates every outbound REST/GraphQL request against granted powers. Any guest-side `allowedTools` filter on stdio is a **model guardrail**, not a host boundary. |
+| **Purely local stdio MCP (`source: "none"`)** | No credential. | MicroVM isolation (filesystem, default-deny network). Guest-side `allowedTools` filter is a **model guardrail** only. |
+
+Additional security notes:
+
+- **No OAuth discovery hijack on proxy-authenticated HTTP MCP**: because the
+  egress proxy injects `Authorization` before the request reaches upstream, a
+  connected server responds `200 OK` and never triggers interactive MCP OAuth
+  discovery inside the guest. If a credential expires or is revoked, the proxy
+  refreshes it host-side or returns `503 CredentialUnavailable`, and Settings ->
+  Integrations surfaces `needs_reconnect`.
+- **Glob trust boundary**: `*`-globs on `mcpTool` are an explicit admin opt-in.
+  Built-in connectors and **Discover tools** pin exact tool names.
+- **`binSource: "npx"`**: runtime package fetch inside the guest succeeds only
+  if the profile's network allowlist permits the package registry; under
+  default-deny networking it fails closed. Prefer `bundled`, `uploaded`, or
+  `image` for locked-down profiles.
+
+## Alternatives Considered
+
+### A. Control-plane-mediated MCP worker over `ENGRAM_TOOLS` (ADR 0089)
+
+Run an isolated MCP client worker outside the microVM, tunnel tool calls out of
+the guest through `ENGRAM_TOOLS` -> coordinator -> worker -> upstream HTTPS,
+and deny direct guest egress to the MCP host.
+
+**Rejected because:**
+- It cannot run third-party stdio MCP servers without building and operating a
+  second sandbox runtime outside Firecracker/VZ.
+- It duplicates TLS, credential resolution, OAuth refresh, user-scoped
+  credentials, and host allowlisting that `engram-egress-proxy` already owns.
+- Putting MCP state and call execution in the coordinator/worker introduces a
+  separate session authority that conflicts with ordinary VM checkpoint,
+  eviction, resume, and migration.
+- Flattening external MCP servers into `ENGRAM_TOOLS` loses native harness MCP
+  features (Claude's `ToolSearch` lazy schema loading, native `mcpToolCall`
+  transcript items, structured MCP content blocks).
+- Host-side JSON-RPC gating in `engram-egress-proxy` provides the same
+  credential isolation and fail-closed per-tool allowlist without adding a new
+  runtime service or altering VM lifecycle.
+
+### B. Overloading `IntegrationInject` with an empty `header_name` for no-auth servers
+
+Represent `credential: { source: "none" }` as an `IntegrationInject` with empty
+`header_name`, empty `secret_ref`, and `mint_source: None`.
+
+**Rejected because:**
+- `engram-coordinator/src/egress/injections.rs` enforces that an inject with no
+  credential source is a policy-shape defect and skips it.
+- `engram-egress-proxy/src/inject.rs::check_static_header_name` explicitly
+  rejects empty header names, and `InjectEntry` fails closed with `503` when a
+  credential is unavailable.
+- A dedicated trailing `gates: Vec<IntegrationGate>` / `Vec<EgressGateEntry>`
+  keeps `IntegrationInject` strictly credential-bearing and works across all
+  ADR 0128 build capability profiles.
+
+### C. Separate `provider: "mcp"` namespace outside connectors
+
+Store MCP servers in a standalone table and grant model separate from
+connectors and integration powers.
+
+**Rejected because:**
+- Existing providers (Datadog, Linear, GitHub, Sentry, Notion) would split into
+  two duplicate connection cards, two credential stores, and two grant surfaces.
+- Slotting `mcpTool` into `Connector.operations` lets every custom MCP server
+  be a normal connector in the catalog with its own icon, credentials, powers,
+  and audit identity, while dual-surface providers share one connection and one
+  set of powers.
+
+## Rolling-Deploy and Rollback Safety
+
+- **Zero database migrations** in Phase 1–3 (`ProfileIntegrationGrant.surface`
+  lives in JSONB; `Connector` configs live in JSONB; `IntegrationPolicy` lives
+  in JSON).
+- **JSON forward/backward compatibility**: every new field on
+  `IntegrationPolicy`, `IntegrationInject`, and `IntegrationObserve`
+  (`gates`, `mcp_tool`, `success_no_mcp_error`) carries `#[serde(default)]` and
+  `skip_serializing_if` for empty defaults, so pre-upgrade coordinators decode
+  new policies and post-upgrade coordinators decode persisted policies on resume
+  (pinned by a previous-shape deserialization test mirroring
+  `the_previous_inject_shape_reads_a_new_policy`).
+- **Positional bincode wire compatibility**: `mcp_tool`, `success_no_mcp_error`,
+  and `SessionEgressPolicy.gates` are strictly **trailing** fields, bumping
+  `WIRE_VERSION` and updating `engram-protocol/tests/wire_golden.rs`. Host and
+  coordinator roll in lockstep per the existing wire-version contract.
+- **No behavior change for existing profiles**: omitted `surface` defaults to
+  `"cli"` for dual-surface connectors; `ENGRAM_MCP_SERVERS` is emitted only
+  when a session has at least one active MCP server.
+
+## Phasing
+
+### Phase 0 — Harness spike (pre-code gate)
+
+Verify three runtime details against the pinned `claude` and `codex` binaries
+before writing harness code:
+
+1. Exact JSON schema for `claude --mcp-config --strict-mcp-config` HTTP
+   (`type: "http"`, `url`) and stdio (`type: "stdio"`, `command`, `args`,
+   `env`) entries, plus confirmation that omitting `alwaysLoad` routes tools
+   through `ToolSearch`.
+2. Exact TOML schema for `CODEX_HOME/config.toml` `[mcp_servers.<name>]` HTTP
+   and stdio entries, whether `enabled_tools` is supported, and how Codex
+   handles `GET <mcpEndpoint>` returning `405`.
+3. Confirmation that neither CLI triggers interactive OAuth when the proxy
+   injects `Authorization` and upstream responds `200 OK`.
+
+Record spike findings in this ADR before starting Phase 2.
+
+### Phase 1 — No-auth `gates` and host MCP proxy gating (Rust + Orchestrator)
+
+- **Rust**: add `IntegrationGate`, `EgressGateEntry`, trailing `mcp_tool` /
+  `success_no_mcp_error` / `gates`, bump `WIRE_VERSION` + `wire_golden.rs`,
+  pass `gates` through `engram-coordinator/src/egress.rs`, and implement
+  `crates/engram-egress-proxy/src/mcp.rs` (`tools/call` fail-closed gate using
+  `glob_match`, `tools/list` JSON + SSE response filter, `NoMcpToolError`
+  observation, HTTP/1.1 + HTTP/2 tests). Verify `cargo check` and tests with
+  both default features and `--no-default-features` (ADR 0128).
+- **Orchestrator**: add `NoneCredential`, `McpToolMatch`, `McpFacet`,
+  `ProfileIntegrationGrant.surface`, `compileIntegrationPolicy` (`gates` +
+  `mcp_tool` + surface filtering + conflict check), and
+  `compileMcpIntegrations`. Update `compileCliIntegrations` to skip `"mcp"`
+  connectors and annotate `"both"` connectors.
+
+### Phase 2 — Harness consumers and Firecracker / VZ e2e
+
+- Wire `ENGRAM_MCP_SERVERS` in `engram-harness-claude` (including plan-mode
+  `writeTools` backstop) and `engram-harness-codex` (unified `config.toml`
+  writer).
+- Update `deploy/bundles/integrations-cli/bin/engrams-integrations` and
+  `skills/integrations/SKILL.md` for `"both"` surface notes.
+- Add Firecracker and VZ integration tests covering:
+  1. Authenticated remote HTTP MCP: secret never enters guest, granted tool
+     succeeds, ungranted tool returns `403`, `tools/list` hides ungranted tools.
+  2. Public no-auth remote HTTP MCP (`gates` path): granted tool succeeds,
+     ungranted tool returns `403`, `tools/list` hides ungranted tools.
+  3. Stdio MCP inside guest: no-auth local tool and proxy-authenticated
+     external HTTPS call via `dummyEnv`.
+  4. Checkpoint/resume survival for a session with active MCP integrations.
+
+### Phase 3 — Tool discovery, custom connector UI, profile toggle, and built-in adoption
+
+- Add `DiscoverMcpTools` RPC (orchestrator + `IntegrationOpService`).
+- Update `CustomConnectorModal` (no-auth, MCP facet, `MCP tool` rows, Discover
+  tools button) and profile editor (`Surface: CLI | MCP | Both` control).
+- Adopt the `mcp` facet on a split-coverage built-in connector (Datadog
+  `profiling:read` alongside `pup` via `"both"`) and one dual-surface
+  connector (for example, Linear), then flip this ADR to `Accepted`.
