@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ConnectorView } from "../../components/integrations/useConnectorViews";
 import { SessionProfileEditor } from "./SessionProfileEditor";
 
 const profileHolder = vi.hoisted(() => ({ value: undefined as undefined | { profile: unknown } }));
@@ -142,37 +141,10 @@ const GOOGLE_CATALOG_VIEW = {
     { name: "endpoints", label: "Endpoints", kind: "hosts" as const, options: [], required: true },
   ],
 };
-const incidentIoConnected = vi.hoisted(() => ({ value: false }));
-const INCIDENT_IO_CATALOG_VIEW: ConnectorView = {
-  provider: "incident_io",
-  defaultConnectionId: "incident-io-1",
-  name: "incident.io",
-  category: "Incident management",
-  blurb: "Read and manage incidents.",
-  icon: { mono: "IN", color: "#f25533" },
-  credentialSource: "inject",
-  hosts: ["api.incident.io"],
-  capabilities: [
-    { action: "incidents:read", access: "read" },
-    { action: "metadata:read", access: "read" },
-    { action: "incidents:create", access: "write" },
-    { action: "incidents:write", access: "write" },
-    { action: "escalations:respond", access: "write" },
-    { action: "oncall:read", access: "read" },
-    { action: "catalog:read", access: "read" },
-    { action: "incident_history:read", access: "read" },
-  ],
-  status: "connected",
-  builtin: true,
-  usedBy: 0,
-  usedByProfiles: [],
-};
 vi.mock("../../components/integrations/useConnectorViews", async (orig) => ({
   ...(await orig<object>()),
   useConnectorViews: () => ({
-    views: incidentIoConnected.value
-      ? [GOOGLE_CATALOG_VIEW, INCIDENT_IO_CATALOG_VIEW]
-      : [GOOGLE_CATALOG_VIEW],
+    views: [GOOGLE_CATALOG_VIEW],
     isLoading: false,
     error: null,
   }),
@@ -193,7 +165,6 @@ beforeEach(() => {
   profileHolder.value = undefined;
   paramsHolder.value = {};
   connectionsHolder.value = [];
-  incidentIoConnected.value = false;
   modelRoutersHolder.value = [];
   create.mockClear();
   update.mockClear();
@@ -422,95 +393,6 @@ describe("SessionProfileEditor (create)", () => {
 
     expect(openFileChooser).toHaveBeenCalledOnce();
     expect(uploadSkill).not.toHaveBeenCalled();
-  });
-});
-
-describe("SessionProfileEditor (incident.io grants)", () => {
-  const grant = (operation: string) => ({
-    connectionId: "incident-io-1",
-    operation,
-    resourceConstraints: [],
-  });
-
-  function newProfile() {
-    incidentIoConnected.value = true;
-    render(<SessionProfileEditor mode="create" />);
-    fireEvent.change(screen.getByLabelText(/profile name/i), {
-      target: { value: "Incident responder" },
-    });
-  }
-
-  it.each([
-    ["incidents:read", /read incidents$/i],
-    ["metadata:read", /severities and statuses/i],
-    ["incidents:create", /create incidents, including invite-only incidents/i],
-    ["incidents:write", /edit incidents, post updates, and resolve incidents/i],
-    ["escalations:respond", /acknowledge or snooze escalations/i],
-    ["oncall:read", /on-call schedules, escalations, escalation paths, and users/i],
-    ["catalog:read", /catalog types and entries/i],
-    ["incident_history:read", /alerts, timelines, updates, follow-ups, and postmortems/i],
-  ] as const)("grants only %s and opens the host on selection", async (operation, label) => {
-    newProfile();
-    expect(screen.queryByText("api.incident.io")).toBeNull();
-    expect(screen.queryByText("incident.io credential")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: label, pressed: false }));
-    expect(screen.getAllByText("api.incident.io").length).toBeGreaterThan(0);
-    expect(screen.getByText("incident.io credential")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /create profile/i }));
-    await waitFor(() => expect(create).toHaveBeenCalledOnce());
-    expect(create.mock.calls[0][0].integrationGrants).toEqual([grant(operation)]);
-  });
-
-  it("clears an existing profile's incident.io grants without changing other connections", async () => {
-    incidentIoConnected.value = true;
-    paramsHolder.value = { id: "p1" };
-    const other = {
-      connectionId: "connection-github",
-      operation: "issues:read",
-      resourceConstraints: ["org/repo"],
-      credentialScope: "user",
-    };
-    profileHolder.value = {
-      profile: {
-        id: "p1",
-        name: "Incident responder",
-        description: "",
-        icon: "Bot",
-        imageId: "i1",
-        harness: "claude",
-        programmaticOnly: false,
-        includeUserTokens: false,
-        envVars: {},
-        integrationGrants: [other, grant("incidents:read"), grant("incidents:write")],
-      },
-    };
-    render(<SessionProfileEditor mode="edit" />);
-    await screen.findByRole("button", { name: /resolve incidents/i, pressed: true });
-    expect(
-      screen.getByRole("button", { name: /severities and statuses/i, pressed: false }),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
-    fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
-    await waitFor(() => expect(update).toHaveBeenCalledOnce());
-    expect(update.mock.calls[0][0].integrationGrants).toEqual([other]);
-  });
-
-  it("adds all reads together and allows a new selection after clearing every power", async () => {
-    newProfile();
-    fireEvent.click(screen.getByRole("button", { name: /resolve incidents/i }));
-    fireEvent.click(screen.getByRole("button", { name: "All reads" }));
-    expect(screen.getByText("6 on")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
-    expect(screen.queryByText("api.incident.io")).toBeNull();
-    expect(screen.queryByText("incident.io credential")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /severities and statuses/i }));
-    fireEvent.click(screen.getByRole("button", { name: /read incidents$/i }));
-    fireEvent.click(
-      screen.getByRole("button", { name: /severities and statuses/i, pressed: true }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: /create profile/i }));
-    await waitFor(() => expect(create).toHaveBeenCalledOnce());
-    expect(create.mock.calls[0][0].integrationGrants).toEqual([grant("incidents:read")]);
   });
 });
 

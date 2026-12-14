@@ -145,20 +145,8 @@ export function resourceLabel(resource: string): string {
     .join(" ");
 }
 
-const INCIDENT_IO_POWERS: Record<string, string> = {
-  "incidents:read": "Read incidents",
-  "metadata:read": "Read incident severities and statuses",
-  "incidents:create": "Create incidents, including invite-only incidents if the API key permits",
-  "incidents:write": "Edit incidents, post updates, and resolve incidents",
-  "escalations:respond": "Acknowledge or snooze escalations",
-  "oncall:read": "Read on-call schedules, escalations, escalation paths, and users",
-  "catalog:read": "Read catalog types and entries",
-  "incident_history:read": "Read alerts, timelines, updates, follow-ups, and postmortems",
-};
-
 /** A human label for a full action slug (`issues:write` → "Write issues"). */
-export function humanizeAction(action: string, provider?: string): string {
-  if (provider === "incident_io" && INCIDENT_IO_POWERS[action]) return INCIDENT_IO_POWERS[action];
+export function humanizeAction(action: string): string {
   const parts = action.split(":").map((s) => s.replace(/_/g, " "));
   if (parts.length === 2) {
     const [res, verb] = parts;

@@ -7,12 +7,10 @@
  * mark here so the marketplace/profile/launch surfaces look right out of the
  * box with no upload and no DB row.
  *
- * Each asset is a white-filled monochrome SVG that layers over
+ * Each asset is a white-filled monochrome SVG (Simple Icons) that layers over
  * the provider's brand-color tile in {@link ProviderTile} — matching the white
  * monogram it replaces, and falling back to that monogram on load error. The
  * filename is the engrams provider id (e.g. `new_relic.svg`).
- *
- * The incident.io flame is Icon/icon-light.svg from https://incident.io/brand.
  *
  * Vite inlines the glob at build time, so adding `web/src/assets/connector-logos/
  * <provider>.svg` is all it takes to give a new connector an official icon.

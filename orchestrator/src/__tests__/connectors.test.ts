@@ -266,11 +266,6 @@ describe("parseConnector", () => {
     expect(() => parseConnector({ ...datadogRaw, test: { path: "api/v1/dashboard" } }, "x")).toThrow(/test.path/);
   });
 
-  test("rejects an empty response object name for a test probe", () => {
-    const test = { path: "/identity", responseObject: "" };
-    expect(() => parseConnector({ ...datadogRaw, test }, "x")).toThrow(/test.responseObject/);
-  });
-
   test("rejects inject without a header", () => {
     const bad = { ...datadogRaw, credential: { source: "inject", injects: [{ secretRef: "r" }] } };
     expect(() => parseConnector(bad, "x")).toThrow(/header/);
@@ -745,7 +740,7 @@ describe("on-disk registry", () => {
     expect(connector).toMatchObject({
       protocol: "http",
       hosts: ["api.incident.io"],
-      test: { method: "GET", path: "/v1/identity", responseObject: "identity" },
+      test: { method: "GET", path: "/v1/identity" },
     });
     expect(connector?.cli?.doc).toContain("--field 'status_category[one_of]=live'");
 
@@ -754,7 +749,7 @@ describe("on-disk registry", () => {
         "GET /v2/incidents",
         "GET /v2/incidents/*",
       ],
-      "metadata:read": [
+      "severities_and_statuses:read": [
         "GET /v1/severities",
         "GET /v1/severities/*",
         "GET /v1/incident_statuses",

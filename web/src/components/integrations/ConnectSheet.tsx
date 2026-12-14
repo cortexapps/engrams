@@ -250,13 +250,6 @@ export function ConnectSheet({
           {step === 0 && (
             <div className="flex flex-col gap-4">
               {view.provider === "github" && <GithubSetupPanel view={view} />}
-              {view.provider === "incident_io" && (
-                <p className="text-sm leading-relaxed text-muted-foreground">
-                  Enter an incident.io API key with only the permissions your workflows need. After
-                  you connect, open Settings → Session profiles and choose the powers for each
-                  workflow under Integrations. A new profile starts with no incident.io access.
-                </p>
-              )}
               <div className="flex gap-3 rounded-lg border bg-secondary p-3">
                 {isMint || isFederated ? (
                   <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-instrument-nominal" />
@@ -417,9 +410,7 @@ export function ConnectSheet({
                     key={cap.action}
                     className="flex items-center gap-2.5 rounded-md border bg-card px-3 py-1.5"
                   >
-                    <span className="flex-1 text-sm">
-                      {humanizeAction(cap.action, view.provider)}
-                    </span>
+                    <span className="flex-1 text-sm">{humanizeAction(cap.action)}</span>
                     <code className="font-mono text-xs text-muted-foreground">
                       {view.provider}:{cap.action}
                     </code>

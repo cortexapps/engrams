@@ -235,46 +235,25 @@ function statusOf(c: Connector, inputs: StatusInputs, storedSettings?: Record<st
 /**
  * Judge a test probe's response. Body-auth providers (Slack) signal failure
  * INSIDE a 200: `{"ok":false,"error":"invalid_auth"}`. So a JSON body with an
- * explicit `ok: false` fails the test even on a successful HTTP response.
+ * explicit `ok: false` fails the test, whatever the status.
  */
-function probeVerdict(
-  connector: Connector,
-  host: string,
-  status: number,
-  body: string,
-): { ok: boolean; message: string } {
+function probeVerdict(host: string, status: number, body: string): { ok: boolean; message: string } {
   if (status === 401 || status === 403) {
     return { ok: false, message: `${host} rejected the credential (HTTP ${status})` };
   }
-  if (connector.test && (status < 200 || status >= 300)) {
-    return { ok: false, message: `Could not verify the credential with ${host} (HTTP ${status})` };
-  }
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(body);
-  } catch {
-    // Some probes return an empty response or plain text.
-  }
-  const result = typeof parsed === "object" && parsed !== null ? parsed : undefined;
-  if (result && "ok" in result && result.ok === false) {
-    const err = "error" in result ? result.error : undefined;
-    return {
-      ok: false,
-      message: `${host} rejected the credential (${typeof err === "string" ? err : "ok:false"})`,
-    };
-  }
-  const field = connector.test?.responseObject;
-  if (field) {
-    const value: unknown = result && Object.hasOwn(result, field) ? Reflect.get(result, field) : undefined;
-    if (typeof value !== "object" || !value || Array.isArray(value) || !Object.keys(value).length) {
-      return { ok: false, message: `Could not verify the credential with ${host} (unexpected response)` };
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed === "object" && parsed !== null && (parsed as Record<string, unknown>).ok === false) {
+      const err = (parsed as Record<string, unknown>).error;
+      return {
+        ok: false,
+        message: `${host} rejected the credential (${typeof err === "string" ? err : "ok:false"})`,
+      };
     }
+  } catch {
+    // Not JSON — the status verdict stands.
   }
-  // A custom API can have no route at the default path. A response
-  // from that path proves only that the host is reachable.
-  const reached = `Reached ${host} · HTTP ${status}`;
-  if (!connector.test) return { ok: true, message: `${reached} · no credential test configured` };
-  return { ok: true, message: `${reached} · credential accepted` };
+  return { ok: true, message: `Reached ${host} · HTTP ${status} · credential accepted` };
 }
 
 /**
@@ -527,7 +506,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         },
         ...(c.test.body ? { body: c.test.body } : {}),
       });
-      return probeVerdict(c, host, response.status, response.body);
+      return probeVerdict(host, response.status, response.body);
     } catch (error) {
       return { ok: false, message: errorMessage(error) };
     }
@@ -817,7 +796,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
           contentType: testBody ? "application/json" : "",
           credential,
         });
-        return probeVerdict(c, host, resp.status, new TextDecoder().decode(resp.body));
+        return probeVerdict(host, resp.status, new TextDecoder().decode(resp.body));
       } catch (err) {
         const message = err instanceof ConnectError ? err.rawMessage : String(err);
         return { ok: false, message };

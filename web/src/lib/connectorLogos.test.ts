@@ -5,7 +5,7 @@ import { builtinLogo } from "./connectorLogos";
 describe("builtinLogo", () => {
   test("resolves a bundled mark for the built-in providers", () => {
     // A sample across the catalog (incl. the underscore slug new_relic).
-    for (const p of ["github", "datadog", "slack", "stripe", "new_relic", "figma", "incident_io"]) {
+    for (const p of ["github", "datadog", "slack", "stripe", "new_relic", "figma"]) {
       expect(builtinLogo(p)).toBeTruthy();
     }
   });

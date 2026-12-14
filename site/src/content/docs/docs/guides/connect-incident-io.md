@@ -23,8 +23,8 @@ shows **Upgrade**, the current organization cannot issue a key.
 2. In engrams, open **Settings → Integrations**. Find **incident.io** under
    **Incident management** and select **Connect**.
 3. Paste the key, select **Continue**, then select **Test connection**. The test
-   calls `GET /v1/identity` to verify the key. If the test returns HTTP 429, wait
-   before you retry. Check permissions for individual operations from a session.
+   calls `GET /v1/identity`. Check for HTTP 200. If incident.io returns HTTP 429,
+   wait before you retry. Confirm access from a session as described below.
 4. Select **Continue** to review the available powers, then select **Add incident.io**.
    To rotate the key later, select **Replace** on the incident.io integration page.
 
@@ -37,18 +37,18 @@ without a login.
 ## Choose permissions for a session profile
 
 Open **Settings → Session profiles** and edit or create a profile. Under
-**Integrations**, find **incident.io**. New profiles start with no incident.io
-permissions. Select **Read incidents** for the list and detail check below.
-Select other powers only as needed. Save the profile and start a new session.
+**Integrations**, turn on **incident.io**. This selects all five read powers
+and no writes. For the incident check below, keep **Read** on the **Incidents**
+row and turn off the other four reads.
 
-**All reads** adds the five read permissions. It keeps any writes you already
-selected. **Clear** removes all incident.io permissions from this profile.
-Review the selected powers before you save.
+Select each write power you need before you remove the last read power.
+To remove all access, turn off **incident.io**. Review the selected powers,
+save the profile, and start a new session.
 
 | Read power | Access |
 | --- | --- |
 | `incidents:read` | List and filter incidents and read individual records, including their status and severity. |
-| `metadata:read` | Look up severity and status definitions without granting access to incident records. |
+| `severities_and_statuses:read` | Look up severity and status definitions without granting access to incident records. |
 | `oncall:read` | Schedules, effective on-call entries, escalation paths, escalations, and responders |
 | `catalog:read` | Catalog types and entries, including the service and owner records your organization configures |
 | `incident_history:read` | Attached alerts, timeline items, updates, follow-ups, and post-mortem documents |
@@ -82,9 +82,8 @@ as `entry_window_start` and keep the original `schedule_id` and `entry_window_en
 Repeat until the response omits `pagination_meta`. Read `schedule_entries.final`
 on each page for the effective entries after overrides.
 
-Use `metadata:read` to run `inc api GET /v1/severities` or
-`inc api GET /v1/incident_statuses`. Add this power to existing profiles
-that need these lookups.
+With **Read** on the **Severities and statuses** row, run
+`inc api GET /v1/severities` or `inc api GET /v1/incident_statuses`.
 
 Run `inc --help` for syntax, or `engrams-integrations` to see the available
 integrations. For operation parameters and provider permissions, see the

@@ -248,8 +248,6 @@ export interface ConnectorTest {
   path: string;
   /** Probe method; default GET. POST for GraphQL-only endpoints (Linear). */
   method?: "GET" | "POST";
-  /** If set, a successful probe must return this nonempty top-level JSON object. */
-  responseObject?: string;
   /** Probe request body (JSON), for POST probes. Bounded. */
   body?: string;
 }
@@ -2417,12 +2415,8 @@ export function parseConnector(
     if (t.body !== undefined && (typeof t.body !== "string" || t.body.length > 4096)) {
       fail(where, '"test.body" must be a bounded string');
     }
-    if (t.responseObject !== undefined && (typeof t.responseObject !== "string" || !t.responseObject.trim())) {
-      fail(where, '"test.responseObject" must be a non-empty string');
-    }
     test = {
       path: t.path,
-      ...(typeof t.responseObject === "string" ? { responseObject: t.responseObject } : {}),
       ...(t.method !== undefined ? { method: t.method as "GET" | "POST" } : {}),
       ...(t.body !== undefined ? { body: t.body as string } : {}),
     };

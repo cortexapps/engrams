@@ -1,4 +1,10 @@
-/** Group read and write powers by resource unless each action has its own label. */
+/**
+ * PowerSelector — the capability-first power picker for one connected connector.
+ * Collapses a provider's capabilities into one row per resource (`pulls:read` +
+ * `pulls:write` → a "Pull requests" row with Read/Write pills), with a filter, an
+ * "N on" count, All-reads / Clear bulk actions, and a scroll cap so it scales to
+ * dozens. Each pill toggles a single `provider:action` capability.
+ */
 
 import { useState } from "react";
 import { CheckIcon, EyeIcon, PencilIcon, SearchIcon } from "lucide-react";
@@ -25,16 +31,16 @@ export function PowerSelector({
   view,
   isOn,
   onToggle,
-  actionLabel,
+  labelFor = resourceLabel,
   noteFor,
 }: {
   view: ConnectorView;
   /** Whether `provider:action` is currently granted. */
   isOn: (action: string) => boolean;
-  /** A bulk change must reach the form in one update. */
-  onToggle: (actions: string[], on: boolean) => void;
-  /** Show one row per action when the provider has distinct action labels. */
-  actionLabel?: (action: string) => string;
+  /** Grant/revoke a single `provider:action`. */
+  onToggle: (action: string, on: boolean) => void;
+  /** Curated label for a resource; defaults to the slug-derived label. */
+  labelFor?: (resource: string) => string;
   /** Optional caution note beside a resource row (e.g. an orphaned grant). */
   noteFor?: (resource: string) => string | undefined;
 }) {
@@ -43,10 +49,10 @@ export function PowerSelector({
   const groups: ResourceGroup[] = [];
   const byResource = new Map<string, ResourceGroup>();
   for (const cap of view.capabilities) {
-    const resource = actionLabel ? cap.action : resourceOf(cap.action);
+    const resource = resourceOf(cap.action);
     let g = byResource.get(resource);
     if (!g) {
-      g = { resource, label: actionLabel?.(resource) ?? resourceLabel(resource) };
+      g = { resource, label: labelFor(resource) };
       byResource.set(resource, g);
       groups.push(g);
     }
@@ -60,8 +66,7 @@ export function PowerSelector({
     ? groups.filter((g) => g.label.toLowerCase().includes(ql) || g.resource.includes(ql))
     : groups;
   const granted = view.capabilities.filter((c) => isOn(c.action)).length;
-  const reads = view.capabilities.filter((c) => c.access === "read").map((c) => c.action);
-  const actions = view.capabilities.map((c) => c.action);
+  const reads = view.capabilities.filter((c) => c.access === "read");
 
   return (
     <div>
@@ -81,7 +86,7 @@ export function PowerSelector({
         <button
           type="button"
           className="text-xs font-semibold text-foreground underline underline-offset-4 decoration-border hover:decoration-current"
-          onClick={() => onToggle(reads, true)}
+          onClick={() => reads.forEach((c) => onToggle(c.action, true))}
         >
           All reads
         </button>
@@ -89,7 +94,7 @@ export function PowerSelector({
           <button
             type="button"
             className="text-xs font-semibold text-foreground underline underline-offset-4 decoration-border hover:decoration-current"
-            onClick={() => onToggle(actions, false)}
+            onClick={() => view.capabilities.forEach((c) => onToggle(c.action, false))}
           >
             Clear
           </button>
@@ -120,20 +125,18 @@ export function PowerSelector({
               <div className="flex gap-1.5">
                 {g.read && (
                   <AccessPill
-                    resource={g.label}
                     label="Read"
                     icon="read"
                     on={readOn}
-                    onClick={() => onToggle([g.read!.action], !readOn)}
+                    onClick={() => onToggle(g.read!.action, !readOn)}
                   />
                 )}
                 {g.write && (
                   <AccessPill
-                    resource={g.label}
                     label="Write"
                     icon="write"
                     on={writeOn}
-                    onClick={() => onToggle([g.write!.action], !writeOn)}
+                    onClick={() => onToggle(g.write!.action, !writeOn)}
                   />
                 )}
               </div>
@@ -151,13 +154,11 @@ export function PowerSelector({
 }
 
 function AccessPill({
-  resource,
   label,
   icon,
   on,
   onClick,
 }: {
-  resource: string;
   label: string;
   icon: "read" | "write";
   on: boolean;
@@ -170,7 +171,7 @@ function AccessPill({
       type="button"
       onClick={onClick}
       aria-pressed={on}
-      aria-label={`${on ? "Granted" : "Grant"} ${label.toLowerCase()} · ${resource}`}
+      aria-label={`${on ? "Granted" : "Grant"} ${label.toLowerCase()}`}
       className={cn(
         "inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-2xs font-medium capitalize transition-colors",
         on
