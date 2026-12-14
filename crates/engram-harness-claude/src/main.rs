@@ -897,6 +897,16 @@ mod adapter {
             // the safety boundary, but the decision is now explicit and
             // auditable.
             let is_manifest_mcp = tool_name.starts_with("mcp__engrams__");
+            if tool_name.starts_with("mcp__") && !is_manifest_mcp {
+                if engram_harness_proto::mcp::from_env().is_ok_and(|servers| {
+                    engram_harness_proto::mcp::permits(&servers, tool_name, plan_mode)
+                }) {
+                    print_allow();
+                } else {
+                    print_deny("This MCP tool is unavailable in the current mode.");
+                }
+                return std::process::ExitCode::SUCCESS;
+            }
             if !native_roundtrip_names().contains(tool_name) && !is_manifest_mcp {
                 // ADR 0107 backstop: while the CLI reports plan mode, deny
                 // write-class built-ins outright — EXCEPT the plan document
@@ -1741,16 +1751,15 @@ mod adapter {
         tokio::fs::write(tracker, format!("{}\n", cwd.display())).await
     }
 
-    /// Write claude's strict MCP config when the manifest contains at least
-    /// one tool that is not natively bound to Claude. Removing a stale file on
-    /// the empty path matters on ProcessBackend, where `/workspace` can
-    /// survive a harness restart with a different manifest.
+    /// A process sandbox can keep the previous config across harness restarts.
     async fn write_mcp_config(
         path: &Path,
         manifest: &ToolManifest,
         self_exe: &Path,
+        external: Vec<engram_harness_proto::mcp::Server>,
     ) -> std::io::Result<bool> {
-        if injected_tools(manifest).next().is_none() {
+        let bridge = injected_tools(manifest).next().is_some();
+        if !bridge && external.is_empty() {
             match tokio::fs::remove_file(path).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1776,16 +1785,23 @@ mod adapter {
         // small, so the resident-schema cost is negligible; if it grows,
         // switch to per-tool `_meta["anthropic/alwaysLoad"]` in the bridge's
         // tools/list for just the built-in replacements.
-        let config = serde_json::json!({
-            "mcpServers": {
-                "engrams": {
-                    "type": "stdio",
-                    "command": self_exe.to_string_lossy(),
-                    "args": ["mcp-bridge"],
-                    "alwaysLoad": true
+        let mut servers = serde_json::Map::new();
+        if bridge {
+            servers.insert("engrams".into(),serde_json::json!({
+                "type":"stdio", "command":self_exe.to_string_lossy(), "args":["mcp-bridge"],"alwaysLoad":true
+            }));
+        }
+        for server in external {
+            use engram_harness_proto::mcp::Transport;
+            let config = match server.transport {
+                Transport::Http { url } => serde_json::json!({"type":"http","url":url}),
+                Transport::Stdio { command, args, env } => {
+                    serde_json::json!({"type":"stdio","command":command,"args":args,"env":env})
                 }
-            }
-        });
+            };
+            servers.insert(server.name, config);
+        }
+        let config = serde_json::json!({"mcpServers":servers});
         tokio::fs::write(
             path,
             serde_json::to_vec(&config).expect("MCP config contains only serializable values"),
@@ -1898,21 +1914,24 @@ mod adapter {
         write_hook_settings(&state).await;
         let self_exe =
             std::env::current_exe().unwrap_or_else(|_| PathBuf::from("engram-harness-claude"));
-        let mcp_config_file = state.claude_mcp_config();
-        let mcp_config_path = match write_mcp_config(
-            &mcp_config_file,
-            &cli.tool_manifest,
-            &self_exe,
-        )
-        .await
-        {
-            Ok(true) => Some(mcp_config_file.as_path()),
-            Ok(false) => None,
-            Err(e) => {
-                tracing::error!(error = %e, "couldn't write claude MCP config; exposing no injected tools");
-                None
+        let external = match engram_harness_proto::mcp::from_env() {
+            Ok(servers) => servers,
+            Err(error) => {
+                tracing::error!(%error,"invalid MCP configuration");
+                return ExitCode::FAILURE;
             }
         };
+        let mcp_config_file = state.claude_mcp_config();
+        let mcp_config_path =
+            match write_mcp_config(&mcp_config_file, &cli.tool_manifest, &self_exe, external).await
+            {
+                Ok(true) => Some(mcp_config_file.as_path()),
+                Ok(false) => None,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot configure MCP tools");
+                    return ExitCode::FAILURE;
+                }
+            };
         let hook_sock_path = state.hook_sock();
         let _ = tokio::fs::remove_file(&hook_sock_path).await; // clear a stale bind
         let _sock_guard = match tokio::net::UnixListener::bind(&hook_sock_path) {
@@ -4833,7 +4852,7 @@ mod adapter {
         }
 
         #[tokio::test]
-        async fn mcp_config_declares_only_the_self_stdio_server() {
+        async fn mcp_config_composes_external_servers_and_cleans_up() {
             let dir = std::env::temp_dir()
                 .join(format!("engram-mcp-config-test-{}", uuid::Uuid::new_v4()));
             tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -4846,11 +4865,14 @@ mod adapter {
             )
             .unwrap();
 
-            assert!(
-                write_mcp_config(&path, &manifest, Path::new("/sbin/engram-harness-claude"))
-                    .await
-                    .unwrap()
-            );
+            assert!(write_mcp_config(
+                &path,
+                &manifest,
+                Path::new("/sbin/engram-harness-claude"),
+                vec![]
+            )
+            .await
+            .unwrap());
             let config: Value =
                 serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
             assert_eq!(
@@ -4874,8 +4896,23 @@ mod adapter {
                 r#"[{"name":"ask_user_question","description":"Ask","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{"claude":"AskUserQuestion"}}]"#,
             )
             .unwrap();
+            for (tools, bridge) in [(&manifest, true), (&native_only, false)] {
+                let servers=serde_json::from_str(r#"[{"name":"remote","transport":"http","url":"https://example.test/mcp","writeTools":[]},{"name":"local","transport":"stdio","command":"docs","writeTools":["*"]}]"#).unwrap();
+                assert!(
+                    write_mcp_config(&path, tools, Path::new("/sbin/harness"), servers)
+                        .await
+                        .unwrap()
+                );
+                let config: Value =
+                    serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+                let mcp = &config["mcpServers"];
+                assert_eq!(mcp["remote"]["type"], "http");
+                assert_eq!(mcp["local"]["command"], "docs");
+                assert!(mcp["local"].get("alwaysLoad").is_none());
+                assert_eq!(mcp.get("engrams").is_some(), bridge);
+            }
             assert!(
-                !write_mcp_config(&path, &native_only, Path::new("/sbin/harness"))
+                !write_mcp_config(&path, &native_only, Path::new("/sbin/harness"), vec![])
                     .await
                     .unwrap(),
                 "a native-only manifest must not enable MCP"

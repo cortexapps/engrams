@@ -753,3 +753,16 @@ Stdio binaries can come from the image, the integrations bundle or an
 administrator upload. Runtime package installation remains unavailable,
 as it does for the CLI facet. The admin who configures an uploaded server
 must own its catalog bundle.
+
+### Harness integration
+
+Both adapters reject invalid descriptors and duplicate names. Claude
+combines external servers with the internal bridge in strict mode. Only
+the bridge sets `alwaysLoad`. The hook checks external grants and denies
+write patterns in plan mode.
+
+Codex writes its provider and server tables to one private file. It sends
+`enabled_tools` only for exact selections. If any pattern contains a star,
+the pinned client cannot express that selection. HTTP still has the host
+gate. A stdio server with a wildcard selection can show all its tools in
+Codex. Use exact names for that model guardrail. No relay runs in the guest.
