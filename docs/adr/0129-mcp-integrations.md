@@ -153,9 +153,9 @@ export type Credential =
 - `connectorStatus()` returns `"connected"` as soon as required `settings` are
   complete (no secret or OAuth row is needed).
 - A `source: "none"` connector cannot declare `oauth` or `userCredential`.
-- At policy compile time, `source: "none"` opens its effective `hosts` in
-  `policy.network.allow_hosts` and emits entries in `policy.gates` (§3), never
-  in `policy.injects`.
+- At policy compile time, `source: "none"` emits entries in `policy.gates` (§3).
+  The proxy intercepts these hosts directly. The compiler must not also open
+  them through the general network allowlist.
 
 #### B. Third `Operation.match` shape: `McpToolMatch`
 
@@ -350,7 +350,7 @@ pub struct EgressGateEntry {
   gating and MCP protocol gating work in every ADR 0128 build profile including
   `--no-default-features`.
 - Direct API callers using per-session `session_value` headers can also set
-  `mcp_tool` on an `IntegrationInject` to gate a session-scoped MCP server
+  `mcp_tool` on an `IntegrationInject` in `mcp_injects` to gate a session-scoped MCP server
   without creating an org connector.
 - Conflict rule: `compileIntegrationPolicy()` and proxy evaluation reject a
   host+path combination that mixes a `gate` entry with an `inject` entry, so a
@@ -609,6 +609,23 @@ connectors and integration powers.
 
 ## Rolling-Deploy and Rollback Safety
 
+- **Deploy enforcement before writers.** Wire v41 appends `mcp_injects`
+  and `gates` to the session policy. Both the stored and wire policies keep
+  MCP credentials in `mcp_injects` only. An older reader skips this collection.
+  Putting an MCP matcher in ordinary `injects` would let that reader authorize
+  any POST to the endpoint. Reject that shape. Resolve all headers for an
+  MCP endpoint or fail the boot. Never derive git credentials from MCP grants.
+- **An older reader can still discard a public gate.** An independent host
+  permission can then permit unfiltered traffic. Verify that the rollback
+  release enforces the policy and reads stored connector definitions and
+  profile selections before enabling writes. A switch that stops new writes
+  cannot protect a stored policy on resume. Keep compatible readers while
+  any stored sessions or profiles need them.
+- **Intermediate builds refuse gated policies.** Check create, live apply,
+  warm capture and replay before changing any bindings or registrations.
+  Remove the temporary refusal only when both HTTP paths enforce the rules
+  and the host verifies the daemon protocol.
+
 - **Zero database migrations** in Phase 1–3 (`ProfileIntegrationGrant.surface`
   lives in JSONB; `Connector` configs live in JSONB; `IntegrationPolicy` lives
   in JSON).
@@ -620,7 +637,7 @@ connectors and integration powers.
   (pinned by a previous-shape deserialization test mirroring
   `the_previous_inject_shape_reads_a_new_policy`).
 - **Positional bincode wire compatibility**: `mcp_tool`, `success_no_mcp_error`,
-  and `SessionEgressPolicy.gates` are strictly **trailing** fields, bumping
+  and `SessionEgressPolicy.{mcp_injects,gates}` are strictly **trailing** fields, bumping
   `WIRE_VERSION` and updating `engram-protocol/tests/wire_golden.rs`. Host and
   coordinator roll in lockstep per the existing wire-version contract.
 - **No behavior change for existing profiles**: omitted `surface` defaults to

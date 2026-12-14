@@ -1980,6 +1980,8 @@ mod tests {
         let (backend, _dir) = backend();
         let error = backend
             .notify_session_policy(SessionEgressPolicy {
+                mcp_injects: vec![],
+                gates: vec![],
                 session_id: SessionId::new(),
                 sandbox_id: SandboxId::new(),
                 guest_ip: std::net::Ipv4Addr::LOCALHOST,

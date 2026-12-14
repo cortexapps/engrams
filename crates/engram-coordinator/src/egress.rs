@@ -6,7 +6,8 @@ use injections::resolve_inject_entries;
 use crate::{error::ApiError, state::SharedState};
 use engram_core::types::{
     egress::{
-        AppEndpoint, EgressInjectEntry, EgressObserveEntry, EgressSecretEntry, SessionEgressPolicy,
+        AppEndpoint, EgressGateEntry, EgressInjectEntry, EgressObserveEntry, EgressSecretEntry,
+        SessionEgressPolicy,
     },
     image::{NetworkPolicy, SecretMode},
     integration::{GuestService, IntegrationPolicy, SessionTunnel},
@@ -111,6 +112,11 @@ impl ResolvedCreate {
         if let Some(ip) = guest_ip {
             return Ok(policy.bind(session_id, sandbox_id, ip));
         }
+        if !policy.gates.is_empty() || policy.injects.iter().any(|i| !i.mcp_tool.is_empty()) {
+            return Err(ApiError::Unavailable(
+                "guest IP unavailable for request gating".into(),
+            ));
+        }
         if self.credentials == CreateCredentialPolicy::RequireHeaderIp && !policy.injects.is_empty()
         {
             return Err(ApiError::Unavailable(
@@ -134,6 +140,7 @@ struct ResolvedEgressPolicy {
     network: NetworkPolicy,
     secrets: Vec<EgressSecretEntry>,
     injects: Vec<EgressInjectEntry>,
+    gates: Vec<EgressGateEntry>,
     observes: Vec<EgressObserveEntry>,
     guest_services: Vec<GuestService>,
     tunnels: Vec<SessionTunnel>,
@@ -150,6 +157,19 @@ impl ResolvedEgressPolicy {
         let observes = build_observe_entries(policy.as_ref());
         let policy = policy.unwrap_or_default();
         Self {
+            gates: policy
+                .gates
+                .into_iter()
+                .map(|g| EgressGateEntry {
+                    allow_hosts: g.hosts,
+                    allow_host_patterns: vec![],
+                    methods: g.methods,
+                    path_globs: g.path_globs,
+                    graphql_operation: g.graphql_operation,
+                    graphql_field: g.graphql_field,
+                    mcp_tool: g.mcp_tool,
+                })
+                .collect(),
             network: policy.network,
             secrets,
             injects,
@@ -166,7 +186,13 @@ impl ResolvedEgressPolicy {
         sandbox_id: SandboxId,
         guest_ip: std::net::Ipv4Addr,
     ) -> SessionEgressPolicy {
+        let (injects, mcp_injects) = self
+            .injects
+            .into_iter()
+            .partition(|i| i.mcp_tool.is_empty());
         SessionEgressPolicy {
+            mcp_injects,
+            gates: self.gates,
             session_id,
             sandbox_id,
             guest_ip,
@@ -174,7 +200,7 @@ impl ResolvedEgressPolicy {
             network_allow_host_patterns: self.network.allow_host_patterns,
             allow_all: false,
             secrets: self.secrets,
-            injects: self.injects,
+            injects,
             observes: self.observes,
             guest_services: self.guest_services,
             tunnels: self.tunnels,
@@ -260,6 +286,8 @@ pub(crate) fn assemble_capture_egress_policy(
         return None;
     }
     Some(engram_core::types::egress::SessionEgressPolicy {
+        mcp_injects: vec![],
+        gates: vec![],
         session_id,
         // Stamped by the host at registration (the capture VM doesn't
         // exist yet when this is assembled).
@@ -309,6 +337,8 @@ fn build_observe_entries(
         .observes
         .iter()
         .map(|o| engram_core::types::egress::EgressObserveEntry {
+            mcp_tool: o.mcp_tool.clone(),
+            success_no_mcp_error: o.success_no_mcp_error,
             allow_hosts: o.hosts.clone(),
             allow_host_patterns: Vec::new(),
             methods: o.methods.clone(),
@@ -453,6 +483,7 @@ mod credential_tests {
         };
         let policy = IntegrationPolicy {
             injects: vec![IntegrationInject {
+                mcp_tool: String::new(),
                 hosts: vec!["api.github.com".into()],
                 header_name: "Authorization".into(),
                 header_template: "Bearer {}".into(),
@@ -512,6 +543,7 @@ mod credential_tests {
         let state = crate::test_support::sim_state(meta.clone(), clock.clone());
         let policy = IntegrationPolicy {
             injects: vec![IntegrationInject {
+                mcp_tool: String::new(),
                 hosts: vec!["git.example.test".into()],
                 header_name: "Authorization".into(),
                 header_template: "{}".into(),
@@ -602,6 +634,7 @@ mod credential_tests {
         assert_eq!(
             entries,
             vec![engram_core::types::egress::EgressInjectEntry {
+                mcp_tool: String::new(),
                 secret: "Basic dXNlcjp0MQ==".into(),
                 header_name: "Authorization".into(),
                 header_template: "{}".into(),
@@ -699,6 +732,7 @@ mod credential_tests {
         ) -> IntegrationPolicy {
             IntegrationPolicy {
                 injects: vec![IntegrationInject {
+                    mcp_tool: String::new(),
                     hosts: vec!["api.example.com".into()],
                     header_name: header_name.into(),
                     header_template: header_template.into(),
@@ -894,6 +928,7 @@ mod credential_tests {
             secret_ref: &str,
         ) -> IntegrationInject {
             IntegrationInject {
+                mcp_tool: String::new(),
                 hosts: vec!["api.github.com".into()],
                 header_name: "Authorization".into(),
                 header_template: "Bearer {}".into(),
@@ -956,6 +991,7 @@ mod credential_tests {
                 assert_eq!(
                     twins,
                     vec![IntegrationInject {
+                        mcp_tool: String::new(),
                         hosts: vec!["github.com".into()],
                         header_name: "Authorization".into(),
                         header_template: "Basic {basic:x-access-token}".into(),

@@ -3850,6 +3850,13 @@ impl PooledBackend {
         };
         let live: std::collections::HashSet<SandboxId> =
             self.list().await.unwrap_or_default().into_iter().collect();
+        if policies
+            .iter()
+            .any(SessionEgressPolicy::requires_mcp_enforcement)
+        {
+            tracing::error!("refusing replay of unsupported MCP policies");
+            return;
+        }
         let mut survivors = Vec::new();
         for policy in policies {
             if !live.contains(&policy.sandbox_id) {
@@ -6268,6 +6275,14 @@ impl SandboxBackend for PooledBackend {
             cold_base_plan,
         } = req;
 
+        if capture_egress
+            .as_ref()
+            .is_some_and(SessionEgressPolicy::requires_mcp_enforcement)
+        {
+            return Err(SandboxError::InvalidSpec(
+                "capture cannot use an integration policy".into(),
+            ));
+        }
         spec.env.insert("ENGRAM_BASE_CAPTURE".into(), "1".into());
 
         // ADR 0084 decision 11: a `Hit`/`Miss` plan means placement
@@ -6860,6 +6875,11 @@ impl SandboxBackend for PooledBackend {
     }
 
     async fn notify_session_policy(&self, policy: SessionEgressPolicy) -> Result<(), SandboxError> {
+        if policy.requires_mcp_enforcement() {
+            return Err(SandboxError::InvalidSpec(
+                "MCP policy requires an enforcing proxy".into(),
+            ));
+        }
         let sandbox_id = policy.sandbox_id;
         let session_id = policy.session_id;
 
@@ -7108,6 +7128,8 @@ mod tests {
         for (guest_services, tunnels) in cases {
             let error = pooled
                 .notify_session_policy(SessionEgressPolicy {
+                    mcp_injects: vec![],
+                    gates: vec![],
                     session_id: SessionId::new(),
                     sandbox_id: SandboxId::new(),
                     guest_ip: std::net::Ipv4Addr::LOCALHOST,
@@ -10901,6 +10923,8 @@ mod tests {
             allow: &[&str],
         ) -> SessionEgressPolicy {
             SessionEgressPolicy {
+                mcp_injects: vec![],
+                gates: vec![],
                 session_id,
                 sandbox_id,
                 guest_ip,
@@ -10915,6 +10939,28 @@ mod tests {
                 apps: Vec::new(),
                 secret_mode: SecretMode::Literal,
             }
+        }
+
+        #[tokio::test]
+        async fn mcp_policy_is_refused_before_binding_and_on_replay() {
+            let (egress, handle, _dir) = spawn_test_egress().await;
+            let pooled = PooledBackend::new(Arc::new(NoopInner) as Arc<dyn SandboxBackend>)
+                .with_egress(Arc::new(egress));
+            let ip = Ipv4Addr::new(10, 200, 0, 2);
+            let id = SandboxId::new();
+            let mut policy = policy_for(SessionId::new(), id, ip, &[]);
+            policy
+                .gates
+                .push(engram_core::types::egress::EgressGateEntry {
+                    allow_hosts: vec!["docs.example.test".into()],
+                    path_globs: vec!["/mcp".into()],
+                    mcp_tool: "read".into(),
+                    ..Default::default()
+                });
+            assert!(pooled.notify_session_policy(policy.clone()).await.is_err());
+            assert!(!pooled.session_bindings.contains_key(&id));
+            assert!(handle.sync_policies(vec![policy]).await.is_err());
+            assert!(handle.lookup_guest(ip).await.unwrap().is_none());
         }
 
         /// The destination host-agent, on receiving the teleported

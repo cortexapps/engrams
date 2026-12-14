@@ -1873,6 +1873,7 @@ mod tests {
             injects: sources
                 .iter()
                 .map(|source| engram_core::types::IntegrationInject {
+                    mcp_tool: String::new(),
                     hosts: vec!["api.example.com".into()],
                     header_name: "Authorization".into(),
                     header_template: "Bearer {}".into(),

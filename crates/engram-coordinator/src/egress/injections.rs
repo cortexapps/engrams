@@ -21,6 +21,7 @@ impl ResolvedHeader {
     fn bind(self, rule: &IntegrationInject, purpose: CredentialPurpose) -> EgressInjectEntry {
         let (mint_source, expires_at) = self.refresh.unzip();
         EgressInjectEntry {
+            mcp_tool: rule.mcp_tool.clone(),
             secret: self.value,
             header_name: self.name,
             header_template: self.template,
@@ -47,11 +48,17 @@ pub(super) async fn resolve_inject_entries(
     integration_policy: Option<&IntegrationPolicy>,
     image: &str,
 ) -> Result<Vec<EgressInjectEntry>, ApiError> {
-    let stored: &[IntegrationInject] = integration_policy.map_or(&[], |p| p.injects.as_slice());
+    let Some(policy) = integration_policy else {
+        return Ok(vec![]);
+    };
+    policy
+        .validate_mcp()
+        .map_err(|e| ApiError::BadRequest(e.into()))?;
+    let stored = policy.all_injects();
     let has_no_source = |i: &IntegrationInject| {
         i.mint_source.is_none() && i.session_value.is_none() && i.secret_ref.trim().is_empty()
     };
-    let structurally_invalid = stored.iter().filter(|i| has_no_source(i)).count();
+    let structurally_invalid = stored.clone().filter(|i| has_no_source(i)).count();
     if structurally_invalid > 0 {
         tracing::warn!(
             %session_id,
@@ -61,7 +68,7 @@ pub(super) async fn resolve_inject_entries(
         );
     }
     // Opened only when an entry names one, so other sessions pay no KEK call.
-    let session_values = if stored.iter().any(|i| i.session_value.is_some()) {
+    let session_values = if stored.clone().any(|i| i.session_value.is_some()) {
         Some(
             crate::session_credentials::load(state, session_id)
                 .await?
@@ -79,10 +86,10 @@ pub(super) async fn resolve_inject_entries(
     #[cfg(feature = "integrations")]
     let (derived, mut batch) =
         crate::providers::prepare_injections(state, session_id, integration_policy).await?;
-    let entries = stored.iter().map(|inj| (inj, CredentialPurpose::api()));
+    let entries = stored.clone().map(|inj| (inj, CredentialPurpose::api()));
     #[cfg(feature = "integrations")]
     let entries = entries.chain(derived.iter().map(|inj| (inj, CredentialPurpose::git())));
-    let mut out = Vec::with_capacity(stored.len());
+    let mut out = Vec::with_capacity(policy.injects.len() + policy.mcp_injects.len());
     for (inj, purpose) in entries {
         #[cfg(not(feature = "integrations"))]
         if inj.mint_source.is_some() {
@@ -145,6 +152,14 @@ pub(super) async fn resolve_inject_entries(
             refresh: None,
         };
         out.push(header.bind(inj, purpose));
+    }
+    if out
+        .iter()
+        .filter(|i| !i.mcp_tool.is_empty() && !i.secret.is_empty())
+        .count()
+        != policy.mcp_injects.len()
+    {
+        return Err(ApiError::Unavailable("MCP credential unavailable".into()));
     }
     Ok(out)
 }
