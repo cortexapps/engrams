@@ -154,6 +154,7 @@ const INCIDENT_IO_CATALOG_VIEW: ConnectorView = {
   hosts: ["api.incident.io"],
   capabilities: [
     { action: "incidents:read", access: "read" },
+    { action: "metadata:read", access: "read" },
     { action: "incidents:create", access: "write" },
     { action: "incidents:write", access: "write" },
     { action: "escalations:respond", access: "write" },
@@ -425,27 +426,91 @@ describe("SessionProfileEditor (create)", () => {
 });
 
 describe("SessionProfileEditor (incident.io grants)", () => {
-  it.each([
-    ["incidents:create", /create incidents, including invite-only incidents/i],
-    ["incidents:write", /edit incident fields and post updates, including status changes/i],
-    ["escalations:respond", /acknowledge or snooze escalations/i],
-  ] as const)("explains and independently grants %s", async (operation, disclosure) => {
+  const grant = (operation: string) => ({
+    connectionId: "incident-io-1",
+    operation,
+    resourceConstraints: [],
+  });
+
+  function newProfile() {
     incidentIoConnected.value = true;
     render(<SessionProfileEditor mode="create" />);
     fireEvent.change(screen.getByLabelText(/profile name/i), {
       target: { value: "Incident responder" },
     });
-    fireEvent.click(screen.getByRole("switch", { name: "Enable incident.io" }));
+  }
 
-    const row = screen.getByText(disclosure).closest("div")!;
-    expect(screen.getAllByRole("button", { name: "Grant write" })).toHaveLength(3);
-    fireEvent.click(within(row).getByRole("button", { name: "Grant write" }));
+  it.each([
+    ["incidents:read", /read incidents$/i],
+    ["metadata:read", /severities and statuses/i],
+    ["incidents:create", /create incidents, including invite-only incidents/i],
+    ["incidents:write", /edit incidents, post updates, and resolve incidents/i],
+    ["escalations:respond", /acknowledge or snooze escalations/i],
+    ["oncall:read", /on-call schedules, escalations, escalation paths, and users/i],
+    ["catalog:read", /catalog types and entries/i],
+    ["incident_history:read", /alerts, timelines, updates, follow-ups, and postmortems/i],
+  ] as const)("grants only %s and opens the host on selection", async (operation, label) => {
+    newProfile();
+    expect(screen.queryByText("api.incident.io")).toBeNull();
+    expect(screen.queryByText("incident.io credential")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: label, pressed: false }));
+    expect(screen.getAllByText("api.incident.io").length).toBeGreaterThan(0);
+    expect(screen.getByText("incident.io credential")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /create profile/i }));
     await waitFor(() => expect(create).toHaveBeenCalledOnce());
-    const grants = create.mock.calls[0][0].integrationGrants;
+    expect(create.mock.calls[0][0].integrationGrants).toEqual([grant(operation)]);
+  });
+
+  it("clears an existing profile's incident.io grants without changing other connections", async () => {
+    incidentIoConnected.value = true;
+    paramsHolder.value = { id: "p1" };
+    const other = {
+      connectionId: "connection-github",
+      operation: "issues:read",
+      resourceConstraints: ["org/repo"],
+      credentialScope: "user",
+    };
+    profileHolder.value = {
+      profile: {
+        id: "p1",
+        name: "Incident responder",
+        description: "",
+        icon: "Bot",
+        imageId: "i1",
+        harness: "claude",
+        programmaticOnly: false,
+        includeUserTokens: false,
+        envVars: {},
+        integrationGrants: [other, grant("incidents:read"), grant("incidents:write")],
+      },
+    };
+    render(<SessionProfileEditor mode="edit" />);
+    await screen.findByRole("button", { name: /resolve incidents/i, pressed: true });
     expect(
-      grants.filter((grant: { operation: string }) => !grant.operation.endsWith(":read")),
-    ).toEqual([{ connectionId: "incident-io-1", operation, resourceConstraints: [] }]);
+      screen.getByRole("button", { name: /severities and statuses/i, pressed: false }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][0].integrationGrants).toEqual([other]);
+  });
+
+  it("adds all reads together and allows a new selection after clearing every power", async () => {
+    newProfile();
+    fireEvent.click(screen.getByRole("button", { name: /resolve incidents/i }));
+    fireEvent.click(screen.getByRole("button", { name: "All reads" }));
+    expect(screen.getByText("6 on")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.queryByText("api.incident.io")).toBeNull();
+    expect(screen.queryByText("incident.io credential")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /severities and statuses/i }));
+    fireEvent.click(screen.getByRole("button", { name: /read incidents$/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /severities and statuses/i, pressed: true }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /create profile/i }));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    expect(create.mock.calls[0][0].integrationGrants).toEqual([grant("incidents:read")]);
   });
 });
 

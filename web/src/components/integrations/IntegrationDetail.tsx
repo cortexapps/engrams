@@ -359,13 +359,23 @@ function DetailBody({ view }: { view: ConnectorView }) {
       {/* powers */}
       <section className="flex flex-col gap-2.5">
         <h2 className="text-sm font-semibold">Powers · {view.capabilities.length}</h2>
+        {view.provider === "incident_io" && (
+          <p className="text-sm text-muted-foreground">
+            Open{" "}
+            <Link to="/settings/profiles" className="underline underline-offset-2">
+              Session profiles
+            </Link>{" "}
+            and choose only the incident.io powers each workflow needs under Integrations. The API
+            key must also allow each action.
+          </p>
+        )}
         <div className="flex flex-col gap-1.5">
           {view.capabilities.map((cap) => (
             <div
               key={cap.action}
               className="flex items-center gap-2.5 rounded-md border bg-card px-3 py-2"
             >
-              <span className="flex-1 text-sm">{humanizeAction(cap.action)}</span>
+              <span className="flex-1 text-sm">{humanizeAction(cap.action, view.provider)}</span>
               {cap.asset && (
                 <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
                   <LayersIcon className="size-3" />
@@ -577,7 +587,7 @@ function sampleEvents(view: ConnectorView): SampleEvent[] {
   const writeAssets = view.capabilities.filter((c) => c.access === "write" && c.asset).slice(0, 2);
   writeAssets.forEach((c, i) =>
     out.push({
-      verb: humanizeAction(c.action),
+      verb: humanizeAction(c.action, view.provider),
       ref: `#${1481 - i * 36}`,
       asset: c.asset,
       external: true,
@@ -588,11 +598,11 @@ function sampleEvents(view: ConnectorView): SampleEvent[] {
     view.capabilities
       .filter((c) => c.access === "read")
       .slice(0, 3 - out.length)
-      .forEach((c) => out.push({ verb: humanizeAction(c.action), access: "read" }));
+      .forEach((c) => out.push({ verb: humanizeAction(c.action, view.provider), access: "read" }));
   }
   if (out.length === 0 && view.capabilities[0]) {
     out.push({
-      verb: humanizeAction(view.capabilities[0].action),
+      verb: humanizeAction(view.capabilities[0].action, view.provider),
       access: view.capabilities[0].access,
     });
   }

@@ -390,10 +390,16 @@ exit 97
         target = branch["then_path"][0]["level"]["targets"][0]
         self.assertEqual((target["id"], target["interruption_level"]), ("S1", "high"))
 
+    def test_service_key_cannot_decline_an_escalation(self) -> None:
+        self.env["FIXTURE_KEY"] = "mock-write"
+        path = "/v3/escalations/E1/actions/respond"
+        self.assert_error(self.run_inc("POST", path, "--input", "-", body={"response": "nack"}), 422)
+        self.assertEqual(self.get("/v3/escalations/E1")["escalation"]["status"], "triggered")
+
     def test_service_key_can_snooze_and_acknowledge(self) -> None:
         self.env["FIXTURE_KEY"] = "mock-write"
         path = "/v3/escalations/E1/actions/respond"
-        for response in ({"response": "nack"}, {"response": "snooze"},
+        for response in ({"response": "unsupported"}, {"response": "snooze"},
                          {"response": "snooze", "snooze_details": {"snooze_until": "bad"}}):
             self.assert_error(self.run_inc("POST", path, "--input", "-", body=response), 422)
         self.assertEqual(self.get("/v3/escalations/E1")["escalation"]["status"], "triggered")

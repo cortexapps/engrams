@@ -67,7 +67,8 @@ specification](https://api.incident.io/v1/openapiV3.json) on the implementation 
 
 | Grant | Method | Paths |
 | --- | --- | --- |
-| `incidents:read` | GET | `/v2/incidents`, `/v2/incidents/*`, `/v1/severities`, `/v1/severities/*`, `/v1/incident_statuses`, `/v1/incident_statuses/*` |
+| `incidents:read` | GET | `/v2/incidents`, `/v2/incidents/*` |
+| `metadata:read` | GET | `/v1/severities`, `/v1/severities/*`, `/v1/incident_statuses`, `/v1/incident_statuses/*` |
 | `incidents:create` | POST | `/v2/incidents` |
 | `incidents:write` | POST | `/v2/incidents/*/actions/edit`, `/v2/incident_updates` |
 | `escalations:respond` | POST | `/v3/escalations/*/actions/respond` |
@@ -76,9 +77,9 @@ specification](https://api.incident.io/v1/openapiV3.json) on the implementation 
 | `incident_history:read` | GET | `/v2/incident_alerts`, `/v2/incident_timeline_items`, `/v2/incident_updates`, `/v3/follow_ups`, `/v3/follow_ups/*`, `/v1/postmortem_documents`, `/v1/postmortem_documents/*`, `/v1/postmortem_documents/*/content` |
 
 Use the [provider OpenAPI specification](https://api.incident.io/v1/openapiV3.json)
-when checking routes and scopes. The table records the bundle's current v2
-escalation routes. The provider marks the v2 response route deprecated and
-documents a v3 replacement.
+when checking routes and scopes. Use v3 for escalation routes.
+Select each power independently in the session profile. A new profile starts
+with no incident.io access.
 
 #### Native checks
 
@@ -128,7 +129,7 @@ connector seed. Record the guest proxy and live provider checks separately.
 - [ ] **Connect and test the native key.** In **Settings → Integrations**,
   connect incident.io. A successful identity check verifies authentication.
   Confirm the test and replacement controls with disposable keys. In
-  **Settings → Profiles → Integrations**, enable only the read grants
+  **Settings → Session profiles → Integrations**, enable only the read grants
   needed for the fixture. Start a fresh session with that profile.
 - [ ] **Check reads against known data.** List and filter incidents and
   fetch the fixture by its reference number or full ID. For fixtures in

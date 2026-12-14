@@ -696,7 +696,7 @@ function PolicyReceipt({
                     <Eye className="size-3 text-muted-foreground" />
                   )}
                   <span className="text-xs text-muted-foreground">
-                    {humanizeAction(capability.action)}
+                    {humanizeAction(capability.action, provider.view.provider)}
                   </span>
                 </div>
               ))}

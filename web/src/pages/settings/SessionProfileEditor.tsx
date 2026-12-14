@@ -1,10 +1,6 @@
 /**
- * SessionProfileEditor (redesign) — capability-first. The spine is "what can
- * sessions from this profile DO": enable a connected integration (binds its
- * credential + opens its egress), then pick exactly which powers. A live
- * Session-policy rail shows the receipts. Network is automatic (deny-by-default,
- * derived from the granted powers); skills / env / custom secrets / user-token
- * live under Advanced.
+ * The session policy preview derives network access and credentials from
+ * the powers granted to the profile.
  *
  * Form stack matches the house pattern (SecretsPanel, ImagesPanel): a single
  * react-hook-form `useForm` + zodResolver drives the draft; scalar fields are
@@ -48,7 +44,7 @@ import { useSkills, useUploadSkill } from "../../hooks/useSkills";
 import { useOrgSecretNames } from "../../hooks/useOrgSecrets";
 import { usePreviewBaseDomain } from "../../hooks/usePreviewBaseDomain";
 import { defaultCapabilitiesForGrants } from "../../lib/profileIntegrations";
-import { connectionHosts, connectionSettingValues } from "../../lib/connectorModel";
+import { connectionHosts, connectionSettingValues, humanizeAction } from "../../lib/connectorModel";
 import { useIntegrationConnections } from "../../hooks/useIntegrations";
 import {
   capabilityLabel,
@@ -100,12 +96,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-
-const INCIDENT_IO_GRANT_NOTES: Record<string, string | undefined> = {
-  "incidents:create": "Create incidents, including invite-only incidents if the API key permits.",
-  incidents: "Write can edit incident fields and post updates, including status changes.",
-  "escalations:respond": "Acknowledge or snooze escalations.",
-};
 
 const linesOf = (text: string) =>
   text
@@ -421,18 +411,21 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
       (grant) => grant.connectionId === connectionId && grant.operation === action,
     );
   };
-  const toggleCap = (connectionId: string, action: string, on: boolean) => {
-    const without = integrationGrants.filter(
-      (grant) => grant.connectionId !== connectionId || grant.operation !== action,
-    );
-    // A new grant inherits the connection's current credential scope so the
-    // save-side one-scope-per-connection invariant holds.
+  const toggleCaps = (connectionId: string, actions: string[], on: boolean) => {
+    if (!on) {
+      setGrants(
+        integrationGrants.filter(
+          (grant) => grant.connectionId !== connectionId || !actions.includes(grant.operation),
+        ),
+      );
+      return;
+    }
+    // Keep existing constraints and use one credential scope per connection.
     const scope = userScopedOn(connectionId) ? { credentialScope: "user" as const } : {};
-    setGrants(
-      on
-        ? [...without, { connectionId, operation: action, resourceConstraints: [], ...scope }]
-        : without,
-    );
+    const additions = actions
+      .filter((action) => !capOn(connectionId, action))
+      .map((operation) => ({ connectionId, operation, resourceConstraints: [], ...scope }));
+    setGrants([...integrationGrants, ...additions]);
   };
   // ADR 0115: the per-integration "run as the launching user" toggle writes
   // one scope across ALL of the connection's grants.
@@ -457,17 +450,11 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   const enableProvider = (v: ConnectorView) => {
     const reads = v.capabilities.filter((c) => c.access === "read");
     const pick = reads.length ? reads : v.capabilities.slice(0, 1);
-    const next = [...integrationGrants];
-    for (const cap of pick) {
-      if (!capOn(v.defaultConnectionId, cap.action)) {
-        next.push({
-          connectionId: v.defaultConnectionId,
-          operation: cap.action,
-          resourceConstraints: [],
-        });
-      }
-    }
-    setGrants(next);
+    toggleCaps(
+      v.defaultConnectionId,
+      pick.map((c) => c.action),
+      true,
+    );
   };
   const disableProvider = (v: ConnectorView) =>
     setGrants(integrationGrants.filter((grant) => grant.connectionId !== v.defaultConnectionId));
@@ -816,7 +803,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
           <Section
             icon={<ShieldCheckIcon className="size-4" />}
             title="Integrations"
-            sub="Enable an integration to bind its credential and open its egress — then choose exactly which powers sessions get."
+            sub="Choose which powers sessions get. Each grant lets sessions use the integration’s credential and reach its hosts."
           >
             {connected.length === 0 && namedConnections.length === 0 ? (
               <EmptyIntegrations />
@@ -827,6 +814,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                     capOn(v.defaultConnectionId, c.action),
                   ).length;
                   const on = grantedCount > 0;
+                  const selectIndividually = v.provider === "incident_io";
                   return (
                     <div
                       key={v.provider}
@@ -857,32 +845,38 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                             <div className="truncate text-xs text-muted-foreground">{v.blurb}</div>
                           )}
                         </div>
-                        <div className="flex items-center gap-2.5">
-                          <Text
-                            variant="label"
-                            tone={on ? "inherit" : "muted"}
-                            className={`text-2xs ${on ? "text-instrument-nominal" : ""}`}
-                          >
-                            {on ? "Enabled" : "Off"}
+                        {selectIndividually ? (
+                          <Text variant="label" tone={on ? "inherit" : "muted"}>
+                            {grantedCount} granted
                           </Text>
-                          <Switch
-                            checked={on}
-                            aria-label={`Enable ${v.name}`}
-                            onCheckedChange={(c) => (c ? enableProvider(v) : disableProvider(v))}
-                          />
-                        </div>
+                        ) : (
+                          <div className="flex items-center gap-2.5">
+                            <Text
+                              variant="label"
+                              tone={on ? "inherit" : "muted"}
+                              className={`text-2xs ${on ? "text-instrument-nominal" : ""}`}
+                            >
+                              {on ? "Enabled" : "Off"}
+                            </Text>
+                            <Switch
+                              checked={on}
+                              aria-label={`Enable ${v.name}`}
+                              onCheckedChange={(c) => (c ? enableProvider(v) : disableProvider(v))}
+                            />
+                          </div>
+                        )}
                       </div>
-                      {on && (
+                      {(on || selectIndividually) && (
                         <div className="border-t">
                           <PowerSelector
                             view={v}
                             isOn={(action) => capOn(v.defaultConnectionId, action)}
-                            onToggle={(action, value) =>
-                              toggleCap(v.defaultConnectionId, action, value)
+                            onToggle={(actions, value) =>
+                              toggleCaps(v.defaultConnectionId, actions, value)
                             }
-                            noteFor={
-                              v.provider === "incident_io"
-                                ? (resource) => INCIDENT_IO_GRANT_NOTES[resource]
+                            actionLabel={
+                              selectIndividually
+                                ? (action) => humanizeAction(action, v.provider)
                                 : undefined
                             }
                           />
@@ -972,8 +966,8 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                         <PowerSelector
                           view={view}
                           isOn={(action) => capOn(connection.id, action)}
-                          onToggle={(action, value) => toggleCap(connection.id, action, value)}
-                          labelFor={(action) => capabilityLabel(connectorCapabilities, action)}
+                          onToggle={(actions, value) => toggleCaps(connection.id, actions, value)}
+                          actionLabel={(action) => capabilityLabel(connectorCapabilities, action)}
                           noteFor={(action) =>
                             offeredActions.has(action)
                               ? undefined

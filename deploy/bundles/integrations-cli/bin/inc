@@ -8,6 +8,16 @@ Usage:
   inc api GET PATH [--field name=value ...]
   inc api POST PATH --input -
 
+Each request requires the matching profile grant.
+  incidents:read         List or inspect incidents.
+  metadata:read          Look up /v1/severities and /v1/incident_statuses.
+  incident_history:read  Read alerts, timelines, updates, follow-ups and post-mortems.
+  oncall:read            Read schedules, escalation paths, escalations and users.
+  catalog:read           Read catalog types and entries.
+  incidents:create       Declare an incident.
+  incidents:write        Edit, update or resolve an incident.
+  escalations:respond    Acknowledge or snooze an escalation.
+
 Send a JSON mutation body on stdin. Reuse its idempotency_key when
 repeating the same incident creation or update. If an edit or escalation
 response is lost, read the current state before repeating the request.

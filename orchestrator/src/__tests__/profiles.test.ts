@@ -391,6 +391,30 @@ describe("ProfileService — auth + field filtering", () => {
     } finally { await s.close(); }
   });
 
+  test("incident.io saves only the selected grants and rejects unknown operations", async () => {
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"), store: makeFakeStore(),
+      images: fakeImages(["img-1"]), mountCatalog: fakeCatalog([]),
+      connectors: { list: async () => [] },
+    });
+    try {
+      const input = { name: "Response", imageId: "img-1", harness: "claude", icon: "Bot" };
+      const incidents = protoGrant("incident_io:incidents:read");
+      const metadata = protoGrant("incident_io:metadata:read");
+      const created = await s.client.createProfile({ ...input, integrationGrants: [incidents] });
+      expect(created.profile?.integrationGrants).toEqual([incidents]);
+
+      const profile = { ...input, id: created.profile!.id };
+      for (const integrationGrants of [[metadata], [incidents, metadata], []]) {
+        const updated = await s.client.updateProfile({ ...profile, integrationGrants });
+        expect(updated.profile?.integrationGrants).toEqual(integrationGrants);
+      }
+      await expectErr(s.client.updateProfile({
+        ...profile, integrationGrants: [incidents, protoGrant("incident_io:metadata:write")],
+      }), Code.InvalidArgument);
+    } finally { await s.close(); }
+  });
+
   test("admin CreateProfile and UpdateProfile accept a registered tool capability", async () => {
     const s = await spawn({
       getSession: makeGetSession("a", "admin"), store: makeFakeStore(),

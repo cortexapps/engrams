@@ -150,6 +150,7 @@ class IncidentServer(HTTPServer):
                     timestamp(details.get("snooze_until"))
                 except (TypeError, ValueError):
                     return invalid("snooze_until")
+            # Only a person can decline ("nack"). The fixture uses a service key.
             if body.get("response") == "ack":
                 escalation["status"] = "acked"
             elif body.get("response") == "snooze" and details:

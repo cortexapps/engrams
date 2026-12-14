@@ -753,6 +753,8 @@ describe("on-disk registry", () => {
       "incidents:read": [
         "GET /v2/incidents",
         "GET /v2/incidents/*",
+      ],
+      "metadata:read": [
         "GET /v1/severities",
         "GET /v1/severities/*",
         "GET /v1/incident_statuses",
@@ -794,10 +796,14 @@ describe("on-disk registry", () => {
     };
     const catalog = buildProviderCatalog(reg).find((entry) => entry.provider === "incident_io");
     expect(catalog?.display).toMatchObject({ name: "incident.io", category: "Incident management" });
-    expect(catalog?.capabilities.map(({ action }) => action).sort())
-      .toEqual(Object.keys(expectedRoutes).sort());
-
     const grants = Object.entries(expectedRoutes);
+    expect(catalog?.capabilities).toHaveLength(grants.length);
+    for (const [action, routes] of grants) {
+      const access = routes.every((route) => route.startsWith("GET ")) ? "read" : "write";
+      expect(catalog?.capabilities).toContainEqual({ action, access });
+      expect(connector?.cli?.doc).toContain(`\`${action}\``);
+    }
+
     // Check every combination, including grants that share a path but use different methods.
     for (let mask = 1; mask < 2 ** grants.length; mask++) {
       const selected = grants.filter((_, bit) => mask & (1 << bit));

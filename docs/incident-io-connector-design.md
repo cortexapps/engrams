@@ -33,7 +33,8 @@ permissions for each request.
 
 | Workflow | Path and grant | Behavior |
 | --- | --- | --- |
-| Find and inspect incidents | REST, `incidents:read` | List and filter incidents, fetch by reference or ID, and read severity and status definitions. |
+| Find and inspect incidents | REST, `incidents:read` | List and filter incidents and fetch an incident by reference or ID. |
+| Look up definitions | REST, `metadata:read` | Read severity and status definitions. Incident records can still include their own severity and status. |
 | Declare an incident | REST, `incidents:create` | Create an incident with the visibility and mode the vendor permits. This includes invite-only creation if the key permits it. The grant description must disclose this. |
 | Update or resolve an incident | REST, `incidents:write` | Edit an incident or post an internal incident update. Resolve using a valid incident.io status for that incident. This grant covers the fields the approved routes accept and the credential permits. |
 | Acknowledge a page | REST, `escalations:respond` | Acknowledge a specific escalation through the response endpoint. An API key responds as a service actor. This endpoint also permits snooze with the same vendor permission. The grant description must disclose both operations. |
@@ -63,6 +64,9 @@ text and structured data supported by the managed MCP path.
   `GET /v1/identity` for the credential test. Treat a successful authenticated
   response as proof of authentication only. Prove operation permissions with
   real calls in acceptance tests.
+- Show all eight REST powers in the session profile editor. Start with none
+  selected. A saved profile grants only the selected operations. New sessions
+  use the saved selection. Credential setup alone grants no session access.
 - Offer a link from that entry to set up the managed MCP connection with the
   fixed incident.io endpoint. Use the existing endpoint approval, connection
   controls, discovery, review, and publication. Configure the default REST

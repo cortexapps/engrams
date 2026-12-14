@@ -77,6 +77,14 @@ describe("display derivations", () => {
     expect(resourceLabel("widgets")).toBe("Widgets");
   });
 
+  test("incident.io labels stay specific to the provider when action names overlap", () => {
+    expect(humanizeAction("metadata:read", "incident_io")).toBe(
+      "Read incident severities and statuses",
+    );
+    expect(humanizeAction("metadata:read", "github")).toBe("Read metadata");
+    expect(humanizeAction("incidents:write", "pagerduty")).toBe("Write incidents");
+  });
+
   test("humanizeAction reads slug → 'Verb resource'", () => {
     expect(humanizeAction("issues:write")).toBe("Write issues");
     expect(humanizeAction("contents:read")).toBe("Read contents");
