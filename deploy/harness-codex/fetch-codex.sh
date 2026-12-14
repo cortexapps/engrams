@@ -3,6 +3,7 @@ set -euo pipefail
 
 arch="${1:?usage: fetch-codex.sh <x86_64|aarch64> <out-dir>}"
 out="${2:?usage: fetch-codex.sh <x86_64|aarch64> <out-dir>}"
+# Before a pin change, run python3 scripts/mcp-probe.py <claude> <codex>.
 version=0.161.0
 release="rust-v$version"
 asset="codex-package-${arch}-unknown-linux-musl.tar.gz"

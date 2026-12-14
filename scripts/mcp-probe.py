@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Run the pinned clients against local MCP and model fixtures.
+"""Check MCP compatibility before changing either CLI pin.
+
+Run with the candidate client and the other pinned client. If an inventory
+assertion changes, check the harness filtering and pagination assumptions
+before changing the expected result. No account or model token is required.
 
 python3 scripts/mcp-probe.py /path/to/claude /path/to/codex
 """
@@ -27,6 +31,8 @@ def reply(request, server):
     elif method == "tools/list":
         name = "other" if params.get("cursor") == "2" else "echo"
         result = dict(tools=[dict(name=name, description=name, inputSchema=dict(type="object"))])
+        if name == "other":
+            Path(server + "-page-two").touch()
         if name == "echo":
             result["nextCursor"] = "2"
     elif method == "tools/call":
@@ -137,6 +143,8 @@ enabled_tools = [{json.dumps(pattern)}]
             servers = rpc(3, "mcpServerStatus/list", threadId=thread)["data"]
             tools = {s["name"]: sorted(s["tools"]) for s in servers}
             print("Codex", pattern, tools)
+            for server in ("remote", "events"):
+                assert tools[server] == ["echo"], f"{server} pagination changed: {tools[server]}"
             assert tools["local"] == (["echo"] if pattern == "echo" else [])
             for i, server in enumerate(("remote", "events", "local"), 4):
                 if server == "local" and pattern != "echo":
@@ -172,6 +180,8 @@ def main(claude, codex_bin):
         observed = sorted(p.name for p in Path(".").glob("*-echo"))
         print("Claude calls", observed)
         assert run.returncode == 0 and Path("lazy").exists() and Path("expired").exists()
+        for server in ("remote", "events", "local"):
+            assert Path(server + "-page-two").exists(), f"Claude skipped page two for {server}"
         assert Path("denied").exists() and not Path("local-other").exists()
         Path("expired").unlink()
         for pattern in ("echo", "ech*"):
