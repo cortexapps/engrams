@@ -697,6 +697,21 @@ Versioning: TODO. Two consumers exist now (the agentd vsock proto + the Phase 3 
 
 ---
 
+### MCP integrations
+
+The orchestrator resolves one surface per integration connection. It freezes
+the server descriptors, bundles and egress policy in the task launch policy.
+The harness receives only public settings and placeholder credentials.
+Claude and Codex start stdio programs directly. Native tool visibility for
+a local program is a model guardrail. The proxy controls its outbound HTTPS.
+
+For remote servers the host authorizes the endpoint and JSON-RPC tool before
+it injects headers. Public servers use credential-free gates. A list response
+can only advertise tools that the policy permits. A direct call has the same
+access check. The coordinator resolves credentials for session egress and
+for bounded administrator discovery. The guest never runs that discovery
+with integration credentials.
+
 ## Database schema (Postgres)
 
 The authoritative schema lives in `deploy/migrations/*.sql` — currently 17 sequential migrations applied by `sqlx::migrate!()` at coordinator startup. The original founding-design sketch reproduced here drifted heavily as the system grew (`messages` was replaced by `session_events`; `enabled_images`, `harness_packs`, `registry_credentials`, and `session_secrets` were added in Phase 5; the snapshot row gained the sealed-blob-ref quartet `(wrapped_dek, nonce, ciphertext, key_id)` in ADR 0005); rather than restate it in two places, treat the migrations directory as the source of truth.

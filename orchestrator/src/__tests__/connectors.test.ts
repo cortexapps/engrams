@@ -806,7 +806,7 @@ describe("on-disk registry", () => {
     // emits one inject per header (DD-API-KEY + DD-APPLICATION-KEY) gated to that
     // op's path — so assert on the unique header/secret SET, not the entry count.
     const headers = [...new Set(policy.injects.map((i) => i.header_name))].sort();
-    expect(headers).toEqual(["DD-API-KEY", "DD-APPLICATION-KEY", "DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(headers).toEqual(["DD-API-KEY", "DD-APPLICATION-KEY"]);
     const refs = [...new Set(policy.injects.map((i) => i.secret_ref))].sort();
     expect(refs).toEqual(["datadog-api-key", "datadog-app-key"]);
     const apiHeaders = new Set(
@@ -820,7 +820,7 @@ describe("on-disk registry", () => {
         .filter((i) => i.hosts.includes("mcp.datadoghq.com"))
         .map((i) => i.header_name),
     );
-    expect([...mcpHeaders].sort()).toEqual(["DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(mcpHeaders.size).toBe(0);
   });
 
   test("the shipped datadog powers authorize span aggregation and only the profiling MCP toolset", () => {
@@ -832,8 +832,12 @@ describe("on-disk registry", () => {
     ).toBe(true);
 
     const profiling = compileIntegrationPolicy(["datadog:profiling:read"]);
-    const mcp = profiling.injects.filter((i) => i.hosts.includes("mcp.datadoghq.com"));
+    expect(profiling.injects).toEqual([]);
+    const mcp = (profiling.mcp_injects ?? []).filter((i) => i.hosts.includes("mcp.datadoghq.com"));
     expect([...new Set(mcp.map((i) => i.header_name))].sort()).toEqual(["DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(mcp).toHaveLength(24);
+    expect(mcp.every(i=>i.mcp_tool && !i.mcp_tool.includes("*"))).toBe(true);
+    expect(mcp.some(i=>i.mcp_tool === "explore_profiling_flame_graph")).toBe(true);
     expect(mcp.every((i) => i.methods.includes("POST"))).toBe(true);
     expect(mcp.every((i) => i.path_globs[0] === "/api/unstable/mcp-server/mcp?toolsets=profiling")).toBe(true);
   });
@@ -1261,11 +1265,9 @@ describe("cli facet (ADR 0058)", () => {
     expect(linear.oauth?.metadata?.probe?.map.accountId).toBe("data.viewer.id");
     // The authorize host is acquisition-plane only: session egress never
     // opens linear.app.
-    expect(linear.hosts).toEqual(["api.linear.app"]);
+    expect(linear.hosts).toEqual(["api.linear.app", "mcp.linear.app"]);
 
-    // GitHub-style product-area powers over body-parsed GraphQL matches
-    // (ADR 0059): every op is a (operation, field) gate, reads are queries,
-    // writes are mutations, and the areas partition the curated field set.
+    // GraphQL fields and MCP tools share the same five powers.
     const powers = new Set(linear.operations.flatMap((op) => op.grants));
     expect([...powers].sort()).toEqual([
       "issues:read",
@@ -1275,6 +1277,11 @@ describe("cli facet (ADR 0058)", () => {
       "projects:write",
     ]);
     for (const op of linear.operations) {
+      if (op.match && "mcpTool" in op.match) {
+        expect(op.match.access).toBe(op.grants[0]!.endsWith(":write") ? "write" : "read");
+        expect(op.match.mcpTool).not.toContain("*");
+        continue;
+      }
       expect(op.match && isGraphqlMatch(op.match)).toBe(true);
       if (op.match && isGraphqlMatch(op.match)) {
         const write = op.grants[0]!.endsWith(":write");

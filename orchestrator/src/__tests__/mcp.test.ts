@@ -3,6 +3,7 @@ import {
   compileIntegrationPolicy,
   compileMcpIntegrations,
   connectorStatus,
+  connectorRegistry,
   parseConnector,
   type IntegrationGrantSelection,
 } from "../connectors/registry.ts";
@@ -117,4 +118,25 @@ test("invalid MCP definitions fail before compilation", () => {
     },
   ])
     expect(() => registry({ ...base, ...override })).toThrow();
+});
+
+test("built-in tools stay on their endpoint and respect the connection surface", () => {
+  const registry = connectorRegistry();
+  for (const surface of ["cli", "mcp", "both"] as const) {
+    const dd = [{ ...grant, provider: "datadog", operation: "profiling:read", surface }];
+    expect(compileIntegrationPolicy(dd, registry).mcp_injects).toHaveLength(24);
+    expect(compileMcpIntegrations(dd, registry).servers).toHaveLength(surface === "cli" ? 0 : 1);
+    const linear = [{ ...grant, provider: "linear", operation: "issues:read", surface }];
+    const policy = compileIntegrationPolicy(linear, registry);
+    expect(policy.injects.length > 0).toBe(surface !== "mcp");
+    for (const inject of policy.injects) expect(inject.hosts).toEqual(["api.linear.app"]);
+    const remote = policy.mcp_injects ?? [];
+    expect(remote.length > 0).toBe(surface !== "cli");
+    for (const inject of remote) {
+      expect(inject.hosts).toEqual(["mcp.linear.app"]);
+      expect(inject.path_globs).toEqual(["/mcp"]);
+      expect(["list_issues", "get_issue", "list_comments"]).toContain(inject.mcp_tool ?? "");
+      expect(inject.header_name).toBe("Authorization");
+    }
+  }
 });
