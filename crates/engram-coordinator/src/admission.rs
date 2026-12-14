@@ -60,13 +60,15 @@ pub(crate) fn validate_create(
             "credential providers are unavailable".into(),
         ));
     }
-    if req.integration_policy.as_ref().is_some_and(|p| {
-        !p.gates.is_empty()
-            || !p.mcp_injects.is_empty()
-            || p.observes
-                .iter()
-                .any(|o| !o.mcp_tool.is_empty() || o.success_no_mcp_error)
-    }) {
+    if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1")
+        && req.integration_policy.as_ref().is_some_and(|p| {
+            !p.gates.is_empty()
+                || !p.mcp_injects.is_empty()
+                || p.observes
+                    .iter()
+                    .any(|o| !o.mcp_tool.is_empty() || o.success_no_mcp_error)
+        })
+    {
         return Err(ApiError::BadRequest("MCP policies are unavailable".into()));
     }
     validate_policy(req.integration_policy.as_ref())

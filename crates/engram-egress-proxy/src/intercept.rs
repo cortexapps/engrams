@@ -32,6 +32,7 @@ use crate::cert_mint::CertMint;
 use crate::google_denylist;
 use crate::graphql::{self, ParsedGraphql};
 use crate::inject;
+use crate::mcp;
 use crate::observe::{self, ObserveSink};
 use crate::registry::{InjectEntry, InjectRefresher, ObserveEntry, SecretEntry};
 use crate::replayed::Replayed;
@@ -66,6 +67,7 @@ const GRAPHQL_NOT_PERMITTED: &str = "operation not permitted by integration poli
 
 #[derive(Debug)]
 pub enum InterceptError {
+    McpToolDenied(String),
     Io(std::io::Error),
     Tls(rustls::Error),
     H2(h2::Error),
@@ -133,6 +135,7 @@ impl std::fmt::Display for InterceptError {
             Self::Violation { placeholder } => {
                 write!(f, "placeholder leak: {placeholder} sent to disallowed host")
             }
+            Self::McpToolDenied(name) => write!(f, "MCP tool {name} is not permitted"),
             Self::RequestRejected { method, path } => {
                 write!(f, "request rejected by integration policy: {method} {path}")
             }
@@ -274,6 +277,7 @@ impl rustls::server::ResolvesServerCert for SniResolver {
 /// protocol and miss the other. They used to carry two hand-copied versions of
 /// the gate, which is how HTTP/2 kept its own drift.
 pub struct StreamContext<'a> {
+    pub gates: &'a [&'a crate::registry::GateEntry],
     pub sni: &'a str,
     pub port: u16,
     /// Secrets whose `allow` list covers this host, so their placeholders are
@@ -311,6 +315,7 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let StreamContext {
+        gates,
         sni,
         port,
         secrets,
@@ -366,6 +371,7 @@ where
             client_tls,
             upstream_tls,
             StreamContext {
+                gates,
                 sni,
                 port,
                 secrets,
@@ -380,6 +386,7 @@ where
         .await;
     }
     let context = StreamContext {
+        gates,
         sni,
         port,
         secrets,
@@ -421,7 +428,33 @@ where
         // reaches upstream. `gh` (and standard GraphQL clients) send a
         // Content-Length'd, identity-encoded JSON body — chunked/compressed
         // bodies are denied.
-        let parsed_graphql = if is_graphql_endpoint(injects, observes, &path) {
+        let mcp = if mcp_endpoint(&context, &path) {
+            let reject = || InterceptError::RequestRejected {
+                method: method.clone(),
+                path: path.clone(),
+            };
+            if !response_headers_are_inspectable(&prefix[..head_end]) {
+                return Err(reject());
+            }
+            let len = match request_body_framing(&prefix[..head_end]) {
+                RequestBodyFraming::ContentLength(n) if n <= mcp::REQUEST_LIMIT => n,
+                RequestBodyFraming::None if method != "POST" => 0,
+                _ => return Err(reject()),
+            };
+            read_to_content_length(&mut client_tls, &mut prefix, head_end + len, reject()).await?;
+            if prefix.len() != head_end + len {
+                return Err(reject());
+            }
+            Some(mcp::Request::parse(&method, &prefix[head_end..]).ok_or_else(reject)?)
+        } else {
+            None
+        };
+        let parsed_graphql = if mcp.is_none()
+            && (is_graphql_endpoint(injects, observes, &path)
+                || gates
+                    .iter()
+                    .any(|g| g.policy.graphql.is_some() && g.policy.path_matches(&path)))
+        {
             let head = std::str::from_utf8(&prefix[..head_end]).map_err(|_| {
                 InterceptError::GraphqlRejected {
                     reason: "non-utf8 headers",
@@ -448,11 +481,18 @@ where
         } else {
             None
         };
-        let plan = evaluate_stream(&context, &method, &path, parsed_graphql.as_ref()).await?;
-        Ok::<_, InterceptError>((parsed_graphql, plan))
+        let plan = evaluate_stream(
+            &context,
+            &method,
+            &path,
+            parsed_graphql.as_ref(),
+            mcp.as_ref(),
+        )
+        .await?;
+        Ok::<_, InterceptError>((parsed_graphql, mcp, plan))
     }
     .await;
-    let (parsed_graphql, plan) = match gated {
+    let (parsed_graphql, mcp, plan) = match gated {
         Ok(gated) => gated,
         Err(error) => {
             if let Some(status) = policy_denial_status(&error) {
@@ -464,6 +504,7 @@ where
         }
     };
     let StreamPlan {
+        filters,
         matched,
         firing,
         response_redactions,
@@ -479,6 +520,23 @@ where
     }
     prefix = substitute_request(&mut client_tls, prefix, sni, secrets).await?;
 
+    if let Some(mcp::Request::List(id)) = &mcp {
+        if !filters.is_empty() {
+            upstream_tls
+                .write_all(&observe::prepare_observed_request(prefix))
+                .await?;
+            upstream_tls.flush().await?;
+            let response =
+                filtered_h1_list(&mut upstream_tls, id, &filters, &response_redactions).await;
+            client_tls
+                .write_all(response.as_deref().unwrap_or(
+                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                ))
+                .await?;
+            client_tls.shutdown().await?;
+            return Ok(());
+        }
+    }
     if !firing.is_empty() {
         let sink = sink.expect("firing observes imply a sink");
         // Force identity encoding + a single, close-delimited response so the
@@ -495,10 +553,21 @@ where
             head_request,
         )
         .await?;
-        let parsed = observe::parse_response(&resp_buf);
+        let mut parsed = observe::parse_response(&resp_buf);
+        if let Some(mcp::Request::Call { id, .. }) = &mcp {
+            if let Some(p) = parsed.as_mut() {
+                let Some(result) = mcp::result(&p.body, id) else {
+                    return Ok(());
+                };
+                p.body = serde_json::to_vec(&result).unwrap_or_default();
+            }
+        }
         // The GraphQL request variables feed the entries' `$.vars.*` extractors
         // (mutation inputs the response won't echo); `None` for REST requests.
-        let gql_vars = parsed_graphql.as_ref().and_then(|p| p.variables.as_ref());
+        let gql_vars = match &mcp {
+            Some(mcp::Request::Call { arguments, .. }) => arguments.as_ref(),
+            _ => parsed_graphql.as_ref().and_then(|p| p.variables.as_ref()),
+        };
         for o in &firing {
             if let Some(asset) = observe::evaluate(o, parsed.as_ref(), &method, &path, gql_vars) {
                 sink(session_id, asset);
@@ -541,7 +610,9 @@ where
     // until it has the whole body would otherwise deadlock against a guest that
     // waits for the response before finishing its own write.
     let request = async {
-        let _ = tokio::io::copy(&mut client_read, &mut upstream_write).await;
+        if mcp.is_none() {
+            let _ = tokio::io::copy(&mut client_read, &mut upstream_write).await;
+        }
         let _ = upstream_write.shutdown().await;
     };
     // The response half keeps failing closed: it carries the redaction and the
@@ -559,8 +630,8 @@ where
 
 /// Cap on the streams one HTTP/2 connection may run at once.
 ///
-/// Each stream can buffer up to [`GRAPHQL_REQUEST_BODY_BUDGET`] of request body
-/// and [`OBSERVE_RESPONSE_BUDGET`] of tapped response, so the per-connection
+/// MCP list filtering bounds the largest response at [`mcp::LIST_LIMIT`].
+/// The concurrent stream count bounds the per-connection
 /// worst case is this number times those budgets. Without a cap that product is
 /// unbounded: a guest could open thousands of streams and hold half a gigabyte
 /// of host memory on one connection.
@@ -671,40 +742,77 @@ async fn process_h2_stream(
     }
 
     let (mut parts, mut request_body) = request.into_parts();
-    let (buffered_body, request_trailers, parsed_graphql) =
-        if is_graphql_endpoint(context.injects, context.observes, &path) {
-            match read_h2_body(&mut request_body, GRAPHQL_REQUEST_BODY_BUDGET).await {
-                Ok((body, trailers)) => {
-                    let parsed = match graphql::parse_request_body(&body) {
-                        Some(parsed) => parsed,
-                        None => {
-                            deny_h2(
-                                &mut respond,
-                                http::StatusCode::BAD_REQUEST,
-                                "The GraphQL request could not be parsed.",
-                            )?;
-                            return Ok(());
-                        }
-                    };
-                    (Some(body), trailers, Some(parsed))
-                }
-                Err(_) => {
-                    let stream = deny_h2(
-                        &mut respond,
-                        http::StatusCode::PAYLOAD_TOO_LARGE,
-                        "The GraphQL request body exceeds the inspection limit.",
-                    )?;
-                    finish_denied_h2(stream, request_body).await;
-                    return Ok(());
-                }
+    let mut mcp = None;
+    let (buffered_body, request_trailers, parsed_graphql) = if mcp_endpoint(context, &path) {
+        let body = read_h2_body(&mut request_body, mcp::REQUEST_LIMIT).await;
+        if let Ok((data, None)) = body {
+            if h2_response_is_inspectable(&parts.headers) {
+                mcp = mcp::Request::parse(&method, &data);
             }
+            if mcp.is_none() {
+                deny_h2(
+                    &mut respond,
+                    http::StatusCode::FORBIDDEN,
+                    "Invalid MCP request.",
+                )?;
+                return Ok(());
+            }
+            (Some(data), None, None)
         } else {
-            (None, None, None)
-        };
+            let stream = deny_h2(
+                &mut respond,
+                http::StatusCode::BAD_REQUEST,
+                "Invalid MCP body.",
+            )?;
+            finish_denied_h2(stream, request_body).await;
+            return Ok(());
+        }
+    } else if is_graphql_endpoint(context.injects, context.observes, &path)
+        || context
+            .gates
+            .iter()
+            .any(|g| g.policy.graphql.is_some() && g.policy.path_matches(&path))
+    {
+        match read_h2_body(&mut request_body, GRAPHQL_REQUEST_BODY_BUDGET).await {
+            Ok((body, trailers)) => {
+                let parsed = match graphql::parse_request_body(&body) {
+                    Some(parsed) => parsed,
+                    None => {
+                        deny_h2(
+                            &mut respond,
+                            http::StatusCode::BAD_REQUEST,
+                            "The GraphQL request could not be parsed.",
+                        )?;
+                        return Ok(());
+                    }
+                };
+                (Some(body), trailers, Some(parsed))
+            }
+            Err(_) => {
+                let stream = deny_h2(
+                    &mut respond,
+                    http::StatusCode::PAYLOAD_TOO_LARGE,
+                    "The GraphQL request body exceeds the inspection limit.",
+                )?;
+                finish_denied_h2(stream, request_body).await;
+                return Ok(());
+            }
+        }
+    } else {
+        (None, None, None)
+    };
 
     // The SAME gate the HTTP/1 adapter runs. Both used to carry a hand-copied
     // version, so a policy change could reach one protocol and miss the other.
-    let plan = match evaluate_stream(context, &method, &path, parsed_graphql.as_ref()).await {
+    let plan = match evaluate_stream(
+        context,
+        &method,
+        &path,
+        parsed_graphql.as_ref(),
+        mcp.as_ref(),
+    )
+    .await
+    {
         Ok(plan) => plan,
         Err(error) => {
             let status = policy_denial_status(&error).unwrap_or(http::StatusCode::FORBIDDEN);
@@ -714,6 +822,7 @@ async fn process_h2_stream(
         }
     };
     let StreamPlan {
+        filters,
         matched,
         firing,
         response_redactions,
@@ -731,7 +840,7 @@ async fn process_h2_stream(
         parts.headers.remove(header);
     }
     inject_h2_headers(&mut parts.headers, &matched)?;
-    if !response_redactions.is_empty() || !firing.is_empty() {
+    if !response_redactions.is_empty() || !firing.is_empty() || !filters.is_empty() {
         // The proxy reads the response, so it asks for it unencoded; with no
         // `accept-encoding` an upstream may choose any encoding.
         parts.headers.insert(
@@ -818,7 +927,7 @@ async fn process_h2_stream(
         let response = response.await?;
         let status = response.status().as_u16();
         let (mut response_parts, mut response_body) = response.into_parts();
-        if (!response_redactions.is_empty() || !firing.is_empty())
+        if (!response_redactions.is_empty() || !firing.is_empty() || !filters.is_empty())
             && !h2_response_is_inspectable(&response_parts.headers)
         {
             deny_h2(
@@ -829,6 +938,43 @@ async fn process_h2_stream(
             return Ok(());
         }
         redact_h2_headers(&mut response_parts.headers, &response_redactions);
+        if let Some(mcp::Request::List(id)) = &mcp {
+            if !filters.is_empty() {
+                if status == 404 {
+                    deny_h2(
+                        &mut respond,
+                        http::StatusCode::NOT_FOUND,
+                        "MCP session expired.",
+                    )?;
+                    return Ok(());
+                }
+                let mime = response_parts
+                    .headers
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                let body = read_h2_body(&mut response_body, mcp::LIST_LIMIT)
+                    .await
+                    .ok()
+                    .and_then(|(bytes, _)| mcp::filter(&bytes, mime, id, &filters));
+                let Some(mut body) = body else {
+                    deny_h2(
+                        &mut respond,
+                        http::StatusCode::BAD_GATEWAY,
+                        "Cannot filter MCP tools.",
+                    )?;
+                    return Ok(());
+                };
+                redact_bytes(&mut body, &response_redactions);
+                response_parts
+                    .headers
+                    .insert(http::header::CONTENT_LENGTH, body.len().into());
+                let mut stream =
+                    respond.send_response(http::Response::from_parts(response_parts, ()), false)?;
+                send_h2_data(&mut stream, body.into(), true).await?;
+                return Ok(());
+            }
+        }
         let response_end = response_body.is_end_stream();
         let mut client_body =
             respond.send_response(http::Response::from_parts(response_parts, ()), response_end)?;
@@ -869,13 +1015,20 @@ async fn process_h2_stream(
         }
 
         if let Some(sink) = context.sink {
+            if let Some(mcp::Request::Call { id, .. }) = &mcp {
+                let Some(result) = mcp::result(&observed_body, id) else {
+                    return Ok(());
+                };
+                observed_body = serde_json::to_vec(&result).unwrap_or_default();
+            }
             let parsed = observe::ParsedResponse {
                 status,
                 body: observed_body,
             };
-            let variables = parsed_graphql
-                .as_ref()
-                .and_then(|document| document.variables.as_ref());
+            let variables = match &mcp {
+                Some(mcp::Request::Call { arguments, .. }) => arguments.as_ref(),
+                _ => parsed_graphql.as_ref().and_then(|p| p.variables.as_ref()),
+            };
             for entry in &firing {
                 if let Some(asset) =
                     observe::evaluate(entry, Some(&parsed), &method, &path, variables)
@@ -896,6 +1049,7 @@ async fn process_h2_stream(
 struct StreamPlan<'a> {
     /// Injections whose credential this request may carry.
     matched: Vec<&'a InjectEntry>,
+    filters: Vec<&'a str>,
     /// Observe specs whose request shape matched AND for which a sink exists.
     firing: Vec<&'a ObserveEntry>,
     /// Every host-side credential this request can send, which the response
@@ -915,8 +1069,23 @@ fn deny_credential_operation(sni: &str, method: &str, path: &str) -> Result<(), 
     Ok(())
 }
 
-/// ADR 0059: is this request going to a declared GraphQL endpoint? Only then is
-/// the body buffered and parsed; a REST host keeps the header-only early stop.
+/// Reserve the entire endpoint path for MCP. A changed query must not fall
+/// through to an overlapping HTTP rule.
+fn mcp_endpoint(context: &StreamContext<'_>, path: &str) -> bool {
+    context
+        .injects
+        .iter()
+        .map(|i| &i.policy)
+        .chain(context.gates.iter().map(|g| &g.policy))
+        .chain(context.observes.iter().map(|o| &o.policy))
+        .any(|p| {
+            p.mcp_tool.is_some()
+                && p.path_globs
+                    .iter()
+                    .any(|endpoint| path_without_query(endpoint) == path_without_query(path))
+        })
+}
+
 fn is_graphql_endpoint(injects: &[&InjectEntry], observes: &[&ObserveEntry], path: &str) -> bool {
     injects
         .iter()
@@ -938,8 +1107,82 @@ async fn evaluate_stream<'a>(
     method: &str,
     path: &str,
     parsed_graphql: Option<&ParsedGraphql>,
+    mcp: Option<&mcp::Request>,
 ) -> Result<StreamPlan<'a>, InterceptError> {
-    let matched: Vec<&'a InjectEntry> = if context.injects.is_empty() {
+    let denied = || InterceptError::RequestRejected {
+        method: method.to_owned(),
+        path: path.to_owned(),
+    };
+    let mut filters = vec![];
+    let matched: Vec<&'a InjectEntry> = if let Some(req) = mcp {
+        if !context.secrets.is_empty()
+            || context.port != 443
+            || !crate::registry::path_is_unambiguous(path)
+        {
+            return Err(denied());
+        }
+        let mut matches = vec![];
+        let mut public = false;
+        for g in context.gates {
+            if g.policy.path_matches(path) {
+                let pattern = g.policy.mcp_tool.as_deref().ok_or_else(denied)?;
+                public = true;
+                if req.permits(pattern) {
+                    filters.push(pattern);
+                }
+            }
+        }
+        for i in context.injects {
+            if i.policy.path_matches(path) {
+                if public {
+                    return Err(denied());
+                }
+                let pattern = i.policy.mcp_tool.as_deref().ok_or_else(denied)?;
+                if req.permits(pattern) {
+                    filters.push(pattern);
+                    matches.push(*i);
+                }
+            }
+        }
+        if filters.is_empty() {
+            if let mcp::Request::Call { name, .. } = req {
+                return Err(InterceptError::McpToolDenied(name.clone()));
+            }
+            return Err(denied());
+        }
+        if !matches!(req, mcp::Request::List(_)) || filters.contains(&"*") {
+            filters.clear()
+        }
+        matches
+    } else if context.gates.iter().any(|g| g.policy.path_matches(path)) {
+        if context.injects.iter().any(|i| i.policy.path_matches(path)) {
+            return Err(denied());
+        }
+        let mut rules = context
+            .gates
+            .iter()
+            .map(|g| &g.policy)
+            .filter(|p| p.mcp_tool.is_none() && p.allows(method, path));
+        let allowed = if let Some(doc) = parsed_graphql {
+            !doc.top_level.is_empty()
+                && doc.top_level.iter().all(|(op, field)| {
+                    rules
+                        .clone()
+                        .any(|p| p.graphql.as_ref().is_some_and(|m| m.matches(*op, field)))
+                })
+        } else {
+            rules.any(|p| p.graphql.is_none())
+        };
+        if !allowed {
+            return Err(denied());
+        }
+        vec![]
+    } else if context.injects.is_empty()
+        && (!context.gates.is_empty()
+            || context.observes.iter().any(|o| o.policy.mcp_tool.is_some()))
+    {
+        return Err(denied());
+    } else if context.injects.is_empty() {
         Vec::new()
     } else if let Some(document) = parsed_graphql {
         gate_graphql_injects(context.injects, method, path, document).ok_or(
@@ -952,7 +1195,11 @@ async fn evaluate_stream<'a>(
             .injects
             .iter()
             .copied()
-            .filter(|entry| entry.policy.graphql.is_none() && entry.policy.allows(method, path))
+            .filter(|entry| {
+                entry.policy.mcp_tool.is_none()
+                    && entry.policy.graphql.is_none()
+                    && entry.policy.allows(method, path)
+            })
             .collect();
         if matched.is_empty() {
             return Err(InterceptError::RequestRejected {
@@ -993,18 +1240,22 @@ async fn evaluate_stream<'a>(
             .observes
             .iter()
             .copied()
-            .filter(|entry| match (&entry.policy.graphql, parsed_graphql) {
-                (Some(matcher), Some(document)) => {
-                    entry.policy.method_matches(method)
-                        && entry.policy.path_matches(path)
-                        && document
-                            .top_level
-                            .iter()
-                            .any(|(operation, field)| matcher.matches(*operation, field))
+            .filter(|entry| {
+                let rule = &entry.policy;
+                if let Some(req) = mcp {
+                    return matches!(req, mcp::Request::Call { name, .. }
+                        if rule.mcp_tool.as_ref() == Some(name) && rule.path_matches(path));
                 }
-                (None, _) => entry.policy.allows(method, path),
-                // A GraphQL observe spec never fires on a non-GraphQL request.
-                (Some(_), None) => false,
+                if rule.mcp_tool.is_some() || !rule.allows(method, path) {
+                    return false;
+                }
+                rule.graphql.as_ref().is_none_or(|matcher| {
+                    parsed_graphql.is_some_and(|doc| {
+                        doc.top_level
+                            .iter()
+                            .any(|(op, field)| matcher.matches(*op, field))
+                    })
+                })
             })
             .collect()
     };
@@ -1035,6 +1286,7 @@ async fn evaluate_stream<'a>(
     );
 
     Ok(StreamPlan {
+        filters,
         response_redactions: response_redactions(context.sni, context.secrets, &matched),
         matched,
         firing,
@@ -1047,7 +1299,8 @@ async fn evaluate_stream<'a>(
 /// a synthesized success, so a client cannot read it as a 2xx.
 fn policy_denial_status(error: &InterceptError) -> Option<http::StatusCode> {
     match error {
-        InterceptError::RequestRejected { .. }
+        InterceptError::McpToolDenied(_)
+        | InterceptError::RequestRejected { .. }
         | InterceptError::CredentialRequestRejected { .. } => Some(http::StatusCode::FORBIDDEN),
         InterceptError::GraphqlRejected { .. } => Some(http::StatusCode::BAD_REQUEST),
         InterceptError::CredentialUnavailable { .. } => Some(http::StatusCode::SERVICE_UNAVAILABLE),
@@ -2185,6 +2438,68 @@ fn response_headers_are_inspectable(headers: &[u8]) -> bool {
     })
 }
 
+async fn filtered_h1_list<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    id: &serde_json::Value,
+    patterns: &[&str],
+    needles: &[Vec<u8>],
+) -> Option<Vec<u8>> {
+    let mut raw = read_response_prefix(reader).await.ok()?;
+    let end = head_end_of(&raw)?;
+    if !response_headers_are_inspectable(&raw[..end]) {
+        return None;
+    }
+    let mut framing = Http1ResponseFraming::new(false);
+    framing.classify(&raw, &mut vec![]);
+    let mut chunk = [0u8; 8192];
+    while !framing.is_complete() {
+        let n = reader.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            if !matches!(framing.state, Http1ResponseState::CloseDelimited) {
+                return None;
+            }
+            break;
+        }
+        if raw.len() + n > end + mcp::LIST_LIMIT {
+            return None;
+        }
+        framing.classify(&chunk[..n], &mut vec![]);
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let mut out = vec![];
+    let mut head = std::str::from_utf8(&raw[..end - 4]).ok()?.split("\r\n");
+    let mut mime = None;
+    out.extend_from_slice(head.next()?.as_bytes());
+    for line in head {
+        let (name, value) = line.split_once(':')?;
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" | "transfer-encoding" | "connection" | "trailer" => continue,
+            "content-type" if mime.replace(value.trim()).is_some() => return None,
+            _ => {}
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(line.as_bytes());
+    }
+    let parsed = observe::parse_response(&raw)?;
+    // Clients must see 404 to initialize a new session.
+    let mut body = if parsed.status == 404 {
+        vec![]
+    } else {
+        mcp::filter(&parsed.body, mime?, id, patterns)?
+    };
+    redact_bytes(&mut out, needles);
+    redact_bytes(&mut body, needles);
+    out.extend_from_slice(
+        format!(
+            "\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    out.extend(body);
+    Some(out)
+}
+
 async fn read_response_prefix<R>(reader: &mut R) -> std::io::Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
@@ -2798,6 +3113,7 @@ mod hardening_tests {
             cred: RefreshableCred::new("test-token".into(), None),
         };
         let gated = StreamContext {
+            gates: &[],
             sni: "api.example",
             port: 443,
             secrets: &[],
@@ -2816,14 +3132,16 @@ mod hardening_tests {
         ] {
             assert!(
                 matches!(
-                    evaluate_stream(&gated, "GET", path, None).await,
+                    evaluate_stream(&gated, "GET", path, None, None).await,
                     Err(InterceptError::RequestRejected { .. })
                 ),
                 "{path}"
             );
         }
         for path in ["/allowed/item?query=%2f", "/allowed/group%2Fproject"] {
-            let plan = evaluate_stream(&gated, "GET", path, None).await.unwrap();
+            let plan = evaluate_stream(&gated, "GET", path, None, None)
+                .await
+                .unwrap();
             assert_eq!(plan.matched.len(), 1, "{path}");
         }
         // A host without injections has no path policy to bypass.
@@ -2831,7 +3149,7 @@ mod hardening_tests {
             injects: &[],
             ..gated
         };
-        let plan = evaluate_stream(&ungated, "GET", "/a//b/../c", None)
+        let plan = evaluate_stream(&ungated, "GET", "/a//b/../c", None, None)
             .await
             .unwrap();
         assert!(plan.matched.is_empty());
@@ -2967,6 +3285,81 @@ mod hardening_tests {
     }
 
     #[tokio::test]
+    async fn h2_public_mcp_filters_sse_and_denies_ungranted_calls() {
+        let (guest, down) = tokio::io::duplex(65536);
+        let (up, server) = tokio::io::duplex(65536);
+        let proxy = tokio::spawn(async move {
+            let gate = crate::registry::GateEntry {
+                allow: HostList::from_manifest(&["api.example".into()], &[]).unwrap(),
+                policy: RequestPolicy {
+                    mcp_tool: Some("read_*".into()),
+                    path_globs: vec!["/mcp".into()],
+                    ..Default::default()
+                },
+            };
+            run_h2(
+                down,
+                up,
+                StreamContext {
+                    sni: "api.example",
+                    port: 443,
+                    secrets: &[],
+                    injects: &[],
+                    observes: &[],
+                    gates: &[&gate],
+                    foreign_placeholders: &[],
+                    session_id: SessionId::new(),
+                    sink: None,
+                    refresher: None,
+                },
+            )
+            .await
+        });
+        let upstream = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server).await.unwrap();
+            while let Some(Ok((request, mut send))) = server.accept().await {
+                assert!(!request.headers().contains_key("authorization"));
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(())
+                    .unwrap();
+                let mut body = send.send_response(response, false).unwrap();
+                body.send_data(bytes::Bytes::from_static(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"read_one\"},{\"name\":\"delete\"}]}}\n\n"),true).unwrap();
+            }
+        });
+        let (mut guest, conn) = h2::client::handshake(guest).await.unwrap();
+        let connection = tokio::spawn(conn);
+        for (payload, status) in [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete"}}"#,
+                403,
+            ),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 200),
+        ] {
+            let req = http::Request::post("https://api.example/mcp")
+                .body(())
+                .unwrap();
+            let (response, mut body) = guest.send_request(req, false).unwrap();
+            body.send_data(bytes::Bytes::from_static(payload.as_bytes()), true)
+                .unwrap();
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), status);
+            if status == 200 {
+                let (data, _) = read_h2_body(&mut response.into_body(), 4096).await.unwrap();
+                let text = String::from_utf8(data).unwrap();
+                assert!(text.contains("read_one") && !text.contains("delete"));
+            }
+        }
+        connection.abort();
+        upstream.abort();
+        proxy.abort();
+    }
+
+    #[tokio::test]
     async fn h2_denial_and_slow_stream_do_not_block_an_allowed_stream() {
         let (guest_io, proxy_guest_io) = tokio::io::duplex(64 * 1024);
         let (proxy_upstream_io, upstream_io) = tokio::io::duplex(64 * 1024);
@@ -2984,6 +3377,7 @@ mod hardening_tests {
                 header_template: "Bearer {}".into(),
                 allow: HostList::from_manifest(&["api.example".into()], &[]).unwrap(),
                 policy: RequestPolicy {
+                    mcp_tool: None,
                     methods: vec!["POST".into()],
                     path_globs: vec!["/slow".into(), "/fast".into()],
                     graphql: None,
@@ -2996,6 +3390,7 @@ mod hardening_tests {
                 proxy_guest_io,
                 proxy_upstream_io,
                 StreamContext {
+                    gates: &[],
                     sni: "api.example",
                     port: 443,
                     secrets: &[&secret],
@@ -3150,6 +3545,7 @@ mod hardening_tests {
                 proxy_guest_io,
                 proxy_upstream_io,
                 StreamContext {
+                    gates: &[],
                     sni: "git.example.test",
                     port: 443,
                     secrets: &[],

@@ -226,7 +226,9 @@ fn dechunk(mut input: &[u8]) -> Vec<u8> {
             break; // last chunk
         }
         let data_start = crlf + 2;
-        let data_end = data_start + size;
+        let Some(data_end) = data_start.checked_add(size) else {
+            break;
+        };
         if data_end > input.len() {
             // Truncated — take what we have and stop.
             out.extend_from_slice(&input[data_start..]);
@@ -413,7 +415,10 @@ fn extract(
         "req.path" => return Some(Value::String(req_path.to_string())),
         _ => {}
     }
-    let (root, dotted) = if let Some(p) = rest.strip_prefix("vars") {
+    let (root, dotted) = if let Some(p) = rest
+        .strip_prefix("vars")
+        .or_else(|| rest.strip_prefix("args"))
+    {
         (gql_vars?, p)
     } else {
         (body?, rest.strip_prefix("resp")?)
@@ -449,6 +454,9 @@ pub fn evaluate(
     let mut data = Map::new();
     let mut fetchable_url = None;
 
+    if entry.success == SuccessRule::NoMcpToolError && parsed.is_none() {
+        return None;
+    }
     match parsed {
         Some(resp) => {
             if !entry.success.satisfied_by(resp.status) {
@@ -532,6 +540,7 @@ mod tests {
         ObserveEntry {
             allow: HostList::from_manifest(&["api.github.com".into()], &[]).unwrap(),
             policy: RequestPolicy {
+                mcp_tool: None,
                 methods: vec!["POST".into()],
                 path_globs: vec!["/repos/*/issues".into()],
                 graphql: None,
