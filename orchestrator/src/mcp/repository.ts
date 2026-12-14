@@ -5,6 +5,7 @@ import { getDb } from "../db/client.ts";
 import { integrationConnection as connection, mcpCatalog as catalog } from "../db/schema.ts";
 import { assertSchemaShape, reviewCatalog } from "./catalog.ts";
 import { canonicalDigest, canonicalJson } from "./hash.ts";
+import { validateMcpConfig } from "./config.ts";
 import { MCP_LIMITS } from "./limits.ts";
 import type { McpConnectionState, McpDiscoveredTool } from "./types.ts";
 
@@ -150,6 +151,11 @@ export function makeMcpRepository(db = getDb()) {
           draft.credentialIdentity !== row.credentialIdentity
         )
           throw new Error("stale catalog revision or discovery");
+        if (
+          validateMcpConfig(row.config).auth.kind === "none" &&
+          tools.some((tool) => tool.enabled && tool.classification !== "read")
+        )
+          throw Error("Anonymous MCP connections permit only read tools");
         const originals = new Map(draft.tools.map((t) => [t.upstreamName, t]));
         for (const t of tools) {
           const original = originals.get(t.upstreamName);

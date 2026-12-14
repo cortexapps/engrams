@@ -35,7 +35,11 @@ export async function seedReviewConnectionAuthority(id: string, db = getDb(), no
 }
 
 /** The stored binding and policy are test fixtures. No host ACK or VM enforcement is claimed. */
-export async function reviewFixture(documents: Record<string, unknown>[] = [], toolCount = 1) {
+export async function reviewFixture(
+  documents: Record<string, unknown>[] = [],
+  toolCount = 1,
+  anonymous = false,
+) {
   const profileId = crypto.randomUUID();
   const db = getDb(),
     actorId = crypto.randomUUID(),
@@ -65,7 +69,9 @@ export async function reviewFixture(documents: Record<string, unknown>[] = [], t
   const config = {
     endpoint: "https://tools.example.test/mcp",
     zone: "public",
-    auth: { kind: "api_key" as const, secretRef: "mcp.test.key" },
+    auth: anonymous
+      ? { kind: "none" as const }
+      : { kind: "api_key" as const, secretRef: "mcp.test.key" },
   };
   const connection = await connections.create({
     alias: `test-${crypto.randomUUID()}`,
@@ -73,11 +79,11 @@ export async function reviewFixture(documents: Record<string, unknown>[] = [], t
     displayName: "Test tools",
     config,
   });
-  await seedReviewConnectionAuthority(connection.id, db, now);
+  if (!anonymous) await seedReviewConnectionAuthority(connection.id, db, now);
   const current = (await connections.get(connection.id))!;
   const tool = {
-    upstreamName: "Write.Record",
-    description: "Write a record",
+    upstreamName: anonymous ? "Lookup.Record" : "Write.Record",
+    description: anonymous ? "Find a record" : "Write a record",
     inputSchema: { type: "object" },
   };
   const tools = Array.from({ length: toolCount }, (_, i) => ({
@@ -89,7 +95,7 @@ export async function reviewFixture(documents: Record<string, unknown>[] = [], t
     connection.id,
     draft.id,
     0,
-    tools.map((tool) => ({ ...tool, classification: "write", enabled: true })),
+    tools.map((tool) => ({ ...tool, classification: anonymous ? "read" : "write", enabled: true })),
     publisherId,
     now,
   );
@@ -101,7 +107,7 @@ export async function reviewFixture(documents: Record<string, unknown>[] = [], t
     credentialScope: "org" as const,
     mcp: {
       upstreamName: tool.upstreamName,
-      automationWrite: true,
+      automationWrite: !anonymous,
       unrestricted: documents.length === 0,
       argumentConstraintDocuments: documents,
     },
@@ -135,7 +141,6 @@ export async function reviewFixture(documents: Record<string, unknown>[] = [], t
       },
     ],
   };
-  // The repository published this catalog as reviewed, with explicit write classification.
   const { reviewCatalog } = await import("../mcp/catalog.ts");
   const snapshot = compileSessionBindings({
     launchPolicy: { profileId: authority.profileId, integrationGrants: grants },
@@ -208,7 +213,7 @@ export async function reviewFixture(documents: Record<string, unknown>[] = [], t
     upstreamName: tool.upstreamName,
     configRevision: 1,
     authGeneration: current.mcp!.authGeneration,
-    classification: "write" as const,
+    classification: bound.tool.classification,
     deadline: new Date(now.getTime() + 600_000),
   };
   return {

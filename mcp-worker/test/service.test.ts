@@ -116,6 +116,56 @@ test("mTLS RPC binds boot, policy, payload and lease; each intent is single use"
     403,
   );
 });
+test("anonymous operations reject writes, credentials and implicit downgrades before DNS", async (t) => {
+  const tls = await workerTls();
+  let lookups = 0;
+  const worker = createWorker({
+    zone: zone(),
+    tls,
+    callers: [{ fingerprint: tls.fingerprint, role: "orchestrator" }],
+    enabled: true,
+    network: {
+      async resolve() {
+        lookups++;
+        return [];
+      },
+      request() {
+        throw Error("unexpected request");
+      },
+    },
+  });
+  const port = await worker.listen(0, "127.0.0.1");
+  t.after(() => worker.close());
+  const endpoint = "https://tools.example/mcp";
+  const anonymous = "none:" + "a".repeat(64);
+  const discover = envelope(worker.identity, { kind: "discover", endpoint });
+  const leaked = envelope(worker.identity, {
+    kind: "discover",
+    endpoint,
+    credential: { header: "authorization", value: "Bearer private" },
+  });
+  leaked.intent.credentialIdentity = anonymous;
+  const write = envelope(worker.identity, {
+    kind: "execute",
+    endpoint,
+    tool: "save",
+    inputSchema: {},
+    arguments: {},
+    argumentConstraintDocuments: [],
+    classification: "write",
+  });
+  write.intent.credentialIdentity = anonymous;
+  write.intent.scope = {
+    kind: "execution",
+    sessionId: "session",
+    runId: "run",
+    toolCallId: "call",
+    bindingHash: "d".repeat(64),
+  };
+  for (const req of [discover, leaked, write])
+    assert.equal((await localRpc(port, tls, "/rpc", req)).status, 403);
+  assert.equal(lookups, 0);
+});
 test("disabled worker and unknown client identity cannot dispatch", async (t) => {
   const tls = await workerTls();
   const disabled = createWorker({

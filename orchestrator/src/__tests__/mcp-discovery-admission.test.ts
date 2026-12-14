@@ -16,6 +16,7 @@ import { statusMetadata } from "../mcp/credential-store.ts";
 import { makeMcpDiscoveryAdmission } from "../mcp/discovery-admission.ts";
 import type { AdmittedCredentialOperation } from "../mcp/credential-broker.ts";
 import { makeCredentialBroker } from "../mcp/credential-broker.ts";
+import { anonymousIdentity } from "../mcp/config.ts";
 import { canonicalDigest } from "../mcp/hash.ts";
 import { verifyMcpTestDatabases } from "./helpers/mcp-test-isolation.ts";
 
@@ -404,6 +405,45 @@ test("administrative schema admission is credential-free, one-use, bounded and e
       new Date(intent.expiresAt),
     );
     await f.admission.finish(f.input.requestId, discovery.id, f.now);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("anonymous discovery requires current anonymous authority and a live human administrator", async () => {
+  const f = await fixture();
+  try {
+    const { connectionId, actorId, configRevision, authGeneration } = f.input;
+    const config = {
+      zone: f.identity.zoneId,
+      endpoint: f.input.destination,
+      auth: { kind: "none" as const },
+    };
+    const credentialIdentity = anonymousIdentity(
+      connectionId,
+      config,
+      configRevision,
+      authGeneration,
+    );
+    const input = { ...f.input, credentialIdentity };
+    const target = eq(schema.integrationConnection.id, connectionId);
+    await f.db
+      .update(schema.integrationConnection)
+      .set({ config, credentialIdentity })
+      .where(target);
+    await expect(f.admission.reserve(input, f.now)).rejects.toThrow();
+    await f.db.update(schema.integrationConnection).set({ mcpCredential: {} }).where(target);
+    const intent = await f.admission.reserve(input, f.now);
+    await f.admission.beginDispatch(input.requestId, intent.id, f.now);
+    const op = { ...f.operation(intent), status: null, authGeneration };
+    await f.admission.assertAdmitted(op, f.now);
+    await expect(f.admission.assertAdmitted(f.operation(intent), f.now)).rejects.toThrow();
+    await f.db.update(schema.user).set({ role: "user" }).where(eq(schema.user.id, actorId));
+    await expect(f.admission.assertAdmitted(op, f.now)).rejects.toThrow();
+    await f.db.update(schema.user).set({ role: "admin" }).where(eq(schema.user.id, actorId));
+    await f.db.update(schema.integrationConnection).set({ revoked: true }).where(target);
+    await expect(f.admission.assertAdmitted(op, f.now)).rejects.toThrow();
+    await f.admission.finish(input.requestId, intent.id, f.now);
   } finally {
     await f.cleanup();
   }

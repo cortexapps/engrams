@@ -131,8 +131,10 @@ export function McpConnections({ setup }: { setup: GetMcpSetupResponse }) {
             >
               <option value="api_key">API key</option>
               <option value="oauth">OAuth</option>
+              <option value="none">Public (no authentication)</option>
             </select>
           </label>
+          {kind === "none" && <PublicAccessNote />}
           {kind === "oauth" && (
             <>
               <label className="text-sm">
@@ -181,6 +183,14 @@ export function McpConnections({ setup }: { setup: GetMcpSetupResponse }) {
   );
 }
 
+function PublicAccessNote() {
+  return (
+    <p className="text-xs text-muted-foreground">
+      This connection sends no credentials. You can enable read tools only.
+    </p>
+  );
+}
+
 function McpConnection({
   connection,
   setup,
@@ -205,6 +215,14 @@ function McpConnection({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const current = status.data?.current?.connection ?? connection;
+  const isPublic = current.mcp?.authKind === "none";
+  const credential = status.isError ? undefined : status.data?.current?.credential;
+  const policyBlocked =
+    credential?.status === "stale_policy" || credential?.status === "policy_unavailable";
+  const statusLabel =
+    credential?.status === "stale_policy"
+      ? "authorization required"
+      : credential?.status.replaceAll("_", " ") || "unavailable";
   async function refreshConnection() {
     await Promise.all([status.refetch(), refresh()]);
   }
@@ -254,13 +272,34 @@ function McpConnection({
         {current.mcp?.zone} · {current.mcp?.endpoint} · {current.enabled ? "Enabled" : "Disabled"}
       </p>
       <p className="text-xs">
-        Credential: {status.data?.current?.credential?.status ?? "unavailable"}{" "}
-        {status.data?.current?.credential?.reference ?? ""}
+        {isPublic ? "Public (no authentication)" : "Credential"} · {statusLabel}{" "}
+        {credential?.reference}
       </p>
+      {credential?.status === "stale_policy" && (
+        <p role="alert" className="text-sm">
+          The worker policy changed.{" "}
+          {current.mcp?.authKind === "api_key"
+            ? "Enter your API key again and select Save key."
+            : "Select Authorize to sign in again."}{" "}
+          Then discover the tools again.
+        </p>
+      )}
+      {credential?.status === "policy_unavailable" && (
+        <p role="alert" className="text-sm">
+          The worker policy is unavailable. Check that the endpoint is still approved and reload
+          this page.
+        </p>
+      )}
+      {isPublic && credential?.status === "disconnected" && (
+        <p className="text-sm">
+          {status.data?.transitionPending && "Recover the interrupted change first. "}
+          Edit and save the connection to restore public access.
+        </p>
+      )}
       {!setup.enabled && (
         <p className="text-xs text-muted-foreground">New external tool dispatch is disabled.</p>
       )}
-      {!setup.recoveryAvailable && (
+      {!setup.recoveryAvailable && (!isPublic || status.data?.transitionPending) && (
         <p className="text-xs text-muted-foreground">Credential recovery is unavailable.</p>
       )}
       {!editing ? (
@@ -337,8 +376,10 @@ function McpConnection({
             >
               <option value="api_key">API key</option>
               <option value="oauth">OAuth</option>
+              <option value="none">Public (no authentication)</option>
             </select>
           </label>
+          {editKind === "none" && <PublicAccessNote />}
           {editKind === "oauth" && (
             <>
               <label>
@@ -510,32 +551,40 @@ function McpConnection({
         </>
       )}
       <div className="flex flex-wrap gap-2">
+        {(!isPublic || status.data?.transitionPending) && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy || !setup.recoveryAvailable}
+            onClick={() =>
+              void run(() =>
+                client
+                  .recoverMcpCredential(request)
+                  .then(() => clearMcpFlowForConnection(sessionStorage, current.id)),
+              )
+            }
+          >
+            Recover
+          </Button>
+        )}
+        {!isPublic && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy || !setup.recoveryAvailable}
+            onClick={() => void run(() => client.disconnectMcp(request))}
+          >
+            Disconnect
+          </Button>
+        )}
         <Button
           size="sm"
           variant="outline"
-          disabled={busy || !setup.recoveryAvailable}
-          onClick={() =>
-            void run(() =>
-              client
-                .recoverMcpCredential(request)
-                .then(() => clearMcpFlowForConnection(sessionStorage, current.id)),
-            )
+          disabled={
+            busy ||
+            !setup.enabled ||
+            (!current.enabled && (!setup.discoveryAvailable || policyBlocked))
           }
-        >
-          Recover
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy || !setup.recoveryAvailable}
-          onClick={() => void run(() => client.disconnectMcp(request))}
-        >
-          Disconnect
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy || !setup.enabled || (!current.enabled && !setup.discoveryAvailable)}
           onClick={() =>
             void run(() =>
               client.setConnectionEnabled({
@@ -588,30 +637,35 @@ function McpConnection({
         connectionId={current.id}
         revision={current.configRevision}
         authGeneration={current.authGeneration}
-        discoveryAvailable={setup.discoveryAvailable}
+        publicAccess={isPublic}
+        discoveryAvailable={setup.discoveryAvailable && !policyBlocked}
         refreshConnection={refreshConnection}
       />
-      <div className="text-xs text-muted-foreground">
-        If this tab has lost authorization context, recover the connection and clear this tab before
-        starting again.
-      </div>
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={busy}
-        onClick={() => {
-          try {
-            clearMcpFlow(sessionStorage);
-            setMessage(
-              "This tab's authorization context was cleared. Recover any pending connection before starting again.",
-            );
-          } catch {
-            setMessage("This tab could not clear authorization context.");
-          }
-        }}
-      >
-        Clear this tab's authorization context
-      </Button>
+      {current.mcp?.authKind === "oauth" && (
+        <>
+          <div className="text-xs text-muted-foreground">
+            If this tab has lost authorization context, recover the connection and clear this tab
+            before starting again.
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              try {
+                clearMcpFlow(sessionStorage);
+                setMessage(
+                  "This tab's authorization context was cleared. Recover any pending connection before starting again.",
+                );
+              } catch {
+                setMessage("This tab could not clear authorization context.");
+              }
+            }}
+          >
+            Clear this tab's authorization context
+          </Button>
+        </>
+      )}
       {message && <p role="alert">{message}</p>}
     </section>
   );

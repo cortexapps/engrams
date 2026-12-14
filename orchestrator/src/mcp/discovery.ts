@@ -1,12 +1,14 @@
-import { fromJson } from "@bufbuild/protobuf";
 import { z } from "zod";
 import type { WorkerIdentity, WorkerIntent } from "../../../mcp-worker/src/contracts.ts";
 import type { IntegrationConnectionRow } from "../db/integration-connections.ts";
-import { CredentialStatusSchema } from "../gen/engram/mcp/v1/control_pb.ts";
 import { assertSchemaShape } from "./catalog.ts";
 import { validateMcpConfig } from "./config.ts";
 import type { CredentialControlClient } from "./control-client.ts";
-import { makeCredentialBroker, type AdmittedCredentialOperation } from "./credential-broker.ts";
+import {
+  makeCredentialBroker,
+  resourceAuthority,
+  type AdmittedCredentialOperation,
+} from "./credential-broker.ts";
 import type { CredentialMetadataStore } from "./credential-store.ts";
 import { canonicalJson } from "./hash.ts";
 import { MCP_LIMITS } from "./limits.ts";
@@ -95,10 +97,7 @@ export function makeMcpDiscovery(deps: {
           },
           deps.now(),
         );
-        const row = await deps.credentials.get(connection.id);
-        if (!row.mcpCredential.status || row.mcpCredential.transition)
-          throw Error("MCP credential unavailable");
-        const status = fromJson(CredentialStatusSchema, row.mcpCredential.status);
+        const authority = resourceAuthority(await deps.credentials.get(connection.id));
         await deps.admission.beginDispatch(requestId, intent.id, deps.now());
         const broker = makeCredentialBroker({
           control: deps.control,
@@ -110,7 +109,7 @@ export function makeMcpDiscovery(deps: {
           now: () => deps.now().getTime(),
         });
         const response = await broker.dispatch({
-          status,
+          ...authority,
           identity,
           intent,
           operation: { kind: "discover", endpoint: config.endpoint },

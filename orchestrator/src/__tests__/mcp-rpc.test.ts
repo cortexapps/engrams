@@ -505,8 +505,9 @@ test("actual MCP setup projects exact configured resources through fresh publica
     ],
   };
   const { create } = await import("@bufbuild/protobuf");
-  const { CredentialStatusSchema, CredentialKind } =
-    await import("../gen/engram/mcp/v1/control_pb.ts");
+  const { CredentialStatusSchema, CredentialKind } = await import(
+    "../gen/engram/mcp/v1/control_pb.ts"
+  );
   const credentialStore = await import("../mcp/credential-store.ts");
   const db = drizzle.mock({ schema });
   const status = create(CredentialStatusSchema, {
@@ -516,6 +517,11 @@ test("actual MCP setup projects exact configured resources through fresh publica
     context: { credentialIdentity: "account-a" },
     reference: { kind: CredentialKind.API_KEY, name: "mcp.tools", connectionId: row.id },
   });
+  const { anonymousIdentity, validateMcpConfig } = await import("../mcp/config.ts");
+  const publicConfig = validateMcpConfig({ ...row.config, auth: { kind: "none" } });
+  const publicIdentity = anonymousIdentity(row.id, publicConfig, 1, 1);
+  let publicConnection = false;
+  let revoked = false;
   const metadata = credentialStore.makeCredentialMetadataStore(db);
   // Only store I/O and the physical credential transport are replaced.
   const storeSpy = spyOn(credentialStore, "makeCredentialMetadataStore").mockReturnValue({
@@ -526,17 +532,27 @@ test("actual MCP setup projects exact configured resources through fresh publica
         ...row,
         configRevision: 1,
         authGeneration: 1,
-        credentialIdentity: "account-a",
+        config: publicConnection ? publicConfig : row.config,
+        credentialIdentity: publicConnection ? publicIdentity : "account-a",
         catalogRevision: 0,
-        revoked: false,
-        mcpCredential: { status: credentialStore.statusMetadata(status) },
+        revoked,
+        mcpCredential: {
+          status: credentialStore.statusMetadata(
+            publicConnection
+              ? create(CredentialStatusSchema, { ...status, status: "revoked" })
+              : status,
+          ),
+        },
       };
     },
   });
   const credentialControl = controlClients.makeCredentialControlClient(tls);
   const credentialSpy = spyOn(controlClients, "makeCredentialControlClient").mockReturnValue({
     ...credentialControl,
-    getStatus: async () => status,
+    getStatus: async () => {
+      if (publicConnection) throw Error("a public connection must not read credentials");
+      return status;
+    },
   });
   const runtime = makeMcpRuntime({
     db,
@@ -547,6 +563,30 @@ test("actual MCP setup projects exact configured resources through fresh publica
   });
   const app = await spawn(runtime.services);
   try {
+    const credential = async () =>
+      (await app.client.getMcpSetup({ connectionId: row.id })).current?.credential;
+    if (!runtime.operator) throw Error("configured operator missing");
+    const { policy } = await runtime.operator.select(validateMcpConfig(row.config));
+    status.context!.policyRevision = policy.policyRevision;
+    status.context!.policyDigest = policy.policyDigest.slice("sha256:".length);
+    expect((await credential())?.status).toBe("connected");
+    status.context!.policyRevision = "previous";
+    expect(await credential()).toMatchObject({ status: "stale_policy", reference: "mcp.tools" });
+    status.context!.policyRevision = policy.policyRevision;
+    status.context!.policyDigest = "a".repeat(64);
+    expect((await credential())?.status).toBe("stale_policy");
+    revoked = true;
+    expect((await credential())?.status).toBe("disconnected");
+    publicConnection = true;
+    expect((await credential())?.status).toBe("disconnected");
+    revoked = false;
+    expect(await credential()).toMatchObject({
+      status: "connected",
+      kind: "none",
+      reference: "",
+      credentialIdentity: publicIdentity,
+    });
+    publicConnection = false;
     const setup = await app.client.getMcpSetup({});
     expect(setup.enabled).toBe(true);
     expect(setup.registrations).toHaveLength(1);
@@ -597,11 +637,10 @@ test("actual MCP setup projects exact configured resources through fresh publica
       expect(setup.recoveryAvailable).toBe(true);
       const current = await app.client.getMcpSetup({ connectionId: row.id });
       expect(current.current?.connection?.id).toBe(row.id);
-      expect(current.current?.credential?.status).toBe("connected");
+      expect(current.current?.credential?.status).toBe("policy_unavailable");
       expect(current.current?.credential?.reference).toBe("mcp.tools");
       expect(current.current?.credential?.credentialIdentity).toBe("account-a");
       expect(current.destinations).toEqual([]);
-      if (!runtime.operator) throw Error("configured operator missing");
       await expect(
         runtime.operator.select({
           endpoint: api.endpoint,

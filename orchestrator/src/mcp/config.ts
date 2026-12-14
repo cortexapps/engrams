@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { z } from "zod";
+import { canonicalDigest } from "./hash.ts";
 
 // Naming convention only. Coordinator reservation metadata protects the sealed secret.
 const reference = z.string().regex(/^mcp[.-][a-zA-Z0-9_.-]{1,160}$/);
@@ -8,6 +9,7 @@ const configSchema = z
     endpoint: z.string().max(2048),
     zone: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
     auth: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("none") }).strict(),
       z
         .object({ kind: z.literal("api_key"), secretRef: z.union([reference, z.literal("")]) })
         .strict(),
@@ -23,6 +25,28 @@ const configSchema = z
   .strict();
 
 export type McpConfig = z.infer<typeof configSchema>;
+
+/** Public connections still need an immutable authority identity for catalogs,
+ * session bindings, admissions, and the journal. This value grants no access. */
+export function anonymousIdentity(
+  connectionId: string,
+  config: McpConfig,
+  configRevision: number,
+  authGeneration: number,
+): string {
+  if (
+    config.auth.kind !== "none" ||
+    !connectionId ||
+    !Number.isSafeInteger(configRevision) ||
+    configRevision < 1 ||
+    !Number.isSafeInteger(authGeneration) ||
+    authGeneration < 1
+  )
+    throw Error("Invalid anonymous MCP authority");
+  return (
+    "none:" + canonicalDigest({ connectionId, config, configRevision, authGeneration }).slice(7)
+  );
+}
 
 /** This validates stored shape. The worker also enforces operator DNS/zone policy. */
 export function validateMcpConfig(input: unknown): McpConfig {

@@ -319,6 +319,7 @@ export function makeMcpRuntime(deps: {
     validateSchemas: makeMcpSchemaValidator({ admission, operator, now }),
     destinations: operator.destinations,
     validateDestination: operator.validateDestination,
+    credentialPolicy: async (config) => (await operator.select(config)).policy,
     reviewProducers: { bindings: resolver, policy: control },
     runtime: {
       cancel: async (id) => {

@@ -129,6 +129,18 @@ export function createWorker(options: WorkerOptions) {
             "validateDestination",
           ];
     if (!allowed.includes(operation.kind)) return deny(403, "operation_denied");
+    if (operation.kind === "discover" || operation.kind === "execute") {
+      // A missing lease must never turn an authenticated call into a public one.
+      const anonymous = intent.credentialIdentity.startsWith("none:");
+      if (anonymous) {
+        if (
+          !/^none:[0-9a-f]{64}$/.test(intent.credentialIdentity) ||
+          operation.credential ||
+          (operation.kind === "execute" && operation.classification !== "read")
+        )
+          return deny(403, "operation_denied");
+      } else if (!operation.credential) return deny(403, "credential_required");
+    }
     if ("endpoint" in operation) options.zone.endpoint(operation.endpoint);
     // Consume before admission or I/O. Failed admission needs a new intent.
     used.set(intent.id, intent.expiresAt);

@@ -1,4 +1,4 @@
-import { fromJson, toJson } from "@bufbuild/protobuf";
+import { toJson } from "@bufbuild/protobuf";
 import { and, eq, gt, inArray, or } from "drizzle-orm";
 import type { WorkerIdentity, WorkerIntent } from "../../../mcp-worker/src/contracts.ts";
 import { getDb } from "../db/client.ts";
@@ -7,7 +7,7 @@ import { CredentialKind, CredentialStatusSchema } from "../gen/engram/mcp/v1/con
 import { isServiceAccountEmail } from "../rpc/api-key.ts";
 import { lockAdmissionScope } from "./admission.ts";
 import { validateMcpConfig } from "./config.ts";
-import type { AdmittedCredentialOperation } from "./credential-broker.ts";
+import { resourceAuthority, type AdmittedCredentialOperation } from "./credential-broker.ts";
 import { canonicalDigest, canonicalJson } from "./hash.ts";
 import { assertSchemaShape } from "./catalog.ts";
 import type { JournalTx } from "./journal-review.ts";
@@ -78,14 +78,25 @@ export function makeMcpDiscoveryAdmission(db = getDb()) {
       connection.provider !== "mcp" ||
       connection.revoked ||
       connection.mcpCredential.transition ||
-      !connection.mcpCredential.status ||
       connection.configRevision !== input.configRevision ||
       connection.authGeneration !== input.authGeneration ||
       connection.credentialIdentity !== input.credentialIdentity
     )
       throw new Error("stale discovery authority");
     const config = validateMcpConfig(connection.config);
-    const status = fromJson(CredentialStatusSchema, connection.mcpCredential.status);
+    if (
+      (input.operation?.kind === "validateSchemas"
+        ? input.destination !== ""
+        : config.endpoint !== input.destination) ||
+      config.zone !== input.identity.zoneId ||
+      input.identity.protocol !== 1 ||
+      !input.identity.bootId ||
+      !input.identity.policyDigest ||
+      !input.identity.policyRevision
+    )
+      throw new Error("stale discovery authority");
+    const { status } = resourceAuthority(connection);
+    if (status === null) return canonicalDigest({ anonymous: connection.credentialIdentity });
     const context = status.context,
       reference = status.reference;
     if (
@@ -101,14 +112,7 @@ export function makeMcpDiscoveryAdmission(db = getDb()) {
       context.resource.zoneId !== input.identity.zoneId ||
       context.policyDigest !== input.identity.policyDigest ||
       context.policyRevision !== input.identity.policyRevision ||
-      (input.operation?.kind === "validateSchemas"
-        ? input.destination !== ""
-        : config.endpoint !== input.destination) ||
-      config.zone !== input.identity.zoneId ||
-      input.identity.protocol !== 1 ||
-      !input.identity.bootId ||
-      !input.identity.policyDigest ||
-      !input.identity.policyRevision ||
+      config.auth.kind === "none" ||
       (config.auth.kind === "api_key"
         ? reference.kind !== CredentialKind.API_KEY ||
           reference.connectionId !== input.connectionId ||
@@ -285,7 +289,11 @@ export function makeMcpDiscoveryAdmission(db = getDb()) {
           canonicalDigest(operation.intent) !== canonicalDigest(intentFor(row)) ||
           canonicalDigest(operation.operation) !==
             canonicalDigest({ kind: "discover", endpoint: row.destination }) ||
-          canonicalDigest(toJson(CredentialStatusSchema, operation.status)) !== row.statusDigest
+          (operation.status === null
+            ? operation.authGeneration !== row.authGeneration ||
+              canonicalDigest({ anonymous: row.credentialIdentity }) !== row.statusDigest
+            : canonicalDigest(toJson(CredentialStatusSchema, operation.status)) !==
+              row.statusDigest)
         )
           throw new Error("stale discovery admission");
       });

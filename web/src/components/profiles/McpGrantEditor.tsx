@@ -2,7 +2,7 @@ import { useQuery } from "@connectrpc/connect-query";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { getMcpCatalogs } from "@/gen/engram/app/v1/integration-IntegrationService_connectquery";
-import type { IntegrationConnection } from "@/gen/engram/app/v1/integration_pb";
+import type { IntegrationConnection, McpTool } from "@/gen/engram/app/v1/integration_pb";
 import type { McpProfileGrant } from "./profileForm";
 
 export function McpGrantEditor({
@@ -23,6 +23,8 @@ export function McpGrantEditor({
   const [automation, setAutomation] = useState(false);
   const own = grants.filter((g) => g.connectionId === connection.id && g.mcp);
   const publication = catalogs.data?.published;
+  const isPublic = connection.mcp?.authKind === "none";
+  const eligible = (tool: McpTool) => tool.enabled && (!isPublic || tool.classification === "read");
   const currentCatalog =
     publication &&
     publication.revision === connection.catalogRevision &&
@@ -32,10 +34,12 @@ export function McpGrantEditor({
     !catalogs.isError &&
     !catalogs.isFetching &&
     !!currentCatalog &&
-    own.every((grant) =>
-      publication?.tools.some(
-        (tool) => tool.enabled && tool.upstreamName === grant.mcp?.upstreamName,
-      ),
+    own.every(
+      (grant) =>
+        (!isPublic || !grant.mcp?.automationWrite) &&
+        publication?.tools.some(
+          (tool) => eligible(tool) && tool.upstreamName === grant.mcp?.upstreamName,
+        ),
     );
   const availabilityKey = `${connection.id}:${connection.configRevision}:${connection.authGeneration}:${connection.catalogRevision}`;
   useEffect(() => {
@@ -43,7 +47,7 @@ export function McpGrantEditor({
   }, [availabilityKey, canReview, onAvailability]);
   const available = (
     currentCatalog && !catalogs.isError && !catalogs.isFetching ? publication.tools : []
-  ).filter((t) => t.enabled && !own.some((g) => g.mcp?.upstreamName === t.upstreamName));
+  ).filter((t) => eligible(t) && !own.some((g) => g.mcp?.upstreamName === t.upstreamName));
   function validDocument(value: string) {
     try {
       const parsed: unknown = JSON.parse(value);
@@ -72,7 +76,7 @@ export function McpGrantEditor({
         credentialScope: "org",
         mcp: {
           upstreamName: toolName,
-          automationWrite: automation,
+          automationWrite: !isPublic && automation,
           unrestricted,
           argumentConstraintDocumentsJson: unrestricted ? [] : [document],
         },
@@ -156,6 +160,7 @@ export function McpGrantEditor({
             <label>
               <input
                 type="checkbox"
+                disabled={isPublic && !mcp.automationWrite}
                 checked={mcp.automationWrite}
                 onChange={(e) => update({ ...mcp, automationWrite: e.target.checked })}
               />{" "}

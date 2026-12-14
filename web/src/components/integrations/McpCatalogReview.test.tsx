@@ -64,6 +64,51 @@ describe("MCP catalog review", () => {
       tools: [{ upstreamName: "create.item", classification: "write", enabled: false }],
     });
   });
+  it("allows only read tools on public connections and clears enablement after reclassification", async () => {
+    const published: unknown[] = [];
+    const transport = createRouterTransport((router) =>
+      router.service(IntegrationService, {
+        getMcpCatalogs: () => ({
+          configRevision: 1,
+          draft: {
+            id: "draft",
+            configRevision: 1,
+            authGeneration: 1,
+            tools: [{ upstreamName: "item", inputSchemaJson: '{"type":"object"}' }],
+          },
+        }),
+        publishMcp: (req) => {
+          published.push(req.tools);
+          return {};
+        },
+      }),
+    );
+    renderWithProviders(
+      <McpCatalogReview
+        connectionId="c1"
+        revision={1}
+        authGeneration={1}
+        discoveryAvailable
+        publicAccess
+        refreshConnection={async () => {}}
+      />,
+      { transport },
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Review draft" }));
+    const classification = screen.getByLabelText("Classification for item");
+    const enable = screen.getByLabelText("Enable this tool") as HTMLInputElement;
+    expect(enable.disabled).toBe(true);
+    await user.selectOptions(classification, "read");
+    await user.click(enable);
+    expect(enable.checked).toBe(true);
+    await user.selectOptions(classification, "write");
+    expect(enable.checked).toBe(false);
+    expect(enable.disabled).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Publish reviewed catalog" }));
+    await waitFor(() => expect(published).toHaveLength(1));
+    expect(published[0]).toMatchObject([{ classification: "write", enabled: false }]);
+  });
   it("drops a stale review and requires a new review after a publication conflict", async () => {
     let reads = 0;
     const transport = createRouterTransport((router) =>

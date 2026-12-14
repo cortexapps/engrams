@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { validateMcpConfig } from "../mcp/config.ts";
+import { anonymousIdentity, validateMcpConfig } from "../mcp/config.ts";
+import { mcpConfigFromProto, mcpConfigToProto } from "../mcp/contracts.ts";
 import { reviewCatalog } from "../mcp/catalog.ts";
 import { canonicalDigest } from "../mcp/hash.ts";
 import { compileBindings, assertBindingCurrent } from "../mcp/bindings.ts";
@@ -38,6 +39,40 @@ const grant = {
 };
 
 describe("MCP domain", () => {
+  test("anonymous access binds an explicit read grant to one connection revision", () => {
+    const anonymous = validateMcpConfig({ ...config, auth: { kind: "none" } });
+    const request = mcpConfigToProto(anonymous);
+    expect(mcpConfigFromProto(request)).toEqual(anonymous);
+    for (const patch of [
+      { authKind: "" },
+      { apiKeySecretRef: "mcp.key" },
+      { oauthClientRegistrationId: "client" },
+      { shareWithOrgSessions: true },
+    ])
+      expect(() => mcpConfigFromProto({ ...request, ...patch })).toThrow();
+    expect(() =>
+      validateMcpConfig({ ...config, auth: { kind: "none", secretRef: "mcp.old" } }),
+    ).toThrow();
+    const connection = {
+      id: "c1",
+      alias: "docs",
+      enabled: true,
+      config: anonymous,
+      state: { ...state, credentialIdentity: anonymousIdentity("c1", anonymous, 1, 1) },
+      tools: reviewCatalog([tool]),
+      grants: [grant],
+    };
+    expect(compileBindings([connection])[0]?.config.auth.kind).toBe("none");
+    for (const invalid of [
+      { config },
+      { state },
+      { state: { ...connection.state, authGeneration: 2 } },
+      { state: { ...connection.state, configRevision: 2 } },
+      { config: { ...anonymous, endpoint: "https://another.example.test/mcp" } },
+      { tools: reviewCatalog([{ ...tool, classification: "write" }]) },
+    ])
+      expect(() => compileBindings([{ ...connection, ...invalid }])).toThrow();
+  });
   test("accepts canonical endpoint and references only", () => {
     expect(validateMcpConfig(config)).toEqual(config);
     expect(

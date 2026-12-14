@@ -35,6 +35,18 @@ OAuth have separate budgets. The worker cannot authorize a tool call or refresh 
 credential on its own. The coordinator is the only credential and refresh
 authority. The worker receives secrets only after admission, near dispatch.
 
+An administrator can select public access without authentication for an approved
+endpoint. Bind this choice to the connection, configuration, config revision,
+and authorization generation. Revoke previous credentials before the change.
+Require a new catalog review. Allow only discovery and reviewed reads with the
+usual policy and admission checks. Never request a lease or send a credential
+for these operations. A missing credential cannot select public access.
+
+Check the current operator policy revision and digest before showing an
+authenticated connection as connected. If either changed, show that the
+credential needs a new authorization. If the policy is unavailable, keep
+recovery and revocation available.
+
 The coordinator exposes credential control only on a separate, default-off mTLS
 listener. The internal service name is `engram.mcp.v1.CredentialControlService`.
 Its four status operations return method-specific response wrappers with one
@@ -165,6 +177,8 @@ modern 2026-07-28 and legacy 2025-11-25 / 2025-06-18. Modern requests have no
 initialize handshake or transport session. Legacy sessions are scoped to platform
 session and credential identity. Never fall back to the deprecated separate SSE
 transport. Untrusted responses cannot trigger resource, link, or icon fetches.
+Require support for tools. Ignore other advertised server capabilities and keep
+the set of permitted methods fixed.
 
 Preserve text, structuredContent, and isError. Reject binary and resource content.
 A delivery failure is distinct from the upstream outcome. Support JSON Schema
@@ -333,7 +347,7 @@ All global, zone, connection, and tool flags default false. Each kill switch blo
 new dispatch and cancels active work while preserving journals. Rollback disables
 dispatch and drains work; it never deletes live history or migrations.
 
-Stage rollout: public reads with API keys, private endpoints, OAuth, interactive
+Stage rollout: public reads with or without API keys, private endpoints, OAuth, interactive
 writes, then explicit automation writes. Before enabling any stage, run its hostile
 fixture cases, current-head CI, and operator acceptance. Both Claude and Codex must
 pass the shared protocol path, approval, denial, cancellation, eviction/resume,
@@ -506,7 +520,6 @@ environment, and no arguments. Native attachment identity, reliable control
 liveness, and child-process state are checked before a closed receipt. A helper
 cleanup timeout stays failed after forced reaping. This local cleanup result
 cannot replace the proxy's lease barrier or clear its stable session poison.
-
 
 ### Durable managed boot and disk capture authority
 

@@ -12,6 +12,7 @@ import {
   type AdmittedCredentialOperation,
 } from "../mcp/credential-broker.ts";
 import type { WorkerRequest } from "../../../mcp-worker/src/contracts.ts";
+import { anonymousIdentity } from "../mcp/config.ts";
 import { canonicalDigest } from "../mcp/hash.ts";
 const now = 100000;
 const identity = {
@@ -400,3 +401,45 @@ for (const finalFenceMs of [9999, 10000, 11000])
     expect(f.seen[0]).toMatchObject({ expiresAt: 110000n, operationExpiresAt: 160000n });
     expect(f.input.intent.expiresAt).toBe(160000);
   });
+
+for (const kind of ["discover", "execute"] as const) {
+  test(`anonymous ${kind} keeps both admission checks and sends no credential`, async () => {
+    const f = fixture();
+    const { intent, operation } = f.input;
+    const config = {
+      zone: intent.zoneId,
+      endpoint: intent.destination,
+      auth: { kind: "none" as const },
+    };
+    intent.credentialIdentity = anonymousIdentity(
+      intent.connectionId,
+      config,
+      intent.connectionRevision,
+      3,
+    );
+    intent.operation = kind;
+    if (kind === "discover")
+      intent.scope = { kind: "administration", requestId: "discovery", actorId: "admin" };
+    const anonymous = {
+      identity,
+      intent,
+      status: null,
+      authGeneration: 3,
+      operation: kind === "discover" ? { kind, endpoint: config.endpoint } : operation,
+    };
+    await f.broker.dispatch(anonymous);
+    expect(f.admitted).toEqual([anonymous, anonymous]);
+    expect(f.counters()).toEqual({ deliveries: 1, leases: 0 });
+    expect(f.requests[0]?.operation).toEqual(anonymous.operation);
+    expect(f.requests[0]?.intent.operationDigest).toBe(
+      canonicalDigest(anonymous.operation).slice(7),
+    );
+    await expect(f.broker.dispatch({ ...anonymous, authGeneration: 4 })).rejects.toThrow();
+    await expect(f.broker.dispatch({ ...anonymous, status })).rejects.toThrow();
+    if (kind === "execute" && operation.kind === "execute")
+      await expect(
+        f.broker.dispatch({ ...anonymous, operation: { ...operation, classification: "write" } }),
+      ).rejects.toThrow();
+    expect(f.counters()).toEqual({ deliveries: 1, leases: 0 });
+  });
+}

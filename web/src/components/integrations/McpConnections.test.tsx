@@ -41,6 +41,144 @@ describe("external MCP connections", () => {
     });
   });
 
+  it("creates and edits public connections without credentials or consent", async () => {
+    const requests: unknown[] = [];
+    const endpoint = "https://tools.example/mcp";
+    const connection = {
+      id: "c1",
+      alias: "tools",
+      provider: "mcp",
+      displayName: "Tools",
+      configRevision: 1,
+      authGeneration: 1,
+      mcp: { endpoint, zone: "public", authKind: "none" },
+    };
+    const transport = createRouterTransport((router) =>
+      router.service(IntegrationService, {
+        listConnections: () => ({ connections: requests.length ? [connection] : [] }),
+        getMcpSetup: () => ({
+          current: { connection, credential: { kind: "none", status: "connected" } },
+        }),
+        getMcpCatalogs: () => ({}),
+        createConnection: (req) => {
+          requests.push(req);
+          return { connection };
+        },
+        updateConnection: (req) => {
+          requests.push(req);
+          return { connection };
+        },
+      }),
+    );
+    renderWithProviders(
+      <McpConnections
+        setup={create(GetMcpSetupResponseSchema, {
+          enabled: true,
+          discoveryAvailable: true,
+          recoveryAvailable: true,
+          destinations: [{ zoneId: "public", endpoint }],
+        })}
+      />,
+      { transport },
+    );
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Connection name"), "Tools");
+    await user.type(screen.getByLabelText("Connection alias"), "tools");
+    await user.selectOptions(screen.getByLabelText("Authentication"), "none");
+    expect(screen.getByText(/sends no credentials/i)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Create connection" }));
+    await screen.findByText(/Public .*connected/);
+    expect(screen.queryByLabelText("API key for Tools")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Authorize|Disconnect|Recover/ })).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Discover tools" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Edit connection" }));
+    expect((screen.getByLabelText("Authentication for Tools") as HTMLSelectElement).value).toBe(
+      "none",
+    );
+    await user.click(screen.getByRole("button", { name: "Save connection" }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    for (const request of requests) {
+      expect(request).toMatchObject({
+        alias: "tools",
+        mcp: {
+          endpoint,
+          zone: "public",
+          authKind: "none",
+          apiKeySecretRef: "",
+          oauthClientRegistrationId: "",
+          shareWithOrgSessions: false,
+        },
+      });
+    }
+  });
+
+  it.each(["api_key", "oauth"])(
+    "keeps %s replacement available when the policy changes",
+    async (authKind) => {
+      const connection = {
+        id: "c1",
+        alias: "tools",
+        provider: "mcp",
+        displayName: "Tools",
+        configRevision: 1,
+        authGeneration: 1,
+        mcp: { endpoint: "https://tools.example/mcp", zone: "public", authKind },
+      };
+      let status = "connected";
+      const transport = createRouterTransport((router) =>
+        router.service(IntegrationService, {
+          listConnections: () => ({ connections: [connection] }),
+          getMcpSetup: () => ({
+            current: { connection, credential: { status, reference: "mcp.tools" } },
+          }),
+          getMcpCatalogs: () => ({}),
+          discoverMcp: () => {
+            status = "stale_policy";
+            throw new ConnectError("policy changed", Code.FailedPrecondition);
+          },
+          putMcpCredential: () => {
+            status = "connected";
+            return {};
+          },
+        }),
+      );
+      renderWithProviders(
+        <McpConnections
+          setup={create(GetMcpSetupResponseSchema, {
+            enabled: true,
+            discoveryAvailable: true,
+            recoveryAvailable: true,
+          })}
+        />,
+        { transport },
+      );
+      const user = userEvent.setup();
+      await screen.findByText(/connected mcp.tools/);
+      await user.click(screen.getByRole("button", { name: "Discover tools" }));
+      const warning = await screen.findByText(/worker policy changed/);
+      expect(screen.getByText(/authorization required mcp.tools/)).toBeTruthy();
+      expect(screen.queryByText(/connected mcp.tools/)).toBeNull();
+      expect(
+        (screen.getByRole("button", { name: "Discover tools" }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+      const action = authKind === "oauth" ? "Authorize" : "Save key";
+      expect(warning.textContent).toContain(action);
+      const button = screen.getByRole("button", { name: action }) as HTMLButtonElement;
+      expect(button.disabled).toBe(false);
+      if (authKind === "api_key") {
+        await user.type(screen.getByLabelText("API key for Tools"), "updated");
+        await user.click(button);
+        await screen.findByText(/connected mcp.tools/);
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(
+          (screen.getByRole("button", { name: "Discover tools" }) as HTMLButtonElement).disabled,
+        ).toBe(false);
+      }
+    },
+  );
+
   it("sends an API key directly and clears the input after failure", async () => {
     const requests: string[] = [];
     const connection = {

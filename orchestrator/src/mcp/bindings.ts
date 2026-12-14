@@ -1,5 +1,5 @@
 import type { ProfileIntegrationGrant } from "../db/schema.ts";
-import { validateMcpConfig } from "./config.ts";
+import { anonymousIdentity, validateMcpConfig } from "./config.ts";
 import { canonicalDigest, canonicalJson } from "./hash.ts";
 import { MCP_LIMITS } from "./limits.ts";
 import {
@@ -30,6 +30,15 @@ export function compileBindings(
     const config = validateMcpConfig(connection.config);
     if (
       (config.auth.kind === "api_key" && !config.auth.secretRef) ||
+      (config.auth.kind === "none"
+        ? connection.state.credentialIdentity !==
+          anonymousIdentity(
+            connection.id,
+            config,
+            connection.state.configRevision,
+            connection.state.authGeneration,
+          )
+        : connection.state.credentialIdentity.startsWith("none:")) ||
       !connection.enabled ||
       connection.state.revoked ||
       !connection.state.credentialIdentity ||
@@ -46,6 +55,8 @@ export function compileBindings(
       granted.add(grant.mcp!.upstreamName);
       const tool = connection.tools.find((t) => t.upstreamName === grant.mcp!.upstreamName);
       if (!tool?.enabled) throw new Error("reviewed tool is unavailable");
+      if (config.auth.kind === "none" && tool.classification !== "read")
+        throw Error("Anonymous MCP connections permit only read tools");
       const name = `mcp_${connection.alias.replaceAll("-", "_").slice(0, 24)}_${canonicalDigest([connection.id, tool.upstreamName]).slice(7, 27)}`;
       if (names.has(name)) throw new Error("tool name collision");
       names.add(name);

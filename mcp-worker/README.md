@@ -69,6 +69,12 @@ and admission lease. The immutable journal `requestDigest` is separate from
 credential. A routine token refresh can change the latter without changing the
 binding or journal identity. Do not persist the transient operation or token.
 
+For public access without authentication, the orchestrator sends a `none:`
+identity followed by a 64-digit lowercase hexadecimal digest of the connection,
+configuration, config revision, and authorization generation. The worker permits
+discovery and reviewed reads only. It rejects a credential on that path and
+rejects missing credentials on authenticated discovery or tool calls.
+
 The worker consumes each intent before I/O and rejects reuse, expiry, wrong
 boot/policy, changed payload, or exhausted local admission. Responses echo the
 boot/policy identity, full credential-free intent (including lease expiry and
@@ -96,8 +102,9 @@ No redirect, automatic OAuth refresh, or alternate separate-SSE transport runs.
 
 Each operation owns its SDK client and credential. Legacy sessions never cross
 operations, platform sessions, or credential identities. The worker accepts the
-three approved protocol versions and JSON/SSE replies. It rejects unsupported
-capabilities and content and does not fetch icons, links, resources, or prompts.
+three approved protocol versions and JSON/SSE replies. It requires the tools
+capability and ignores other advertised capabilities. It rejects unsupported
+content and does not fetch icons, links, resources, or prompts.
 It uses low-level SDK requests, blocks synchronous SDK schema compilation, and
 permits at most one tool POST per intent, including on protocol or auth errors.
 

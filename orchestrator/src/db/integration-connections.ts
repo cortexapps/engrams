@@ -1,7 +1,7 @@
 import { notifyMcpAuthorityChanged } from "../mcp/authority-notification.ts";
 /** Named integration connection store (ADR 0109). */
 
-import { validateMcpConfig } from "../mcp/config.ts";
+import { anonymousIdentity, validateMcpConfig } from "../mcp/config.ts";
 import { and, asc, eq, inArray, ne } from "drizzle-orm";
 
 import { getDb } from "./client.ts";
@@ -131,10 +131,20 @@ export function makeIntegrationConnectionStore(
     getDefault,
 
     async create(input) {
-      if (input.provider === "mcp") input = { ...input, config: validateMcpConfig(input.config) };
+      const id = crypto.randomUUID();
+      const config = input.provider === "mcp" ? validateMcpConfig(input.config) : undefined;
+      if (config) input = { ...input, config };
       const rows = await db
         .insert(connectionTable)
-        .values({ id: crypto.randomUUID(), ...input, genericOidcIssuer: true, enabled: false })
+        .values({
+          id,
+          ...input,
+          genericOidcIssuer: true,
+          enabled: false,
+          ...(config?.auth.kind === "none"
+            ? { credentialIdentity: anonymousIdentity(id, config, 1, 1) }
+            : {}),
+        })
         .returning();
       if (input.provider === "mcp") notifyMcpAuthorityChanged();
       return toRow(rows[0]!);
@@ -189,17 +199,20 @@ export function makeIntegrationConnectionStore(
       if (provider === "mcp") throw new Error("MCP requires an explicit named connection");
       const existing = await getDefault(provider);
       if (existing) return existing;
-      await db.insert(connectionTable).values({
-        id: crypto.randomUUID(),
-        alias: `${provider}-default`,
-        provider,
-        displayName,
-        isDefault: true,
-        config: {},
-        genericOidcIssuer: true,
-        enabled: true,
-        testedAt: new Date(0),
-      }).onConflictDoNothing();
+      await db
+        .insert(connectionTable)
+        .values({
+          id: crypto.randomUUID(),
+          alias: `${provider}-default`,
+          provider,
+          displayName,
+          isDefault: true,
+          config: {},
+          genericOidcIssuer: true,
+          enabled: true,
+          testedAt: new Date(0),
+        })
+        .onConflictDoNothing();
       const created = await getDefault(provider);
       if (!created) {
         throw new Error(`failed to create default integration connection for "${provider}"`);

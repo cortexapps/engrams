@@ -1,11 +1,9 @@
 import { Code, ConnectError, type HandlerContext, type ServiceImpl } from "@connectrpc/connect";
 import { fromJson } from "@bufbuild/protobuf";
 import type { IntegrationService } from "../gen/engram/app/v1/integration_pb.ts";
-import {
-  CredentialKind,
-  CredentialStatusSchema,
-  type CredentialStatus,
-} from "../gen/engram/mcp/v1/control_pb.ts";
+import { CredentialKind, CredentialStatusSchema } from "../gen/engram/mcp/v1/control_pb.ts";
+import type { CredentialAdmin } from "./credential-admin.ts";
+import { anonymousIdentity, validateMcpConfig } from "./config.ts";
 import { requireAdmin, type GetSession } from "../rpc/require.ts";
 import type {
   IntegrationConnectionRow,
@@ -25,19 +23,51 @@ export async function requireMcpHumanAdmin(ctx: HandlerContext, getSession: GetS
     throw new ConnectError("a human administrator is required", Code.PermissionDenied);
   return actor;
 }
-function statusToProto(status: CredentialStatus | undefined, revoked: boolean) {
+async function statusToProto(
+  { row, status }: Awaited<ReturnType<CredentialAdmin["status"]>>,
+  policy: McpServices["credentialPolicy"],
+) {
+  const config = validateMcpConfig(row.config);
+  const isPublic = config.auth.kind === "none";
+  const receipt = isPublic ? undefined : status;
+  let state = receipt?.status ?? "not_configured";
+  if (isPublic)
+    state =
+      row.credentialIdentity ===
+      anonymousIdentity(row.id, config, row.configRevision, row.authGeneration)
+        ? "connected"
+        : "disconnected";
+  if (row.revoked || row.mcpCredential.transition) state = "disconnected";
+  if (state === "connected" && policy) {
+    // The authority context stores bare hex. The operator publishes a prefixed digest.
+    try {
+      const expected = await policy(config);
+      if (
+        !isPublic &&
+        (receipt?.context?.policyRevision !== expected.policyRevision ||
+          `sha256:${receipt?.context?.policyDigest}` !== expected.policyDigest)
+      )
+        state = "stale_policy";
+    } catch {
+      // Keep the reference visible so an administrator can still revoke or recover it.
+      state = "policy_unavailable";
+    }
+  }
   return {
-    status: revoked ? "disconnected" : (status?.status ?? "not_configured"),
-    reference: status?.reference?.name || status?.reference?.registrationId || "",
-    kind:
-      status?.reference?.kind === CredentialKind.API_KEY
+    status: state,
+    reference: receipt?.reference?.name || receipt?.reference?.registrationId || "",
+    kind: isPublic
+      ? "none"
+      : receipt?.reference?.kind === CredentialKind.API_KEY
         ? "api_key"
-        : status?.reference?.kind === CredentialKind.OAUTH
+        : receipt?.reference?.kind === CredentialKind.OAUTH
           ? "oauth"
           : "",
-    credentialIdentity: status?.context?.credentialIdentity ?? "",
-    version: status?.version ?? 0n,
-    reservationGeneration: status?.reference?.generation ?? 0n,
+    credentialIdentity: isPublic
+      ? row.credentialIdentity
+      : (receipt?.context?.credentialIdentity ?? ""),
+    version: receipt?.version ?? 0n,
+    reservationGeneration: receipt?.reference?.generation ?? 0n,
   };
 }
 type Methods =
@@ -63,10 +93,10 @@ export function credentialHandlers(deps: {
     const row = await deps.connections.get(id);
     if (!row || row.provider !== "mcp")
       throw new ConnectError("MCP connection not found", Code.NotFound);
-    const { status } = await recoveryAdmin().status(id);
+    const snapshot = await recoveryAdmin().status(id);
     return {
       connection: deps.connectionToProto(row),
-      credential: statusToProto(status, row.mcp?.revoked ?? true),
+      credential: await statusToProto(snapshot, deps.services?.credentialPolicy),
     };
   }
   return {
@@ -163,8 +193,8 @@ export function credentialHandlers(deps: {
           destinations: (await service?.destinations?.()) ?? [],
         };
         if (!req.connectionId) return base;
-        const credentials = requireMcpHook(service?.credentials),
-          { row, status } = await credentials.status(req.connectionId);
+        const snapshot = await requireMcpHook(service?.credentials).status(req.connectionId);
+        const { row } = snapshot;
         const connection = await deps.connections.get(row.id);
         if (!connection) throw new Error("connection not found");
         const client = row.mcpCredential.clientSecret
@@ -174,7 +204,7 @@ export function credentialHandlers(deps: {
           ...base,
           current: {
             connection: deps.connectionToProto(connection),
-            credential: statusToProto(status, row.revoked),
+            credential: await statusToProto(snapshot, service?.credentialPolicy),
           },
           transitionPending: !!row.mcpCredential.transition,
           flowId: row.mcpCredential.flow?.id ?? "",

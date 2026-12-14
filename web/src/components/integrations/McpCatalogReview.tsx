@@ -10,12 +10,14 @@ export function McpCatalogReview({
   revision,
   authGeneration,
   discoveryAvailable,
+  publicAccess = false,
   refreshConnection,
 }: {
   connectionId: string;
   revision: number;
   authGeneration: number;
   discoveryAvailable: boolean;
+  publicAccess?: boolean;
   refreshConnection: () => Promise<void>;
 }) {
   const client = createClient(IntegrationService, useTransport());
@@ -33,7 +35,8 @@ export function McpCatalogReview({
       await client.discoverMcp({ connectionId, expectedRevision: revision });
       await catalogs.refetch();
     } catch {
-      setMessage("Discovery could not finish. Reload the connection and try again.");
+      await refreshConnection();
+      setMessage("Discovery could not finish. Check the connection status and try again.");
     } finally {
       setBusy(false);
     }
@@ -47,12 +50,13 @@ export function McpCatalogReview({
     );
     setMessage("");
   }
+  const readyToPublish = review?.every(
+    (tool) =>
+      tool.classification === "read" ||
+      (tool.classification === "write" && (!publicAccess || !tool.enabled)),
+  );
   async function publish() {
-    if (
-      !review ||
-      review.some((tool) => tool.classification !== "read" && tool.classification !== "write")
-    )
-      return;
+    if (!review || !readyToPublish) return;
     setBusy(true);
     setMessage("");
     try {
@@ -129,6 +133,11 @@ export function McpCatalogReview({
       </div>
       {review && (
         <div className="flex flex-col gap-3">
+          {publicAccess && (
+            <p className="text-sm">
+              Write tools require authentication. Classify them as Write and leave them disabled.
+            </p>
+          )}
           {review.map((tool, index) => (
             <div key={tool.upstreamName} className="flex flex-col gap-2 rounded-md border p-3">
               <strong>{tool.upstreamName}</strong>
@@ -178,7 +187,14 @@ export function McpCatalogReview({
                   onChange={(event) =>
                     setReview(
                       review.map((item, i) =>
-                        i === index ? { ...item, classification: event.target.value } : item,
+                        i === index
+                          ? {
+                              ...item,
+                              classification: event.target.value,
+                              enabled:
+                                item.enabled && (!publicAccess || event.target.value === "read"),
+                            }
+                          : item,
                       ),
                     )
                   }
@@ -191,6 +207,7 @@ export function McpCatalogReview({
               <label>
                 <input
                   type="checkbox"
+                  disabled={publicAccess && tool.classification !== "read"}
                   checked={tool.enabled}
                   onChange={(event) =>
                     setReview(
@@ -204,11 +221,7 @@ export function McpCatalogReview({
               </label>
             </div>
           ))}
-          <Button
-            size="sm"
-            disabled={busy || review.some((tool) => !tool.classification)}
-            onClick={() => void publish()}
-          >
+          <Button size="sm" disabled={busy || !readyToPublish} onClick={() => void publish()}>
             Publish reviewed catalog
           </Button>
         </div>

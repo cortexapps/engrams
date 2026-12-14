@@ -354,8 +354,9 @@ test.skipIf(!reachable)(
       const { credentialHandlers } = await import("../mcp/credential-rpc.ts");
       const { makeMcpRepository } = await import("../mcp/repository.ts");
       const { makeMcpJournal } = await import("../mcp/journal.ts");
-      const { IntegrationService, GetMcpSetupResponseSchema } =
-        await import("../gen/engram/app/v1/integration_pb.ts");
+      const { IntegrationService, GetMcpSetupResponseSchema } = await import(
+        "../gen/engram/app/v1/integration_pb.ts"
+      );
       await f.admin.putSecret(
         f.row.id,
         1,
@@ -600,6 +601,45 @@ test.skipIf(!reachable)(
       release.resolve();
       await writer;
       await removal;
+      await f.cleanup();
+    }
+  },
+);
+
+test.skipIf(!reachable)(
+  "switching to anonymous access requires explicit revocation before the new identity becomes usable",
+  async () => {
+    const f = await fixture();
+    try {
+      await f.admin.putSecret(
+        f.row.id,
+        1,
+        1,
+        "admin",
+        CredentialKind.API_KEY,
+        "x-api-key",
+        "fixture",
+      );
+      const anonymous = { ...config, auth: { kind: "none" as const } };
+      await f.admin.configure(f.row.id, 2, 3, "admin", anonymous);
+      const { row, status } = await f.admin.status(f.row.id);
+      expect(f.calls).toEqual(["put", "revoke"]);
+      expect(status).toBeUndefined();
+      expect(row).toMatchObject({
+        config: anonymous,
+        enabled: false,
+        revoked: false,
+        configRevision: 3,
+        authGeneration: 4,
+        mcpCredential: { status: { status: "revoked", reference: { name: "mcp.fresh" } } },
+      });
+      expect(row.credentialIdentity).toMatch(/^none:[0-9a-f]{64}$/);
+      await expect(
+        f.admin.putSecret(row.id, 3, 4, "admin", CredentialKind.API_KEY, "x-api-key", "invalid"),
+      ).rejects.toThrow();
+      await expect(f.admin.configure(row.id, 2, 3, "admin", config)).rejects.toThrow("stale");
+      expect(f.calls).toEqual(["put", "revoke"]);
+    } finally {
       await f.cleanup();
     }
   },

@@ -36,6 +36,9 @@ export interface McpServices {
   reviewProducers?: McpReviewProducers;
   sessionOwner?: (sessionId: string) => Promise<string | null>;
   validateDestination?: (config: McpConfig) => Promise<void>;
+  credentialPolicy?: (
+    config: McpConfig,
+  ) => Promise<{ policyDigest: string; policyRevision: string }>;
   validateSchemas?: (
     tools: readonly McpReviewedTool[],
     connection: IntegrationConnectionRow,
@@ -128,6 +131,8 @@ export interface McpProtoConfig {
 export function mcpConfigFromProto(value: McpProtoConfig | undefined): McpConfig {
   if (!value) throw new ConnectError("MCP config is required", Code.InvalidArgument);
   if (
+    (value.authKind === "none" &&
+      (value.apiKeySecretRef || value.oauthClientRegistrationId || value.shareWithOrgSessions)) ||
     (value.authKind === "api_key" &&
       (value.oauthClientRegistrationId || value.shareWithOrgSessions)) ||
     (value.authKind === "oauth" && value.apiKeySecretRef)
@@ -138,13 +143,15 @@ export function mcpConfigFromProto(value: McpProtoConfig | undefined): McpConfig
       endpoint: value.endpoint,
       zone: value.zone,
       auth:
-        value.authKind === "api_key"
-          ? { kind: value.authKind, secretRef: value.apiKeySecretRef }
-          : {
-              kind: value.authKind,
-              clientRegistrationId: value.oauthClientRegistrationId,
-              shareWithOrgSessions: value.shareWithOrgSessions,
-            },
+        value.authKind === "none"
+          ? { kind: "none" }
+          : value.authKind === "api_key"
+            ? { kind: value.authKind, secretRef: value.apiKeySecretRef }
+            : {
+                kind: value.authKind,
+                clientRegistrationId: value.oauthClientRegistrationId,
+                shareWithOrgSessions: value.shareWithOrgSessions,
+              },
     });
   } catch {
     throw new ConnectError("invalid MCP configuration", Code.InvalidArgument);

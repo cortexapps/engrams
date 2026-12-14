@@ -72,30 +72,7 @@ test("actual discovery uses one durable intent and fences role loss after creden
   const f = await effectFixture();
   try {
     await f.db.update(user).set({ role: "admin" }).where(eq(user.id, f.actorId));
-    const publication = f.operatorPolicies[0]!.publication;
-    const operator = makeMcpOperatorRuntime({
-      enabled: () => true,
-      configuration: {
-        infrastructure: publication,
-        control: f.remote.workerTls,
-        registrations: [],
-        workers: new Map([
-          ["public", { enabled: true, deploymentId: f.deploymentId, tls: f.remote.workerTls }],
-        ]),
-      },
-      read: async () => ({
-        generation: publication.generation,
-        identity: publication.identity,
-        policies: f.operatorPolicies,
-      }),
-    });
-    const discovery = makeMcpDiscovery({
-      admission: makeMcpDiscoveryAdmission(f.db),
-      credentials: makeCredentialMetadataStore(f.db),
-      control: f.control,
-      operator,
-      now: () => new Date(),
-    });
+    const { discovery } = discoveryServices(f);
     const connection = (await f.connections.get(f.connection.id))!;
     expect(await discovery.discover(connection, f.actorId)).toEqual([
       {
@@ -120,6 +97,80 @@ test("actual discovery uses one durable intent and fences role loss after creden
     expect(rows.every((row) => row.state === "finished" && row.operation.kind === "discover")).toBe(
       true,
     );
+  } finally {
+    await f.db
+      .delete(mcpDiscoveryAdmission)
+      .where(eq(mcpDiscoveryAdmission.connectionId, f.connection.id));
+    await f.cleanup();
+  }
+}, 30000);
+
+function discoveryServices(f: Awaited<ReturnType<typeof effectFixture>>) {
+  const publication = f.operatorPolicies[0]!.publication;
+  const operator = makeMcpOperatorRuntime({
+    enabled: () => true,
+    configuration: {
+      infrastructure: publication,
+      control: f.remote.workerTls,
+      registrations: [],
+      workers: new Map([
+        ["public", { enabled: true, deploymentId: f.deploymentId, tls: f.remote.workerTls }],
+      ]),
+    },
+    read: async () => ({
+      generation: publication.generation,
+      identity: publication.identity,
+      policies: f.operatorPolicies,
+    }),
+  });
+  const discovery = makeMcpDiscovery({
+    admission: makeMcpDiscoveryAdmission(f.db),
+    credentials: makeCredentialMetadataStore(f.db),
+    control: f.control,
+    operator,
+    now: () => new Date(),
+  });
+
+  return { discovery, operator };
+}
+
+test("anonymous discovery and schema review run on the real worker and refuse enabled writes", async () => {
+  const f = await effectFixture({ anonymous: true });
+  try {
+    const { discovery, operator } = discoveryServices(f);
+    const connection = (await f.connections.get(f.connection.id))!;
+    await expect(discovery.discover(connection, f.actorId)).rejects.toThrow("administrator");
+    const discovered = await discovery.discover(connection, f.publisherId);
+    expect(discovered.map((t) => t.upstreamName)).toEqual(["Lookup.Record"]);
+    const validate = makeMcpSchemaValidator({
+      admission: makeMcpDiscoveryAdmission(f.db),
+      operator,
+      now: () => new Date(),
+    });
+    await validate(
+      f.snapshot.immutableBindings[0]!.tools.map((t) => t.tool),
+      connection,
+      f.publisherId,
+    );
+    const draft = await f.repository.saveDraft(
+      connection.id,
+      connection.mcp!,
+      discovered,
+      f.publisherId,
+      new Date(),
+    );
+    await expect(
+      f.repository.publish(
+        connection.id,
+        draft.id,
+        connection.mcp!.catalogRevision,
+        discovered.map((t) => ({ ...t, classification: "write", enabled: true })),
+        f.publisherId,
+        new Date(),
+      ),
+    ).rejects.toThrow("read tools");
+    expect(f.leases).toBe(0);
+    expect(await f.command("stats")).toEqual({ calls: 0, credentialRequests: 0 });
   } finally {
     await f.db
       .delete(mcpDiscoveryAdmission)

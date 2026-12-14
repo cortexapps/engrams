@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import { makeCredentialMetadataStore } from "../mcp/credential-store.ts";
-import { getDb, checkDb } from "../db/client.ts";
+import { anonymousIdentity, validateMcpConfig } from "../mcp/config.ts";
+import { resourceAuthority } from "../mcp/credential-broker.ts";
+import { checkDb } from "../db/client.ts";
 const reachable = process.env.ORCHESTRATOR_DATABASE_URL ? await checkDb() : false;
 const config = {
   endpoint: "https://tools.example.test/mcp",
@@ -74,6 +76,17 @@ test.skipIf(!reachable)(
       expect(live.mcp!.credentialIdentity).toBe("identity-new");
       expect(live.mcp!.revoked).toBe(false);
       await expect(b.publish(claim, config, status, now)).rejects.toThrow("stale");
+      const anonymous = validateMcpConfig({ ...config, auth: { kind: "none" } });
+      const change = await a.claim(
+        row.id,
+        live.mcp!.configRevision,
+        live.mcp!.authGeneration,
+        "admin",
+        anonymous,
+        now,
+      );
+      await expect(a.publish(change, anonymous, "none", now)).rejects.toThrow("revoked");
+      expect((await a.get(row.id)).revoked).toBe(true);
     } finally {
       await connections.delete(row.id);
     }
@@ -110,6 +123,45 @@ test.skipIf(!reachable)(
       await expect(b.stage(recovered, {}, now)).rejects.toThrow("stale");
       await a.publish(next, config, undefined, now);
       expect((await a.get(row.id)).revoked).toBe(true);
+    } finally {
+      await connections.delete(row.id);
+    }
+  },
+);
+
+test.skipIf(!reachable)(
+  "anonymous authority rotates on edit and fails closed after disconnect or a switch to API key",
+  async () => {
+    const connections = makeIntegrationConnectionStore();
+    const metadata = makeCredentialMetadataStore();
+    const anonymous = validateMcpConfig({ ...config, auth: { kind: "none" } });
+    const row = await connections.create({
+      alias: `tools-${crypto.randomUUID()}`,
+      displayName: "Tools",
+      provider: "mcp",
+      config: anonymous,
+    });
+    try {
+      expect(row.enabled).toBe(false);
+      expect(row.mcp?.credentialIdentity).toBe(anonymousIdentity(row.id, anonymous, 1, 1));
+      expect(resourceAuthority(await metadata.get(row.id))).toEqual({
+        status: null,
+        authGeneration: 1,
+      });
+      const now = new Date();
+      const edit = await metadata.claim(row.id, 1, 1, "admin", anonymous, now);
+      const changed = await metadata.publish(edit, anonymous, "none", now);
+      expect(changed.credentialIdentity).toBe(anonymousIdentity(row.id, anonymous, 2, 2));
+      expect(changed.mcpCredential).toEqual({});
+      expect(changed.enabled).toBe(false);
+      const disconnect = await metadata.claim(row.id, 2, 2, "admin", anonymous, now);
+      const disconnected = await metadata.publish(disconnect, anonymous, undefined, now);
+      expect(() => resourceAuthority(disconnected)).toThrow();
+      const switchAuth = await metadata.claim(row.id, 3, 3, "admin", config, now);
+      await expect(metadata.publish(switchAuth, config, "none", now)).rejects.toThrow();
+      const apiKey = await metadata.publish(switchAuth, config, undefined, now);
+      expect(apiKey.revoked).toBe(true);
+      expect(() => resourceAuthority(apiKey)).toThrow();
     } finally {
       await connections.delete(row.id);
     }

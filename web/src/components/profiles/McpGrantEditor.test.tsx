@@ -106,3 +106,46 @@ it("does not offer tools or publication review for a stale catalog", async () =>
   expect(screen.queryByLabelText("Reviewed tool for Tools")).toBeNull();
   expect(reports.at(-1)).toBe(false);
 });
+
+it("keeps public grants read-only even when a catalog contains a write tool", async () => {
+  const connection = create(IntegrationConnectionSchema, {
+    id: "public",
+    displayName: "Tools",
+    provider: "mcp",
+    mcp: { authKind: "none" },
+    configRevision: 1,
+    authGeneration: 1,
+    catalogRevision: 1,
+  });
+  const transport = createRouterTransport((router) =>
+    router.service(IntegrationService, {
+      getMcpCatalogs: () => ({
+        catalogRevision: 1,
+        published: {
+          revision: 1,
+          configRevision: 1,
+          authGeneration: 1,
+          tools: [
+            { upstreamName: "read.item", classification: "read", enabled: true },
+            { upstreamName: "write.item", classification: "write", enabled: true },
+          ],
+        },
+      }),
+    }),
+  );
+  renderWithProviders(
+    <McpGrantEditor
+      connection={connection}
+      grants={[]}
+      onChange={() => {}}
+      onAvailability={() => {}}
+    />,
+    { transport },
+  );
+  const user = userEvent.setup();
+  await user.selectOptions(await screen.findByLabelText("Reviewed tool for Tools"), "read.item");
+  expect(screen.queryByRole("option", { name: /write.item/ })).toBeNull();
+  expect((screen.getByLabelText("Allow automation writes") as HTMLInputElement).disabled).toBe(
+    true,
+  );
+});

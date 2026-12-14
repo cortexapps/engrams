@@ -14,7 +14,7 @@ import {
   CredentialStatusSchema,
   AuthorityContextSchema,
 } from "../gen/engram/mcp/v1/control_pb.ts";
-import { validateMcpConfig, type McpConfig } from "./config.ts";
+import { anonymousIdentity, validateMcpConfig, type McpConfig } from "./config.ts";
 
 export class McpConnectionHasHistory extends Error {
   constructor() {
@@ -34,6 +34,17 @@ export interface CredentialMetadata {
     expiresAt: number;
   };
   transition?: { id: string; actorId: string; startedAt: number };
+}
+/** Keep revoked receipts for the direct-secret conflict check. A pending
+ * authorization or a live credential cannot coexist with anonymous access. */
+export function assertAnonymousMetadata(metadata: CredentialMetadata) {
+  if (
+    metadata.flow ||
+    [metadata.status, metadata.clientSecret].some(
+      (saved) => saved && fromJson(CredentialStatusSchema, saved).status !== "revoked",
+    )
+  )
+    throw Error("MCP credentials must be revoked before enabling anonymous access");
 }
 export interface CredentialClaim {
   id: string;
@@ -184,15 +195,17 @@ export function makeCredentialMetadataStore(db = getDb()) {
   async function publish(
     claim: CredentialClaim,
     config: unknown,
-    status: JsonObject | undefined,
+    status: JsonObject | "none" | undefined,
     now: Date,
     names?: { alias: string; displayName: string },
   ) {
     const target = validateMcpConfig(config);
-    const receipt = status ? fromJson(CredentialStatusSchema, status) : undefined;
+    const anonymous = status === "none";
+    const receipt = status && !anonymous ? fromJson(CredentialStatusSchema, status) : undefined;
     if (
       receipt &&
-      (receipt.protocol !== 1 ||
+      (target.auth.kind === "none" ||
+        receipt.protocol !== 1 ||
         receipt.status !== "connected" ||
         !receipt.context ||
         receipt.context.connectionId !== claim.id ||
@@ -210,7 +223,11 @@ export function makeCredentialMetadataStore(db = getDb()) {
             receipt.reference.registrationId !== target.auth.clientRegistrationId))
     )
       throw new Error("stale authority receipt");
-    const metadata = checkedMetadata({ ...claim.metadata, ...(status ? { status } : {}) });
+    const metadata = checkedMetadata({
+      ...claim.metadata,
+      ...(status && !anonymous ? { status } : {}),
+    });
+    if (anonymous) assertAnonymousMetadata(metadata);
     delete metadata.transition;
     if (receipt) delete metadata.flow;
     const [row] = await db
@@ -219,13 +236,23 @@ export function makeCredentialMetadataStore(db = getDb()) {
         ...names,
         config: target,
         mcpCredential: metadata,
-        ...(receipt
+        ...(anonymous
           ? {
-              authGeneration: claim.generation + 1,
-              credentialIdentity: receipt.context!.credentialIdentity,
+              credentialIdentity: anonymousIdentity(
+                claim.id,
+                target,
+                claim.revision,
+                claim.generation,
+              ),
               revoked: false,
             }
-          : {}),
+          : receipt
+            ? {
+                authGeneration: claim.generation + 1,
+                credentialIdentity: receipt.context!.credentialIdentity,
+                revoked: false,
+              }
+            : {}),
         enabled: false,
         testedAt: null,
         updatedAt: now,

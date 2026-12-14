@@ -821,3 +821,23 @@ test("safe boundary write reaches the serialized provider operation unchanged", 
     await f.cleanup();
   }
 }, 20000);
+
+test("anonymous execution uses the managed read fence, journal and worker without a lease", async () => {
+  const f = await effectFixture({ anonymous: true, eligibility: "read_only" });
+  try {
+    const call = await f.driver.acceptToolRequest(f.request);
+    const completed = await f.driver.driveOnce(call.id);
+    expect(completed.state).toBe("succeeded");
+    expect(completed.result).toMatchObject({
+      outcome: "succeeded",
+      delivery: "available",
+      output: { structuredContent: { echo: " | " } },
+    });
+    expect(f.events.at(-1)).toBe("read-fence");
+    expect((await f.driver.driveOnce(call.id)).state).toBe("succeeded");
+    expect(await f.command("stats")).toMatchObject({ calls: 1, credentialRequests: 0 });
+    expect(f.leases).toBe(0);
+  } finally {
+    await f.cleanup();
+  }
+}, 20000);

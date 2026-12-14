@@ -1,10 +1,8 @@
 import { parseArgumentJson } from "./arguments.ts";
 import { McpAuthorityStale } from "./authority-error.ts";
-import { fromJson } from "@bufbuild/protobuf";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "../db/client.ts";
 import { integrationConnection, mcpExecution, taskSession } from "../db/schema.ts";
-import { CredentialStatusSchema } from "../gen/engram/mcp/v1/control_pb.ts";
 import { digest } from "../../../mcp-worker/src/index.ts";
 import type {
   WorkerIdentity,
@@ -16,7 +14,7 @@ import type {
   CredentialControlTls,
   SessionPolicyControlClient,
 } from "./control-client.ts";
-import { makeCredentialBroker } from "./credential-broker.ts";
+import { makeCredentialBroker, resourceAuthority } from "./credential-broker.ts";
 import { makeMcpActiveWatch } from "./active-watch.ts";
 import { canonicalDigest, canonicalJson } from "./hash.ts";
 import { makeMcpJournal, McpUnknownWrite, type McpLiveDispatchAuthorization } from "./journal.ts";
@@ -495,10 +493,15 @@ export function makeMcpEffectDriver(deps: {
           .select()
           .from(integrationConnection)
           .where(eq(integrationConnection.id, call.connectionId));
-        if (!connection?.mcpCredential.status || connection.mcpCredential.transition)
-          throw Error("MCP credential authority unavailable");
-        const status = fromJson(CredentialStatusSchema, connection.mcpCredential.status);
-        if (status.context?.authorizationGeneration !== BigInt(call.authGeneration))
+        if (!connection || connection.authGeneration !== call.authGeneration)
+          throw Error("MCP credential authority changed");
+        const authority = resourceAuthority(connection);
+        if (
+          authority.status === null
+            ? resolved.binding.config.auth.kind !== "none" || call.classification !== "read"
+            : resolved.binding.config.auth.kind === "none" ||
+              authority.status.context?.authorizationGeneration !== BigInt(call.authGeneration)
+        )
           throw Error("MCP credential authority changed");
         if ((await journal.admit(id, deployment(resolved), deps.now())) === "queued")
           return (await journal.get(id))!;
@@ -561,7 +564,7 @@ export function makeMcpEffectDriver(deps: {
           let verified = true;
           try {
             const response = await broker.dispatch({
-              status,
+              ...authority,
               identity,
               intent: dispatchIntent,
               operation,

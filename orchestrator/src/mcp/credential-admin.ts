@@ -9,6 +9,7 @@ import {
 } from "../gen/engram/mcp/v1/control_pb.ts";
 import type { CredentialControlClient } from "./control-client.ts";
 import {
+  assertAnonymousMetadata,
   type CredentialMetadataStore,
   type CredentialClaim,
   statusMetadata,
@@ -238,8 +239,13 @@ export function makeCredentialAdmin(deps: {
   return {
     registrations: () => structuredClone(registrations),
     async status(id: string) {
-      const row = await store.get(id),
-        stored = decode(row.mcpCredential.status);
+      const row = await store.get(id);
+      if (validateMcpConfig(row.config).auth.kind === "none") {
+        if (!row.revoked && !row.mcpCredential.transition)
+          assertAnonymousMetadata(row.mcpCredential);
+        return { row, status: undefined };
+      }
+      const stored = decode(row.mcpCredential.status);
       const status = stored
         ? await control.getStatus({ protocol: 1, connectionId: id, reference: stored.reference })
         : undefined;
@@ -440,7 +446,13 @@ export function makeCredentialAdmin(deps: {
       const claim = await claimCurrent(id, revision, generation, actorId, config);
       await revoke(claim, "status", actorId);
       await revoke(claim, "clientSecret", actorId);
-      await store.publish(claim, config, undefined, now(), names);
+      await store.publish(
+        claim,
+        config,
+        config.auth.kind === "none" ? "none" : undefined,
+        now(),
+        names,
+      );
     },
     async remove(id: string, revision: number, generation: number, actorId: string) {
       const row = await store.get(id);

@@ -33,6 +33,7 @@ import { makeMcpEffectDriver } from "../mcp/effect-driver.ts";
 export async function effectFixture(
   options: {
     classification?: "read" | "write";
+    anonymous?: boolean;
     response?: string;
     constraints?: Record<string, unknown>[];
     outputSchema?: Record<string, unknown>;
@@ -113,7 +114,11 @@ export async function effectFixture(
     child.stdin.write(`${JSON.stringify({ tls, response: options.response })}\n`);
     const ready: { port: number; identity: WorkerIdentity; node: string } = await next();
     expect(ready.node.startsWith("24.")).toBe(true);
-    const f = await reviewFixture(options.constraints, options.classification === "write" ? 2 : 1);
+    const f = await reviewFixture(
+      options.constraints,
+      options.classification === "write" ? 2 : 1,
+      options.anonymous,
+    );
     setupFixture = f;
     const classification = options.classification ?? "read";
     const tools = f.authority.profileGrants.map((grant) => ({
@@ -194,8 +199,9 @@ export async function effectFixture(
       sessionId: f.sessionId,
       runId: "run-1",
       toolCallId: "call-1",
-      modelToolName: binding.tools.find((bound) => bound.tool.upstreamName === "Write.Record")!
-        .name,
+      modelToolName: binding.tools.find(
+        (bound) => bound.tool.upstreamName === tools[0]!.upstreamName,
+      )!.name,
       originalArguments: '{ "x": 1 }',
     };
     const requests = new Map([[request.toolCallId, request]]);
@@ -294,10 +300,11 @@ export async function effectFixture(
         generation: 1n,
       },
     });
-    await f.db
-      .update(integrationConnection)
-      .set({ mcpCredential: { status: statusMetadata(status) } })
-      .where(eq(integrationConnection.id, current.id));
+    if (!options.anonymous)
+      await f.db
+        .update(integrationConnection)
+        .set({ mcpCredential: { status: statusMetadata(status) } })
+        .where(eq(integrationConnection.id, current.id));
     const control = unwrapCredentialControlClient(
       createClient(
         CredentialControlService,
