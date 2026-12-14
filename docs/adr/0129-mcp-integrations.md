@@ -734,3 +734,22 @@ A daemon restart therefore cannot redirect a policy to an older reader.
 The coordinator accepts new gated sessions only with
 `ENGRAM_MCP_ENABLED=1`. Stored sessions keep their policy when the switch
 is off. Capture requests cannot carry integration gates.
+
+### Connector compilation
+
+A remote MCP grant uses only the exact endpoint host. The compiler puts
+authenticated rules in `mcp_injects` and public rules in `gates`. Neither
+collection needs a separate network allow entry. The CLI can use a power
+with only MCP operations if it declares `cli.usesMcp`. The compiler emits
+no native server in CLI mode.
+
+The profile stores the surface on each connection grant. Older update
+requests retain an existing selection. The launch snapshot carries
+`mcpServersJson` only when the session has native servers. Children use
+the saved descriptors, bundles and policy. The input compiler reserves
+`ENGRAM_MCP_SERVERS` across profile and trigger environment merges.
+
+Stdio binaries can come from the image, the integrations bundle or an
+administrator upload. Runtime package installation remains unavailable,
+as it does for the CLI facet. The admin who configures an uploaded server
+must own its catalog bundle.

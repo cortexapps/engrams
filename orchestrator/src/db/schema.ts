@@ -56,6 +56,7 @@ const bytea = customType<{ data: Buffer }>({
 
 /** ADR 0113: immutable, non-secret inputs used to launch descendants. */
 export interface TaskLaunchPolicy {
+  mcpServersJson?: string;
   version: 1;
   profileId: string;
   imageUri: string;
@@ -1156,6 +1157,7 @@ export interface ProfileIntegrationGrant {
    * while programmatic sessions always compile the org credential. Rides the
    * grant array through launch_policy and the task_session snapshot. */
   credentialScope?: "org" | "user";
+  surface?: "cli" | "mcp" | "both";
 }
 
 /** A parsed forge remote — enough to join against the GitHub integration. */

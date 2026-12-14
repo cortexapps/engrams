@@ -13,6 +13,7 @@
  * Injectable deps (getSession, store, images) for tests.
  */
 
+import { resolveSurfaces } from "../connectors/mcp.ts";
 import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -128,6 +129,7 @@ function toProto(row: ProfileRow, isAdmin: boolean): Profile {
       operation: grant.operation,
       resourceConstraints: grant.resourceConstraints,
       credentialScope: grant.credentialScope ?? "",
+      surface: grant.surface ?? "",
     })),
     // ADR 0057: network + secrets describe access/config (the secret VALUES
     // live in the org store, never here), so they're member-visible like skills.
@@ -440,6 +442,11 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
     //  - no user scope when two granted connections share a provider — the
     //    v1 user credential is keyed per (user, provider), so two identities
     //    of one provider would resolve the same personal token.
+    try {
+      resolveSurfaces(resolved.map(({grant,connection})=>({...grant, provider:connection.provider})),registry);
+    } catch (error) {
+      throw new ConnectError(error instanceof Error ? error.message : "Invalid integration surface", Code.InvalidArgument);
+    }
     const scopeByConnection = new Map<string, "org" | "user">();
     const userScopedProviders = new Map<string, string>();
     for (const { grant, connection } of resolved) {
@@ -478,9 +485,15 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       operation?: string;
       resourceConstraints?: string[];
       credentialScope?: string;
+      surface?: string;
     }>,
+    previous: ProfileIntegrationGrant[] = [],
   ): ProfileIntegrationGrant[] {
-    return grants.map((grant) => {
+    return grants.map((grant): ProfileIntegrationGrant => {
+      const prior = previous.find(g=>g.connectionId===grant.connectionId)?.surface;
+      const surface = grant.surface || prior;
+      if (surface !== undefined && surface !== "cli" && surface !== "mcp" && surface !== "both") throw new ConnectError("Invalid integration surface",Code.InvalidArgument);
+      if (surface && surface !== prior && process.env.ENGRAM_MCP_ENABLED !== "1") throw new ConnectError("MCP is unavailable",Code.FailedPrecondition);
       const scope = (grant.credentialScope ?? "").trim();
       if (scope !== "" && scope !== "org" && scope !== "user") {
         throw new ConnectError(
@@ -489,6 +502,7 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
         );
       }
       return {
+        ...(surface ? { surface } : {}),
         connectionId: (grant.connectionId ?? "").trim(),
         operation: (grant.operation ?? "").trim(),
         resourceConstraints: [...new Set(grant.resourceConstraints ?? [])].sort(),
@@ -584,7 +598,7 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       const effort = catalogOptionId(req.effort);
       const harness = await assertHarnessValid(catalogOptionId(req.harness), modelRouter, model, effort);
       await assertSkillsValid(req.skills ?? []);
-      const integrationGrants = normalizeIntegrationGrants(req.integrationGrants ?? []);
+      const integrationGrants = normalizeIntegrationGrants(req.integrationGrants ?? [], (await store.get(req.id))?.integrationGrants);
       const resolvedGrants = await resolveIntegrationGrants(integrationGrants, connections);
       assertResolvedGrantsValid(
         resolvedGrants,

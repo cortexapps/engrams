@@ -36,6 +36,7 @@ import {
   resolveFederatedSpec,
   tokenHostSetting,
 } from "./federated.ts";
+import { facetSchema, toolSchema, isTool, checkFacet, operationsFor, remoteHost, resolveSurfaces, surfaces, type Surface, type McpFacet, type McpToolMatch } from "./mcp.ts";
 import { hostPatternsOverlap, matchersOverlap } from "./matchers.ts";
 import { BUILTIN_ACTION_IDS } from "./builtin-actions-allowlist.ts";
 import { join } from "node:path";
@@ -79,7 +80,7 @@ export interface FederatedCredential {
   federated: FederatedSpec;
   injects: InjectHeader[];
 }
-export type Credential = InjectCredential | MintCredential | FederatedCredential;
+export type Credential = { source: "none" } | InjectCredential | MintCredential | FederatedCredential;
 
 /** HTTP request match — the protocol-shaped field for a REST operation (ADR §3). */
 export interface HttpMatch {
@@ -102,7 +103,7 @@ export interface GraphqlMatch {
 }
 
 /** Discriminate a GraphQL match from an HTTP match (a GraphQL match has `operation`). */
-export function isGraphqlMatch(m: HttpMatch | GraphqlMatch): m is GraphqlMatch {
+export function isGraphqlMatch(m: HttpMatch | GraphqlMatch | McpToolMatch): m is GraphqlMatch {
   return (m as GraphqlMatch).operation !== undefined;
 }
 
@@ -137,8 +138,8 @@ export interface AssetSpec {
 export interface Operation {
   /** Capability `action`s that activate this operation. */
   grants: string[];
-  /** Either an HTTP match (`method`/`path`) or a GraphQL match (`operation`/`field`). */
-  match?: HttpMatch | GraphqlMatch;
+  /** A REST request, GraphQL field, or MCP tool. */
+  match?: HttpMatch | GraphqlMatch | McpToolMatch;
   asset?: AssetSpec;
 }
 
@@ -211,6 +212,7 @@ export interface CliDummyFile {
  * connectors (validated by {@link parseConnector}).
  */
 export interface CliFacet {
+  usesMcp?: boolean;
   /** PATH command names this connector contributes (basenames of bundle bins). */
   bins: string[];
   /**
@@ -557,6 +559,7 @@ export interface ActionSpec {
 }
 
 export interface Connector {
+  mcp?: McpFacet;
   provider: string;
   /** Only `"http"` is implemented; other values are rejected at load. GraphQL
    * operations ride `http` too (ADR 0059) — the match shape, not this field,
@@ -642,6 +645,7 @@ export type CredentialMintSourceJson =
     };
 
 export interface IntegrationInjectJson {
+  mcp_tool?: string;
   hosts: string[];
   header_name: string;
   header_template: string;
@@ -659,6 +663,8 @@ export interface IntegrationInjectJson {
 }
 /** One response-observation spec, snake_case to match the Rust serde shape. */
 export interface IntegrationObserveJson {
+  mcp_tool?: string;
+  success_no_mcp_error?: boolean;
   hosts: string[];
   methods: string[];
   path_globs: string[];
@@ -695,7 +701,10 @@ export interface IntegrationSecretJson {
   allow_hosts: string[];
   allow_host_patterns: string[];
 }
+export type IntegrationGateJson = Pick<IntegrationInjectJson, "hosts" | "methods" | "path_globs" | "graphql_operation" | "graphql_field" | "mcp_tool">;
 export interface IntegrationPolicyJson {
+  gates?: IntegrationGateJson[];
+  mcp_injects?: IntegrationInjectJson[];
   injects: IntegrationInjectJson[];
   observes: IntegrationObserveJson[];
   // ADR 0057: the policy is now the full session policy — it also carries the
@@ -749,6 +758,7 @@ export interface SessionPolicyInputs {
 /** Connection-aware authority consumed by policy compilation. Keeping this
  * tuple intact prevents two identities for one provider from being merged. */
 export interface IntegrationGrantSelection {
+  surface?: Surface;
   connectionId: string;
   provider: string;
   operation: string;
@@ -768,7 +778,7 @@ export interface IntegrationGrantSelection {
 /** Whether a compiled policy carries anything worth shipping on CreateSession. */
 export function policyHasContent(p: IntegrationPolicyJson): boolean {
   return (
-    p.injects.length > 0 ||
+    !!p.mcp_injects?.length || !!p.gates?.length || p.injects.length > 0 ||
     p.observes.length > 0 ||
     p.secrets.length > 0 ||
     p.network.allow_hosts.length > 0 ||
@@ -1333,7 +1343,9 @@ function parseCli(where: string, raw: unknown): CliFacet {
   if (typeof o.doc !== "string" || !o.doc.trim()) fail(where, '"cli.doc" must be a non-empty string');
   if (Buffer.byteLength(o.doc, "utf8") > MAX_CLI_DOC_BYTES) fail(where, `"cli.doc" exceeds ${MAX_CLI_DOC_BYTES} bytes`);
 
+  if (o.usesMcp !== undefined && typeof o.usesMcp !== "boolean") fail(where, "cli.usesMcp must be boolean");
   return {
+    ...(o.usesMcp ? {usesMcp:true} : {}),
     bins,
     binSource,
     ...(bundle ? { bundle } : {}),
@@ -2248,7 +2260,11 @@ export function parseConnector(
   const cred = o.credential as Record<string, unknown> | undefined;
   if (typeof cred !== "object" || cred === null) fail(where, '"credential" must be an object');
   let credential: Credential;
-  if (cred.source === "inject") {
+  const mcp = facetSchema.optional().parse(o.mcp);
+  if (cred.source === "none") {
+    if (Object.keys(cred).length !== 1 || o.oauth !== undefined || o.userCredential !== undefined || o.secrets !== undefined) fail(where, "No-auth connectors cannot specify credentials");
+    credential = {source:"none"};
+  } else if (cred.source === "inject") {
     credential = { source: "inject", injects: parseInjectHeaders(where, cred.injects) };
   } else if (cred.source === "federated") {
     const injects = parseInjectHeaders(where, cred.injects);
@@ -2271,7 +2287,7 @@ export function parseConnector(
     if (/\s/.test(mint.kind)) fail(where, '"credential.mint.kind" must not contain whitespace');
     credential = { source: "mint", mint: { kind: mint.kind } };
   } else {
-    fail(where, `"credential.source" must be "inject", "mint", or "federated" (got ${JSON.stringify(cred.source)})`);
+    fail(where, `"credential.source" must be "inject", "mint", "none", or "federated" (got ${JSON.stringify(cred.source)})`);
   }
 
   const settings = o.settings !== undefined ? parseSettings(where, o.settings) : undefined;
@@ -2282,12 +2298,12 @@ export function parseConnector(
   const hostSetting =
     settings?.some((setting) => setting.kind !== "string" && setting.name !== tokenHost) === true;
   const hosts =
-    hostSetting && Array.isArray(o.hosts) && o.hosts.length === 0
+    (hostSetting || (credential.source === "none" && mcp?.transport === "stdio")) && Array.isArray(o.hosts) && o.hosts.length === 0
       ? []
       : asStringArray(where, "hosts", o.hosts);
   if (hosts.length > MAX_HOSTS) fail(where, `"hosts" has ${hosts.length} entries (max ${MAX_HOSTS})`);
   for (const h of hosts) assertHost(where, h);
-  if (credential.source !== "mint") {
+  if ("injects" in credential) {
     for (const [index, inj] of credential.injects.entries()) {
       for (const host of inj.hosts ?? []) {
         if (!hosts.includes(host)) {
@@ -2315,7 +2331,7 @@ export function parseConnector(
     const op = rawOp as Record<string, unknown>;
     const grants = asStringArray(opWhere, "grants", op.grants);
     if (grants.length > MAX_GRANTS) fail(opWhere, `"grants" has ${grants.length} entries (max ${MAX_GRANTS})`);
-    let match: HttpMatch | GraphqlMatch | undefined;
+    let match: HttpMatch | GraphqlMatch | McpToolMatch | undefined;
     if (op.match !== undefined) {
       if (typeof op.match !== "object" || op.match === null) fail(opWhere, '"match" must be an object');
       const m = op.match as Record<string, unknown>;
@@ -2326,7 +2342,9 @@ export function parseConnector(
       if (isGraphql && isHttp) {
         fail(opWhere, '"match" must be an HTTP match (method/path) OR a GraphQL match (operation/field), not both');
       }
-      if (isGraphql) {
+      if ("mcpTool" in m || "access" in m) {
+        match = toolSchema.parse(m);
+      } else if (isGraphql) {
         if (m.operation !== "query" && m.operation !== "mutation" && m.operation !== "subscription") {
           fail(opWhere, '"match.operation" must be "query", "mutation", or "subscription"');
         }
@@ -2680,7 +2698,8 @@ export function parseConnector(
     );
   }
 
-  return {
+  const connector: Connector = {
+    ...(mcp ? {mcp} : {}),
     provider: o.provider,
     protocol: "http",
     credential,
@@ -2697,6 +2716,8 @@ export function parseConnector(
     ...(actions ? { actions } : {}),
     ...(named ? { connectionModel: "named" as const } : {}),
   };
+  checkFacet(connector);
+  return connector;
 }
 
 /** Build the provider→connector map; throws on a duplicate provider. */
@@ -2840,6 +2861,8 @@ export function compileIntegrationPolicy(
   registry: Map<string, Connector> = connectorRegistry(),
   inputs?: SessionPolicyInputs,
 ): IntegrationPolicyJson {
+  const selectedSurfaces = resolveSurfaces(grants,registry);
+  const gates: IntegrationGateJson[] = [];
   const injects: IntegrationInjectJson[] = [];
   const observes: IntegrationObserveJson[] = [];
   // The connection and the provider each inject belongs to, parallel to `injects`.
@@ -2881,7 +2904,9 @@ export function compileIntegrationPolicy(
     // The connection's stored settings (e.g. the API host) decide the reach:
     // a regional or self-hosted host is opened + injected onto, never a
     // hard-coded default the deployment does not use.
-    const hosts = effectiveHosts(connector, resolveSettings(connector, grant.settings));
+    const available = effectiveHosts(connector, resolveSettings(connector, grant.settings));
+    const remote = connector.mcp?.transport === "http" ? connector.mcp : undefined;
+    const target = remote ? remoteHost(remote,available) : undefined;
     const federated = connector.credential.source === "federated";
     // A connection whose exchange cannot be resolved gets no entry, so its
     // hosts stay unreachable.
@@ -2893,12 +2918,17 @@ export function compileIntegrationPolicy(
         federatedReady = false;
       }
     }
-    for (const op of connector.operations) {
-      if (!op.grants.includes(grant.operation)) continue;
+    for (const op of operationsFor(connector,grant.operation,selectedSurfaces.get(grant.connectionId)!)) {
+      const tool = isTool(op.match) ? op.match.mcpTool : undefined;
+      if (tool && !remote) continue;
+      if (connector.mcp?.transport === "stdio" && !op.match) continue;
+      const hosts = tool && target ? [target] : available.filter(h => available.length === 1 || h !== target);
+      const rule = tool ? {mcp_tool:tool} : {};
+      if (tool && federated && !federatedReady) throw new Error("MCP credential is unavailable");
       // A federated connector's hosts are reachable through its inject entries
       // only. A failed mint then leaves the host unreachable, where an
       // allow-list entry would let the request through with no credential.
-      if (!federated) for (const h of hosts) grantedHosts.add(h);
+      if (!federated && !tool && connector.credential.source !== "none") for (const h of hosts) grantedHosts.add(h);
       // ADR 0059: a GraphQL op gates `POST <graphqlEndpoint>` and is body-matched
       // by (operation, field); a REST op gates by (method, path glob). The path
       // glob is emitted whole (the proxy globs `*` over the full request path —
@@ -2908,7 +2938,11 @@ export function compileIntegrationPolicy(
       let path_globs: string[];
       let graphql_operation = "";
       let graphql_field = "";
-      if (op.match && isGraphqlMatch(op.match)) {
+      if (isTool(op.match)) {
+        if (!remote) throw new Error("Missing MCP endpoint");
+        methods = ["POST"];
+        path_globs = [remote.endpoint];
+      } else if (op.match && isGraphqlMatch(op.match)) {
         methods = ["POST"];
         path_globs = [connector.graphqlEndpoint ?? "/graphql"];
         graphql_operation = op.match.operation;
@@ -2918,6 +2952,11 @@ export function compileIntegrationPolicy(
         path_globs = op.match?.path ? [op.match.path] : [];
       }
 
+      if (connector.credential.source === "none") {
+        if (hosts.length) gates.push({hosts,methods,path_globs,graphql_operation,graphql_field,...rule});
+      } else if (tool && "injects" in connector.credential && !connector.credential.injects.some(inj=> !inj.hosts || inj.hosts.some(h=>hosts.includes(h)))) {
+        throw new Error("Missing credentials for the MCP host");
+      }
       // ADR 0115: a user-scoped grant on a human compile (userSubjectId set)
       // swaps the VALUE SOURCE to the launching user's sealed credential; the
       // gating and the header shape are unchanged. Programmatic sessions never
@@ -2941,8 +2980,10 @@ export function compileIntegrationPolicy(
         // the store-resolved OAuth token, carried as a brokered source so the
         // proxy's refresh rail keeps it fresh (ADR 0106 addendum).
         for (const inj of connector.credential.injects) {
+          const scoped = inj.hosts ? hosts.filter(h => inj.hosts?.includes(h)) : hosts;
+          if (!scoped.length) continue;
           const entry: IntegrationInjectJson = {
-            hosts: inj.hosts ?? hosts,
+            hosts: scoped,
             header_name: inj.header,
             header_template: inj.template ?? "{}",
             secret_ref: userScoped ? "" : (inj.secretRef ?? ""),
@@ -2959,7 +3000,7 @@ export function compileIntegrationPolicy(
             methods,
             path_globs,
             graphql_operation,
-            graphql_field,
+            graphql_field, ...rule,
           };
           pushInject(entry, grant.connectionId, connector.provider);
         }
@@ -2967,9 +3008,11 @@ export function compileIntegrationPolicy(
 
       if (connector.credential.source === "federated" && federatedReady) {
         for (const inj of connector.credential.injects) {
+          const scoped = inj.hosts ? hosts.filter(h => inj.hosts?.includes(h)) : hosts;
+          if (!scoped.length) continue;
           pushInject(
             {
-              hosts: inj.hosts ?? hosts,
+              hosts: scoped,
               header_name: inj.header,
               header_template: inj.template ?? "{}",
               secret_ref: "",
@@ -2979,7 +3022,7 @@ export function compileIntegrationPolicy(
               methods,
               path_globs,
               graphql_operation,
-              graphql_field,
+              graphql_field, ...rule,
             },
             grant.connectionId,
             connector.provider,
@@ -3013,7 +3056,7 @@ export function compileIntegrationPolicy(
           methods,
           path_globs,
           graphql_operation,
-          graphql_field,
+          graphql_field, ...rule,
         };
         pushInject(entry, grant.connectionId, connector.provider);
       }
@@ -3023,6 +3066,8 @@ export function compileIntegrationPolicy(
         const statusClass = a.success?.statusClass;
         const fetchableExternal = a.fetchable?.external;
         const entry: IntegrationObserveJson = {
+          ...rule,
+          ...(tool ? {success_no_mcp_error:true}:{}),
           hosts,
           methods,
           path_globs,
@@ -3067,7 +3112,10 @@ export function compileIntegrationPolicy(
     entry.mint_source !== null && "federated" in entry.mint_source;
   for (const [i, entry] of injects.entries()) {
     if (inputs?.skipCredentialConflictCheck) break;
-    if (!isFederated(entry)) continue;
+    if (gates.some(g=> g.hosts.some(h=>entry.hosts.some(a=>hostPatternsOverlap(h,a))) && matchersOverlap(g,entry))) {
+      throw new ConnectError("Public and authenticated operations overlap",Code.InvalidArgument);
+    }
+    if (!isFederated(entry) && !entry.mcp_tool) continue;
     const federatedOnly = connectorExtension(injectProviders[i]!) !== undefined;
     const conflict = injects.findIndex(
       (other, j) =>
@@ -3104,8 +3152,11 @@ export function compileIntegrationPolicy(
     allow_hosts: s.allowHosts ?? [],
     allow_host_patterns: s.allowHostPatterns ?? [],
   }));
+  const mcp_injects = injects.filter(i=>i.mcp_tool);
   return {
-    injects,
+    ...(mcp_injects.length ? {mcp_injects}:{}),
+    ...(gates.length ? {gates}:{}),
+    injects: injects.filter(i=>!i.mcp_tool),
     observes,
     network,
     secrets,
@@ -3127,6 +3178,8 @@ export const INTEGRATIONS_CLI_BUNDLE = "integrations-cli";
 
 /** One enabled CLI provider — the input the per-session discovery skill renders. */
 export interface EnabledCli {
+  mcpServer?: string;
+  mcpDoc?: string;
   provider: string;
   displayName: string;
   bins: string[];
@@ -3248,6 +3301,7 @@ export function connectorStatus(
   // A setting without a default (e.g. a self-hosted API host) is part of the
   // connection: until it is set there is no host to inject onto.
   if (!settingsComplete(connector, storedSettings)) return "available";
+  if (connector.credential.source === "none") return "connected";
   if (connector.oauth) {
     if (oauthStatus === undefined) return "available";
     return oauthStatus === "connected" ? "connected" : "needs_reconnect";
@@ -3350,7 +3404,7 @@ export function buildProviderCatalog(
           ? op.match.operation === "query"
             ? "read"
             : "write"
-          : accessOf(op.match?.method);
+          : isTool(op.match) ? op.match.access ?? "write" : accessOf(op.match?.method);
       for (const action of op.grants) {
         const existing = byAction.get(action);
         if (existing) {
@@ -3400,4 +3454,49 @@ export function buildProviderCatalog(
   }
   entries.sort((a, b) => a.provider.localeCompare(b.provider));
   return entries;
+}
+
+/** Descriptors contain only public settings. Credentials stay in the egress policy. */
+export function compileMcpIntegrations(grants: readonly IntegrationGrantSelection[], registry: Map<string, Connector>) {
+  const selected = resolveSurfaces(grants, registry);
+  const bundles = new Set<string>();
+  const servers = [];
+  const both = new Set<string>();
+  for (const [connectionId, surface] of selected) {
+    if (surface === "cli") continue;
+    const group = grants.filter(g => g.connectionId === connectionId);
+    const first = group[0]!;
+    const connector = registry.get(first.provider)!;
+    const {provider:name, mcp} = connector;
+    if (!mcp) throw new Error("Missing MCP server");
+    if (surface === "both") both.add(name);
+    const allowed = new Set<string>();
+    const writes = new Set<string>();
+    for (const grant of group) {
+      for (const op of operationsFor(connector, grant.operation, surface)) {
+        if (!isTool(op.match)) continue;
+        allowed.add(op.match.mcpTool);
+        if (op.match.access !== "read") writes.add(op.match.mcpTool);
+      }
+    }
+    const tools = {
+      name, allowedTools: [...allowed].sort(),
+      writeTools: allowed.size ? [...writes].sort() : ["*"],
+    };
+    const settings = resolveSettings(connector,first.settings);
+    if (mcp.transport === "http") {
+      const host = remoteHost(mcp,effectiveHosts(connector, settings));
+      servers.push({...tools,transport:mcp.transport,url:`https://${host}${mcp.endpoint}`});
+    } else {
+      if (mcp.bundle) bundles.add(mcp.bundle);
+      if (mcp.binSource === "bundled") bundles.add(INTEGRATIONS_CLI_BUNDLE);
+      const env = {...mcp.env,...mcp.dummyEnv};
+      for (const setting of connector.settings ?? []) {
+        const value = settings[setting.name];
+        if (setting.env && value !== undefined) env[setting.env] = value;
+      }
+      servers.push({...tools,transport:mcp.transport,command:mcp.command,args:mcp.args ?? [],env});
+    }
+  }
+  return {servers,bundles:[...bundles],both};
 }

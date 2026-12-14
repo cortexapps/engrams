@@ -326,6 +326,7 @@ async function compileChildInput(
       ...(ownerId ? {} : { programmatic: true }),
       excludeHumanInteractionTools: true,
       integrationPolicyReplaced: true,
+      frozenMcpServersJson: policy.mcpServersJson,
     },
   );
   return {

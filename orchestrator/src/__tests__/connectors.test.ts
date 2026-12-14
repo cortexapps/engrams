@@ -1338,7 +1338,7 @@ describe("cli facet (ADR 0058)", () => {
     expect(slack.cli?.binSource).toBe("bundled");
     expect(slack.cli?.dummyEnv).toEqual({ SLACK_TOKEN: "x-engrams-managed" });
     // `slack whoami` hits /api/auth.test — gated so the token is injected there too.
-    expect(slack.operations.some((o) => o.match && !isGraphqlMatch(o.match) && o.match.path === "/api/auth.test")).toBe(true);
+    expect(slack.operations.some((o) => o.match && "path" in o.match && o.match.path === "/api/auth.test")).toBe(true);
   });
 
   test("the slack seed requests the ADR-0060 trigger scopes", () => {
@@ -1367,7 +1367,7 @@ describe("cli facet (ADR 0058)", () => {
       expect(slack.oauth!.scopes).toContain(s);
     }
     const open = slack.operations.find(
-      (o) => o.match && !isGraphqlMatch(o.match) && o.match.path === "/api/conversations.open",
+      (o) => o.match && "path" in o.match && o.match.path === "/api/conversations.open",
     );
     expect(open?.grants).toEqual(["im:write"]);
   });

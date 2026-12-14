@@ -11,6 +11,8 @@
  * Injectable deps (getSession, connectors) for tests.
  */
 
+import { defaultCatalog, type MountCatalogClient } from "../skills/catalog.ts";
+import { operationsFor, surfaces } from "../connectors/mcp.ts";
 import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -132,6 +134,7 @@ export interface IntegrationOpAccess {
 }
 
 export interface IntegrationDeps {
+  mountCatalog?: MountCatalogClient;
   getSession?: GetSession;
   connectors?: ConnectorStore;
   connectorLogos?: ConnectorLogoStore;
@@ -548,7 +551,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     },
 
     async upsertConnector(req, ctx) {
-      await requireAdmin(ctx, getSession);
+      const admin = await requireAdmin(ctx, getSession);
       let raw: unknown;
       try {
         raw = JSON.parse(req.configJson);
@@ -559,6 +562,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       let parsed;
       try {
         parsed = parseConnector(raw, "upload");
+        if ((parsed.mcp || parsed.credential.source === "none") && process.env.ENGRAM_MCP_ENABLED !== "1") throw new Error("MCP is unavailable");
       } catch (e) {
         throw new ConnectError((e as Error).message, Code.InvalidArgument);
       }
@@ -567,6 +571,11 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
           `"${parsed.provider}" is a built-in connector and cannot be overridden`,
           Code.InvalidArgument,
         );
+      }
+      if (parsed.mcp?.transport === "stdio" && parsed.mcp.bundle) {
+        const catalog = deps?.mountCatalog ?? defaultCatalog();
+        const { skill } = await catalog.getSkill({name:parsed.mcp.bundle});
+        if (!skill || skill.owner !== admin.id) throw new ConnectError("Select a bundle you uploaded", Code.InvalidArgument);
       }
       const row = await connectors.upsert(parsed.provider, raw);
       if (parsed.connectionModel !== "named") {
@@ -623,8 +632,11 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
             Code.Internal,
           );
         }
+        const connector = registry.get(e.provider)!;
+        const supported = surfaces(connector);
         return {
           provider: e.provider,
+          surfaces: supported,
           display: {
             name: e.display.name,
             category: e.display.category,
@@ -646,6 +658,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
             host: c.host ?? "",
             endpointRule: c.endpointRule ?? "",
             requiresSetting: c.requiresSetting ?? "",
+            surfaces: supported.filter(surface => !connector.mcp || operationsFor(connector, c.action, surface).length > 0),
           })),
           defaultConnectionId: defaultConnection?.id ?? "",
           connectionModel: e.connectionModel,
@@ -739,6 +752,10 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       const settingsIssue = settingsProblem(c, draftSettings);
       if (settingsIssue) return { ok: false, message: settingsIssue };
       const storedSettings = storedSettingsOf((await connections.getDefault(c.provider))?.config);
+      if (c.credential.source === "none") {
+        const ok = settingsComplete(c, { ...storedSettings, ...draftSettings });
+        return { ok, message: ok ? "Settings are complete. No authentication is required." : "Complete the connection settings." };
+      }
       const host = effectiveHosts(c, resolveSettings(c, { ...storedSettings, ...draftSettings }))[0];
       if (!host) throw new ConnectError(`connector "${req.provider}" has no host`, Code.InvalidArgument);
       if (c.credential.source === "federated") {

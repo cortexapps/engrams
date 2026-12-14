@@ -15,6 +15,7 @@ import { getTableName } from "drizzle-orm";
 import { z } from "zod";
 import {
   compileSessionCreateInput,
+  buildLaunchPolicy,
   droppedIntegrationsPrompt,
   createSessionForExistingTask,
   createTaskWithSession,
@@ -296,6 +297,34 @@ describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", ()
         mint_source: null | Record<string, Record<string, string>>;
       }>;
     };
+
+  test("freeze the generated MCP descriptor without guest credentials or trigger overrides", async () => {
+    const old = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    try {
+      const current = userScopedProfile();
+      current.envVars.ENGRAM_MCP_SERVERS = "profile override";
+      const connector = {
+        ...acmeConnector,
+        mcp: { transport: "http", endpoint: "/mcp" },
+        operations: [{ grants: ["issues:write"], match: { mcpTool: "create" } }],
+      };
+      const input = await compileSessionCreateInput(current, {
+        ...userDeps([{ provider: "acme", status: "connected" }]),
+        connectors: { list: async () => [{ provider: "acme", config: connector }] },
+      }, { extraHarnessEnv: { ENGRAM_MCP_SERVERS: "trigger override" } });
+      const expected = [{ name:"acme", transport:"http", url:"https://api.acme.test/mcp", allowedTools:["create"], writeTools:["create"] }];
+      const snapshot = buildLaunchPolicy(current, input);
+      expect(JSON.parse(snapshot.mcpServersJson!)).toEqual(expected);
+      expect(input.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
+      expect(input.harnessEnv?.ENGRAM_CLI_INTEGRATIONS).toBeUndefined();
+      expect(input.selectedSkills ?? []).not.toContain("integrations-cli");
+      expect(JSON.parse(input.integrationPolicyJson!).mcp_injects[0].mint_source.oauth_user.user_id).toBe("user-7");
+    } finally {
+      if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = old;
+    }
+  });
 
   test("a human run with the credential connected stamps oauth_user", async () => {
 const inp = await compileSessionCreateInput(
