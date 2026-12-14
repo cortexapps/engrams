@@ -1,8 +1,7 @@
 /**
  * PolicyRail — the live "Session policy" receipts shown beside the profile
- * editor: image, powers (per provider + counts + write marker), reachable hosts
- * (or "Fully sandboxed"), credentials with provenance, and the skills/user-token
- * line. Mirrors what `compileIntegrationPolicy` ships on CreateSession.
+ * editor. Keep managed tool grants separate from native powers, session
+ * credentials and the network hosts the sandbox can reach directly.
  */
 
 import {
@@ -22,11 +21,13 @@ import type { DerivedPolicy } from "@/lib/profilePolicy";
 
 export function PolicyRail({
   policy,
+  mcpConnections,
   imageUri,
   skillsCount,
   includeUserTokens,
 }: {
   policy: DerivedPolicy;
+  mcpConnections: { id: string; displayName: string }[];
   imageUri?: string;
   skillsCount: number;
   includeUserTokens: boolean;
@@ -39,37 +40,54 @@ export function PolicyRail({
       </div>
       <div className="flex flex-col gap-4 px-4 py-3.5">
         <p className="text-xs leading-relaxed text-muted-foreground">
-          What a session launched from this profile is actually granted.
+          Access configured for this profile.
         </p>
 
         <Row label="Image">
           <span className="font-mono text-xs break-all">{imageUri || "—"}</span>
         </Row>
 
-        <Row label={`Powers · ${policy.capCount}`}>
-          {policy.providers.length === 0 ? (
-            <Muted>None — read-nothing, write-nothing.</Muted>
-          ) : (
-            <div className="flex flex-col gap-1.5">
-              {policy.providers.map((p) => (
-                <div key={p.view.provider} className="flex items-center gap-2">
-                  <ProviderTile {...p.view.icon} name={p.view.name} size={18} />
-                  <span className="flex-1 text-xs">{p.view.name}</span>
-                  <span className="font-mono text-xs text-muted-foreground">{p.caps.length}</span>
-                  {p.caps.some((c) => c.access === "write") && (
-                    <PencilIcon className="size-3 text-instrument-caution" />
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </Row>
+        {(policy.capCount > 0 || policy.mcpGrants.length === 0) && (
+          <Row label={`Native powers · ${policy.capCount}`}>
+            {policy.providers.length === 0 ? (
+              <Muted>None.</Muted>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {policy.providers.map((p) => (
+                  <div key={p.view.provider} className="flex items-center gap-2">
+                    <ProviderTile {...p.view.icon} name={p.view.name} size={18} />
+                    <span className="flex-1 text-xs">{p.view.name}</span>
+                    <span className="font-mono text-xs text-muted-foreground">{p.caps.length}</span>
+                    {p.caps.some((c) => c.access === "write") && (
+                      <PencilIcon className="size-3 text-instrument-caution" />
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </Row>
+        )}
+        {policy.mcpGrants.length > 0 && (
+          <Row label={`MCP grants · ${policy.mcpGrants.length}`}>
+            {policy.mcpGrants.map(({ connectionId, upstreamName }) => (
+              <div key={`${connectionId}:${upstreamName}`} className="text-xs break-all">
+                {mcpConnections.find((c) => c.id === connectionId)?.displayName ??
+                  "Unavailable connection"}{" "}
+                · <code>{upstreamName}</code>
+              </div>
+            ))}
+          </Row>
+        )}
 
-        <Row label={`Can reach · ${policy.reachable.length}`}>
-          {policy.reachable.length === 0 ? (
+        <Row
+          label={policy.openEgress ? "Direct network" : `Direct hosts · ${policy.reachable.length}`}
+        >
+          {policy.openEgress ? (
+            <Muted>Open egress.</Muted>
+          ) : policy.reachable.length === 0 ? (
             <span className="inline-flex items-center gap-1.5 text-xs text-instrument-nominal">
               <LockIcon className="size-3.5" />
-              Fully sandboxed
+              No direct hosts
             </span>
           ) : (
             <div className="flex flex-wrap gap-1.5">
@@ -85,7 +103,7 @@ export function PolicyRail({
           )}
         </Row>
 
-        <Row label={`Credentials · ${policy.credentials.length}`}>
+        <Row label={`Session credentials · ${policy.credentials.length}`}>
           {policy.credentials.length === 0 ? (
             <Muted>None.</Muted>
           ) : (

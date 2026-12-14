@@ -51,7 +51,6 @@ import { useProfiles } from "@/hooks/useProfiles";
 import { MOD_LABEL } from "@/keyboard/platform";
 import { useKeyboardUi } from "@/keyboard/store";
 import { humanizeAction } from "@/lib/connectorModel";
-import { defaultCapabilitiesForGrants } from "@/lib/profileIntegrations";
 import { derivePolicy, type DerivedPolicy } from "@/lib/profilePolicy";
 import { cn } from "@/lib/utils";
 import {
@@ -198,7 +197,7 @@ export function TaskComposer({
   const policy: DerivedPolicy | null = selected
     ? derivePolicy(
         {
-          capabilities: defaultCapabilitiesForGrants(selected.integrationGrants ?? [], views),
+          integrationGrants: selected.integrationGrants ?? [],
           network: {
             default: selected.network?.default === "allow" ? "allow" : "deny",
             allowHosts: selected.network?.allowHosts ?? [],
@@ -497,13 +496,15 @@ export function TaskComposer({
         </div>
       </div>
 
-      {plumbingVisible && policy && (policy.capCount > 0 || policy.reachable.length > 0) && (
-        <PolicyReceipt
-          policy={policy}
-          imageName={imageName}
-          userScopedProviders={userScopedProviders}
-        />
-      )}
+      {plumbingVisible &&
+        policy &&
+        (policy.capCount > 0 || policy.mcpGrants.length > 0 || policy.reachable.length > 0) && (
+          <PolicyReceipt
+            policy={policy}
+            imageName={imageName}
+            userScopedProviders={userScopedProviders}
+          />
+        )}
 
       {noProfiles &&
         (isAdmin ? (
@@ -643,7 +644,9 @@ function PolicyReceipt({
       <CollapsibleTrigger className="flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-accent/50 focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:outline-none">
         <ShieldCheck className="size-3.5 shrink-0 text-instrument-nominal" />
         <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-          <span className="text-muted-foreground">This session can reach</span>
+          <span className="text-muted-foreground">
+            {policy.mcpGrants.length > 0 ? "Session access" : "This session can reach"}
+          </span>
           {policy.providers.length > 0 && (
             <span className="flex items-center gap-1">
               {policy.providers.map((provider) => (
@@ -658,7 +661,12 @@ function PolicyReceipt({
           )}
           {policy.capCount > 0 && (
             <span className="font-mono text-2xs text-muted-foreground">
-              {policy.capCount} {policy.capCount === 1 ? "power" : "powers"}
+              {policy.capCount} native {policy.capCount === 1 ? "power" : "powers"}
+            </span>
+          )}
+          {policy.mcpGrants.length > 0 && (
+            <span className="text-2xs text-muted-foreground">
+              {policy.mcpGrants.length} MCP {policy.mcpGrants.length === 1 ? "grant" : "grants"}
             </span>
           )}
           {policy.reachable.length > 0 && (
@@ -702,6 +710,16 @@ function PolicyReceipt({
               ))}
             </div>
           ))}
+          {policy.mcpGrants.length > 0 && (
+            <div className="flex flex-col gap-1">
+              <h3 className="text-sm font-semibold">MCP tools</h3>
+              {policy.mcpGrants.map(({ connectionId, upstreamName }) => (
+                <code key={`${connectionId}:${upstreamName}`} className="text-xs break-all">
+                  {upstreamName}
+                </code>
+              ))}
+            </div>
+          )}
           {policy.reachable.length > 0 && (
             <div
               className={cn(

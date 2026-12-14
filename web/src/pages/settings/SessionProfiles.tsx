@@ -15,6 +15,7 @@ import {
   GlobeIcon,
   PencilIcon,
   PlusIcon,
+  PlugIcon,
   ZapIcon,
 } from "lucide-react";
 
@@ -28,7 +29,7 @@ import {
 import { ProfileIcon } from "../../components/profiles/ProfileIcon";
 import { ProviderTile } from "../../components/integrations/ProviderTile";
 import { derivePolicy } from "../../lib/profilePolicy";
-import { defaultCapabilitiesForGrants } from "../../lib/profileIntegrations";
+import type { ProfileIntegrationGrantLike } from "../../lib/profileIntegrations";
 import { PageHeading } from "../../components/page-heading";
 import { EmptyState } from "@/components/empty-state";
 import { SkeletonRows } from "@/components/skeleton-rows";
@@ -55,11 +56,7 @@ interface ProfileLike {
   imageId: string;
   archived: boolean;
   programmaticOnly: boolean;
-  integrationGrants: Array<{
-    connectionId: string;
-    operation: string;
-    resourceConstraints: string[];
-  }>;
+  integrationGrants: ProfileIntegrationGrantLike[];
   network?: { default: string; allowHosts: string[]; allowHostPatterns: string[] };
   /** Default harness (catalog name) — resolves the harness's own egress hosts. */
   harness?: string | null;
@@ -95,7 +92,7 @@ function Row({
   const harnessEgress = harnesses?.find((h) => h.name === p.harness)?.descriptor?.egress;
   const policy = derivePolicy(
     {
-      capabilities: defaultCapabilitiesForGrants(p.integrationGrants ?? [], views),
+      integrationGrants: p.integrationGrants ?? [],
       network: {
         default: p.network?.default === "allow" ? "allow" : "deny",
         allowHosts: p.network?.allowHosts ?? [],
@@ -142,13 +139,21 @@ function Row({
                 />
               ))}
             </span>
-          ) : (
+          ) : !p.integrationGrants?.length ? (
             <span className="text-xs text-muted-foreground">no integrations</span>
+          ) : null}
+          {policy.capCount > 0 && (
+            <Meta
+              icon={<ZapIcon className="size-3 opacity-75" />}
+              text={`${policy.capCount} native power${policy.capCount === 1 ? "" : "s"}`}
+            />
           )}
-          <Meta
-            icon={<ZapIcon className="size-3 opacity-75" />}
-            text={`${policy.capCount} power${policy.capCount === 1 ? "" : "s"}`}
-          />
+          {policy.mcpGrants.length > 0 && (
+            <Meta
+              icon={<PlugIcon className="size-3 opacity-75" />}
+              text={`${policy.mcpGrants.length} MCP grant${policy.mcpGrants.length === 1 ? "" : "s"}`}
+            />
+          )}
           {policy.writeCount > 0 && (
             <Meta
               icon={<PencilIcon className="size-3" />}
@@ -159,9 +164,13 @@ function Row({
           <Meta
             icon={<GlobeIcon className="size-3 opacity-75" />}
             text={
-              policy.reachable.length === 0
-                ? "fully sandboxed"
-                : `${policy.reachable.length} host${policy.reachable.length === 1 ? "" : "s"}`
+              policy.openEgress
+                ? "open egress"
+                : policy.reachable.length === 0
+                  ? policy.mcpGrants.length
+                    ? "no direct hosts"
+                    : "fully sandboxed"
+                  : `${policy.reachable.length} host${policy.reachable.length === 1 ? "" : "s"}`
             }
           />
           <Meta icon={<BoxIcon className="size-3 opacity-75" />} text={imageName} />

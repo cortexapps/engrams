@@ -76,6 +76,20 @@ const USERSCOPED = {
   ],
   secrets: [],
 };
+const MCP_ONLY = {
+  ...DOCS,
+  id: "pf5",
+  name: "Tool agent",
+  integrationGrants: [
+    { connectionId: "tools", operation: "invoke", mcp: { upstreamName: "search" } },
+  ],
+};
+const MIXED = {
+  ...BUGFIX,
+  id: "pf6",
+  name: "Mixed agent",
+  integrationGrants: [...BUGFIX.integrationGrants, ...MCP_ONLY.integrationGrants],
+};
 const CATALOG = [
   {
     provider: "github",
@@ -146,7 +160,7 @@ function installTransport(opts: { harnessUserEnv?: boolean; harnessOAuth?: boole
       deleteTask: () => ({}),
     });
     router.service(ProfileService, {
-      listProfiles: () => ({ profiles: [BUGFIX, DOCS, NETONLY, USERSCOPED] }),
+      listProfiles: () => ({ profiles: [BUGFIX, DOCS, NETONLY, USERSCOPED, MCP_ONLY, MIXED] }),
       getProfile: () => ({ profile: undefined }),
       createProfile: () => ({ profile: undefined }),
       updateProfile: () => ({ profile: undefined }),
@@ -453,6 +467,28 @@ describe("StartScreen", () => {
     } finally {
       global.fetch = origFetch;
     }
+  });
+
+  test("shows MCP grants at launch without adding powers or hosts", async () => {
+    localStorage.setItem("engrams:lastProfileId", "pf5");
+    const { transport } = installTransport();
+    renderWithProviders(<StartScreen />, { transport });
+    const user = userEvent.setup();
+    await user.click(await screen.findByText("1 MCP grant"));
+    expect(await screen.findByText("search")).toBeTruthy();
+    expect(screen.queryByText(/native power|^Reaches$/)).toBeNull();
+  });
+
+  test("keeps native powers and MCP grants distinct on mixed profiles", async () => {
+    localStorage.setItem("engrams:lastProfileId", "pf6");
+    const { transport } = installTransport();
+    renderWithProviders(<StartScreen />, { transport });
+    const user = userEvent.setup();
+    await user.click(await screen.findByText("1 MCP grant"));
+    expect(await screen.findByText("1 native power")).toBeTruthy();
+    expect(screen.getByText("search")).toBeTruthy();
+    expect(screen.getByText(/write pulls/i)).toBeTruthy();
+    expect(screen.getByText("api.github.com")).toBeTruthy();
   });
 
   test("discloses a network-only profile's egress (no connector powers)", async () => {

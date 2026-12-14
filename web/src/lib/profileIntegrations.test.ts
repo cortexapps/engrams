@@ -68,6 +68,20 @@ describe("defaultCapabilitiesForGrants", () => {
     ).toEqual(["gcp:compute.instances.get", "gcp:logging.entries.list"]);
   });
 
+  it("keeps MCP grants separate even if a named connector offers invoke", () => {
+    const native = { ...GOOGLE_VIEW, capabilities: [{ action: "invoke" }] };
+    const grant = { operation: "invoke", resourceConstraints: [] };
+    expect(
+      defaultCapabilitiesForGrants(
+        [{ ...grant, connectionId: "mcp", mcp: { upstreamName: "fetch" } }],
+        [native],
+      ),
+    ).toEqual([]);
+    expect(defaultCapabilitiesForGrants([{ ...grant, connectionId: "native" }], [native])).toEqual([
+      "gcp:invoke",
+    ]);
+  });
+
   it("drops grants that match no provider", () => {
     expect(
       defaultCapabilitiesForGrants(

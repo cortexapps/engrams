@@ -1,6 +1,6 @@
 /**
  * Client-side mirror of the orchestrator's `compileIntegrationPolicy`: given a
- * profile draft's capabilities + network + secrets and the connector catalog,
+ * profile draft's grants + network + secrets and the connector catalog,
  * derive what a session actually gets — providers used, reachable hosts,
  * credentials, and read/write counts. Powers the Session-policy rail (profile
  * editor) and the Launch "this session will be able to" receipt.
@@ -10,6 +10,11 @@ import type {
   ConnectorCapabilityView,
   ConnectorView,
 } from "@/components/integrations/useConnectorViews";
+
+import {
+  defaultCapabilitiesForGrants,
+  type ProfileIntegrationGrantLike,
+} from "./profileIntegrations";
 
 export interface DerivedProvider {
   view: ConnectorView;
@@ -25,6 +30,8 @@ export interface DerivedCredential {
 
 export interface DerivedPolicy {
   providers: DerivedProvider[];
+  mcpGrants: { connectionId: string; upstreamName: string }[];
+  openEgress: boolean;
   /** Hosts opened by the granted powers (their connectors' hosts). */
   derivedHosts: string[];
   extraHosts: string[];
@@ -40,7 +47,7 @@ export interface DerivedPolicy {
 }
 
 export interface ProfileDraftPolicy {
-  capabilities: string[];
+  integrationGrants: readonly ProfileIntegrationGrantLike[];
   network: { default: "deny" | "allow"; allowHosts: string[]; allowHostPatterns: string[] };
   secrets: { ref: string; envVar: string; mode: "broker" | "literal" }[];
 }
@@ -67,7 +74,11 @@ export function derivePolicy(
   const byProvider = new Map(views.map((v) => [v.provider, v]));
   const used = new Map<string, DerivedProvider>();
 
-  for (const capStr of draft.capabilities) {
+  const capabilities = defaultCapabilitiesForGrants(draft.integrationGrants, views);
+  const mcpGrants = draft.integrationGrants.flatMap((grant) =>
+    grant.mcp ? [{ connectionId: grant.connectionId, upstreamName: grant.mcp.upstreamName }] : [],
+  );
+  for (const capStr of capabilities) {
     const parsed = splitCap(capStr);
     if (!parsed) continue;
     const view = byProvider.get(parsed.provider);
@@ -128,13 +139,15 @@ export function derivePolicy(
 
   return {
     providers,
+    mcpGrants,
+    openEgress: draft.network.default === "allow",
     derivedHosts,
     extraHosts,
     extraPatterns,
     harnessHosts,
     reachable: [...new Set([...derivedHosts, ...extraHosts, ...extraPatterns, ...harnessHosts])],
     credentials,
-    capCount: draft.capabilities.length,
+    capCount: capabilities.length,
     writeCount: providers.reduce(
       (n, p) => n + p.caps.filter((c) => c.access === "write").length,
       0,

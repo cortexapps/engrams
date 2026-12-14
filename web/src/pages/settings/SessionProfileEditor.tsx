@@ -47,7 +47,6 @@ import { SearchableOptionMenu } from "../sessions/SessionHarnessControls";
 import { useSkills, useUploadSkill } from "../../hooks/useSkills";
 import { useOrgSecretNames } from "../../hooks/useOrgSecrets";
 import { usePreviewBaseDomain } from "../../hooks/usePreviewBaseDomain";
-import { defaultCapabilitiesForGrants } from "../../lib/profileIntegrations";
 import { connectionHosts, connectionSettingValues } from "../../lib/connectorModel";
 import { useIntegrationConnections } from "../../hooks/useIntegrations";
 import {
@@ -270,11 +269,10 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   // The collections below have no registered input, so they ride useController
   // (see useFieldValue): a bare watch/setValue pair drops in-place row edits.
   const [integrationGrants, setGrants] = useFieldValue(control, "integrationGrants");
+  const mcpConnections = (connectionData?.connections ?? []).filter((c) => c.provider === "mcp");
   const mcpReviewReady = !integrationGrants.some((grant) => {
     if (!grant.mcp) return false;
-    const connection = connectionData?.connections.find(
-      (item) => item.id === grant.connectionId && item.provider === "mcp",
-    );
+    const connection = mcpConnections.find((item) => item.id === grant.connectionId);
     return (
       !connection ||
       !mcpAvailability[
@@ -290,8 +288,6 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   const [secretRows, setSecretRows] = useFieldValue(control, "secretRows");
   const [repoRows, setRepoRows] = useFieldValue(control, "repos");
   const [apps, setApps] = useFieldValue(control, "apps");
-  // Derived, never stored: capabilities follow from the granted integrations.
-  const capabilities = defaultCapabilitiesForGrants(integrationGrants, views);
   const includeUserTokens = watch("includeUserTokens");
   const imageId = watch("imageId");
   // ADR 0062/0063: the selected harness's descriptor drives the model/effort
@@ -401,7 +397,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
     () =>
       derivePolicy(
         {
-          capabilities,
+          integrationGrants,
           network,
           secrets: secretRows.map((r) => ({ ref: r.ref, envVar: r.envVar, mode: r.mode })),
         },
@@ -419,7 +415,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
           ],
         },
       ),
-    [capabilities, network, secretRows, views, harnessDescriptor, routerDescriptor],
+    [integrationGrants, network, secretRows, views, harnessDescriptor, routerDescriptor],
   );
   const connected = views.filter(
     (view) =>
@@ -911,30 +907,25 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
           <Section
             icon={<ShieldCheckIcon className="size-4" />}
             title="Integrations"
-            sub="Enable an integration to bind its credential and open its egress — then choose exactly which powers sessions get."
+            sub="Choose native powers and individual MCP tools. MCP tools run outside the session."
           >
-            {(connectionData?.connections ?? [])
-              .filter((connection) => connection.provider === "mcp")
-              .map((connection) => (
-                <McpGrantEditor
-                  key={connection.id}
-                  connection={connection}
-                  grants={integrationGrants}
-                  onAvailability={setMcpReviewAvailability}
-                  onChange={(next) => {
-                    setGrants(next);
-                    setPublishMcp(false);
-                  }}
-                />
-              ))}
+            {mcpConnections.map((connection) => (
+              <McpGrantEditor
+                key={connection.id}
+                connection={connection}
+                grants={integrationGrants}
+                onAvailability={setMcpReviewAvailability}
+                onChange={(next) => {
+                  setGrants(next);
+                  setPublishMcp(false);
+                }}
+              />
+            ))}
             {integrationGrants
               .filter(
                 (grant) =>
                   grant.mcp &&
-                  !(connectionData?.connections ?? []).some(
-                    (connection) =>
-                      connection.id === grant.connectionId && connection.provider === "mcp",
-                  ),
+                  !mcpConnections.some((connection) => connection.id === grant.connectionId),
               )
               .map((grant) => (
                 <p key={`${grant.connectionId}:${grant.mcp?.upstreamName}`} className="text-sm">
@@ -961,7 +952,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                 </p>
               )}
             {connected.length === 0 && namedConnections.length === 0 ? (
-              !integrationGrants.some((grant) => grant.mcp) && <EmptyIntegrations />
+              mcpConnections.length === 0 && integrationGrants.length === 0 && <EmptyIntegrations />
             ) : (
               <div className="flex flex-col gap-3">
                 {connected.map((v) => {
@@ -1149,7 +1140,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                   {networkDefault === "allow"
                     ? "Hosts not matched below remain reachable."
                     : policy.derivedHosts.length === 0
-                      ? "No powers granted — sessions are fully sandboxed."
+                      ? "Native powers add no hosts."
                       : `${policy.derivedHosts.length} host${policy.derivedHosts.length === 1 ? "" : "s"} opened by granted powers.`}
                 </span>
               </div>
@@ -1267,6 +1258,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
         <div className="lg:sticky lg:top-6">
           <PolicyRail
             policy={policy}
+            mcpConnections={mcpConnections}
             imageUri={imageUri}
             skillsCount={skills.length}
             includeUserTokens={includeUserTokens}

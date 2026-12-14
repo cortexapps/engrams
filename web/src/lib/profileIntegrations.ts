@@ -1,6 +1,7 @@
 export interface ProfileIntegrationGrantLike {
   connectionId: string;
   operation: string;
+  mcp?: { upstreamName: string };
   resourceConstraints: readonly string[];
 }
 
@@ -37,6 +38,8 @@ export function defaultCapabilitiesForGrants(
       actions: new Set(connection.capabilities.map((capability) => capability.action)),
     }));
   const capabilities = grants.flatMap((grant) => {
+    // A managed tool never grants the sandbox a native connector or direct egress.
+    if (grant.mcp) return [];
     const provider =
       providerByConnection.get(grant.connectionId) ??
       namedProviders.find((named) => named.actions.has(grant.operation))?.provider;

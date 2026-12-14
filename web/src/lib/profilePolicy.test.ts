@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { derivePolicy } from "./profilePolicy";
 
 const draft = (dflt: "deny" | "allow", hosts: string[] = []) => ({
-  capabilities: [],
+  integrationGrants: [],
   network: { default: dflt, allowHosts: hosts, allowHostPatterns: [] },
   secrets: [],
 });

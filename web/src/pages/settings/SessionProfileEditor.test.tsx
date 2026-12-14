@@ -200,6 +200,12 @@ beforeEach(() => {
 const openAdvanced = () => fireEvent.click(screen.getByRole("button", { name: /advanced/i }));
 
 describe("SessionProfileEditor (create)", () => {
+  it("does not show an empty integrations message before choosing the first MCP grant", () => {
+    connectionsHolder.value = [{ id: "tools", provider: "mcp", displayName: "Tools" }];
+    render(<SessionProfileEditor mode="create" />);
+    expect(screen.queryByText(/no integrations connected yet/i)).toBeNull();
+  });
+
   it("defaults to user availability and can save a programmatic-only profile", async () => {
     render(<SessionProfileEditor mode="create" />);
     const toggle = screen.getByRole("switch", { name: "Programmatic only" });
@@ -597,6 +603,9 @@ describe("SessionProfileEditor (edit)", () => {
     };
     render(<SessionProfileEditor mode="edit" />);
     await screen.findByDisplayValue("Agent");
+    expect(screen.getByText("MCP grants · 1")).toBeTruthy();
+    expect(screen.getByText("a:tool")).toBeTruthy();
+    expect(screen.queryByText(/read-nothing|powers · 0|no powers granted/i)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
     await waitFor(() => expect(update).toHaveBeenCalledOnce());
     expect(update.mock.calls[0][0].integrationGrants).toEqual([grant]);

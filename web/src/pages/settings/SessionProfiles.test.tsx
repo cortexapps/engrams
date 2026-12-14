@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "../../test-utils";
 import { SessionProfiles } from "./SessionProfiles";
 
+const grants = vi.hoisted(() => ({ value: [] as unknown[] }));
 const del = vi.hoisted(() => vi.fn().mockResolvedValue({}));
 vi.mock("../../hooks/useProfiles", () => ({
   useProfiles: (includeArchived: boolean) => ({
@@ -28,7 +29,7 @@ vi.mock("../../hooks/useProfiles", () => ({
               description: "Node API",
               icon: "Server",
               imageId: "i",
-              integrationGrants: [],
+              integrationGrants: grants.value,
               archived: false,
             },
           ],
@@ -47,7 +48,10 @@ vi.mock("../../components/integrations/useConnectorViews", () => ({
   useConnectorViews: () => ({ views: [], isLoading: false, error: null }),
 }));
 
-beforeEach(() => del.mockClear());
+beforeEach(() => {
+  del.mockClear();
+  grants.value = [];
+});
 
 describe("SessionProfiles list", () => {
   it("renders active profiles with a create affordance", async () => {
@@ -58,6 +62,19 @@ describe("SessionProfiles list", () => {
     // Capability-less profile reads as fully sandboxed in the meta strip.
     expect(screen.getAllByText(/fully sandboxed/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole("link", { name: /new profile/i })).toBeTruthy();
+  });
+
+  it("counts MCP grants without adding native powers or direct hosts", async () => {
+    grants.value = ["search", "fetch"].map((upstreamName) => ({
+      connectionId: "mcp-tools",
+      operation: "invoke",
+      resourceConstraints: [],
+      mcp: { upstreamName },
+    }));
+    renderWithProviders(<SessionProfiles />);
+    expect(await screen.findByText("2 MCP grants")).toBeTruthy();
+    expect(screen.getByText("no direct hosts")).toBeTruthy();
+    expect(screen.queryByText(/no integrations|0 powers|fully sandboxed/i)).toBeNull();
   });
 
   it("archives an active profile via the confirm dialog", async () => {
