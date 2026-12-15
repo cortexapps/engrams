@@ -70,7 +70,7 @@ test.skipIf(!live)("binding ownership and revision fence replacement and disconn
 test.skipIf(!live)(
   "machine access requires an organization and never crosses a connection",
   async () => {
-    const { authorizationTarget, resolveBinding, bindingKey } =
+    const { authorizationTarget, resolveBinding, bindingKey, validateBindingSnapshot } =
       await import("../integrations/authorization.ts");
     const { parseConnector } = await import("../connectors/registry.ts");
     const connector = parseConnector(
@@ -117,14 +117,28 @@ test.skipIf(!live)(
       await expect(resolveBinding(plan)).rejects.toThrow("Connect");
       const revision = crypto.randomUUID();
       const row = await store.publish(authority, revision, slot);
-      expect(await resolveBinding(plan)).toBe(revision);
+      const snapshot = { id: first.id, mcpBinding: await resolveBinding(plan) };
+      expect(snapshot.mcpBinding).toEqual({
+        id: row!.id,
+        revision,
+        ownerKind: "org",
+        method: "client_credentials",
+      });
+      await validateBindingSnapshot(snapshot);
+      await expect(
+        validateBindingSnapshot({
+          ...snapshot,
+          mcpBinding: { ...snapshot.mcpBinding, revision: "old" },
+        }),
+      ).rejects.toThrow("original");
       await expect(resolveBinding({ ...plan, grant: { connectionId: second.id } })).rejects.toThrow(
         "Connect",
       );
       await expect(
-        resolveBinding({ ...plan, grant: { ...plan.grant, userScoped: true } }, "member"),
+        resolveBinding({ ...plan, grant: { ...plan.grant, credentialScope: "user" } }, "member"),
       ).rejects.toThrow("Connect");
       await store.revoke(authority, row!);
+      await expect(validateBindingSnapshot(snapshot)).rejects.toThrow("original");
       await expect(resolveBinding(plan)).rejects.toThrow("Connect");
     } finally {
       const row = await store.read(authority);

@@ -232,26 +232,6 @@ async function compileChildInput(
   const db = getDb();
   const secrets = makeUserSecretStore(db);
   const identity = ownerId ? await makeUserIdentityStore(db).getIdentity(ownerId) : null;
-  // ADR 0115: the child ships the parent's FROZEN policy, so the user-scoped
-  // gate must follow what that policy actually stamped — not the profile
-  // toggle. A service-account parent compiled org authority (no `oauth_user`
-  // entries); re-deriving from the toggle would wrongly block its spawns.
-  const userStampedConnections = (() => {
-    try {
-      type Entry = { mint_source?: { oauth_user?: { connection_id?: string } } | null };
-      const parsed = JSON.parse(policy.integrationPolicyJson || "{}") as {
-        injects?: Entry[];
-        mcp_injects?: Entry[];
-      };
-      return new Set(
-        [...(parsed.injects ?? []), ...(parsed.mcp_injects ?? [])]
-          .map((inject) => inject.mint_source?.oauth_user?.connection_id)
-          .filter((id): id is string => typeof id === "string"),
-      );
-    } catch {
-      return new Set<string>();
-    }
-  })();
   const syntheticProfile = {
     id: policy.profileId,
     name: "launch snapshot",
@@ -266,11 +246,7 @@ async function compileChildInput(
     includeUserTokens: policy.includeUserTokens,
     envVars: structuredClone(policy.envVars),
     skills: [...policy.skills],
-    integrationGrants: structuredClone(policy.integrationGrants).map((grant) =>
-      userStampedConnections.has(grant.connectionId)
-        ? { ...grant, credentialScope: "user" as const }
-        : { ...grant, credentialScope: "org" as const },
-    ),
+    integrationGrants: policy.integrationGrants,
     network: structuredClone(policy.network),
     secrets: structuredClone(policy.secrets),
     repos: structuredClone(policy.repos),
@@ -325,19 +301,12 @@ async function compileChildInput(
       ...(identity ? { owner: identity } : {}),
       ...(ownerId ? {} : { programmatic: true }),
       excludeHumanInteractionTools: true,
-      integrationPolicyReplaced: true,
-      frozenMcpServersJson: policy.mcpServersJson,
+      snapshot:policy,
     },
   );
   return {
     ...input,
     requestedSessionId: sessionId,
-    imageUri: policy.imageUri,
-    selectedSkills: [...policy.skills],
-    capabilities: [...policy.capabilities],
-    integrationPolicyJson: policy.integrationPolicyJson,
-    integrationGrants: structuredClone(policy.integrationGrants),
-    integrationConnections: structuredClone(policy.integrationConnections),
     prompt: undefined,
     harnessMode: undefined,
   };

@@ -89,6 +89,19 @@ export interface ProfileStore {
   softDelete(id: string): Promise<void>;
 }
 
+// A previous reader rejects "/" in an operation before it can resolve a
+// versioned personal grant using the legacy organization fallback.
+export function storeGrant(grant: ProfileIntegrationGrant): ProfileIntegrationGrant {
+  return grant.authority ? { ...grant, operation: "v1/" + grant.operation } : grant;
+}
+
+export function readGrant(grant: ProfileIntegrationGrant): ProfileIntegrationGrant {
+  if (!grant.authority && !grant.operation.includes("/")) return grant;
+  if (!grant.authority || !grant.operation.startsWith("v1/"))
+    throw new Error("Unsupported integration grant version");
+  return { ...grant, operation: grant.operation.slice(3) };
+}
+
 function toRow(r: typeof profileTable.$inferSelect): ProfileRow {
   return {
     id: r.id,
@@ -104,7 +117,7 @@ function toRow(r: typeof profileTable.$inferSelect): ProfileRow {
     includeUserTokens: r.includeUserTokens,
     envVars: (r.envVars ?? {}) as Record<string, string>,
     skills: (r.skills ?? []) as string[],
-    integrationGrants: (r.integrationGrants ?? []) as ProfileIntegrationGrant[],
+    integrationGrants: (r.integrationGrants ?? []).map(readGrant),
     network: (r.network ?? DEFAULT_PROFILE_NETWORK) as ProfileNetwork,
     secrets: (r.secrets ?? []) as ProfileSecret[],
     repos: (r.repos ?? []) as ProfileRepo[],
@@ -142,7 +155,9 @@ export function makeProfileStore(db: ReturnType<typeof getDb> = getDb()): Profil
     },
     async create(input) {
       const id = crypto.randomUUID();
-      await db.insert(profileTable).values({ id, ...input });
+      await db
+        .insert(profileTable)
+        .values({ id, ...input, integrationGrants: input.integrationGrants.map(storeGrant) });
       const row = await this.get(id);
       return row!;
     },
@@ -151,7 +166,11 @@ export function makeProfileStore(db: ReturnType<typeof getDb> = getDb()): Profil
       if (!existing) return null;
       await db
         .update(profileTable)
-        .set({ ...input, updatedAt: new Date() })
+        .set({
+          ...input,
+          integrationGrants: input.integrationGrants.map(storeGrant),
+          updatedAt: new Date(),
+        })
         .where(eq(profileTable.id, id));
       return this.get(id);
     },

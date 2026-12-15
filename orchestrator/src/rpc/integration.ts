@@ -796,10 +796,10 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         if (draft || !connection?.enabled) {
           throw new ConnectError("Connect the saved MCP account first", Code.FailedPrecondition);
         }
-        bindingRevision = await resolveBinding({
+        bindingRevision = (await resolveBinding({
           connector: c,
-          grant: { connectionId: connection.id, settings: settings ?? undefined, userScoped: req.personal },
-        }, admin.id);
+          grant: { connectionId: connection.id, settings: settings ?? undefined, credentialScope:req.personal?"user":"org" },
+        }, admin.id)).revision;
         credential.source = "oauth_binding";
       } else if (c.credential.source === "mint") {
         credential.mintProvider = c.provider;

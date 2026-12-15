@@ -55,8 +55,7 @@ const NETONLY = {
   network: { default: "deny", allowHosts: ["internal.acme.test"], allowHostPatterns: [] },
   secrets: [],
 };
-// ADR 0115: grants opted into the launching user's personal credential — the
-// launch gate requires it for exactly this profile.
+// The legacy API connection is optional when a personal credential is missing.
 const USERSCOPED = {
   id: "pf4",
   name: "Personal-creds agent",
@@ -76,6 +75,17 @@ const USERSCOPED = {
   ],
   secrets: [],
 };
+const personalAccounts = [
+  {
+    id: "connection-github",
+    name: "GitHub",
+    provider: "github",
+    legacy: true,
+    native: false,
+    personal: true,
+    connected: true,
+  },
+] satisfies import("@/components/composer/accounts").ProfileAccount[];
 const CATALOG = [
   {
     provider: "github",
@@ -372,6 +382,7 @@ describe("StartScreen", () => {
     localStorage.setItem("engrams:lastProfileId", "pf4");
     const origFetch = global.fetch;
     global.fetch = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/mcp/preflight/pf4")) return Response.json(personalAccounts);
       if (String(url).endsWith("/me/credentials")) {
         return new Response(JSON.stringify({ credentials: [] }), {
           status: 200,
@@ -414,6 +425,7 @@ describe("StartScreen", () => {
     localStorage.setItem("engrams:lastProfileId", "pf4");
     const origFetch = global.fetch;
     global.fetch = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/mcp/preflight/pf4")) return Response.json(personalAccounts);
       if (String(url).endsWith("/me/credentials")) {
         return new Response(
           JSON.stringify({

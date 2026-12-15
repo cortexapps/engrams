@@ -298,6 +298,41 @@ describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", ()
       }>;
     };
 
+  test("a personal native account requires an interactive member even on the default surface", async () => {
+    const connector = {
+      ...acmeConnector,
+      mcp: {
+        transport: "http", endpoint: "/mcp",
+        authorization: {issuer:"https://auth.example.test", scopes:["read"]},
+      },
+      operations: [{ grants: ["issues:write"], match: { mcpTool: "create" } }],
+    };
+    const launch = {
+      ...userDeps([]),
+      connectors: { list: async () => [{ provider: "acme", config: connector }] },
+    };
+    for (const options of [{programmatic:true}, {interactiveMember:false}]) {
+      await expect(compileSessionCreateInput(userScopedProfile(), launch, options))
+        .rejects.toThrow("organization connection");
+    }
+  });
+
+  test("the write switch also blocks CLI powers with no published server",async()=>{
+    const prior=process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED="0";
+    const connector={...acmeConnector,cli:{bins:["acme"],doc:"Use acme"},mcp:{transport:"http",endpoint:"/mcp"},
+      operations:[{grants:["issues:write"],surfaces:["cli","mcp"],match:{mcpTool:"create"}}]};
+    try{
+      await expect(compileSessionCreateInput(userScopedProfile(),{
+        ...userDeps([{provider:"acme",status:"connected"}]),
+        connectors:{list:async()=>[{provider:"acme",config:connector}]},
+      })).rejects.toThrow("MCP is unavailable");
+    } finally {
+      if(prior===undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED=prior;
+    }
+  });
+
   test("freeze the generated MCP descriptor without guest credentials or trigger overrides", async () => {
     const old = process.env.ENGRAM_MCP_ENABLED;
     process.env.ENGRAM_MCP_ENABLED = "1";
@@ -316,6 +351,14 @@ describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", ()
       const expected = [{ name:"acme", transport:"http", url:"https://api.acme.test/mcp", allowedTools:["create"], writeTools:["create"] }];
       const snapshot = buildLaunchPolicy(current, input);
       expect(JSON.parse(snapshot.mcpServersJson!)).toEqual(expected);
+      invalidateRegistry();
+      const child=await compileSessionCreateInput(current,{
+        ...userDeps([{provider:"acme",status:"connected"}]),
+        connectors:{list:async()=>{throw new Error("No live registry for a child")}},
+      },{snapshot});
+      expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
+      expect(child.integrationPolicyJson).toEqual(input.integrationPolicyJson);
+      expect(snapshot.integrationConnections[0]?.mcpPowers).toEqual(["issues:write"]);
       expect(input.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
       expect(input.harnessEnv?.ENGRAM_CLI_INTEGRATIONS).toBeUndefined();
       expect(input.selectedSkills ?? []).not.toContain("integrations-cli");

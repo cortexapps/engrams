@@ -144,7 +144,7 @@ export function projectPolicy(
       }
 
       if (tool && remote?.authorization) {
-        const revision = inputs?.bindings?.get(grant.connectionId);
+        const revision = inputs?.bindings?.get(grant.connectionId)?.revision;
         if (!revision || !target) throw new Error("Connect this MCP account before launch");
         pushInject(
           {
@@ -186,7 +186,7 @@ export function projectPolicy(
         // gating and the header shape are unchanged. Programmatic sessions never
         // supply a subject, so they compile the org credential below.
         const userScoped =
-          grant.userScoped === true &&
+          grant.credentialScope === "user" &&
           inputs?.userSubjectId !== undefined &&
           connector.userCredential !== undefined;
         const userMintSource = (): CredentialMintSourceJson => ({
@@ -339,7 +339,6 @@ export function projectPolicy(
   const isFederated = (entry: IntegrationInjectJson): boolean =>
     entry.mint_source !== null && "federated" in entry.mint_source;
   for (const [i, entry] of injects.entries()) {
-    if (inputs?.skipCredentialConflictCheck) break;
     if (
       gates.some(
         (g) =>

@@ -1,3 +1,5 @@
+import { accountWarnings, type ProfileAccount } from "./accounts";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
@@ -244,45 +246,29 @@ export function TaskComposer({
         credential.provider === effectiveOAuth &&
         credential.connected,
     );
-  const userScopedProviders = useMemo(() => {
-    if (!selected) return new Set<string>();
-    const byConnection = new Map(
-      views
-        .filter((view) => view.defaultConnectionId !== "")
-        .map((view) => [view.defaultConnectionId, view.provider]),
-    );
-    return new Set(
-      (selected.integrationGrants ?? [])
-        .filter((grant) => grant.credentialScope === "user")
-        .map((grant) => byConnection.get(grant.connectionId))
-        .filter((provider): provider is string => provider !== undefined),
-    );
-  }, [selected, views]);
-  const connectorsMissing = useMemo(() => {
-    if (!selected || credentials === undefined) return [];
-    const byConnection = new Map(
-      views
-        .filter((view) => view.defaultConnectionId !== "")
-        .map((view) => [view.defaultConnectionId, view]),
-    );
-    const required = (selected.integrationGrants ?? [])
-      .filter((grant) => grant.credentialScope === "user")
-      .map((grant) => byConnection.get(grant.connectionId))
-      .filter((view) => view?.userCredential !== undefined);
-    const unique = [...new Map(required.map((view) => [view!.provider, view!])).values()];
-    return unique.filter(
-      (view) =>
-        !credentials.some(
-          (credential) =>
-            credential.kind === "connector" &&
-            credential.provider === view.provider &&
-            credential.connected &&
-            credential.status === "connected",
-        ),
-    );
-  }, [selected, views, credentials]);
-  const credentialMissing = userEnvMissing || oauthMissing;
-  const showCredentialBox = credentialMissing || connectorsMissing.length > 0;
+  const preflight = useQuery({
+    queryKey: ["profile-accounts", selected?.id, selected?.integrationGrants],
+    enabled: !!selected?.integrationGrants?.length,
+    queryFn: async ({ signal }): Promise<ProfileAccount[]> => {
+      if (!selected) return [];
+      const response = await fetch("/api/v1/mcp/preflight/" + encodeURIComponent(selected.id), {
+        signal,
+      });
+      if (!response.ok) throw new Error("Cannot check integration accounts");
+      return response.json();
+    },
+    retry: false,
+  });
+  const { userScopedProviders, connectorsMissing, required } = accountWarnings(
+    preflight.data ?? [],
+    credentials?.flatMap((c) =>
+      c.kind === "connector" && c.connected && c.status === "connected" ? [c.provider] : [],
+    ),
+  );
+  const credentialMissing = userEnvMissing || oauthMissing || !!required;
+  const tokenHint = views.find((view) => view.provider === connectorsMissing[0]?.provider)
+    ?.userCredential?.tokenHint;
+  const showCredentialBox = credentialMissing || connectorsMissing.length > 0 || preflight.isError;
   const hasContent = prompt.trim().length > 0 || (uploads?.tokens.length ?? 0) > 0;
   const valid =
     !!selected &&
@@ -356,6 +342,13 @@ export function TaskComposer({
                   — {effectiveHarness?.descriptor?.label || effectiveHarnessName} sessions need it
                   to launch.
                 </>
+              ) : preflight.isError ? (
+                "Could not verify integration accounts. Launch will check them again."
+              ) : required ? (
+                <>
+                  {required.name} requires {required.personal ? "your" : "an organization"}{" "}
+                  {required.connected ? "CLI" : "MCP"} account before launch.
+                </>
               ) : (
                 <>
                   {connectorsMissing.map((view) => view.name).join(", ")}{" "}
@@ -366,17 +359,19 @@ export function TaskComposer({
               )}
             </span>
             <Link
-              to="/settings/credentials"
+              to={
+                required && !required.personal ? "/settings/integrations" : "/settings/credentials"
+              }
               className="shrink-0 font-medium underline underline-offset-4"
             >
               Add credential
             </Link>
           </div>
+          {!credentialMissing && !preflight.isError && tokenHint && (
+            <p className="text-muted-foreground">{tokenHint}</p>
+          )}
           {(userEnvMissing || oauthMissing) && userEnvHint && (
             <p className="text-muted-foreground">{userEnvHint}</p>
-          )}
-          {!userEnvMissing && !oauthMissing && connectorsMissing[0]?.userCredential?.tokenHint && (
-            <p className="text-muted-foreground">{connectorsMissing[0].userCredential.tokenHint}</p>
           )}
         </div>
       )}

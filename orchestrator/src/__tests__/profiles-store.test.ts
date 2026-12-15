@@ -97,3 +97,15 @@ describe("ProfileStore", () => {
   });
 
 });
+
+test.skipIf(!dbReachable)("a legacy operation reader refuses versioned profile authority",async()=>{
+  const store=makeProfileStore();
+  const grant={connectionId:"test",operation:"docs:read",resourceConstraints:[],credentialScope:"user" as const,surface:"mcp" as const,authority:"mcp:http:-:native"};
+  const row=await store.create({...baseInput,name:"version-"+crypto.randomUUID(),integrationGrants:[grant]});
+  try{
+    const [raw]=await getDb().select().from(profileTable).where(eq(profileTable.id,row.id));
+    const stored=raw!.integrationGrants[0]!;
+    expect(stored.operation).not.toMatch(/^[a-z][a-z0-9_.-]*(?::[a-z][a-z0-9_.-]*)*$/);
+    expect(row.integrationGrants).toEqual([grant]);
+  }finally{await getDb().delete(profileTable).where(eq(profileTable.id,row.id))}
+});

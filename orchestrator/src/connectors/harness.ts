@@ -130,11 +130,17 @@ export function projectMcp(plan: PlannedOperationGrant[]) {
   const bundles = new Set<string>();
   const servers = [];
   const both = new Set<string>();
+  const powers = new Map<string, string[]>();
   for (const group of groups.values()) {
     const { grant: first, connector, surface } = group[0]!;
     const { provider: name, mcp } = connector;
     if (!mcp) throw new Error("Missing MCP server");
     if (surface === "both") both.add(name);
+    const published = group.filter(
+      ({ operations }) => mcp.transport === "stdio" || operations.some((op) => isTool(op.match)),
+    );
+    if (!published.length) continue;
+    powers.set(first.connectionId, [...new Set(published.map(({ grant }) => grant.operation))]);
     const allowed = new Set<string>();
     const writes = new Set<string>();
     for (const { operations } of group) {
@@ -170,5 +176,5 @@ export function projectMcp(plan: PlannedOperationGrant[]) {
       });
     }
   }
-  return { servers, bundles: [...bundles], both };
+  return { servers, bundles: [...bundles], both, powers };
 }

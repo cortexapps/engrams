@@ -422,15 +422,6 @@ describe("compile", () => {
     );
   });
 
-  test("a compile whose policy the caller replaces does not run the check", () => {
-    const policy = compileIntegrationPolicy(
-      [grant("entra_graph", "conn-entra", SETTINGS), grant("graph_static", "conn-static")],
-      buildRegistry([entra, other("/v1.0/users/*/manager")]),
-      { skipCredentialConflictCheck: true },
-    );
-    expect(policy.injects).toHaveLength(2);
-  });
-
   test("a header template gets the token at every placeholder, and the token is literal", () => {
     const injects = [{ header: "X-Pair", template: "{}:{}" }];
     expect(renderInjectHeaders(injects, "h", "a$&b")).toEqual({ "X-Pair": "a$&b:a$&b" });

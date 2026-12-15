@@ -1,3 +1,4 @@
+import {restoreIntegrations} from "../integrations/snapshot.ts";
 /**
  * Task creation — profile→session compilation + the create-a-task primitive
  * (ADR 0053/0055/0056/0057; extracted in ADR 0060 P2.7, unified here).
@@ -17,7 +18,8 @@
  * policy.
  */
 
-import { nativeAuthorization } from "../connectors/mcp.ts";
+import {resolveOperations} from "../connectors/mcp.ts";
+import {projectSession,accountRequirements} from "../connectors/plan.ts";
 import { resolveBinding } from "../integrations/authorization.ts";
 import { resolveIntegrationHost } from "../integrations/run-op.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
@@ -46,7 +48,6 @@ import {
 } from "../db/schema.ts";
 import * as schema from "../db/schema.ts";
 import {
-  compileSessionIntegrations,
   policyHasContent,
   loadRegistry,
   connectionSettings,
@@ -118,6 +119,8 @@ export type Db = NodePgDatabase<typeof schema>;
 /** The control-plane CreateSession request the orchestrator compiles. Mirrors
  *  the `SessionsClient.createSession` request shape (rpc/tasks.ts). */
 export interface SessionCreateInput {
+  integrationEnv?: Record<string,string>;
+  surfacedCapabilities?: string[];
   /** ADR 0109: reserved before boot so the authorization snapshot exists. */
   requestedSessionId?: string;
   /** ADR 0118: the session's apps, already resolved to public hostnames. The
@@ -281,13 +284,7 @@ export interface SessionCompileOpts {
   /** Child sessions report blockers through output and cannot pause on a
    *  direct human interaction tool (ADR 0113). */
   excludeHumanInteractionTools?: boolean;
-  /**
-   * The caller replaces the compiled integration policy with the policy of a
-   * running session. A connector that changed since that session started must
-   * not stop the compile.
-   */
-  integrationPolicyReplaced?: boolean;
-  frozenMcpServersJson?: string;
+  snapshot?: schema.TaskLaunchPolicy;
 }
 
 /** The deployment's fallback harness when neither the session nor the profile
@@ -308,6 +305,125 @@ export function droppedIntegrationsPrompt(names: readonly string[]): string {
     `If the task needs ${list}, tell the person to connect their personal credential under ` +
     `Settings → Credentials in engrams, then start a new session.`
   );
+}
+
+async function resolveLaunchIntegrations(profile:ProfileRow,deps:SessionCompileDeps,opts:SessionCompileOpts) {
+  const isHuman=isHumanPrincipal(opts);
+  const registry = await loadRegistry(deps.connectors);
+  // One memo per create: every grant-resolution step below reuses the rows the
+  // first step fetched, so a create resolves each connection id exactly once.
+  const connections = withConnectionMemo(deps.connections);
+  const overrideGrants = await defaultConnectionGrants(
+    opts.capabilityOverride ?? opts.extraCapabilities ?? [],
+    connections,
+  );
+  const overrides=overrideGrants.map(grant=>{
+    const original=profile.integrationGrants.find(g=>g.connectionId===grant.connectionId && g.operation===grant.operation);
+    const connection=original??profile.integrationGrants.find(g=>g.connectionId===grant.connectionId);
+    if(!connection)return grant;
+    // Legacy overrides select organization powers. Native accounts must retain their owner.
+    if(opts.capabilityOverride!==undefined && !connection.authority && (!connection.surface || connection.surface==="cli"))return grant;
+    return {...grant, ...(connection.surface?{surface:connection.surface}:{}),
+      ...(connection.credentialScope?{credentialScope:connection.credentialScope}:{}),
+      ...(original?.authority?{authority:original.authority}:{})};
+  });
+  const effectiveGrants=opts.capabilityOverride!==undefined?overrides:[...profile.integrationGrants,...overrides];
+  const resolvedEffectiveGrants = await resolveIntegrationGrants(effectiveGrants, connections);
+  const disabledConnection = resolvedEffectiveGrants.find(({ connection }) => !connection.enabled);
+  if (disabledConnection) {
+    throw new ConnectError(
+      `integration connection "${disabledConnection.connection.alias}" is disabled`,
+      Code.FailedPrecondition,
+    );
+  }
+  const profileGrants=new Set(profile.integrationGrants);
+  const visible=(grant:typeof effectiveGrants[number])=>opts.capabilityOverride!==undefined || profileGrants.has(grant);
+  const plan=resolveOperations(resolvedEffectiveGrants.map(({grant,connection})=>({
+    ...grant,visible:visible(grant),provider:connection.provider,connection,settings:connectionSettings(connection),
+  })),registry);
+  const accounts=accountRequirements(plan);
+  const userScopedGrants=isHuman?resolvedEffectiveGrants.filter(({grant})=>
+    grant.credentialScope==="user" && accounts.get(grant.connectionId)?.legacy):[];
+  const unavailableUserProviders = new Set<string>();
+  const unavailableGrants = new Set<(typeof userScopedGrants)[number]>();
+  if (userScopedGrants.length > 0) {
+    const rows = (await deps.listUserConnectorCredentials?.()) ?? [];
+    const connected = new Set(
+      rows.filter((row) => row.status === "connected").map((row) => row.provider),
+    );
+    for (const item of userScopedGrants) {
+      const { grant, connection } = item;
+      if (connected.has(connection.provider)) continue;
+      if (accounts.get(grant.connectionId)?.native) {
+        throw new ConnectError("Connect your CLI account to use both surfaces", Code.FailedPrecondition);
+      }
+      unavailableGrants.add(item);
+      unavailableUserProviders.add(connection.provider);
+    }
+  }
+  const activeResolvedGrants = resolvedEffectiveGrants.filter(item => !unavailableGrants.has(item));
+  // Only the web start screen shows the drop. A Slack, automation, or CLI
+  // launch has no such screen, so the session itself must know which
+  // integrations are off and why, or it reports them as "not connected" and
+  // sends the person to the org connection, which is healthy.
+  const droppedIntegrations = [...unavailableUserProviders].map(
+    (provider) => registry.get(provider)?.display.name ?? provider,
+  );
+  if (droppedIntegrations.length > 0) {
+    log.info(
+      { providers: [...unavailableUserProviders] },
+      "task-create: user-scoped integrations disabled (no connected personal credential)",
+    );
+  }
+  const capabilities = grantsToCapabilities(activeResolvedGrants);
+  const surfacedCapabilities = grantsToCapabilities(activeResolvedGrants.filter(({grant}) => visible(grant)));
+  const disabledIds=new Set([...unavailableGrants].map(({grant})=>grant.connectionId));
+  const {cli:cliPlan,mcp:mcpPlan,bindings,policy}=await projectSession(
+    plan.filter(({grant})=>!disabledIds.has(grant.connectionId)),
+    registry,
+    {
+      network: opts.networkOverride ?? profile.network,
+      secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
+      ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
+    },
+    item=>resolveBinding(item, isHuman && opts.interactiveMember ? deps.oauthSubject?.id : undefined),
+  );
+  if ((mcpPlan.servers.length || policy.gates?.length || policy.mcp_injects?.length || policy.observes.some(o=>o.mcp_tool || o.success_no_mcp_error)) && process.env.ENGRAM_MCP_ENABLED !== "1")
+    throw new Error("MCP is unavailable");
+  const activeExtensions = extensionGrants(activeResolvedGrants);
+  // The CLIs of connector `cli` facets, then the CLIs of extensions.
+  const enabledCli = [
+    ...cliPlan.enabled,
+    ...activeExtensions.map(({ provider, extension }) => ({
+      provider,
+      displayName: extension.cli.displayName,
+      bins: [...extension.cli.bins],
+      doc: extension.cli.doc,
+    })),
+  ];
+  const integrationEnv:Record<string,string>={...cliPlan.dummyEnv,...cliPlan.settingsEnv};
+  if (enabledCli.length) integrationEnv.ENGRAM_CLI_INTEGRATIONS=JSON.stringify(enabledCli);
+  for (const {extension} of activeExtensions) Object.assign(integrationEnv,extension.guestEnv);
+  const bundles=[...cliPlan.bundles,...mcpPlan.bundles,...activeExtensions.flatMap(({extension})=>[...extension.guestBundles])];
+  return {policy, integrationEnv, bundles, capabilities,surfacedCapabilities,droppedIntegrations,
+    mcpServersJson:mcpPlan.servers.length?JSON.stringify(mcpPlan.servers):undefined,
+
+    // The snapshot records the authority the session ACTUALLY holds — a
+    // dropped user-scoped integration leaves no grant behind.
+    integrationGrants: activeResolvedGrants.map(({ grant }) => grant),
+    integrationConnections: [
+      ...new Map(
+        activeResolvedGrants.map(({ connection }) => [
+          connection.id,
+          {
+            ...snapshotConnection(connection, launchFederated(registry, connection)),
+            ...(mcpPlan.powers.has(connection.id) ? { mcpPowers: mcpPlan.powers.get(connection.id) } : {}),
+            ...(bindings.has(connection.id) ? { mcpBinding: bindings.get(connection.id) } : {}),
+          },
+        ]),
+      ).values(),
+    ],
+  };
 }
 
 /**
@@ -487,118 +603,11 @@ export async function compileSessionCreateInput(
       for (const [k, v] of Object.entries(await deps.resolveAllUserTokens())) harness[k] = v;
     }
   }
-  const registry = await loadRegistry(deps.connectors);
-  // One memo per create: every grant-resolution step below reuses the rows the
-  // first step fetched, so a create resolves each connection id exactly once.
-  const connections = withConnectionMemo(deps.connections);
-  const overrideGrants = await defaultConnectionGrants(
-    opts.capabilityOverride ?? opts.extraCapabilities ?? [],
-    connections,
-  );
-  const effectiveGrants =
-    opts.capabilityOverride !== undefined
-      ? overrideGrants
-      : [...profile.integrationGrants, ...overrideGrants.map(grant => {
-          const original = profile.integrationGrants.find(g => g.connectionId === grant.connectionId);
-          if (!original) return grant;
-          return {...grant, ...(original.surface ? {surface:original.surface}:{}),
-            ...(original.credentialScope ? {credentialScope:original.credentialScope}:{})};
-        })];
-  const resolvedEffectiveGrants = await resolveIntegrationGrants(effectiveGrants, connections);
-  const disabledConnection = resolvedEffectiveGrants.find(({ connection }) => !connection.enabled);
-  if (disabledConnection) {
-    throw new ConnectError(
-      `integration connection "${disabledConnection.connection.alias}" is disabled`,
-      Code.FailedPrecondition,
-    );
-  }
-  // ADR 0115 (amended): a user-scoped grant (profile opted the integration
-  // into the launching user's personal credential) needs that credential for
-  // a HUMAN run — the PRINCIPAL decides, like the harness gate above. A
-  // missing or unhealthy personal credential does NOT block the launch and
-  // NEVER falls back to the org credential: the integration is disabled for
-  // this session — its grants are dropped before capabilities, the tool/CLI
-  // surface, the egress policy, and the snapshot are compiled. The start
-  // screen mirrors this with a warning so the drop is never silent.
-  // Programmatic sessions compile the org credential regardless, and
-  // override grants never carry a scope, so an override session never drops.
-  const userScopedGrants = isHuman
-    ? resolvedEffectiveGrants.filter(
-        ({ grant, connection }) =>
-          grant.credentialScope === "user" &&
-          registry.get(connection.provider)?.userCredential !== undefined &&
-          !(nativeAuthorization(registry.get(connection.provider)) && grant.surface === "mcp"),
-      )
-    : [];
-  let unavailableUserProviders = new Set<string>();
-  if (userScopedGrants.length > 0) {
-    // Fail closed: an unwired lister reads as "no credentials", so the
-    // integrations disable rather than silently borrowing org authority.
-    const rows = (await deps.listUserConnectorCredentials?.()) ?? [];
-    const connected = new Set(
-      rows.filter((row) => row.status === "connected").map((row) => row.provider),
-    );
-    unavailableUserProviders = new Set(
-      userScopedGrants
-        .map(({ connection }) => connection.provider)
-        .filter((provider) => !connected.has(provider)),
-    );
-  }
-  const grantAvailable = ({ grant, connection }: (typeof resolvedEffectiveGrants)[number]) =>
-    !(grant.credentialScope === "user" && unavailableUserProviders.has(connection.provider));
-  const activeResolvedGrants = resolvedEffectiveGrants.filter(grantAvailable);
-  // Only the web start screen shows the drop. A Slack, automation, or CLI
-  // launch has no such screen, so the session itself must know which
-  // integrations are off and why, or it reports them as "not connected" and
-  // sends the person to the org connection, which is healthy.
-  const droppedIntegrations = [...unavailableUserProviders].map(
-    (provider) => registry.get(provider)?.display.name ?? provider,
-  );
-  if (droppedIntegrations.length > 0) {
-    log.info(
-      { providers: [...unavailableUserProviders] },
-      "task-create: user-scoped integrations disabled (no connected personal credential)",
-    );
-  }
-  const capabilities = grantsToCapabilities(activeResolvedGrants);
-  const profileGrants = new Set(profile.integrationGrants);
-  const visible = (grant: typeof effectiveGrants[number]) =>
-    opts.capabilityOverride !== undefined || profileGrants.has(grant);
-  const surfacedCapabilities = grantsToCapabilities(activeResolvedGrants.filter(({grant}) => visible(grant)));
-  const {cli: cliPlan, mcp: mcpPlan, policy} = await compileSessionIntegrations(
-    activeResolvedGrants.map(({ grant, connection }) => ({
-      ...grant,
-      visible: visible(grant),
-      provider: connection.provider,
-      userScoped: grant.credentialScope === "user",
-      settings: connectionSettings(connection),
-      connection,
-    })),
-    registry,
-    {
-      network: opts.networkOverride ?? profile.network,
-      secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
-      ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
-    },
-    !!opts.integrationPolicyReplaced,
-    item=>resolveBinding(item, isHuman && opts.interactiveMember ? deps.oauthSubject?.id : undefined),
-  );
-  if ((mcpPlan.servers.length || policy.gates?.length || policy.mcp_injects?.length || policy.observes.some(o=>o.mcp_tool || o.success_no_mcp_error)) && process.env.ENGRAM_MCP_ENABLED !== "1")
-    throw new Error("MCP is unavailable");
-  for (const [k, v] of Object.entries(cliPlan.dummyEnv)) harness[k] = v;
-  for (const [k, v] of Object.entries(cliPlan.settingsEnv)) harness[k] = v;
-  const activeExtensions = extensionGrants(activeResolvedGrants);
-  // The CLIs of connector `cli` facets, then the CLIs of extensions.
-  const enabledCli = [
-    ...cliPlan.enabled,
-    ...activeExtensions.map(({ provider, extension }) => ({
-      provider,
-      displayName: extension.cli.displayName,
-      bins: [...extension.cli.bins],
-      doc: extension.cli.doc,
-    })),
-  ];
-  if (enabledCli.length > 0) harness.ENGRAM_CLI_INTEGRATIONS = JSON.stringify(enabledCli);
+  const integrations=opts.snapshot
+    ? await restoreIntegrations(opts.snapshot,deps)
+    : await resolveLaunchIntegrations(profile,deps,opts);
+  const {integrationEnv,policy,capabilities,surfacedCapabilities,droppedIntegrations}=integrations;
+  Object.assign(harness,integrationEnv);
   const baseToolRegistry = deps.toolRegistry ?? productionTools;
   const manifestRegistry: ToolRegistry = opts.excludeHumanInteractionTools
     ? {
@@ -665,19 +674,7 @@ export async function compileSessionCreateInput(
   ]
     .filter(Boolean)
     .join("\n\n");
-  // ADR 0097: the browser bundle carries a local image-observation tool. It
-  // is harness-native (not a connector capability) and is enabled only when
-  // the corresponding skill is mounted into this session.
-  // Where a guest looks for the credential of each extension's provider.
-  for (const { extension } of activeExtensions) Object.assign(harness, extension.guestEnv);
-  const selectedSkills = [
-    ...new Set([
-      ...profile.skills,
-      ...cliPlan.bundles,
-      ...mcpPlan.bundles,
-      ...activeExtensions.flatMap(({ extension }) => [...extension.guestBundles]),
-    ]),
-  ];
+  const selectedSkills=[...new Set([...profile.skills,...integrations.bundles])];
   if (selectedSkills.includes("browser")) harness.ENGRAM_BROWSER_VIEW_ENABLED = "1";
   else delete harness.ENGRAM_BROWSER_VIEW_ENABLED;
 
@@ -685,11 +682,7 @@ export async function compileSessionCreateInput(
   // so no descriptor or trigger can replace it.
   if (isHuman && !router && userEnv && humanUserToken !== undefined) harness[userEnv] = humanUserToken;
   delete harness.ENGRAM_MCP_SERVERS;
-  if (opts.integrationPolicyReplaced) {
-    if (opts.frozenMcpServersJson) harness.ENGRAM_MCP_SERVERS = opts.frozenMcpServersJson;
-  } else if (mcpPlan.servers.length) {
-    harness.ENGRAM_MCP_SERVERS = JSON.stringify(mcpPlan.servers);
-  }
+  if(integrations.mcpServersJson) harness.ENGRAM_MCP_SERVERS=integrations.mcpServersJson;
   const harnessEnv = Object.keys(harness).length > 0 ? harness : undefined;
 
   const routeEgress = routerHost ? [routerHost] : (descriptor.nativeEgress?.allowHosts ?? []);
@@ -731,7 +724,7 @@ export async function compileSessionCreateInput(
       allow_host_patterns: [],
     });
   }
-  const integrationPolicyJson = policyHasContent(policy) ? JSON.stringify(policy) : undefined;
+  const integrationPolicyJson = opts.snapshot?.integrationPolicyJson ?? (policyHasContent(policy) ? JSON.stringify(policy) : undefined);
 
   return {
     imageUri: image.imageUri,
@@ -747,17 +740,10 @@ export async function compileSessionCreateInput(
     ...(selectedSkills.length > 0 ? { selectedSkills } : {}),
     ...(capabilities.length > 0 ? { capabilities } : {}),
     ...(integrationPolicyJson != null ? { integrationPolicyJson } : {}),
-    // The snapshot records the authority the session ACTUALLY holds — a
-    // dropped user-scoped integration leaves no grant behind.
-    integrationGrants: activeResolvedGrants.map(({ grant }) => grant),
-    integrationConnections: [
-      ...new Map(
-        activeResolvedGrants.map(({ connection }) => [
-          connection.id,
-          snapshotConnection(connection, launchFederated(registry, connection)),
-        ]),
-      ).values(),
-    ],
+    ...(surfacedCapabilities.length!==capabilities.length?{surfacedCapabilities}:{}),
+    integrationGrants: integrations.integrationGrants,
+    integrationConnections: integrations.integrationConnections,
+    ...(integrations.integrationGrants.length ? {integrationEnv}:{}),
   };
 }
 
@@ -941,6 +927,8 @@ export function buildLaunchPolicy(
     ...(sessionInput.effort != null ? { effort: sessionInput.effort } : {}),
     includeUserTokens: profile.includeUserTokens,
     envVars: { ...profile.envVars },
+    ...(sessionInput.surfacedCapabilities ? {surfacedCapabilities:sessionInput.surfacedCapabilities}:{}),
+    ...(sessionInput.integrationEnv ? {integrationEnv:sessionInput.integrationEnv}:{}),
     ...(sessionInput.harnessEnv?.ENGRAM_MCP_SERVERS ? {mcpServersJson: sessionInput.harnessEnv.ENGRAM_MCP_SERVERS}:{}),
     skills: [...(sessionInput.selectedSkills ?? [])],
     capabilities: [...(sessionInput.capabilities ?? [])],

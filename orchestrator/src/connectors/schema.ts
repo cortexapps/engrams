@@ -1,3 +1,4 @@
+import { type McpBindingSnapshot } from "../db/schema.ts";
 import { type FederatedSpec } from "../integrations/federated-exchange.ts";
 import { connectorExtension, type ExtensionGrant } from "./extensions.ts";
 import {
@@ -15,8 +16,8 @@ import {
   type McpToolMatch,
 } from "./mcp.ts";
 import { BUILTIN_ACTION_IDS } from "./builtin-actions-allowlist.ts";
-/** Shared validation for built-in and administrator-defined connectors. */
 
+/** Shared validation for built-in and administrator-defined connectors. */
 // ---------------------------------------------------------------------------
 // Connector types (the static JSON shape)
 // ---------------------------------------------------------------------------
@@ -715,7 +716,7 @@ export type GuestService = string;
 
 /** Profile-side inputs compiled into the policy's network + secrets (ADR 0057). */
 export interface SessionPolicyInputs {
-  bindings?: ReadonlyMap<string, string>;
+  bindings?: ReadonlyMap<string, McpBindingSnapshot>;
   network?: { default?: string; allowHosts?: string[]; allowHostPatterns?: string[] };
   secrets?: ReadonlyArray<{
     ref: string;
@@ -729,17 +730,12 @@ export interface SessionPolicyInputs {
    * absent (programmatic sessions), user-scoped grants compile the org
    * credential exactly like unscoped ones. */
   userSubjectId?: string;
-  /**
-   * Skip the check that two integrations do not select different credentials
-   * for the same requests. For a compile whose integration policy the caller
-   * replaces with one that passed the check.
-   */
-  skipCredentialConflictCheck?: boolean;
 }
 
 /** Connection-aware authority consumed by policy compilation. Keeping this
  * tuple intact prevents two identities for one provider from being merged. */
 export interface IntegrationGrantSelection {
+  visible?: boolean;
   surface?: Surface;
   connectionId: string;
   provider: string;
@@ -749,7 +745,8 @@ export interface IntegrationGrantSelection {
    * personal credential. Only honored when the compile also supplies a
    * `userSubjectId` (human principals); programmatic sessions compile the
    * org credential regardless. */
-  userScoped?: boolean;
+  credentialScope?: "user" | "org";
+  authority?: string;
   /** The connection's setting values ({@link connectionSettings}), which
    * decide the connector's effective hosts for this grant. */
   settings?: Readonly<Record<string, string>>;
