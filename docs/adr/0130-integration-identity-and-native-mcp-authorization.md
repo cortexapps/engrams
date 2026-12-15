@@ -274,7 +274,10 @@ revisions. See [the VM check](0129-mcp-integrations.md#restore-and-provider-chec
   behavior. Account status identifies ownership and method. It does not
   verify an upstream display name.
 - Disconnect invalidates the source of new leases. A host can use the
-  previous lease until expiry. Membership changes still need a path to
-  revoke personal authority for existing sessions.
+  previous lease until expiry. New launches and children check the local
+  membership record. A worker scans for deleted and banned members every
+  30 seconds and retries failed revocations. The lease limit starts when
+  coordinator revocation succeeds. A control plane outage can delay it.
+  Organization accounts remain available when the consenting member leaves.
 - Complete the live machine, confidential consent and provider checks.
   Exercise rollback and mixed readers before enabling production writes.
