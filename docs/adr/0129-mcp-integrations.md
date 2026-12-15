@@ -809,7 +809,7 @@ Linear uses the [Streamable HTTP endpoint](https://linear.app/docs/mcp).
 The connector maps a subset of the [published tool inventory](https://www.speakeasy.com/product/mcp-gateway/catalog/linear)
 to existing powers. The default CLI keeps GraphQL on the API host.
 MCP uses separate consent at the [MCP issuer](https://mcp.linear.app/.well-known/oauth-authorization-server).
-Verify a live call with that account before release.
+Verify both harnesses with that account before release.
 
 1. Deploy the readers and the enforcing proxy first. Check wire v42 and
    daemon v2 across the fleet. Keep an MCP-aware rollback build.
@@ -830,3 +830,22 @@ Implementation chain through authoring: `cab98247f`, `09dadecbf`,
 `547f6b33c`, `07e685322`, `9917a49be`, `3a33f888c`. The authorization
 changes are recorded in ADR 0130. Record the built-in release commit
 and canary evidence before acceptance.
+
+## Restore and provider checks
+
+The Linear rules landed in `786ab857b`. A personal Linear grant returned
+95 tools during administrator discovery. The mapped names were present.
+A VZ guest with only issue read access saw `get_issue`, `list_comments`
+and `list_issues`. A read succeeded. A direct `list_teams` call returned
+403. The same checks passed after idle eviction and restore.
+
+The first restore lost DNS access. A plain VM skipped the frame that
+registers its policy on the destination host. Commit `becf4341b` sends
+a readiness frame for a plain VM with a policy and shares one secret
+resolution between the guest and the proxy. Commit `c0eced74e` limits
+early renewal to the final 30 seconds of a five-minute binding lease.
+Commit `57dd74a06` records the visible powers with the selected account.
+
+The live check used a plain VM. It does not cover the complete harness
+and provider matrix. Keep the activation switch until the canary and
+rollback checks pass.
