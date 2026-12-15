@@ -3,6 +3,7 @@ pub mod integration_ops;
 pub mod integrations;
 pub mod oauth;
 pub mod oauth_client_credentials;
+pub(crate) mod oauth_metadata;
 pub mod oauth_redirect;
 pub mod oauth_refresh;
 pub mod oauth_service_account;

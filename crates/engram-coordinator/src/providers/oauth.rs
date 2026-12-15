@@ -316,15 +316,22 @@ impl OAuthManager {
             .await?)
     }
 
+    async fn harness_binding(
+        &self,
+        session_id: SessionId,
+    ) -> Result<engram_core::types::oauth::SessionOAuthBinding, OAuthServiceError> {
+        self.meta
+            .get_session_oauth_binding(session_id)
+            .await?
+            .filter(|binding| binding.key.subject_kind.for_harness())
+            .ok_or(OAuthServiceError::NotFound)
+    }
+
     pub async fn fetch_session(
         &self,
         session_id: SessionId,
     ) -> Result<(String, i64, Vec<u8>), OAuthServiceError> {
-        let binding = self
-            .meta
-            .get_session_oauth_binding(session_id)
-            .await?
-            .ok_or(OAuthServiceError::NotFound)?;
+        let binding = self.harness_binding(session_id).await?;
         let row = self
             .meta
             .get_oauth_credential(&binding.key)
@@ -344,11 +351,7 @@ impl OAuthManager {
         expected_version: i64,
         payload: &[u8],
     ) -> Result<(String, i64, Vec<u8>), OAuthServiceError> {
-        let binding = self
-            .meta
-            .get_session_oauth_binding(session_id)
-            .await?
-            .ok_or(OAuthServiceError::NotFound)?;
+        let binding = self.harness_binding(session_id).await?;
         let current = self
             .meta
             .get_oauth_credential(&binding.key)
@@ -389,11 +392,7 @@ impl OAuthManager {
         expected_version: i64,
         reason: &str,
     ) -> Result<(), OAuthServiceError> {
-        let binding = self
-            .meta
-            .get_session_oauth_binding(session_id)
-            .await?
-            .ok_or(OAuthServiceError::NotFound)?;
+        let binding = self.harness_binding(session_id).await?;
         match self
             .meta
             .mark_oauth_credential_broken(&binding.key, expected_version, reason)

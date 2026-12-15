@@ -5,6 +5,13 @@
 import { OAuthCredentialService } from "./oauth_pb";
 
 /**
+ * Fetch public metadata without sending any stored credentials.
+ *
+ * @generated from rpc engram.app.v1.OAuthCredentialService.DiscoverMcpAuthorization
+ */
+export const discoverMcpAuthorization = OAuthCredentialService.method.discoverMcpAuthorization;
+
+/**
  * @generated from rpc engram.app.v1.OAuthCredentialService.BeginFlow
  */
 export const beginFlow = OAuthCredentialService.method.beginFlow;
