@@ -1777,6 +1777,25 @@ export const integrationConnection = pgTable(
   ],
 );
 
+/** Credential material stays in the coordinator. A revision identifies one authorization. */
+export const integrationBinding = pgTable(
+  "integration_binding",
+  {
+    id: text("id").primaryKey(),
+    connectionId: text("connection_id").notNull().references(() => integrationConnection.id, {onDelete: "restrict"}),
+    endpoint: text("endpoint", {enum:["api","mcp"]}).notNull(),
+    ownerKind: text("owner_kind", {enum:["org","user"]}).notNull(),
+    ownerId: text("owner_id").notNull(),
+    resource: text("resource").notNull(),
+    issuer: text("issuer").notNull(),
+    method: text("method", {enum:["authorization_code","client_credentials"]}).notNull(),
+    scopes: jsonb("scopes").$type<string[]>().notNull(),
+    revision: text("revision").notNull().unique(),
+    status: text("status", { enum: ["pending", "active", "revoking"] }).notNull().default("pending"),
+  },
+  (t) => [uniqueIndex("binding_owner").on(t.connectionId, t.endpoint, t.ownerKind, t.ownerId)],
+);
+
 /** Inbound provider deliveries, verified and redacted (ADR 0119 D5).
  * One row per delivery; the unique index makes provider retries no-ops.
  * Retention: 20 newest per (connection, event key) at write time plus a
