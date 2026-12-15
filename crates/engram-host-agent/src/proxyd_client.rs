@@ -443,45 +443,56 @@ async fn spawn_and_confirm(
         .spawn()
         .map_err(|e| ProxydError(format!("spawn {}: {e}", cfg.bin.display())))?;
 
-    let deadline = crate::time_source::metrics_now_tokio() + SPAWN_READY_BUDGET;
-    loop {
+    confirm_child(&mut child, cfg, handle, expected, SPAWN_READY_BUDGET).await?;
+    Ok(child)
+}
+
+/// Reap a failed candidate before retry. A late start could otherwise bind
+/// the listeners after a successor replaces its control socket.
+async fn confirm_child(
+    child: &mut tokio::process::Child,
+    cfg: &ProxydSpawnConfig,
+    handle: &ProxydHandle,
+    expected: &ExpectedProxyd<'_>,
+    budget: Duration,
+) -> Result<(), ProxydError> {
+    let log_path = cfg.work_dir.join(engram_egress_proto::LOG_FILE_NAME);
+    let deadline = crate::time_source::metrics_now_tokio() + budget;
+    let failure = loop {
         if let Ok(Some(status)) = child.try_wait() {
-            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let tail = tail.lines().rev().take(12).collect::<Vec<_>>().join(" | ");
-            return Err(ProxydError(format!(
-                "daemon exited during startup ({status}); log tail: {tail}"
-            )));
+            break format!("daemon exited during startup ({status})");
         }
-        if read_manifest(&cfg.work_dir).is_some() {
+        if read_manifest(&cfg.work_dir).is_some_and(|m| Some(m.pid) == child.id()) {
             if let Ok(Ok(info)) = tokio::time::timeout(HELLO_BUDGET, handle.hello()).await {
-                // Config must match what we asked for. Fingerprints are
-                // NOT compared here: the spawned binary IS the deploy's
-                // binary (and dev builds have none to compare).
-                if info.proxy_port != expected.proxy_port
+                if info.proto_version != engram_egress_proto::PROTO_VERSION
+                    || info.proxy_port != expected.proxy_port
                     || info.dns_port != expected.dns_port
                     || info.gateway_port != expected.gateway_port
                     || info.ca_fingerprint != expected.ca_fingerprint
                     || info.coord_url != expected.coord_url
                 {
-                    return Err(ProxydError(format!(
-                        "freshly spawned daemon reports foreign config: {info:?}"
-                    )));
+                    break "freshly spawned daemon reports incompatible configuration".into();
                 }
                 if probe_accept_loop(info.proxy_port).await {
                     tracing::info!(bin = %cfg.bin.display(), "egress daemon spawned and confirmed serving");
-                    return Ok(child);
+                    return Ok(());
                 }
             }
         }
         if crate::time_source::metrics_now_tokio() >= deadline {
-            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let tail = tail.lines().rev().take(12).collect::<Vec<_>>().join(" | ");
-            return Err(ProxydError(format!(
-                "daemon not confirmed serving within {SPAWN_READY_BUDGET:?}; log tail: {tail}"
-            )));
+            break format!("daemon not confirmed serving within {budget:?}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    if child.id().is_some() {
+        child
+            .kill()
+            .await
+            .map_err(|e| ProxydError(format!("{failure}. Cannot reap daemon: {e}")))?;
     }
+    let tail = std::fs::read_to_string(log_path).unwrap_or_default();
+    let tail = tail.lines().rev().take(12).collect::<Vec<_>>().join(" | ");
+    Err(ProxydError(format!("{failure}. Log tail: {tail}")))
 }
 
 /// The replay the supervisor runs after a respawn: re-sync the
@@ -584,6 +595,36 @@ async fn await_exit(process: &mut ProxydProcess) {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_timeout_reaps_unconfirmed_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ProxydSpawnConfig {
+            bin: "/bin/sleep".into(),
+            work_dir: dir.path().to_owned(),
+            proxy_port: 0,
+            dns_port: 0,
+            gateway_port: 0,
+            cgroup_dir: None,
+            ca_cert_pem: String::new(),
+            ca_key_pem: String::new(),
+            coord_url: String::new(),
+            coord_token: None,
+            host_id: HostId::new(),
+        };
+        let handle = ProxydHandle::new(cfg.control_sock());
+        let mut child = tokio::process::Command::new(&cfg.bin)
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let error = confirm_child(&mut child, &cfg, &handle, &cfg.expected(), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(error.0.contains("not confirmed"));
+        assert!(child.id().is_none());
+        assert!(child.try_wait().unwrap().is_some());
+    }
 
     #[tokio::test]
     async fn incompatible_daemon_never_receives_gated_credentials() {
