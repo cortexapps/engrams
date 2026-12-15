@@ -1,3 +1,4 @@
+import { projectMcp } from "../connectors/harness.ts";
 import { abilityFor } from "../authz/ability.ts";
 import { makeProfileStore } from "../db/profiles.ts";
 import { resolveIntegrationGrants } from "../integrations/grants.ts";
@@ -71,6 +72,25 @@ app.onError((error, c) => {
   return c.json({ error: "Cannot authorize this MCP account" }, 502);
 });
 
+app.post("/api/v1/mcp/metadata", async (c) => {
+  if (c.req.header("Origin") !== base) throw new HTTPException(403);
+  await browser(c.req.raw.headers);
+  await requireAdmin(c.req.raw.headers);
+  if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new HTTPException(404);
+  const url = z.string().max(4096).url().refine((value) => {
+    const u = URL.parse(value);
+    return u?.protocol === "https:" && !u.username && !u.password && !u.port && !u.hash;
+  });
+  const input = z.object({ endpoint: url, issuer: url.or(z.literal("")) }).safeParse(await c.req.json());
+  if (!input.success) throw new HTTPException(400);
+  const { issuer, scopes, grants, registrationEndpoint, supportsClientMetadata } =
+    await oauthCredential.discoverMcpAuthorization(
+      { endpoint: input.data.endpoint, approvedIssuer: input.data.issuer },
+      { timeoutMs: 20000 },
+    );
+  return c.json({ issuer, scopes, grants, registrationEndpoint, supportsClientMetadata });
+});
+
 app.get("/api/v1/mcp/preflight/:profile", async (c) => {
   const { user, execution } = await browser(c.req.raw.headers);
   if (!abilityFor({ id: user.id, role: user.role ?? "user" }).can("read", "Profile"))
@@ -90,14 +110,19 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
     })),
     registry,
   );
+  const names = new Map(grants.map(({connection}) => [connection.id, connection.displayName]));
+  const unattended = c.req.query("execution") === "automation";
   const results = await Promise.all(
     plan.map(async (item) => {
       const { connector, native, legacy } = item;
       const personal = item.credentialScope === "user";
+      const server = projectMcp([item]).servers[0];
+      let method;
       let connected = true;
       if (native) {
         try {
-          const account = await resolveBinding(item, execution);
+          const account = await resolveBinding(item, unattended ? { kind: "unattended" } : execution);
+          method = account.method;
           connected =
             (await credential(connector.provider, account.revision))?.status === "connected";
         } catch {
@@ -107,7 +132,12 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
       return {
         id: item.connectionId,
         provider: connector.provider,
-        name: connector.display.name,
+        name: names.get(item.connectionId) ?? connector.display.name,
+        method,
+        surface: item.surface,
+        powers: item.powers.map(({grant}) => grant.operation),
+        tools: server?.allowedTools,
+        writes: server?.writeTools,
         personal,
         native,
         legacy,
@@ -141,14 +171,19 @@ app.get("/api/v1/mcp/accounts/:id/:scope", async (c) => {
   const account = await target(id);
   const key = bindingKey(id, scope === "user", session.user.id);
   const row = await makeBindingStore().read(key);
+  const approved = await approvedDestination(account.fingerprint);
   return c.json({
-    approved: !!(await approvedDestination(account.fingerprint)),
+    canApprove: session.user.role === "admin",
+    approved: !!approved,
+    machineOnly: !!approved && !approved.authorizationEndpoint,
     method: row?.method,
     hasBinding: !!row,
     revoking: row?.status === "revoking",
     connected:
       row?.status === "active" &&
       row.targetHash === account.fingerprint &&
+      row.issuer === account.auth.issuer &&
+      account.auth.scopes.every((scope) => row.scopes.includes(scope)) &&
       (await credential(account.provider, row.revision))?.status === "connected",
     ...(scope === "org" && account.auth.clientId
       ? { redirectUri: urls(account.fingerprint).redirectUri }
@@ -178,6 +213,7 @@ app.get("/api/v1/mcp/accounts/:id/org/methods", async (c) => {
     destination,
     hash,
     previous,
+    prior,
     methods,
     resource: meta.resource,
     tokenEndpoint: meta.tokenEndpoint,
@@ -393,7 +429,7 @@ app.get("/api/v1/mcp/callback/:hash", async (c) => {
     },
     "MCP account connected",
   );
-  return c.redirect(row.ownerKind === "org" ? "/settings/integrations" : "/settings/credentials");
+  return c.redirect(row.ownerKind === "org" ? "/settings/integrations/" + encodeURIComponent(provider) : "/settings/credentials#account-" + encodeURIComponent(row.connectionId));
 });
 
 export default app;
