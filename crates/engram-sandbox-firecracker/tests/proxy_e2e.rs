@@ -325,6 +325,7 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     // bundle (agentd + stamp + sentinel) and point the backend at it.
     let staged = common::stage_agentd_bundle(&work.path().join("bundles"), &agent_bin);
     cfg.bundle_dir = staged.bundle_dir.clone();
+    common::resume_through_uffd(&mut cfg, work.path());
     cfg.net_pool = Some("10.200.0.0".parse().unwrap());
     cfg.egress_proxy_port = Some(proxy_port);
     cfg.guest_gateway_port = Some(guest_gateway_port);
@@ -336,7 +337,7 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     // ---- 6. Boot the sandbox ----
     let spec = SandboxSpec {
         image: "engram-proxy-e2e".into(),
-        rootfs_source: Some(outcome.rootfs_path),
+        rootfs_source: Some(outcome.rootfs_path.clone()),
         image_uri: None,
         rootfs_manifest: None,
         cpu: CpuLimit { vcpus: 1 },
@@ -351,7 +352,7 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         swap_source: None,
         swap_manifest: None,
     };
-    let sandbox_id = SandboxId::new();
+    let mut sandbox_id = SandboxId::new();
     backend
         .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
         .await
@@ -486,10 +487,26 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     let mut checks = Vec::new();
     for checkpoint in [false, true] {
         if checkpoint {
+            let metadata = backend.snapshot(sandbox_id).await.expect("checkpoint");
+            common::chunk_memory(&backend.snapshot_path_for(metadata.id), work.path()).await;
+            registry.unregister(session_id);
+            backend.destroy(sandbox_id).await.expect("destroy source");
+            sandbox_id = SandboxId::new();
             backend
-                .snapshot(sandbox_id)
+                .restore(
+                    sandbox_id,
+                    metadata,
+                    common::disks(&outcome.rootfs_path),
+                    engram_core::BootPurpose::Session,
+                )
                 .await
-                .expect("checkpoint and resume");
+                .expect("restore");
+            let ip = backend
+                .guest_endpoints(sandbox_id)
+                .await
+                .expect("restored guest")
+                .egress_identity;
+            registry.register(mcp_vm::policy(session_id, sandbox_id, ip));
         }
         captured.lock().clear();
         let req = ExecRequest {

@@ -744,12 +744,21 @@ async fn e2e_vz_egress_steering_installs_guest_redirect() {
         "metadata DNAT must target only the metadata address; rules: {out}",
     );
 
-    let ip = b.guest_endpoints(id).await.unwrap().egress_identity;
-    registry.register(mcp_vm::policy(engram_core::SessionId::new(), id, ip));
+    let session = engram_core::SessionId::new();
+    let mut id = id;
     for resumed in [false, true] {
         if resumed {
-            snapshot_with_disk(&b, id, &rootfs, work.path()).await;
+            let (meta, disk) = snapshot_with_disk(&b, id, &rootfs, work.path()).await;
+            registry.unregister(session);
+            b.destroy(id).await.unwrap();
+            id = SandboxId::new();
+            b.restore(id, meta, disks(&disk), engram_core::BootPurpose::Session)
+                .await
+                .unwrap();
+            await_agent(&b, id).await;
         }
+        let ip = b.guest_endpoints(id).await.unwrap().egress_identity;
+        registry.register(mcp_vm::policy(session, id, ip));
         let (out, exit) = exec(&b, id, mcp_vm::SCRIPT).await;
         assert_eq!(exit, Some(0), "{out}");
         mcp_vm::check(&out, &captured.lock());
