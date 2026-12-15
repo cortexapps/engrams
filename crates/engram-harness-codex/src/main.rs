@@ -166,6 +166,7 @@ struct AppServer {
     /// ADR 0107: the session-mode stamp path — read at every turn start so
     /// per-turn params (sandbox, plan preamble) follow the latch.
     mode_stamp_path: PathBuf,
+    has_mcp_writes: bool,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
@@ -574,13 +575,16 @@ impl AppServer {
             .map_or(codex_home, |dir| dir.path().to_path_buf());
         ensure_skills_link(&runtime_home).await;
         let servers = engram_harness_proto::mcp::from_env()?;
-        write_config(&runtime_home, routed, &servers).await?;
+        let overrides = write_config(&runtime_home, routed, &servers).await?;
         let auth_path = runtime_home.join("auth.json");
         if let Some(oauth) = &oauth {
             write_auth_cache(&auth_path, &oauth.last_payload).await?;
         }
         let bin = cli.codex_bin.clone().unwrap_or_else(resolve_codex_bin);
         let mut command = codex_app_server_command(&bin, &runtime_home);
+        for value in overrides {
+            command.args(["-c", &value]);
+        }
         let mut child = command.spawn().map_err(|e| format!("spawn {bin:?}: {e}"))?;
         let stdin = child.stdin.take().ok_or("app-server stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("app-server stdout unavailable")?;
@@ -592,6 +596,7 @@ impl AppServer {
                 .iter()
                 .any(|tool| tool.name == "spec_read"),
             mode_stamp_path: cli.mode_stamp_file(),
+            has_mcp_writes: servers.iter().any(|s| !s.write_tools.is_empty()),
             stdin,
             lines: BufReader::new(stdout).lines(),
             next_id: 1,
@@ -897,14 +902,7 @@ async fn drive(
         }
     }
     if active.is_none() {
-        if let Some(prompt) = queued.pop_front() {
-            match start_turn(server, &prompt).await {
-                Ok(id) => {
-                    pending.insert(id, Pending::Start(prompt));
-                }
-                Err(_) => queued.push_front(prompt),
-            }
-        }
+        start_queued(server, queued, &mut pending, events).await;
     }
     loop {
         if let Some(value) = server.buffered.pop_front() {
@@ -959,6 +957,10 @@ async fn drive(
                         text,
                         mode,
                     };
+                    if active.is_some() && server.has_mcp_writes && wants_plan(&prompt, &server.mode_stamp_path) {
+                        reject_plan(events, prompt.prompt_id).await;
+                        continue;
+                    }
                     // ADR 0107: a prompt that CHANGES the mode must not be
                     // steered into the running turn — that turn's sandbox was
                     // fixed when it started, so a plan-mode prompt injected
@@ -991,7 +993,11 @@ async fn drive(
                         }
                     } else {
                         match start_turn(server, &prompt).await {
-                            Ok(id) => { pending.insert(id, Pending::Start(prompt)); },
+                            Ok(Some(id)) => { pending.insert(id, Pending::Start(prompt)); },
+                            Ok(None) => {
+                                reject_plan(events, prompt.prompt_id).await;
+                                emit(events, HarnessEvent::Idle).await;
+                            }
                             Err(_) => {
                                 emit(events, HarnessEvent::PromptQueued { prompt_id: prompt.prompt_id.clone(), summary: Some(engram_harness_sdk::truncate_utf8(&prompt.text, 1024)) }).await;
                                 queued.push_back(prompt);
@@ -1136,15 +1142,73 @@ const PLAN_APPROVED_MESSAGE: &str =
 /// itself is shared with the claude adapter's deny + fallback paths.
 use engram_harness_sdk::plan::changes_requested_message as plan_changes_requested_message;
 
-async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64, String> {
-    // ADR 0107: per-turn mode application — no respawn, ever. The stamp is
-    // read fresh at every turn start; `sandboxPolicy` is an explicit
-    // override each time BECAUSE the app-server treats it as sticky ("this
-    // turn and subsequent turns"), so the build turn after an approval must
-    // restore the external-sandbox policy itself.
-    // ADR 0107: latch THIS prompt's directive at the moment its turn starts —
-    // not when the command arrived — so a queued prompt runs under the mode it
-    // was sent with. `None` inherits the session's current mode.
+fn wants_plan(prompt: &QueuedPrompt, stamp: &Path) -> bool {
+    prompt
+        .mode
+        .as_deref()
+        .filter(|m| !m.is_empty())
+        .map_or_else(
+            || engram_harness_sdk::mode_stamp::read_mode_stamp(stamp) == "plan",
+            |mode| mode == "plan",
+        )
+}
+
+const PLAN_DENIED: &str = "Codex plan mode requires a profile without MCP write tools.";
+
+async fn reject_plan(events: &mpsc::Sender<HarnessEvent>, prompt_id: String) {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    emit(
+        events,
+        HarnessEvent::RunStarted {
+            run_id: run_id.clone(),
+            prompt_id: Some(prompt_id),
+            prompt_summary: None,
+        },
+    )
+    .await;
+    emit(
+        events,
+        HarnessEvent::AgentMessage {
+            run_id: run_id.clone(),
+            message_id: uuid::Uuid::new_v4().to_string(),
+            role: AgentRole::System,
+            text: PLAN_DENIED.into(),
+        },
+    )
+    .await;
+    emit(events, HarnessEvent::RunCompleted { run_id, ok: false }).await;
+}
+
+async fn start_queued(
+    server: &mut AppServer,
+    queued: &mut VecDeque<QueuedPrompt>,
+    pending: &mut HashMap<i64, Pending>,
+    events: &mpsc::Sender<HarnessEvent>,
+) {
+    while let Some(prompt) = queued.pop_front() {
+        match start_turn(server, &prompt).await {
+            Ok(Some(id)) => {
+                pending.insert(id, Pending::Start(prompt));
+            }
+            Ok(None) => {
+                reject_plan(events, prompt.prompt_id).await;
+                emit(events, HarnessEvent::Idle).await;
+                continue;
+            }
+            Err(_) => queued.push_front(prompt),
+        }
+        break;
+    }
+}
+
+/// None is a policy refusal. Only transport errors can be queued for retry.
+async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<Option<i64>, String> {
+    // The filesystem sandbox cannot disable MCP writes. Check inherited mode
+    // here too, since a late tool result can start a turn without a prompt.
+    let plan_mode = wants_plan(prompt, &server.mode_stamp_path);
+    if plan_mode && server.has_mcp_writes {
+        return Ok(None);
+    }
     if let Some(mode) = prompt.mode.as_deref().filter(|m| !m.is_empty()) {
         if let Err(error) =
             engram_harness_sdk::mode_stamp::write_mode_stamp(&server.mode_stamp_path, mode)
@@ -1152,8 +1216,6 @@ async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64
             tracing::warn!(%error, %mode, "mode stamp write failed");
         }
     }
-    let plan_mode =
-        engram_harness_sdk::mode_stamp::read_mode_stamp(&server.mode_stamp_path) == "plan";
     let text = if plan_mode {
         format!("{PLAN_MODE_PREAMBLE}\n\n{}", prompt.text)
     } else {
@@ -1185,7 +1247,7 @@ async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64
     if let Ok(effort) = std::env::var("ENGRAM_CODEX_EFFORT") {
         params["effort"] = json!(effort);
     }
-    server.send_request("turn/start", params).await
+    server.send_request("turn/start", params).await.map(Some)
 }
 
 async fn handle_dynamic_tool_call(
@@ -1682,6 +1744,7 @@ async fn send_follow_up(
             },
         )
         .await?
+        .ok_or(PLAN_DENIED)?
     };
     pending.insert(
         request_id,
@@ -2011,16 +2074,7 @@ async fn handle_message(
             }
             *active = None;
             emit(events, HarnessEvent::Idle).await;
-            if let Some(prompt) = queued.pop_front() {
-                match start_turn(server, &prompt).await {
-                    Ok(id) => {
-                        pending.insert(id, Pending::Start(prompt));
-                    }
-                    Err(_) => {
-                        queued.push_front(prompt);
-                    }
-                }
-            }
+            start_queued(server, queued, pending, events).await;
         }
         "thread/name/updated" => {
             if let Some(title) = params.get("threadName").and_then(Value::as_str) {
@@ -2419,18 +2473,21 @@ async fn write_config(
     runtime_home: &Path,
     routed: bool,
     servers: &[engram_harness_proto::mcp::Server],
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     const MARKER: &str = "# Generated by the session harness.\n";
     let path = runtime_home.join("config.toml");
+    let generated = match tokio::fs::read(&path).await {
+        Ok(bytes) => Some(bytes.starts_with(MARKER.as_bytes())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
     if !routed && servers.is_empty() {
-        match tokio::fs::read(&path).await {
-            Ok(bytes) if bytes.starts_with(MARKER.as_bytes()) => tokio::fs::remove_file(&path)
+        if generated == Some(true) {
+            tokio::fs::remove_file(&path)
                 .await
-                .map_err(|e| e.to_string())?,
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-            _ => {}
+                .map_err(|e| e.to_string())?;
         }
-        return Ok(());
+        return Ok(vec![]);
     }
     let mut config = String::from(MARKER);
     if routed {
@@ -2439,13 +2496,21 @@ async fn write_config(
     if !servers.is_empty() {
         config.push_str(&external_servers(servers)?);
     }
+    // Command overrides preserve an existing user file across session changes.
+    if generated == Some(false) {
+        let table: toml::Table = toml::from_str(&config).map_err(|_| "Invalid generated config")?;
+        return Ok(table
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect());
+    }
     use std::io::Write as _;
     let mut file = tempfile::NamedTempFile::new_in(runtime_home).map_err(|e| e.to_string())?;
     file.write_all(config.as_bytes())
         .map_err(|e| e.to_string())?;
     file.persist(path)
         .map_err(|e| format!("write Codex config: {e}"))?;
-    Ok(())
+    Ok(vec![])
 }
 
 fn router_config(model: &str, base_url: &str, helper: &str) -> String {
@@ -2499,6 +2564,13 @@ mod tests {
         write_config(dir.path(), false, &[]).await.unwrap();
         assert!(!path.exists());
         std::fs::write(&path, "# user").unwrap();
+        let args = write_config(dir.path(), false, &servers).await.unwrap();
+        let parsed: toml::Table = toml::from_str(&args.join("\n")).unwrap();
+        assert_eq!(
+            parsed["mcp_servers"]["local"]["command"].as_str(),
+            Some("docs")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# user");
         write_config(dir.path(), false, &[]).await.unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "# user");
     }
@@ -3158,6 +3230,43 @@ done
         .await;
         assert!(idle.is_err(), "a parked open turn must not emit Idle");
         engine.abort();
+    }
+
+    #[tokio::test]
+    async fn queued_plan_with_mcp_writes_is_consumed_without_starting_a_turn() {
+        let (script, record) = write_fake_codex(&[]).await;
+        let cli = test_cli(script);
+        let mut server = AppServer::spawn(&cli, 1).await.unwrap();
+        server.has_mcp_writes = true;
+        let mut queue = VecDeque::from([QueuedPrompt {
+            prompt_id: "initial".into(),
+            text: "plan".into(),
+            mode: Some("plan".into()),
+        }]);
+        let (events, mut replies) = mpsc::channel(8);
+        let mut pending = HashMap::new();
+        start_queued(&mut server, &mut queue, &mut pending, &events).await;
+        assert!(queue.is_empty() && pending.is_empty());
+        assert!(matches!(
+            replies.recv().await,
+            Some(HarnessEvent::RunStarted { .. })
+        ));
+        assert!(matches!(
+            replies.recv().await,
+            Some(HarnessEvent::AgentMessage {
+                role: AgentRole::System,
+                ..
+            })
+        ));
+        assert!(matches!(
+            replies.recv().await,
+            Some(HarnessEvent::RunCompleted { ok: false, .. })
+        ));
+        assert!(!recorded_requests(&record)
+            .await
+            .iter()
+            .any(|r| r["method"] == "turn/start"));
+        server.child.kill().await.unwrap();
     }
 
     /// ADR 0107: a `plan` mode directive makes the turn start read-only
