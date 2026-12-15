@@ -51,7 +51,7 @@ async fn grant(
     assert_eq!(fields["scope"], "read");
     let n = count.fetch_add(1, Ordering::SeqCst) + 1;
     Json(
-        json!({"access_token":format!("token-{n}"),"expires_in":3600,"scope":"read","token_type":"Bearer"}),
+        json!({"access_token":format!("token-{n}"),"expires_in":3600,"refresh_token":"unused","scope":"read","token_type":"Bearer"}),
     )
 }
 

@@ -559,12 +559,14 @@ impl OAuthManager {
         if !status.is_success() || value.get("error").is_some() {
             return Err(rejected());
         }
-        let grant =
+        let mut grant =
             token(value, scope, self.clock.now_utc()).ok_or(OAuthServiceError::InvalidBundle)?;
-        if kind == ConnectorOAuthKind::Oauth2ClientCredentials
-            && (grant.expires_at.is_none() || grant.refresh_token.is_some())
-        {
-            return Err(OAuthServiceError::InvalidBundle);
+        if kind == ConnectorOAuthKind::Oauth2ClientCredentials {
+            if grant.expires_at.is_none() {
+                return Err(OAuthServiceError::InvalidBundle);
+            }
+            // Machine renewal authenticates the client again.
+            grant.refresh_token = None;
         }
         Ok(grant)
     }
