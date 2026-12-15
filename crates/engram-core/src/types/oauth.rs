@@ -216,3 +216,21 @@ pub struct OAuthFlow {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
+/// Stable ordering key for a bounded credential sweep.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OAuthRefreshCursor {
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub subject_id: String,
+    pub provider: String,
+}
+
+impl OAuthRefreshCursor {
+    pub fn from_row(row: &SealedOAuthCredential) -> Option<Self> {
+        Some(Self {
+            expires_at: row.expires_at?,
+            subject_id: row.key.subject_id.clone(),
+            provider: row.key.provider.clone(),
+        })
+    }
+}

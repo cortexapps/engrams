@@ -4153,6 +4153,7 @@ async fn user_connector_subject_kind(ctx: &Ctx) {
             now,
             now + chrono::Duration::hours(6),
             32,
+            None
         )
         .await
         .unwrap()
@@ -4264,7 +4265,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
     let horizon = now + chrono::Duration::hours(6);
     let due = ctx
         .meta
-        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 10)
+        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 10, None)
         .await
         .unwrap();
     assert_eq!(
@@ -4277,11 +4278,25 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
     );
     let limited = ctx
         .meta
-        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 1)
+        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 1, None)
         .await
         .unwrap();
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].key.provider, "linear");
+
+    let cursor = engram_core::types::oauth::OAuthRefreshCursor::from_row(&limited[0]).unwrap();
+    let following = ctx
+        .meta
+        .list_oauth_credentials_due_for_refresh(
+            OAuthSubjectKind::Connector,
+            now,
+            horizon,
+            1,
+            Some(&cursor),
+        )
+        .await
+        .unwrap();
+    assert_eq!(following[0].key.provider, "later");
 
     // Kind-wide listing (subject_id = None): every connector credential in one
     // call — the status surface's read — and never another kind's rows.
@@ -4316,7 +4331,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
         .unwrap();
     let tie_limited = ctx
         .meta
-        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 2)
+        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 2, None)
         .await
         .unwrap();
     assert_eq!(
@@ -4346,7 +4361,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
         .unwrap());
     let due = ctx
         .meta
-        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 10)
+        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 10, None)
         .await
         .unwrap();
     assert_eq!(
@@ -4429,6 +4444,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
             broken_now,
             broken_now + chrono::Duration::hours(48),
             10,
+            None,
         )
         .await
         .unwrap();
@@ -4475,6 +4491,22 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
             broken_now,
             broken_now + chrono::Duration::minutes(5)
         )
+        .await
+        .unwrap());
+    let deadline = broken_now + chrono::Duration::minutes(5);
+    assert!(!ctx
+        .meta
+        .release_oauth_refresh(&linear, repaired.version - 1, deadline)
+        .await
+        .unwrap());
+    assert!(!ctx
+        .meta
+        .release_oauth_refresh(&linear, repaired.version, broken_now)
+        .await
+        .unwrap());
+    assert!(ctx
+        .meta
+        .release_oauth_refresh(&linear, repaired.version, deadline)
         .await
         .unwrap());
 

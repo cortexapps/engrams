@@ -105,6 +105,8 @@ pub struct OAuthManager {
     /// Per-key in-process single-flight for connector refresh: a burst of
     /// resolvers refreshes once. Cross-replica dedup is the advisory claim
     /// column; correctness is the version CAS.
+    pub(crate) mcp_cursor:
+        parking_lot::Mutex<Option<engram_core::types::oauth::OAuthRefreshCursor>>,
     pub(crate) refresh_flights: DashMap<OAuthCredentialKey, Arc<tokio::sync::Mutex<()>>>,
 }
 
@@ -134,6 +136,7 @@ impl OAuthManager {
             drivers,
             active: DashMap::new(),
             concurrency: Arc::new(Semaphore::new(16)),
+            mcp_cursor: parking_lot::Mutex::new(None),
             refresh_flights: DashMap::new(),
         })
     }
