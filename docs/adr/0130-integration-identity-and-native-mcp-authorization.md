@@ -318,3 +318,22 @@ writes. Keep a rollback build with the profile decoder, cleanup worker, lease
 checks and snapshot reader. A rollback to an older build can deny launches.
 It cannot safely maintain the retirement queue. Leave both decisions proposed
 until the mixed-fleet and provider checks pass.
+
+### Execution identity and account lifecycle
+
+A personal grant requires an interactive member. A human-owned API key
+can select that member's harness credential but cannot use personal MCP
+consent. Organization consent and client credentials remain distinct ways
+to authorize an unattended run.
+
+The orchestrator checks active membership and connection status at launch
+and on the internal credential broker. The coordinator checks that broker
+before issuing access or refreshing an MCP token. A refresh claim uses the
+credential version. Disconnect denies new leases and waits for an active
+exchange to publish the rotated token before upstream revocation. Failed
+revocation can retry after local invalidation.
+
+Migration 0106 reserves a client registration for two minutes. First consent
+uses a 30-second RPC deadline. Only the current reservation can publish a
+client ID. A process failure after issuer registration and before publication
+can still leave an unused client at the issuer.

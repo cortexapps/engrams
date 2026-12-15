@@ -699,7 +699,8 @@ Versioning: TODO. Two consumers exist now (the agentd vsock proto + the Phase 3 
 
 ### MCP integrations
 
-The orchestrator resolves one surface per integration connection. It freezes
+The orchestrator resolves each connection once. Its selected surface, powers,
+settings and owner determine the egress rules and harness configuration. It freezes
 the server descriptors, bundles and egress policy in the task launch policy.
 The harness receives only public settings and placeholder credentials.
 Claude and Codex start stdio programs directly. Native tool visibility for
@@ -723,6 +724,8 @@ The orchestrator stores account revisions and short-lived consent state.
 The coordinator seals the verifier and tokens. The launch snapshot pins
 the account revision and the published powers. A child checks the original
 account before using that snapshot. Hosts renew access through the coordinator.
+The coordinator checks the active revision, connection and account owner
+with the orchestrator before it issues or renews access.
 A host lease lasts at most five minutes and cannot exceed the token lifetime.
 A restored VM registers the policy again even when it has no harness.
 

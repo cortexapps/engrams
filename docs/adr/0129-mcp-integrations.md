@@ -873,3 +873,25 @@ Only historical CLI snapshots without the generated environment use the
 legacy CLI projection. Retire this read path when those snapshots expire.
 
 The separate Datadog activation commit is `2a733e052`.
+
+## Enforcement and session behavior
+
+Each session reports its own frozen MCP powers and account type. Launch,
+profile validation and account preflight use the same connection resolver.
+An MCP write operation takes precedence over a read label on its power.
+
+Codex uses command overrides when a user configuration file exists. An
+initial, queued or live plan prompt cannot start if the session exposes MCP
+write tools. The filesystem sandbox cannot restrict remote writes. Claude
+checks the requested tool in its plan hook. Neither harness uses a stdio
+relay.
+
+Restricted endpoints reject stream resumption with a cursor. The proxy
+cannot associate the cursor with the original list request. An ordinary
+GET is still available. A filtered list preserves the upstream error status
+and authentication challenge and discards the error body.
+
+The two VM tests destroy the source sandbox, restore into a new one and
+register the policy for its egress identity. They exercise transport and
+authorization. The fixture supplies the registration directly. It does not
+exercise the coordinator or a live model. VZ can use its disk fallback.
