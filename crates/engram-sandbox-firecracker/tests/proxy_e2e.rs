@@ -54,6 +54,33 @@ use common::{drain, fc_preflight, require_bin};
 /// Separates the request output from the guest's process state in stdout.
 const GUEST_STATE_MARKER: &str = "--- guest process state ---";
 
+/// Capture routes before teardown removes the failing interface.
+fn dump_network(netns: Option<&str>) {
+    for namespace in std::iter::once(None).chain(netns.map(Some)) {
+        for args in [
+            &["ip", "-br", "address"][..],
+            &["ip", "-s", "link"],
+            &["ip", "route"],
+            &["ip", "neigh"],
+            &["iptables-save", "-c"],
+        ] {
+            let mut cmd = if let Some(name) = namespace {
+                let mut cmd = std::process::Command::new("ip");
+                cmd.args(["netns", "exec", name, args[0]]);
+                cmd
+            } else {
+                std::process::Command::new(args[0])
+            };
+            if let Ok(out) = cmd.args(&args[1..]).output() {
+                eprintln!(
+                    "{namespace:?} {args:?} {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+        }
+    }
+}
+
 /// A `/proc/self/status`-based root check matching `host_startup.rs`.
 fn require_root() -> bool {
     let status = std::fs::read_to_string("/proc/self/status").expect("read status");
@@ -485,6 +512,9 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     let captured_bytes = captured.lock().clone();
     registry.register(mcp_vm::policy(session_id, sandbox_id, guest_ip));
     let mut checks = Vec::new();
+    if exit != Some(0) {
+        dump_network(None);
+    }
     for checkpoint in [false, true] {
         if checkpoint {
             let metadata = backend.snapshot(sandbox_id).await.expect("checkpoint");
@@ -510,7 +540,15 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         }
         captured.lock().clear();
         let req = ExecRequest {
-            command: vec!["/bin/sh".into(), "-ec".into(), mcp_vm::SCRIPT.into()],
+            // Compare the frozen gateway MAC and packet counts with the restored TAP.
+            command: vec![
+                "/bin/sh".into(),
+                "-ec".into(),
+                format!(
+                    "trap 'cat /proc/net/arp /proc/net/dev /proc/net/route >&2 || :' EXIT\n{}",
+                    mcp_vm::SCRIPT
+                ),
+            ],
             stdin: None,
             env: diag_env.clone(),
             workdir: None,
@@ -526,29 +564,27 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
             .expect("MCP checks");
         let (mcp_out, mcp_err, mcp_exit) = drain(stream.events).await;
 
-        checks.push((mcp_out, mcp_err, mcp_exit, captured.lock().clone()));
-    }
-    // On failure, dump iptables + TAP state for diagnosis.
-    if exit != Some(0) {
-        let ipt = std::process::Command::new("iptables-save").output();
-        if let Ok(o) = ipt {
+        let phase = if checkpoint { "restored" } else { "cold" };
+        let requests = captured.lock().clone();
+        let failed = mcp_exit != Some(0);
+        if failed {
+            let endpoints = backend
+                .guest_endpoints(sandbox_id)
+                .await
+                .expect("guest endpoints");
             eprintln!(
-                "--- iptables-save ---\n{}\n--- end ---",
-                String::from_utf8_lossy(&o.stdout)
+                "MCP {phase} failed, {} upstream bytes, identity {:?}",
+                requests.len(),
+                endpoints.egress_identity
             );
+            dump_network(endpoints.netns.as_deref());
         }
-        let taps = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("ip a | grep -B 1 -A 5 tap-engr-")
-            .output();
-        if let Ok(o) = taps {
-            eprintln!(
-                "--- host TAPs ---\n{}\n--- end ---",
-                String::from_utf8_lossy(&o.stdout)
-            );
+        eprintln!("MCP {phase}: {}", String::from_utf8_lossy(&mcp_err));
+        checks.push((phase, mcp_out, mcp_exit, requests));
+        if failed {
+            break;
         }
     }
-
     // Zero hits below mean something only while the competing rule is
     // still in place: Engrams' redirect won by its position, not by
     // removing it. Checked before the cleanup removes it.
@@ -563,8 +599,8 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         "curl should succeed (CA must be installed + proxy reachable). \
          stdout=`{stdout}` stderr=`{stderr}`",
     );
-    for (mcp_out, mcp_err, mcp_exit, requests) in checks {
-        assert_eq!(mcp_exit, Some(0), "{}", String::from_utf8_lossy(&mcp_err));
+    for (phase, mcp_out, mcp_exit, requests) in checks {
+        assert_eq!(mcp_exit, Some(0), "MCP {phase}");
         mcp_vm::check(&String::from_utf8_lossy(&mcp_out), &requests);
     }
     let body = String::from_utf8_lossy(&captured_bytes);

@@ -24,7 +24,7 @@ pub const TEST_HOST: &str = "engram-test.invalid";
 /// The value of the session's injected header. Only the host holds it.
 pub const INJECTED_VALUE: &str = "Basic ZTJlLWluamVjdGVkLXZhbHVl";
 
-/// Spin up a TLS upstream that captures the first request and replies 200 OK.
+/// Capture complete requests and serve the corresponding fixture responses.
 /// The test creates a private CA and gives only that CA to the proxy. This
 /// preserves the production certificate-verification path without network
 /// access or a public certificate.
@@ -61,8 +61,6 @@ pub async fn fake_upstream(captured: Arc<Mutex<Vec<u8>>>) -> (SocketAddr, rustls
         .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
 
-    // Bind to all interfaces so the proxy's TLS dial (which
-    // resolves engram-test.invalid → 127.0.0.1) reaches us.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -186,11 +184,16 @@ pub fn policy(
 
 pub const SCRIPT: &str = r#"
 set -eu
-echo '1.2.3.4 engram-test.invalid' >> /etc/hosts
+if ! command -v curl >/dev/null; then
+    echo '1.2.3.4 engram-test.invalid' >> /etc/hosts
+fi
 post() {
     url="https://engram-test.invalid/$1"
+    echo "MCP request $1 ($3)" >&2
     if command -v curl >/dev/null; then
-        curl -sS --max-time 5 -H 'Content-Type: application/json' --data "$2" -w ' status=%{http_code}' "$url"
+        curl -sS --max-time 5 --resolve engram-test.invalid:443:1.2.3.4 \
+            -H 'Content-Type: application/json' --data "$2" \
+            -w ' status=%{http_code}%{stderr} tcp=%{time_connect} tls=%{time_appconnect} first_byte=%{time_starttransfer}\n' "$url"
     else
         wget --no-check-certificate -T 5 -S -O - --header='Content-Type: application/json' --post-data="$2" "$url" 2>&1
     fi
@@ -199,11 +202,11 @@ list='{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 call='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"find"}}'
 denied='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"remove"}}'
 for path in public private; do
-    inventory=$(post "$path" "$list")
+    inventory=$(post "$path" "$list" list)
     case "$inventory" in *remove*) exit 2;; *find*) ;; *) exit 3;; esac
-    result=$(post "$path" "$call")
+    result=$(post "$path" "$call" call)
     case "$result" in *call-success*) ;; *) exit 4;; esac
-    failure=$(post "$path" "$denied" || true)
+    failure=$(post "$path" "$denied" deny || true)
     case "$failure" in *403*) ;; *) exit 5;; esac
     echo "$path verified"
 done
@@ -212,7 +215,7 @@ stdio() {
     [ "$request" = "$call" ]
     if [ "$1" = api ]; then
         [ "$TOKEN" = placeholder ]
-        result=$(post api '{}')
+        result=$(post api '{}' stdio)
         case "$result" in *api-success*) ;; *) exit 6;; esac
     fi
     echo '{"jsonrpc":"2.0","id":2,"result":{"content":[]}}'
