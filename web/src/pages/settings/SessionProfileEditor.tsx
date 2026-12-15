@@ -148,6 +148,7 @@ const schema = z.object({
       // ADR 0115: "" | "org" = the shared org credential; "user" = each
       // member's personal credential (human launches then require it).
       credentialScope: z.string().optional(),
+      surface: z.string().optional(),
     }),
   ),
   repos: z.array(z.custom<RepoRow>()),
@@ -206,6 +207,7 @@ function namedConnectionView(
 
 /** One line on how a granted integration's credential reaches the session. */
 function credentialPosture(view: ConnectorView): string {
+  if (view.credentialSource === "none") return "No authentication";
   switch (view.credentialSource) {
     case "mint":
       return `${view.name} token minted per session`;
@@ -266,6 +268,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   // Live draft — the policy rail and derived network recompute as these change.
   // The collections below have no registered input, so they ride useController
   // (see useFieldValue): a bare watch/setValue pair drops in-place row edits.
+  const [selectedSurfaces, setSelectedSurfaces] = useState<Record<string, string>>({});
   const [integrationGrants, setGrants] = useFieldValue(control, "integrationGrants");
   const [skills, setSkills] = useFieldValue(control, "skills");
   const [envRows, setEnvRows] = useFieldValue(control, "envRows");
@@ -315,6 +318,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
         connectionId: grant.connectionId,
         operation: grant.operation,
         resourceConstraints: [...grant.resourceConstraints],
+        ...(grant.surface ? { surface: grant.surface } : {}),
         ...(grant.credentialScope === "user" ? { credentialScope: "user" } : {}),
       })),
       repos: (p.repos ?? []).map((r) => ({ path: r.path, remoteUrl: r.remoteUrl })),
@@ -410,6 +414,10 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   const imageUri = images?.find((i) => i.id === imageId)?.image_uri;
 
   // --- capability helpers (enable→select) -----------------------------------
+  const selectedSurface = (id: string) =>
+    integrationGrants.find((g) => g.connectionId === id)?.surface || selectedSurfaces[id];
+  const available = (view: ConnectorView, surface: string) =>
+    view.capabilities.filter((c) => !c.surfaces?.length || c.surfaces.includes(surface));
   const capOn = (connectionId: string, action: string) => {
     return integrationGrants.some(
       (grant) => grant.connectionId === connectionId && grant.operation === action,
@@ -421,10 +429,20 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
     );
     // A new grant inherits the connection's current credential scope so the
     // save-side one-scope-per-connection invariant holds.
+    const surface = selectedSurface(connectionId);
     const scope = userScopedOn(connectionId) ? { credentialScope: "user" as const } : {};
     setGrants(
       on
-        ? [...without, { connectionId, operation: action, resourceConstraints: [], ...scope }]
+        ? [
+            ...without,
+            {
+              connectionId,
+              operation: action,
+              resourceConstraints: [],
+              ...(surface ? { surface } : {}),
+              ...scope,
+            },
+          ]
         : without,
     );
   };
@@ -441,7 +459,8 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
           ? on
             ? { ...grant, credentialScope: "user" }
             : {
-                connectionId: grant.connectionId,
+                ...grant,
+                credentialScope: undefined,
                 operation: grant.operation,
                 resourceConstraints: grant.resourceConstraints,
               }
@@ -449,14 +468,17 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
       ),
     );
   const enableProvider = (v: ConnectorView) => {
-    const reads = v.capabilities.filter((c) => c.access === "read");
-    const pick = reads.length ? reads : v.capabilities.slice(0, 1);
+    const surface = selectedSurface(v.defaultConnectionId);
+    const compatible = available(v, surface ?? v.surfaces?.[0] ?? "cli");
+    const reads = compatible.filter((c) => c.access === "read");
+    const pick = reads.length ? reads : compatible.slice(0, 1);
     const next = [...integrationGrants];
     for (const cap of pick) {
       if (!capOn(v.defaultConnectionId, cap.action)) {
         next.push({
           connectionId: v.defaultConnectionId,
           operation: cap.action,
+          ...(surface ? { surface } : {}),
           resourceConstraints: [],
         });
       }
@@ -821,6 +843,9 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                     capOn(v.defaultConnectionId, c.action),
                   ).length;
                   const on = grantedCount > 0;
+                  const id = v.defaultConnectionId;
+                  const surface = selectedSurface(id) ?? v.surfaces?.[0] ?? "cli";
+                  const compatible = available(v, surface);
                   return (
                     <div
                       key={v.provider}
@@ -866,10 +891,44 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           />
                         </div>
                       </div>
+                      {v.surfaces?.includes("both") && (
+                        <label className="flex items-center justify-between gap-3 border-t px-4 py-2 text-sm">
+                          Surface
+                          <select
+                            aria-label={v.name + " surface"}
+                            className="rounded-md border bg-background px-2 py-1"
+                            value={surface}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              const choices = available(v, next);
+                              if (
+                                integrationGrants.some(
+                                  (g) =>
+                                    g.connectionId === id &&
+                                    !choices.some((c) => c.action === g.operation),
+                                )
+                              ) {
+                                toast.error("Remove incompatible powers first or choose Both.");
+                                return;
+                              }
+                              setSelectedSurfaces((prev) => ({ ...prev, [id]: next }));
+                              setGrants(
+                                integrationGrants.map((g) =>
+                                  g.connectionId === id ? { ...g, surface: next } : g,
+                                ),
+                              );
+                            }}
+                          >
+                            <option value="cli">CLI</option>
+                            <option value="mcp">MCP</option>
+                            <option value="both">Both</option>
+                          </select>
+                        </label>
+                      )}
                       {on && (
                         <div className="border-t">
                           <PowerSelector
-                            view={v}
+                            view={{ ...v, capabilities: compatible }}
                             isOn={(action) => capOn(v.defaultConnectionId, action)}
                             onToggle={(action, value) =>
                               toggleCap(v.defaultConnectionId, action, value)

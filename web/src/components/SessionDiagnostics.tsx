@@ -135,10 +135,12 @@ function SectionLabel({ children }: { children: ReactNode }) {
 }
 
 export function DiagnosticsPanel({
+  mcpIntegrations,
   session,
   sessionId,
   events,
 }: {
+  mcpIntegrations?: import("../gen/engram/app/v1/task_pb").McpIntegration[];
   session: Session | undefined;
   sessionId: string;
   events: IndexedEvent[];
@@ -159,6 +161,14 @@ export function DiagnosticsPanel({
       </div>
 
       <TabsContent value="overview" className="min-h-0 space-y-6 overflow-y-auto px-4 py-5">
+        {!!mcpIntegrations?.length && (
+          <section>
+            <SectionLabel>MCP integrations</SectionLabel>
+            {mcpIntegrations.map(({ name, powers }) => (
+              <MetricRow key={name} label={name} value={powers.join(", ")} />
+            ))}
+          </section>
+        )}
         {/* "Show the receipts": the durability detail, in-context beside the
             session it describes. Durability is keyed by id, so it renders even
             before the session row resolves. */}

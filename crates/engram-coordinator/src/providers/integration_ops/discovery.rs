@@ -14,7 +14,7 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) async fn discover(
     state: &SharedState,
-    req: app::IntegrationOpServiceDiscoverMcpToolsRequest,
+    req: app::DiscoverRemoteToolsRequest,
 ) -> Result<app::DiscoverMcpToolsResponse, String> {
     if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1") {
         return Err("MCP is unavailable".into());
@@ -98,7 +98,7 @@ fn decode(bytes: &[u8], mime: &str, id: &Value) -> Option<Value> {
 
 async fn run(
     state: &SharedState,
-    req: app::IntegrationOpServiceDiscoverMcpToolsRequest,
+    req: app::DiscoverRemoteToolsRequest,
 ) -> Option<app::DiscoverMcpToolsResponse> {
     let host = &req.host;
     let path = &req.endpoint;
@@ -128,43 +128,24 @@ async fn run(
         .header(ACCEPT, "application/json, text/event-stream")
         .header(CONTENT_TYPE, "application/json");
     let spec = req.credential?;
-    if !matches!(
-        spec.source.as_str(),
-        "inject" | "mint" | "none" | "oauth_binding"
-    ) || spec.injects.iter().any(|i| {
-        matches!(
-            i.header.to_ascii_lowercase().as_str(),
-            "host"
-                | "connection"
-                | "content-length"
-                | "transfer-encoding"
-                | "accept"
-                | "content-type"
-                | "mcp-session-id"
-                | "mcp-protocol-version"
-        )
-    }) {
+    if !matches!(spec.source.as_str(), "inject" | "mint" | "none")
+        || spec.injects.iter().any(|i| {
+            matches!(
+                i.header.to_ascii_lowercase().as_str(),
+                "host"
+                    | "connection"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "accept"
+                    | "content-type"
+                    | "mcp-session-id"
+                    | "mcp-protocol-version"
+            )
+        })
+    {
         return None;
     }
-    if spec.source == "oauth_binding" {
-        let token = state
-            .providers
-            .oauth
-            .bound_token(
-                &req.provider,
-                &req.binding_revision,
-                &format!("https://{host}{path}"),
-            )
-            .await
-            .ok()?;
-        if token
-            .expires_at
-            .is_some_and(|at| at <= state.services.clock.now_utc())
-        {
-            return None;
-        }
-        builder = builder.bearer_auth(token.secret);
-    } else if spec.source != "none" {
+    if spec.source != "none" {
         builder = apply_credential(state, &req.provider, &spec, builder)
             .await
             .ok()?;

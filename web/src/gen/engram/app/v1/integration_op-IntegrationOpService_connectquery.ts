@@ -5,6 +5,11 @@
 import { IntegrationOpService } from "./integration_op_pb";
 
 /**
+ * @generated from rpc engram.app.v1.IntegrationOpService.DiscoverMcpTools
+ */
+export const discoverMcpTools = IntegrationOpService.method.discoverMcpTools;
+
+/**
  * Make one authenticated HTTPS request against the connector's host with the
  * resolved credential. Redirects are NOT followed (a cross-host 30x would leak
  * the injected credential). Returns the upstream status + (size-capped) body.

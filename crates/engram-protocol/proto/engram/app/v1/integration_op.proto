@@ -19,6 +19,7 @@ package engram.app.v1;
 // Admin authz lives at the orchestrator (the caller); this surface is bearer-authed
 // machine-to-machine like the rest of app-gRPC.
 service IntegrationOpService {
+  rpc DiscoverMcpTools(DiscoverRemoteToolsRequest) returns (DiscoverMcpToolsResponse);
   // Make one authenticated HTTPS request against the connector's host with the
   // resolved credential. Redirects are NOT followed (a cross-host 30x would leak
   // the injected credential). Returns the upstream status + (size-capped) body.
@@ -126,4 +127,21 @@ message AwsStsCred {
 
 message ResolveIntegrationCredentialResponse {
   ResolvedCredential credential = 1;
+}
+
+message DiscoverRemoteToolsRequest {
+  string provider = 1;
+  string host = 2;
+  string endpoint = 3;
+  CredentialSpec credential = 4;
+}
+
+message DiscoveredMcpTool {
+  string name = 1;
+  string description = 2;
+  bool read_only_hint = 3;
+}
+
+message DiscoverMcpToolsResponse {
+  repeated DiscoveredMcpTool tools = 1;
 }

@@ -42,8 +42,16 @@ export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  const [approved, setApproved] = useState(false);
+  const parsed = parseConnectorJson(text);
+  const operations = parsed.ok ? JSON.parse(parsed.json).operations : undefined;
+  const wildcard =
+    Array.isArray(operations) &&
+    operations.some(
+      (op) => typeof op?.match?.mcpTool === "string" && op.match.mcpTool.includes("*"),
+    );
   const submit = async () => {
-    const parsed = parseConnectorJson(text);
+    if (wildcard && !approved) return;
     if (!parsed.ok) {
       setError(parsed.error);
       return;
@@ -77,10 +85,21 @@ export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
         placeholder='{ "provider": "…", "credential": { … }, "hosts": [ … ], "operations": [ … ] }'
         value={text}
         onChange={(e) => {
+          setApproved(false);
           setText(e.target.value);
           setError(null);
         }}
       />
+      {wildcard && (
+        <label>
+          <input
+            type="checkbox"
+            checked={approved}
+            onChange={(e) => setApproved(e.target.checked)}
+          />{" "}
+          Allow wildcard MCP tools, including future matches
+        </label>
+      )}
       {error && (
         <EmptyState tone="error" inline>
           <span className="font-mono text-xs whitespace-pre-wrap">{error}</span>
@@ -93,7 +112,7 @@ export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
         <Button
           type="button"
           onClick={() => void submit()}
-          disabled={text.trim() === "" || upsert.isPending}
+          disabled={text.trim() === "" || upsert.isPending || (wildcard && !approved)}
         >
           {upsert.isPending ? "Importing…" : "Import connector"}
         </Button>

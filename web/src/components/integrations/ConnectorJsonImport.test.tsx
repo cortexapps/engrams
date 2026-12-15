@@ -76,3 +76,13 @@ describe("ConnectorJsonImport", () => {
     });
   });
 });
+
+it("requires consent for wildcard tools and resets consent on edit", () => {
+  render(<ConnectorJsonImport onClose={() => {}} />);
+  const json = JSON.stringify({ provider: "docs", operations: [{ match: { mcpTool: "list_*" } }] });
+  typeJson(json);
+  expect(upsert).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("checkbox", { name: /Allow wildcard/ }));
+  typeJson(json.replace("list_", "save_"));
+  expect(upsert).not.toHaveBeenCalled();
+});

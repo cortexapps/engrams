@@ -108,6 +108,7 @@ message Task {
   optional string spawning_session_id = 18;
   repeated Task descendants = 19;
   optional string model_router = 20;
+  repeated McpIntegration mcp_integrations = 21;
 }
 
 message TaskSessionRef {
@@ -195,4 +196,9 @@ message UpdateTaskRequest {
 
 message UpdateTaskResponse {
   Task task = 1;
+}
+
+message McpIntegration {
+  string name = 1;
+  repeated string powers = 2;
 }
