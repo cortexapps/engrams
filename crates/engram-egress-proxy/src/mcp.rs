@@ -124,12 +124,11 @@ fn update_response(
     bytes: &[u8],
     sse: bool,
     mut visit: impl FnMut(&mut Value) -> Option<bool>,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, bool)> {
     if !sse {
         let mut value: Value = serde_json::from_slice(bytes).ok()?;
-        return visit(&mut value)?
-            .then(|| serde_json::to_vec(&value).ok())
-            .flatten();
+        let found = visit(&mut value)?;
+        return Some((serde_json::to_vec(&value).ok()?, found));
     }
     let text = std::str::from_utf8(bytes)
         .ok()?
@@ -168,18 +167,83 @@ fn update_response(
             return None;
         }
     }
-    found.then(|| out.into_bytes())
+    Some((out.into_bytes(), found))
 }
 
-pub fn filter(bytes: &[u8], mime: &str, id: &Value, patterns: &[&str]) -> Option<Vec<u8>> {
-    let sse = match mime.split(';').next()?.trim().to_ascii_lowercase().as_str() {
-        "application/json" => false,
-        "text/event-stream" => true,
-        _ => return None,
-    };
-    if bytes.len() > LIST_LIMIT {
-        return None;
+/// A POST event stream can stay open after the matching JSON-RPC reply.
+pub struct ListDecoder<'a> {
+    id: &'a Value,
+    patterns: &'a [&'a str],
+    sse: bool,
+    event: Vec<u8>,
+    output: Vec<u8>,
+    remaining: usize,
+    cr: bool,
+}
+
+impl<'a> ListDecoder<'a> {
+    pub fn new(mime: &str, id: &'a Value, patterns: &'a [&'a str]) -> Option<Self> {
+        let sse = match mime.split(';').next()?.trim().to_ascii_lowercase().as_str() {
+            "application/json" => false,
+            "text/event-stream" => true,
+            _ => return None,
+        };
+        Some(Self {
+            id,
+            patterns,
+            sse,
+            event: vec![],
+            output: vec![],
+            remaining: LIST_LIMIT,
+            cr: false,
+        })
     }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Option<bool> {
+        self.remaining = self.remaining.checked_sub(bytes.len())?;
+        if !self.sse {
+            self.event.extend_from_slice(bytes);
+            return Some(false);
+        }
+        for &byte in bytes {
+            let skip = self.cr && byte == b'\n';
+            self.cr = byte == b'\r';
+            if skip {
+                continue;
+            }
+            self.event.push(if self.cr { b'\n' } else { byte });
+            if self.event.ends_with(b"\n\n") {
+                let (event, matched) = filter_event(&self.event, true, self.id, self.patterns)?;
+                if self.output.len() + event.len() > LIST_LIMIT {
+                    return None;
+                }
+                self.output.extend(event);
+                self.event.clear();
+                if matched {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    pub fn finish(self, matched: bool) -> Option<Vec<u8>> {
+        if self.sse {
+            return matched.then_some(self.output);
+        }
+        let (body, found) = filter_event(&self.event, false, self.id, self.patterns)?;
+        (found && body.len() <= LIST_LIMIT).then_some(body)
+    }
+}
+
+#[cfg(test)]
+fn filter(bytes: &[u8], mime: &str, id: &Value, patterns: &[&str]) -> Option<Vec<u8>> {
+    let mut decoder = ListDecoder::new(mime, id, patterns)?;
+    let matched = decoder.push(bytes)?;
+    decoder.finish(matched)
+}
+
+fn filter_event(bytes: &[u8], sse: bool, id: &Value, patterns: &[&str]) -> Option<(Vec<u8>, bool)> {
     update_response(bytes, sse, |value| {
         if value.get("jsonrpc")? != "2.0" {
             return None;

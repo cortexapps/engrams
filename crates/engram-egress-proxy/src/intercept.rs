@@ -535,8 +535,13 @@ where
                 .write_all(&observe::prepare_observed_request(prefix))
                 .await?;
             upstream_tls.flush().await?;
-            let response =
-                filtered_h1_list(&mut upstream_tls, id, &filters, &response_redactions).await;
+            let response = tokio::time::timeout(
+                MCP_LIST_TIMEOUT,
+                filtered_h1_list(&mut upstream_tls, id, &filters, &response_redactions),
+            )
+            .await
+            .ok()
+            .flatten();
             client_tls
                 .write_all(response.as_deref().unwrap_or(
                     b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -966,10 +971,23 @@ async fn process_h2_stream(
                     .get(http::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default();
-                let body = read_h2_body(&mut response_body, mcp::LIST_LIMIT)
-                    .await
-                    .ok()
-                    .and_then(|(bytes, _)| mcp::filter(&bytes, mime, id, &filters));
+                let body = tokio::time::timeout(MCP_LIST_TIMEOUT, async {
+                    let mut decoder = mcp::ListDecoder::new(mime, id, &filters)?;
+                    while let Some(data) = response_body.data().await {
+                        let data = data.ok()?;
+                        response_body
+                            .flow_control()
+                            .release_capacity(data.len())
+                            .ok()?;
+                        if decoder.push(&data)? {
+                            return decoder.finish(true);
+                        }
+                    }
+                    decoder.finish(false)
+                })
+                .await
+                .ok()
+                .flatten();
                 let Some(mut body) = body else {
                     deny_h2(
                         &mut respond,
@@ -2462,13 +2480,15 @@ fn mcp_error_header(name: &str) -> bool {
     )
 }
 
+const MCP_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn filtered_h1_list<R: AsyncRead + Unpin>(
     reader: &mut R,
     id: &serde_json::Value,
     patterns: &[&str],
     needles: &[Vec<u8>],
 ) -> Option<Vec<u8>> {
-    let mut raw = read_response_prefix(reader).await.ok()?;
+    let raw = read_response_prefix(reader).await.ok()?;
     let end = head_end_of(&raw)?;
     let mut lines = std::str::from_utf8(&raw[..end - 4]).ok()?.split("\r\n");
     let status =
@@ -2489,23 +2509,6 @@ async fn filtered_h1_list<R: AsyncRead + Unpin>(
     if !response_headers_are_inspectable(&raw[..end]) {
         return None;
     }
-    let mut framing = Http1ResponseFraming::new(false);
-    framing.classify(&raw, &mut vec![]);
-    let mut chunk = [0u8; 8192];
-    while !framing.is_complete() {
-        let n = reader.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            if !matches!(framing.state, Http1ResponseState::CloseDelimited) {
-                return None;
-            }
-            break;
-        }
-        if raw.len() + n > end + mcp::LIST_LIMIT {
-            return None;
-        }
-        framing.classify(&chunk[..n], &mut vec![]);
-        raw.extend_from_slice(&chunk[..n]);
-    }
     let mut out = vec![];
     let mut head = std::str::from_utf8(&raw[..end - 4]).ok()?.split("\r\n");
     let mut mime = None;
@@ -2520,8 +2523,37 @@ async fn filtered_h1_list<R: AsyncRead + Unpin>(
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(line.as_bytes());
     }
-    let parsed = observe::parse_response(&raw)?;
-    let mut body = mcp::filter(&parsed.body, mime?, id, patterns)?;
+    let mut decoder = mcp::ListDecoder::new(mime?, id, patterns)?;
+    let mut framing = Http1ResponseFraming::new(false);
+    framing.classify(&raw[..end], &mut vec![]);
+    let mut chunk = [0u8; 8192];
+    let mut data = &raw[end..];
+    let mut ranges = vec![];
+    let mut remaining = mcp::LIST_LIMIT;
+    let mut body = 'response: loop {
+        remaining = remaining.checked_sub(data.len())?;
+        ranges.clear();
+        framing.classify(data, &mut ranges);
+        if matches!(framing.state, Http1ResponseState::Invalid) {
+            return None;
+        }
+        for &(start, len) in &ranges {
+            if decoder.push(&data[start..start + len])? {
+                break 'response decoder.finish(true)?;
+            }
+        }
+        if framing.is_complete() {
+            break decoder.finish(false)?;
+        }
+        let n = reader.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            if !matches!(framing.state, Http1ResponseState::CloseDelimited) {
+                return None;
+            }
+            break decoder.finish(false)?;
+        }
+        data = &chunk[..n];
+    };
     redact_bytes(&mut out, needles);
     redact_bytes(&mut body, needles);
     out.extend_from_slice(
@@ -3334,6 +3366,30 @@ mod hardening_tests {
     }
 
     #[tokio::test]
+    async fn list_returns_before_the_last_http_chunk() {
+        let (mut input, mut output) = tokio::io::duplex(4096);
+        output.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        for part in [
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,",
+            "\"result\":{\"tools\":[]}}\r\n\r",
+            "\n",
+        ] {
+            output
+                .write_all(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes())
+                .await
+                .unwrap();
+        }
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            filtered_h1_list(&mut input, &serde_json::json!(1), &["read"], &[]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(String::from_utf8(reply).unwrap().contains("\"tools\":[]"));
+    }
+
+    #[tokio::test]
     async fn h2_public_mcp_filters_sse_and_denies_ungranted_calls() {
         let (guest, down) = tokio::io::duplex(65536);
         let (up, server) = tokio::io::duplex(65536);
@@ -3366,6 +3422,7 @@ mod hardening_tests {
         });
         let upstream = tokio::spawn(async move {
             let mut server = h2::server::handshake(server).await.unwrap();
+            let mut open = vec![];
             while let Some(Ok((request, mut send))) = server.accept().await {
                 assert!(!request.headers().contains_key("authorization"));
                 let response = http::Response::builder()
@@ -3374,7 +3431,8 @@ mod hardening_tests {
                     .body(())
                     .unwrap();
                 let mut body = send.send_response(response, false).unwrap();
-                body.send_data(bytes::Bytes::from_static(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"read_one\"},{\"name\":\"delete\"}]}}\n\n"),true).unwrap();
+                body.send_data(bytes::Bytes::from_static(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"read_one\"},{\"name\":\"delete\"}]}}\n\n"),false).unwrap();
+                open.push(body);
             }
         });
         let (mut guest, conn) = h2::client::handshake(guest).await.unwrap();
