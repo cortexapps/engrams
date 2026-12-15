@@ -705,13 +705,14 @@ pub trait MetadataStore: Send + Sync {
     }
 
     /// Advisory cross-replica refresh claim: succeeds iff the credential
-    /// exists, is unrevoked/unbroken, and its claim is absent or lapsed at
+    /// matches the version, is active, and its claim is absent or lapsed at
     /// `now`. Returns whether THIS caller took the claim. The version CAS on
     /// `put_oauth_credential` remains the correctness fence; the claim only
     /// suppresses duplicate provider calls.
     async fn claim_oauth_refresh(
         &self,
         _key: &crate::types::oauth::OAuthCredentialKey,
+        _expected_version: i64,
         _now: chrono::DateTime<chrono::Utc>,
         _until: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, MetaError> {

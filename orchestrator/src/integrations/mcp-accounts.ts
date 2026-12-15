@@ -12,7 +12,7 @@ export async function credential(provider: string, revision: string) {
 export async function revoke(provider: string, revision: string) {
   const subject = { kind: OauthSubjectKind.MCP, id: revision };
   const row = await credential(provider, revision);
-  if (row && row.status !== "revoked")
+  if (row)
     await oauthCredential.disconnect(
       { subject, provider, expectedVersion: row.version },
       { timeoutMs: 15000 },

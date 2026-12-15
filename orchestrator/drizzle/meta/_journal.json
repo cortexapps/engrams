@@ -743,6 +743,13 @@
       "when": 1797286000000,
       "tag": "0105_mcp_retirement",
       "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1797286100000,
+      "tag": "0106_mcp_registration_claim",
+      "breakpoints": true
     }
   ]
 }

@@ -1969,6 +1969,7 @@ impl MetadataStore for PostgresStore {
                 version=version+1
             WHERE subject_kind=$1 AND subject_id=$2 AND provider=$3
               AND version=$5 AND revoked_at IS NULL
+              AND (subject_kind <> 'mcp' OR refresh_claim_until IS NULL OR refresh_claim_until < $4)
             RETURNING *
             "#,
         )
@@ -2248,6 +2249,7 @@ impl MetadataStore for PostgresStore {
     async fn claim_oauth_refresh(
         &self,
         key: &engram_core::types::oauth::OAuthCredentialKey,
+        expected_version: i64,
         now: chrono::DateTime<chrono::Utc>,
         until: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, MetaError> {
@@ -2255,7 +2257,7 @@ impl MetadataStore for PostgresStore {
             r#"
             UPDATE oauth_credentials SET refresh_claim_until = $5
             WHERE subject_kind=$1 AND subject_id=$2 AND provider=$3
-              AND revoked_at IS NULL AND broken_at IS NULL
+              AND version=$6 AND revoked_at IS NULL AND broken_at IS NULL
               AND (refresh_claim_until IS NULL OR refresh_claim_until < $4)
             "#,
         )
@@ -2264,6 +2266,7 @@ impl MetadataStore for PostgresStore {
         .bind(&key.provider)
         .bind(now)
         .bind(until)
+        .bind(expected_version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

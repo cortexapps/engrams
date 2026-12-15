@@ -4,6 +4,7 @@ import {
   integrationBinding as bindings,
   integrationConsent as consent,
   integrationConnection,
+  integrationRegistration as registration,
   mcpRetirement as retirements,
   user,
 } from "./schema.ts";
@@ -31,7 +32,7 @@ function version({ id, revision }: Version) {
 type Database = ReturnType<typeof getDb>;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 export function makeBindingStore(db: Database | Transaction = getDb()) {
-  const eligible = or(
+  const eligibleOwner = or(
     eq(bindings.ownerKind, "org"),
     exists(
       db
@@ -40,13 +41,72 @@ export function makeBindingStore(db: Database | Transaction = getDb()) {
         .where(and(eq(user.id, bindings.ownerId), or(isNull(user.banned), eq(user.banned, false)))),
     ),
   )!;
+  const eligible = and(
+    eligibleOwner,
+    eq(bindings.status, "active"),
+    eq(integrationConnection.enabled, true),
+  );
   return {
-    async active(key: Key) {
+    async claimRegistration(fingerprint: string, now: Date) {
+      const claimUntil = new Date(now.getTime() + 120_000);
+      const [claim] = await db
+        .insert(registration)
+        .values({ fingerprint, claimUntil })
+        .onConflictDoUpdate({
+          target: registration.fingerprint,
+          set: { claimUntil },
+          setWhere: lte(registration.claimUntil, now),
+        })
+        .returning();
+      if (claim) return { claimUntil, clientId: null };
       const [row] = await db
         .select()
+        .from(registration)
+        .where(eq(registration.fingerprint, fingerprint));
+      return row?.clientId ? { clientId: row.clientId, claimUntil: null } : null;
+    },
+
+    async finishRegistration(fingerprint: string, claimUntil: Date, clientId: string | null) {
+      const match = and(
+        eq(registration.fingerprint, fingerprint),
+        eq(registration.claimUntil, claimUntil),
+      );
+      const rows =
+        clientId === null
+          ? await db.delete(registration).where(match).returning()
+          : await db
+              .update(registration)
+              .set({ clientId, claimUntil: null })
+              .where(match)
+              .returning();
+      return rows.length === 1;
+    },
+
+    // The coordinator checks this before every issue or renewal. Cleanup can lag.
+    async eligibleRevision(provider: string, revision: string) {
+      const [row] = await db
+        .select({ id: bindings.id })
         .from(bindings)
-        .where(and(matches(key), eq(bindings.status, "active"), eligible));
-      return row ?? null;
+        .innerJoin(integrationConnection, eq(integrationConnection.id, bindings.connectionId))
+        .where(
+          and(
+            eq(bindings.endpoint, "mcp"),
+            eq(bindings.revision, revision),
+            eq(integrationConnection.provider, provider),
+            eligible,
+          ),
+        )
+        .limit(1);
+      return !!row;
+    },
+
+    async active(key: Key) {
+      const [row] = await db
+        .select({ binding: bindings })
+        .from(bindings)
+        .innerJoin(integrationConnection, eq(integrationConnection.id, bindings.connectionId))
+        .where(and(matches(key), eligible));
+      return row?.binding ?? null;
     },
 
     // Persist the decision before contacting the coordinator. If the process
@@ -74,7 +134,9 @@ export function makeBindingStore(db: Database | Transaction = getDb()) {
         await tx
           .update(bindings)
           .set({ status: "revoking" })
-          .where(and(eq(bindings.endpoint, "mcp"), ne(bindings.status, "revoking"), not(eligible)));
+          .where(
+            and(eq(bindings.endpoint, "mcp"), ne(bindings.status, "revoking"), not(eligibleOwner)),
+          );
         return tx
           .select({ row: bindings, provider: integrationConnection.provider })
           .from(bindings)
@@ -159,7 +221,12 @@ export function makeBindingStore(db: Database | Transaction = getDb()) {
             revision: crypto.randomUUID(),
           })
           .onConflictDoNothing();
-        const [row] = await tx.select().from(bindings).where(matches(authority));
+        // Extend the reservation through consent and the callback exchange.
+        const [row] = await tx
+          .update(bindings)
+          .set({ reservedAt: new Date() })
+          .where(matches(authority))
+          .returning();
         if (!row || row.status === "revoking") throw new Error("Authorization was cancelled");
         return row;
       });

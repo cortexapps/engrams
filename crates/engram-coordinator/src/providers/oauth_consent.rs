@@ -54,6 +54,12 @@ fn client_authentication(
     config: app::McpClientAuthentication,
     metadata: &app::DiscoverMcpAuthorizationResponse,
 ) -> Option<ResourceAuthentication> {
+    if !metadata.revocation_endpoint.is_empty()
+        && https(&metadata.revocation_endpoint)?.origin()
+            != https(&metadata.token_endpoint)?.origin()
+    {
+        return None;
+    }
     let secret_ref = config.secret_ref;
     let name = secret_ref.strip_prefix("mcp.")?;
     if !(1..=120).contains(&name.len())
@@ -117,6 +123,7 @@ async fn public_client(
 impl OAuthManager {
     pub(crate) async fn bound_token(
         &self,
+        broker: Option<&super::integrations::RemoteConnectionBroker>,
         provider: &str,
         revision: &str,
         endpoint: &str,
@@ -139,6 +146,13 @@ impl OAuthManager {
             .ok_or(OAuthServiceError::InvalidBundle)?;
         if client.endpoint != endpoint {
             return Err(OAuthServiceError::InvalidBundle);
+        }
+        if !broker
+            .ok_or(OAuthServiceError::Busy)?
+            .authorizes(&key)
+            .await
+        {
+            return Err(OAuthServiceError::Disconnected);
         }
         self.resolve_connector_token(&key).await
     }
@@ -427,7 +441,8 @@ impl OAuthManager {
         if client.authentication.is_some()
             && Some(url.origin()) != https(&spec.token_url).map(|u| u.origin())
         {
-            return Err(OAuthServiceError::InvalidBundle);
+            tracing::warn!("Cannot send confidential revocation to a different origin");
+            return Ok(());
         }
         let (token, hint) = match bundle.refresh_token {
             Some(value) => (value, "refresh_token"),
@@ -606,6 +621,11 @@ mod tests {
             client_authentication(config.clone(), &metadata),
             Some(ResourceAuthentication::Basic { .. })
         ));
+        let mut metadata = metadata;
+        metadata.revocation_endpoint = "https://other.example/revoke".into();
+        assert!(client_authentication(config.clone(), &metadata).is_none());
+        metadata.revocation_endpoint = "https://issuer.example/revoke".into();
+        assert!(client_authentication(config.clone(), &metadata).is_some());
         config.method = "client_secret_post".into();
         assert!(client_authentication(config.clone(), &metadata).is_none());
         config.method = "client_secret_basic".into();

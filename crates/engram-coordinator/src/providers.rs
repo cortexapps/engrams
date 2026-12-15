@@ -34,7 +34,11 @@ impl CredentialProviders {
 
     pub(crate) fn start_workers(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
         oauth::spawn_cleanup(self.oauth.clone(), shutdown.clone());
-        oauth_refresh::spawn_connector_refresh(self.oauth.clone(), shutdown);
+        oauth_refresh::spawn_connector_refresh(
+            self.oauth.clone(),
+            self.integrations.remote().cloned(),
+            shutdown,
+        );
     }
 }
 
@@ -176,13 +180,19 @@ pub(crate) async fn mint_inject_header(
             if *purpose != CredentialPurpose::api() {
                 return Err("Invalid OAuth purpose".into());
             }
+            let lease = state.services.clock.now_utc() + chrono::Duration::minutes(5);
             let oauth = &state.providers.oauth;
             let token = oauth
-                .bound_token(provider, revision, endpoint)
+                .bound_token(
+                    state.providers.integrations.remote(),
+                    provider,
+                    revision,
+                    endpoint,
+                )
                 .await
                 .map_err(|_| "MCP authorization unavailable".to_string())?;
             let now = state.services.clock.now_utc();
-            let lease = now + chrono::Duration::minutes(5);
+
             let until = token.expires_at.map_or(lease, |expires| expires.min(lease));
             if until <= now {
                 return Err("MCP authorization expired".into());

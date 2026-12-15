@@ -1830,7 +1830,8 @@ export const integrationConsent=pgTable("integration_consent",{
 
 export const integrationRegistration=pgTable("integration_registration",{
   fingerprint:text("fingerprint").primaryKey(),
-  clientId:text("client_id").notNull(),
+  clientId:text("client_id"),
+  claimUntil:timestamp("claim_until",{withTimezone:true}),
 });
 
 /** Inbound provider deliveries, verified and redacted (ADR 0119 D5).

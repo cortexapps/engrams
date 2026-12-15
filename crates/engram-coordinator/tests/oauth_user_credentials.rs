@@ -338,7 +338,7 @@ async fn static_tokens_never_enter_the_refresh_sweep() {
         .advance(std::time::Duration::from_secs(30 * 24 * 3600));
     let sweep = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(sweep.examined, 0, "{sweep:?}");
@@ -386,7 +386,7 @@ async fn user_subject_oauth_lands_under_user_connector_and_sweep_refreshes_it() 
     fx.clock.advance(std::time::Duration::from_secs(19 * 3600));
     let sweep = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(sweep.refreshed, 1, "{sweep:?}");

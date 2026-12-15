@@ -98,6 +98,7 @@ test.skipIf(!live)(
         config: {},
       });
     const first = await create();
+    await connections.setEnabled(first.id, true);
     const second = await create();
     const target = authorizationTarget(connector);
     const store = makeBindingStore();
@@ -275,7 +276,7 @@ test.skipIf(!live)(
         });
         await tx
           .insert(integrationConnection)
-          .values({ id, provider: id, alias: id, displayName: "Test" });
+          .values({ id, provider: id, alias: id, displayName: "Test", enabled: true });
         const shared = {
           connectionId: id,
           endpoint: "mcp" as const,
@@ -336,6 +337,7 @@ test.skipIf(!live)(
       displayName: "Test",
       config: {},
     });
+    await connections.setEnabled(c.id, true);
     const account = {
       connectionId: c.id,
       ownerKind: "org",

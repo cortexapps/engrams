@@ -5495,13 +5495,15 @@ impl MetadataStore for SimMetadataStore {
     async fn claim_oauth_refresh(
         &self,
         key: &engram_core::types::oauth::OAuthCredentialKey,
+        expected_version: i64,
         now: chrono::DateTime<chrono::Utc>,
         until: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, MetaError> {
         self.gate()?;
         let mut db = self.db.lock();
         let claimable = db.oauth_credentials.get(key).is_some_and(|row| {
-            row.revoked_at.is_none()
+            row.version == expected_version
+                && row.revoked_at.is_none()
                 && row.broken_at.is_none()
                 && db
                     .oauth_refresh_claims
@@ -5547,10 +5549,15 @@ impl MetadataStore for SimMetadataStore {
         self.gate()?;
         let now = self.now();
         let mut db = self.db.lock();
+        let refreshing = key.subject_kind == engram_core::types::oauth::OAuthSubjectKind::Mcp
+            && db
+                .oauth_refresh_claims
+                .get(key)
+                .is_some_and(|until| *until >= now);
         let Some(row) = db.oauth_credentials.get_mut(key) else {
             return Err(MetaError::NotFound);
         };
-        if row.version != expected_version || row.revoked_at.is_some() {
+        if refreshing || row.version != expected_version || row.revoked_at.is_some() {
             return Err(MetaError::Conflict("OAuth credential CAS rejected".into()));
         }
         row.version += 1;

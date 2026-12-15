@@ -310,13 +310,26 @@ impl OAuthManager {
         key: &OAuthCredentialKey,
         expected_version: i64,
     ) -> Result<SealedOAuthCredential, OAuthServiceError> {
-        let row = self
-            .meta
-            .revoke_oauth_credential(key, expected_version)
-            .await?;
-        if key.subject_kind == OAuthSubjectKind::Mcp && self.revoke_resource(&row).await.is_err() {
-            tracing::warn!("MCP credential revoked locally, upstream revocation unconfirmed");
+        if key.subject_kind != OAuthSubjectKind::Mcp {
+            return Ok(self
+                .meta
+                .revoke_oauth_credential(key, expected_version)
+                .await?);
         }
+        // A retry after local invalidation must still reach the issuer.
+        let current = self
+            .meta
+            .get_oauth_credential(key)
+            .await?
+            .ok_or(OAuthServiceError::NotFound)?;
+        let row = if current.revoked_at.is_some() {
+            current
+        } else {
+            self.meta
+                .revoke_oauth_credential(key, expected_version)
+                .await?
+        };
+        self.revoke_resource(&row).await?;
         Ok(row)
     }
 

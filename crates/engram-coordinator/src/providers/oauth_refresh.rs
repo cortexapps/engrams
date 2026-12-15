@@ -264,10 +264,25 @@ impl OAuthManager {
             .ok_or_else(|| OAuthServiceError::BadRequest(format!("org secret {name:?} is not set")))
     }
 
+    // A refresh can rotate the token. The claim must match the generation we opened.
+    async fn claim_generation(
+        &self,
+        row: &SealedOAuthCredential,
+    ) -> Result<bool, OAuthServiceError> {
+        let now = self.clock.now_utc();
+        Ok(self
+            .meta
+            .claim_oauth_refresh(&row.key, row.version, now, now + CLAIM_TTL)
+            .await?)
+    }
+
     /// One scanner sweep over due connector credentials. Pure step — the
     /// timer loop is a thin wrapper; tests and the simulator drive this
     /// directly (ADR 0098).
-    pub async fn run_connector_refresh_once(&self) -> Result<RefreshSweep, OAuthServiceError> {
+    pub async fn run_connector_refresh_once(
+        &self,
+        broker: Option<&super::integrations::RemoteConnectionBroker>,
+    ) -> Result<RefreshSweep, OAuthServiceError> {
         let now = self.clock.now_utc();
         // Both kinds hold ConnectorOAuthBundles: org connections and users'
         // personal connector credentials (ADR 0115). Harness `User` rows are
@@ -296,10 +311,7 @@ impl OAuthManager {
             ..RefreshSweep::default()
         };
         for row in due {
-            if !self
-                .meta
-                .claim_oauth_refresh(&row.key, now, now + CLAIM_TTL)
-                .await?
+            if row.key.subject_kind != OAuthSubjectKind::Mcp && !self.claim_generation(&row).await?
             {
                 sweep.lost_races += 1;
                 continue;
@@ -307,7 +319,7 @@ impl OAuthManager {
             // The horizon is wider than any single bundle's margin; check
             // the real margin after unsealing. Any per-row defect skips THIS
             // row only — one bad credential must not abort the batch behind
-            // it (the claim rate-limits re-examination to once per CLAIM_TTL).
+            // it. MCP claims also block revocation, so take them only for an exchange.
             let payload = match self.open(&row).await {
                 Ok(payload) => payload,
                 Err(error) => {
@@ -334,8 +346,7 @@ impl OAuthManager {
             };
             if !bundle.refreshable() {
                 // An expiring token WITHOUT a refresh token has no repair
-                // path. While it is still valid, leave it alone (the claim
-                // bounds re-checks until expiry). Once it is past expiry,
+                // path. While it is still valid, leave it alone. After expiry,
                 // mark it broken: it leaves the due set, resolution stops
                 // serving a dead token, and the admin sees needs-reconnect
                 // instead of a "connected" lie.
@@ -371,6 +382,20 @@ impl OAuthManager {
             if !within_refresh_margin(&bundle, now) {
                 sweep.skipped += 1;
                 continue;
+            }
+            if row.key.subject_kind == OAuthSubjectKind::Mcp {
+                let Some(broker) = broker else {
+                    sweep.skipped += 1;
+                    continue;
+                };
+                if !broker.authorizes(&row.key).await {
+                    sweep.skipped += 1;
+                    continue;
+                }
+                if !self.claim_generation(&row).await? {
+                    sweep.lost_races += 1;
+                    continue;
+                }
             }
             match self.refresh_credential(&row).await {
                 Ok(RefreshOutcome::Row(_)) => sweep.refreshed += 1,
@@ -445,11 +470,17 @@ impl OAuthManager {
             // A flight-mate (or another replica) already refreshed.
             return self.token_from_row(&current).await;
         }
-        let claim = self
-            .meta
-            .claim_oauth_refresh(key, now, now + CLAIM_TTL)
-            .await;
+        let claim = self.claim_generation(&current).await;
         if key.subject_kind == OAuthSubjectKind::Mcp && !claim? {
+            let latest = self
+                .meta
+                .get_oauth_credential(key)
+                .await?
+                .ok_or(OAuthServiceError::NotFound)?;
+            let token = self.token_from_row(&latest).await?;
+            if token.expires_at.is_some_and(|t| t > self.clock.now_utc()) {
+                return Ok(token);
+            }
             return Err(OAuthServiceError::Busy);
         }
         match self.refresh_credential(&current).await {
@@ -493,13 +524,14 @@ impl OAuthManager {
 /// thin; the step is the unit tests and the simulator drive).
 pub fn spawn_connector_refresh(
     manager: Arc<OAuthManager>,
+    broker: Option<super::integrations::RemoteConnectionBroker>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = manager.clock.sleep(SWEEP_PERIOD) => {
-                    match manager.run_connector_refresh_once().await {
+                    match manager.run_connector_refresh_once(broker.as_ref()).await {
                         Ok(sweep) if sweep.examined > 0 => {
                             tracing::debug!(?sweep, "connector OAuth refresh sweep");
                         }

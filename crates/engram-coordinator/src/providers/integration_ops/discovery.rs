@@ -151,6 +151,7 @@ async fn run(
             .providers
             .oauth
             .bound_token(
+                state.providers.integrations.remote(),
                 &req.provider,
                 &req.binding_revision,
                 &format!("https://{host}{path}"),
