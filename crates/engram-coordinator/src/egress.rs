@@ -12,8 +12,6 @@ use engram_core::types::{
     image::{NetworkPolicy, SecretMode},
     integration::{GuestService, IntegrationPolicy, SessionTunnel},
 };
-#[cfg(feature = "harness")]
-use engram_core::{traits::SecretContext, types::session::split_image_ref};
 use engram_core::{HostId, SandboxId, SessionId};
 pub(crate) use policy_secrets::{resolve_explicit_secret_ref, resolve_policy_secrets};
 #[cfg(test)]
@@ -37,7 +35,7 @@ pub(crate) async fn load_session_policy(
 }
 
 /// A resume without a guest IP uses an unregistered policy.
-#[cfg(feature = "harness")]
+#[cfg(any(feature = "harness", feature = "durability"))]
 pub(crate) fn placeholder_egress_policy(
     session_id: SessionId,
     sandbox_id: SandboxId,
@@ -210,27 +208,26 @@ impl ResolvedEgressPolicy {
     }
 }
 
-#[cfg(feature = "harness")]
+#[cfg(any(feature = "harness", feature = "durability"))]
 pub(crate) async fn build_resume_egress_policy(
     state: &SharedState,
     session_id: SessionId,
     sandbox_id: engram_core::SandboxId,
     image: &str,
-) -> Result<Option<engram_core::types::egress::SessionEgressPolicy>, ApiError> {
+    policy: Option<IntegrationPolicy>,
+    egress_secrets: Vec<EgressSecretEntry>,
+) -> Result<SessionEgressPolicy, ApiError> {
     let Some(guest_ip) = state.services.host.guest_ip(sandbox_id).await else {
-        return Ok(None);
+        if policy
+            .as_ref()
+            .is_some_and(|p| !p.mcp_injects.is_empty() || !p.gates.is_empty())
+        {
+            return Err(ApiError::Internal(
+                "cannot register MCP policy without a guest address".into(),
+            ));
+        }
+        return Ok(placeholder_egress_policy(session_id, sandbox_id));
     };
-    // ADR 0057: re-read the persisted session policy once → network + secrets +
-    // injects (resolved host-side) + observes (pure), so a resumed session
-    // re-derives its whole egress policy on the new host (same as create).
-    let policy = crate::egress::load_session_policy(state, session_id).await?;
-    let (repo, tag) = split_image_ref(image);
-    let secret_ctx = SecretContext {
-        repo,
-        image_tag: tag,
-    };
-    let (_policy_env, egress_secrets) =
-        resolve_policy_secrets(state, policy.as_ref(), &secret_ctx, session_id).await?;
     let injects = resolve_inject_entries(state, session_id, policy.as_ref(), image).await?;
     // The guest already knows the hostnames persisted on first activation.
     let apps = state
@@ -240,10 +237,10 @@ pub(crate) async fn build_resume_egress_policy(
         .await?
         .map(|rs| rs.apps)
         .unwrap_or_default();
-    Ok(Some(
+    Ok(
         ResolvedEgressPolicy::new(policy, egress_secrets, injects, apps)
             .bind(session_id, sandbox_id, guest_ip),
-    ))
+    )
 }
 
 /// ADR 0080 (wire v13): the capture flavor of egress assembly — build the
