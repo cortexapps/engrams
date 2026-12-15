@@ -139,6 +139,70 @@ test.skipIf(!live)(
 );
 
 test.skipIf(!live)(
+  "only the initiating browser can consume an unexpired consent once",
+  async () => {
+    const { getDb } = await import("../db/client.ts");
+    const { integrationConsent } = await import("../db/schema.ts");
+    const connections = makeIntegrationConnectionStore();
+    const store = makeBindingStore();
+    const connection = await connections.create({
+      provider: "example",
+      alias: "test-" + crypto.randomUUID(),
+      displayName: "Test",
+      config: {},
+    });
+    const key = {
+      ownerKind: "user" as const,
+      ownerId: "member",
+      connectionId: connection.id,
+      endpoint: "mcp" as const,
+    };
+    const resource = "https://example.test/mcp";
+    const slot = await store.reserve({
+      ...key,
+      issuer: "https://auth.example.test",
+      resource,
+      method: "authorization_code",
+      scopes: ["read"],
+    });
+    const browser = {
+      state: crypto.randomUUID(),
+      sessionId: "browser",
+      userId: key.ownerId,
+      targetHash: "target",
+    };
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 10000);
+    try {
+      await getDb()
+        .insert(integrationConsent)
+        .values({
+          ...browser,
+          resource,
+          bindingId: slot.id,
+          previousRevision: slot.revision,
+          revision: crypto.randomUUID(),
+          sealedFlow: "fixture",
+          expiresAt,
+        });
+      for (const field of Object.keys(browser)) {
+        expect(await store.consumeConsent({ ...browser, [field]: "different" }, now)).toBeNull();
+      }
+      expect(await store.consumeConsent(browser, expiresAt)).toBeNull();
+      const attempts = await Promise.all([
+        store.consumeConsent(browser, now),
+        store.consumeConsent(browser, now),
+      ]);
+      expect(attempts.filter(Boolean)).toHaveLength(1);
+      expect(await store.consumeConsent(browser, now)).toBeNull();
+    } finally {
+      await store.release(key, slot);
+      await connections.delete(connection.id);
+    }
+  },
+);
+
+test.skipIf(!live)(
   "lost grant responses, replacement and deletion retire only unpublished or superseded revisions",
   async () => {
     const { replaceAccount, retireMcpAccounts } = await import("../integrations/mcp-accounts.ts");
