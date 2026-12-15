@@ -101,15 +101,16 @@ export function PersonalMcpAccounts() {
   return (
     <>
       {catalog.data?.providers
-        .filter((p) => p.mcpOauth && p.defaultConnectionId)
-        .map((p) => (
-          <McpAccount
-            key={p.defaultConnectionId}
-            personal
-            id={p.defaultConnectionId}
-            name={p.display?.name || p.provider}
-          />
-        ))}
+        .filter((p) => p.mcpOauth)
+        .flatMap((p) => {
+          const name = p.display?.name || p.provider;
+          const accounts = p.defaultConnectionId
+            ? [[p.defaultConnectionId, name] as const]
+            : Object.entries(p.mcpAccounts);
+          return accounts.map(([id, label]) => (
+            <McpAccount key={id} personal id={id} name={label} />
+          ));
+        })}
     </>
   );
 }

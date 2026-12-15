@@ -334,6 +334,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
   const discovery = useDiscoverMcpTools();
   const [transport, setTransport] = useState("");
   const [noAuth, setNoAuth] = useState(false);
+  const [named, setNamed] = useState(false);
   const [issuer, setIssuer] = useState("");
   const [scopes, setScopes] = useState("");
   const [registration, setRegistration] = useState(false);
@@ -561,6 +562,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
       const connector = {
         provider,
         protocol: "http",
+        ...(oauth && named && !cliOn ? { connectionModel: "named" } : {}),
         display: { name: name.trim(), category, icon: { mono: monogram, color } },
         credential,
         ...(transport === "http"
@@ -847,8 +849,18 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                           />
                           Allow public client registration at this issuer
                         </label>
+                        {!cliOn && (
+                          <label className="flex gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              checked={named}
+                              onChange={(e) => setNamed(e.target.checked)}
+                            />{" "}
+                            Use named connections for separate accounts
+                          </label>
+                        )}
                         <p className="text-sm text-muted-foreground">
-                          Save the server and connect an organization account before discovery.
+                          Save the server and connect an account before discovery.
                         </p>
                       </>
                     )}

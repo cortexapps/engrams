@@ -56,6 +56,7 @@ import { useConnectorViews, type ConnectorView } from "./useConnectorViews";
 
 export function IntegrationDetail() {
   const { provider } = useParams({ strict: false }) as { provider?: string };
+  const connectors = useConnectors();
   const { views, isLoading } = useConnectorViews();
   const view = views.find((v) => v.provider === provider);
 
@@ -88,7 +89,12 @@ export function IntegrationDetail() {
     return (
       <div className="mx-auto flex max-w-3xl flex-col gap-4">
         <BackLink />
-        <NamedConnectionsPanel view={view} />
+        <NamedConnectionsPanel
+          view={view}
+          configJson={
+            connectors.data?.connectors.find((row) => row.provider === provider)?.configJson
+          }
+        />
       </div>
     );
   }

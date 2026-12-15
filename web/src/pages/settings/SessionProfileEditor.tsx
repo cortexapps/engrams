@@ -1002,6 +1002,17 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           {grantedActions.size} granted
                         </Text>
                       </div>
+                      {connector.mcpOauth && grantedActions.size > 0 && (
+                        <label className="flex gap-2 p-3 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={userScopedOn(connection.id)}
+                            onChange={(e) => setUserScoped(connection.id, e.target.checked)}
+                          />{" "}
+                          Use each member’s personal account. Automations require an organization
+                          account.
+                        </label>
+                      )}
                       {!connection.enabled && (
                         <p className="border-t px-3.5 py-2 text-xs text-muted-foreground">
                           This connection is disabled — sessions cannot use these powers. Test and

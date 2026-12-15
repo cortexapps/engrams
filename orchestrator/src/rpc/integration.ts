@@ -11,7 +11,7 @@
  * Injectable deps (getSession, connectors) for tests.
  */
 
-import { resolveBinding } from "../integrations/authorization.ts";
+import { authorizationTarget, resolveBinding } from "../integrations/authorization.ts";
 import { defaultCatalog, type MountCatalogClient } from "../skills/catalog.ts";
 import { nativeAuthorization, operationsFor, surfaces, remoteHost } from "../connectors/mcp.ts";
 import type { GetSession } from "../auth/types.ts";
@@ -321,7 +321,7 @@ function requestSettings(req: { configJson: string; googleCloud?: GoogleCloudPro
 
 /** Validate a request's setting values and give the config to store. */
 function configFromRequest(
-  connector: FederatedConnector,
+  connector: Connector,
   req: { configJson: string; googleCloud?: GoogleCloudProtoConfig },
 ): Record<string, unknown> {
   const settings = Object.fromEntries(
@@ -377,8 +377,8 @@ function assertConnectionNames(alias: string, displayName: string): void {
 
 
 /** A connector whose connections an administrator creates. */
-function isNamedConnector(connector: Connector | undefined): connector is FederatedConnector {
-  return connector?.connectionModel === "named" && connector.credential.source === "federated";
+function isNamedConnector(connector: Connector | undefined): connector is Connector {
+  return connector?.connectionModel === "named";
 }
 
 export function registerIntegration(router: ConnectRouter, deps?: IntegrationDeps): void {
@@ -427,7 +427,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
   const issuer = oidcIssuer(baseUrl);
   const deploymentId = deps?.deploymentId ?? config.deploymentId;
   /** The named connector a create request names. */
-  const requireNamedConnector = async (provider: string): Promise<FederatedConnector> => {
+  const requireNamedConnector = async (provider: string): Promise<Connector> => {
     const connector = (await loadRegistry(connectors)).get(provider);
     if (!isNamedConnector(connector)) {
       throw new ConnectError(`unknown connection provider "${provider}"`, Code.InvalidArgument);
@@ -437,7 +437,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
   /** A connection of a named connector, with the connector. */
   const requireNamedConnection = async (
     id: string,
-  ): Promise<{ row: IntegrationConnectionRow; connector: FederatedConnector }> => {
+  ): Promise<{ row: IntegrationConnectionRow; connector: Connector }> => {
     const row = await connections.get(id);
     const connector = row ? (await loadRegistry(connectors)).get(row.provider) : undefined;
     if (!row || !isNamedConnector(connector)) throw new ConnectError("connection not found", Code.NotFound);
@@ -621,6 +621,8 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       const registry = await loadRegistry(connectors);
       const withLogo = new Set(await connectorLogos.listProviders());
       const stored = await settingsByProvider();
+      const namedAccounts = [...registry.values()].some(c => c.connectionModel === "named" && nativeAuthorization(c))
+        ? await connections.list() : [];
       const entries = await Promise.all(buildProviderCatalog(registry, stored).map(async (e) => {
         // A NAMED provider has no singleton credential slot — an administrator
         // creates its connections, and `ListConnections` returns them. Only a
@@ -640,6 +642,9 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
           provider: e.provider,
           surfaces: supported,
           mcpOauth: !!nativeAuthorization(connector),
+          mcpAccounts: nativeAuthorization(connector) && isNamedConnector(connector)
+            ? Object.fromEntries(namedAccounts.filter(row => row.provider === connector.provider && row.enabled && !row.isDefault).map(row => [row.id, row.displayName]))
+            : {},
           display: {
             name: e.display.name,
             category: e.display.category,
@@ -742,7 +747,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     // an oauth-facet connector tests its sealed-store token. A failed test is
     // `{ ok: false, message }`, not an RPC error.
     async discoverMcpTools(req, ctx) {
-      await requireAdmin(ctx, getSession);
+      const admin = await requireAdmin(ctx, getSession);
       if (process.env.ENGRAM_MCP_ENABLED !== "1")
         throw new ConnectError("MCP is unavailable", Code.FailedPrecondition);
       const registry = await loadRegistry(connectors);
@@ -759,7 +764,12 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       if (!c || c.provider !== req.provider || c.mcp?.transport !== "http") {
         throw new ConnectError("Select an HTTP MCP connector", Code.InvalidArgument);
       }
-      const connection = await connections.getDefault(c.provider);
+      if ((req.connectionId || req.personal) && (draft || !c.mcp.authorization)) {
+        throw new ConnectError("Select a saved OAuth server", Code.InvalidArgument);
+      }
+      if (req.personal && admin.serviceAccount) throw new ConnectError("Sign in to use a personal account", Code.PermissionDenied);
+      const connection = req.connectionId ? await connections.get(req.connectionId) : await connections.getDefault(c.provider);
+      if (connection && connection.provider !== c.provider) throw new ConnectError("Unknown connection", Code.NotFound);
       const settings = draft ? req.draftSettings : storedSettingsOf(connection?.config);
       const host = remoteHost(c.mcp, effectiveHosts(c, resolveSettings(c, settings)));
       const credential: Parameters<IntegrationOpAccess["runIntegrationOp"]>[0]["credential"] = {
@@ -788,8 +798,8 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         }
         bindingRevision = await resolveBinding({
           connector: c,
-          grant: { connectionId: connection.id, settings: settings ?? undefined },
-        });
+          grant: { connectionId: connection.id, settings: settings ?? undefined, userScoped: req.personal },
+        }, admin.id);
         credential.source = "oauth_binding";
       } else if (c.credential.source === "mint") {
         credential.mintProvider = c.provider;
@@ -986,7 +996,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     async createConnection(req, ctx) {
       await requireAdmin(ctx, getSession);
       const connector = await requireNamedConnector(req.provider);
-      assertIssuerReady();
+      if (connector.credential.source === "federated") assertIssuerReady();
       assertConnectionNames(req.alias, req.displayName);
       const row = await connections.create({
         alias: req.alias,
@@ -1001,7 +1011,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       await requireAdmin(ctx, getSession);
       assertConnectionNames(req.alias, req.displayName);
       const { connector } = await requireNamedConnection(req.id);
-      assertIssuerReady();
+      if (connector.credential.source === "federated") assertIssuerReady();
       const row = await connections.update(req.id, {
         alias: req.alias,
         displayName: req.displayName.trim(),
@@ -1032,9 +1042,18 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     async testConnection(req, ctx) {
       await requireAdmin(ctx, getSession);
       const { row, connector } = await requireNamedConnection(req.id);
+      if (connector.credential.source !== "federated") {
+        const { endpoint, auth } = authorizationTarget(connector, connectionSettings(row));
+        const metadata = await defaultOauthCredential.discoverMcpAuthorization({ endpoint, approvedIssuer: auth.issuer });
+        if (metadata.issuer !== auth.issuer || !metadata.resource) {
+          return {ok:false, message:"Check the OAuth issuer and resource."};
+        }
+        await connections.markTested(row.id, now());
+        return {ok:true, message:"Verified the MCP issuer. Enable the connection to authorize an account."};
+      }
       assertIssuerReady();
       try {
-        const federated = resolveConnectorFederated(connector, connectionSettings(row));
+        const federated = resolveConnectorFederated({ ...connector, credential:connector.credential }, connectionSettings(row));
         if (federated.subjectScope === "profile" && !req.profileId) {
           return { ok: false, message: "Select a profile: this integration has one identity for each profile." };
         }
@@ -1067,7 +1086,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       await requireAdmin(ctx, getSession);
       const current = await connections.get(req.id);
       if (!current) throw new ConnectError("connection not found", Code.NotFound);
-      if (req.enabled) assertIssuerReady();
+      if (req.enabled && !nativeAuthorization((await loadRegistry(connectors)).get(current.provider))) assertIssuerReady();
       if (req.enabled && current.testedAt == null) {
         throw new ConnectError(
           "the connection must pass its test before it can be enabled",

@@ -569,7 +569,7 @@ export interface Connector {
   /**
    * `named`: an administrator configures connections, and each one has its own
    * setting values and identity. Absent: one connection, the provider's
-   * default. Only a `federated` connector can be named.
+   * default. Requires federation or per-connection MCP authorization.
    */
   connectionModel?: "named";
 }
@@ -2942,10 +2942,12 @@ export function parseConnector(
     fail(where, '"connectionModel" must be "singleton" or "named"');
   }
   const named = o.connectionModel === "named";
-  if (named && credential.source !== "federated") {
+  const perAccount =
+    credential.source === "none" && mcp?.transport === "http" && mcp.authorization && !cli;
+  if (named && credential.source !== "federated" && !perAccount) {
     fail(
       where,
-      'a "named" connector must use "credential.source": "federated": another source has one credential for the provider',
+      'a "named" connector must use "credential.source": "federated" or a dedicated MCP account',
     );
   }
 

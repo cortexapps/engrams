@@ -235,7 +235,11 @@ test("built-in tools stay on their endpoint and respect the connection surface",
     expect(remote.length > 0).toBe(surface !== "cli");
     for (const inject of remote) {
       expect(inject.mint_source).toEqual({
-        oauth_binding: { provider: "linear", revision: "revision", endpoint: "https://mcp.linear.app/mcp" },
+        oauth_binding: {
+          provider: "linear",
+          revision: "revision",
+          endpoint: "https://mcp.linear.app/mcp",
+        },
       });
       expect(inject.hosts).toEqual(["mcp.linear.app"]);
       expect(inject.path_globs).toEqual(["/mcp"]);
@@ -243,4 +247,33 @@ test("built-in tools stay on their endpoint and respect the connection surface",
       expect(inject.header_name).toBe("Authorization");
     }
   }
+});
+
+test("only connection-scoped MCP authentication supports named HTTP accounts", async () => {
+  const named = { ...base, connectionModel: "named" };
+  expect(() => registry(named)).toThrow("named");
+  const r = registry({
+    ...named,
+    mcp: {
+      ...base.mcp,
+      authorization: { issuer: "https://auth.example.test", scopes: ["read"] },
+    },
+  });
+  const first = { ...grant, visible: true };
+  const second = { ...first, connectionId: "second" };
+  for (const item of [first, second]) {
+    const { policy } = await compileSessionIntegrations(
+      [item],
+      r,
+      {},
+      false,
+      async ({ grant }) => grant.connectionId,
+    );
+    expect(policy.mcp_injects?.[0]?.mint_source).toMatchObject({
+      oauth_binding: { revision: item.connectionId },
+    });
+  }
+  await expect(compileSessionIntegrations([first, second], r, {}, false)).rejects.toThrow(
+    "Duplicate MCP server",
+  );
 });
