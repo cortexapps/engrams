@@ -148,7 +148,10 @@ async fn exercise_guest(track_dirty_pages: bool) {
         swap_manifest: None,
     };
     let sandbox_id = SandboxId::new();
-    backend.create(sandbox_id, spec).await.expect("create");
+    backend
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // ---- 3. Wait for the in-guest agent to come up ----
     // After InstanceStart, the kernel boots, runs /sbin/engram-init,

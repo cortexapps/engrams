@@ -309,7 +309,10 @@ async fn e2e_vz_swap_drive_arms() {
         .and_then(|f| f.set_len(64 * 1024 * 1024))
         .expect("sparse swap");
     s.swap_source = Some(swap);
-    backend.create(id, s).await.expect("create with swap");
+    backend
+        .boot(id, s, engram_core::BootPurpose::Session)
+        .await
+        .expect("create with swap");
     await_agent(&backend, id).await;
 
     // Exactly one writable non-vda disk, sized 64 MiB (131072 sectors).
@@ -365,7 +368,10 @@ async fn e2e_vz_lifecycle() {
     // 1. Boot and exec over vsock.
     let id = SandboxId::new();
     let rootfs = session_rootfs(&env, work.path(), id);
-    backend.create(id, spec(&rootfs)).await.expect("create");
+    backend
+        .boot(id, spec(&rootfs), engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     await_agent(&backend, id).await;
     let (out, code) = exec(&backend, id, "echo hello-vz && uname -m").await;
     assert_eq!(code, Some(0), "exec exit; out={out}");
@@ -387,7 +393,7 @@ async fn e2e_vz_lifecycle() {
 
     let id2 = SandboxId::new();
     backend
-        .restore(id2, meta, disks(&disk))
+        .restore(id2, meta, disks(&disk), engram_core::BootPurpose::Session)
         .await
         .expect("restore");
     await_agent(&backend, id2).await;
@@ -416,9 +422,10 @@ async fn e2e_vz_skill_bundle_attaches() {
 
     let id = SandboxId::new();
     backend
-        .create(
+        .boot(
             id,
             spec_with_skill(&session_rootfs(&env, work.path(), id), &sha),
+            engram_core::BootPurpose::Session,
         )
         .await
         .expect("create");
@@ -463,7 +470,11 @@ async fn e2e_vz_port_relay_reaches_loopback_without_hol() {
 
     let id = SandboxId::new();
     backend
-        .create(id, spec(&session_rootfs(&env, work.path(), id)))
+        .boot(
+            id,
+            spec(&session_rootfs(&env, work.path(), id)),
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("create");
     await_agent(&backend, id).await;
@@ -539,7 +550,9 @@ async fn e2e_vz_warm_restore_preserves_memory_and_clock() {
 
     let id = SandboxId::new();
     let rootfs = session_rootfs(&env, work.path(), id);
-    b.create(id, spec(&rootfs)).await.expect("create");
+    b.boot(id, spec(&rootfs), engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     await_agent(&b, id).await;
     let (_, code) = exec(
         &b,
@@ -574,7 +587,9 @@ async fn e2e_vz_warm_restore_preserves_memory_and_clock() {
     tokio::time::sleep(Duration::from_secs(4)).await;
 
     let id2 = SandboxId::new();
-    b.restore(id2, meta, disks(&disk)).await.expect("restore");
+    b.restore(id2, meta, disks(&disk), engram_core::BootPurpose::Session)
+        .await
+        .expect("restore");
     await_agent(&b, id2).await;
     let (out, code) = exec(&b, id2, "cat /root/warm.txt /dev/shm/warm.txt").await;
     assert_eq!(code, Some(0), "post-restore read; out={out}");
@@ -618,7 +633,9 @@ async fn e2e_vz_warm_restore_falls_back_to_cold() {
 
     let id = SandboxId::new();
     let rootfs = session_rootfs(&env, work.path(), id);
-    b.create(id, spec(&rootfs)).await.expect("create");
+    b.boot(id, spec(&rootfs), engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     await_agent(&b, id).await;
     let (_, code) = exec(
         &b,
@@ -639,7 +656,7 @@ async fn e2e_vz_warm_restore_falls_back_to_cold() {
     let _ = std::fs::remove_file(&machine_state);
 
     let id2 = SandboxId::new();
-    b.restore(id2, meta, disks(&disk))
+    b.restore(id2, meta, disks(&disk), engram_core::BootPurpose::Session)
         .await
         .expect("restore (cold fallback)");
     await_agent(&b, id2).await;
@@ -684,9 +701,13 @@ async fn e2e_vz_egress_steering_installs_guest_redirect() {
     .expect("VzBackend::new");
 
     let id = SandboxId::new();
-    b.create(id, spec(&session_rootfs(&env, work.path(), id)))
-        .await
-        .expect("create");
+    b.boot(
+        id,
+        spec(&session_rootfs(&env, work.path(), id)),
+        engram_core::BootPurpose::Session,
+    )
+    .await
+    .expect("create");
     await_agent(&b, id).await;
 
     let (out, code) = exec(&b, id, "iptables -t nat -S OUTPUT").await;
@@ -722,7 +743,11 @@ async fn e2e_vz_crash_detection_marks_dead() {
 
     let id = SandboxId::new();
     backend
-        .create(id, spec(&session_rootfs(&env, work.path(), id)))
+        .boot(
+            id,
+            spec(&session_rootfs(&env, work.path(), id)),
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("create");
     await_agent(&backend, id).await;
@@ -776,7 +801,11 @@ async fn e2e_vz_pause_freezes_and_resume_revives() {
 
     let id = SandboxId::new();
     backend
-        .create(id, spec(&session_rootfs(&env, work.path(), id)))
+        .boot(
+            id,
+            spec(&session_rootfs(&env, work.path(), id)),
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("create");
     await_agent(&backend, id).await;
@@ -877,9 +906,10 @@ async fn e2e_vz_browser_bundle_mounts_and_starts() {
 
     let id = SandboxId::new();
     backend
-        .create(
+        .boot(
             id,
             spec_with_skill(&session_rootfs(&env, work.path(), id), &sha),
+            engram_core::BootPurpose::Session,
         )
         .await
         .expect("create");

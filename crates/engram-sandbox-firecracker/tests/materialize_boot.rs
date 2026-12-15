@@ -410,7 +410,10 @@ async fn materialize_and_boot() {
         swap_manifest: None,
     };
     let id = SandboxId::new();
-    backend.create(id, spec).await.expect("create");
+    backend
+        .boot(id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // The deliverable's property: the materialized image boots to a
     // serving agentd and can exec.

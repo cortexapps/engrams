@@ -151,7 +151,7 @@ async fn non_drained_resume_reattaches_the_live_harness_and_finishes_its_run() {
     }));
     let source = SandboxId::new();
     pooled
-        .create(
+        .boot(
             source,
             SandboxSpec {
                 image: "rehome-retained-harness".into(),
@@ -170,6 +170,7 @@ async fn non_drained_resume_reattaches_the_live_harness_and_finishes_its_run() {
                 swap_source: None,
                 swap_manifest: None,
             },
+            engram_core::BootPurpose::Session,
         )
         .await
         .expect("create source VM");
@@ -237,7 +238,7 @@ async fn non_drained_resume_reattaches_the_live_harness_and_finishes_its_run() {
 
     let restored = SandboxId::new();
     pooled
-        .restore(restored, snapshot, None)
+        .restore(restored, snapshot, None, engram_core::BootPurpose::Session)
         .await
         .expect("restore memory snapshot");
     hub.bind_session(session, restored, 2)

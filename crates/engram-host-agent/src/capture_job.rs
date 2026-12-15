@@ -667,6 +667,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: engram_core::BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -688,7 +689,8 @@ mod tests {
         ) -> Result<engram_core::types::capture_job::CaptureJobResult, SandboxError> {
             let _ = req;
             let id = SandboxId::new();
-            self.create(id, live_spec("mock")).await?;
+            self.boot(id, live_spec("mock"), engram_core::BootPurpose::BaseImage)
+                .await?;
             let _ = progress
                 .send(CaptureProgress {
                     phase: engram_core::types::CapturePhase::Boot,

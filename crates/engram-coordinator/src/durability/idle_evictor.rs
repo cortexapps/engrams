@@ -1881,8 +1881,9 @@ mod tests {
             id: SandboxId,
             metadata: engram_core::types::snapshot::SnapshotMetadata,
             disks: Option<engram_core::types::sandbox::SessionDisks>,
+            purpose: engram_core::BootPurpose,
         ) -> Result<(), SandboxError> {
-            self.inner.restore(id, metadata, disks).await
+            self.inner.restore(id, metadata, disks, purpose).await
         }
         fn snapshot_path_for(&self, id: engram_core::types::SnapshotId) -> std::path::PathBuf {
             self.inner.snapshot_path_for(id)
@@ -4630,8 +4631,9 @@ mod tests {
             id: SandboxId,
             metadata: engram_core::types::snapshot::SnapshotMetadata,
             disks: Option<engram_core::types::sandbox::SessionDisks>,
+            purpose: engram_core::BootPurpose,
         ) -> Result<(), SandboxError> {
-            self.inner.restore(id, metadata, disks).await
+            self.inner.restore(id, metadata, disks, purpose).await
         }
         fn snapshot_path_for(&self, id: engram_core::types::SnapshotId) -> std::path::PathBuf {
             self.inner.snapshot_path_for(id)

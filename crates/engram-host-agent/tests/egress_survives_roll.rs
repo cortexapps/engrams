@@ -180,7 +180,10 @@ async fn survivor_keeps_egress_across_a_host_agent_roll() {
         swap_manifest: None,
     };
     let sandbox = SandboxId::new();
-    pooled_a.create(sandbox, spec).await.expect("create");
+    pooled_a
+        .boot(sandbox, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     let session_id = engram_core::SessionId::new();
     let guest_ip = std::net::Ipv4Addr::new(10, 200, 0, 2);

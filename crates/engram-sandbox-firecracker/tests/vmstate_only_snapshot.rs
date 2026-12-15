@@ -83,7 +83,11 @@ async fn vmstate_only_writes_state_skips_memory_and_stock_rejects_it() {
         let backend = FirecrackerBackend::new(work.path(), make_cfg(&env, env.fork_bin.clone()));
         let vm = SandboxId::new();
         backend
-            .create(vm, spec("vmstate-only-fork", local_rootfs))
+            .boot(
+                vm,
+                spec("vmstate-only-fork", local_rootfs),
+                engram_core::BootPurpose::Session,
+            )
             .await
             .expect("create (fork)");
         // Poll the serial console (firecracker.log) for the kernel banner rather
@@ -129,7 +133,11 @@ async fn vmstate_only_writes_state_skips_memory_and_stock_rejects_it() {
         let backend = FirecrackerBackend::new(work.path(), make_cfg(&env, env.stock_bin.clone()));
         let vm = SandboxId::new();
         backend
-            .create(vm, spec("vmstate-only-stock", local_rootfs))
+            .boot(
+                vm,
+                spec("vmstate-only-stock", local_rootfs),
+                engram_core::BootPurpose::Session,
+            )
             .await
             .expect("create (stock)");
         // Poll the serial console (firecracker.log) for the kernel banner rather

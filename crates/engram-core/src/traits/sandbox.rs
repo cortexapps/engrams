@@ -160,11 +160,6 @@ pub enum AgentRefresh {
 
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
-    /// Create a session on a fresh kernel, including disk-only recovery.
-    async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
-        self.boot(id, spec, BootPurpose::Session).await
-    }
-
     /// The caller mints the ID before provisioning resources for this boot.
     async fn boot(
         &self,
@@ -184,7 +179,7 @@ pub trait SandboxBackend: Send + Sync {
     /// session is." The caller supplies the per-session agent at
     /// checkout time.
     ///
-    /// **Why this is separate from `create`.** The coordinator
+    /// **Why this is separate from `boot`.** The coordinator
     /// wires routing (e.g. `HarnessHub::bind_session`) before the
     /// agent has a chance to dial out, so an attach can resolve
     /// its target without racing against the spawn.
@@ -561,6 +556,8 @@ pub trait SandboxBackend: Send + Sync {
     /// caller. `None` asks the layer that owns the disks to provision
     /// them; a backend that attaches disks and owns none refuses it.
     ///
+    /// The caller supplies the intended boot purpose even if a warm
+    /// restore must fall back to a cold boot.
     /// This is the *resume* flavor: aux RO bundles stay on the
     /// generation the snapshot pinned (live guest processes may hold
     /// fds into them). Fresh session creates go through
@@ -570,6 +567,7 @@ pub trait SandboxBackend: Send + Sync {
         id: SandboxId,
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
+        purpose: BootPurpose,
     ) -> Result<(), SandboxError>;
 
     /// ADR 0035/0055: restore for a *fresh* session (the base-snapshot path) —
@@ -586,7 +584,8 @@ pub trait SandboxBackend: Send + Sync {
         disks: Option<SessionDisks>,
         _selected_mounts: Vec<crate::types::sandbox::AuxRoDrive>,
     ) -> Result<(), SandboxError> {
-        self.restore(id, metadata, disks).await
+        self.restore(id, metadata, disks, BootPurpose::Session)
+            .await
     }
 
     /// ADR 0020 P1: block until the guest's agentd has dialled its

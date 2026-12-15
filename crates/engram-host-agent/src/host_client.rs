@@ -128,7 +128,9 @@ impl LocalHostClient {
 impl HostClient for LocalHostClient {
     async fn create(&self, spec: SandboxSpec) -> Result<SandboxId, SandboxError> {
         let id = SandboxId::new();
-        self.sandbox.create(id, spec).await?;
+        self.sandbox
+            .boot(id, spec, engram_core::BootPurpose::Session)
+            .await?;
         Ok(id)
     }
 
@@ -307,7 +309,9 @@ impl HostClient for LocalHostClient {
         _fence: SessionFence,
     ) -> Result<SandboxId, SandboxError> {
         let id = SandboxId::new();
-        self.sandbox.restore(id, metadata, None).await?;
+        self.sandbox
+            .restore(id, metadata, None, engram_core::BootPurpose::Session)
+            .await?;
         Ok(id)
     }
 

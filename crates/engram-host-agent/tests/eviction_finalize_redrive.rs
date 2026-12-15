@@ -219,7 +219,10 @@ async fn eviction_finalize_survives_a_simulated_host_agent_death_mid_upload() {
     };
     std::env::set_var("ENGRAM_FC_KEEP_JAIL_ON_FAILURE", "1");
     let sandbox = SandboxId::new();
-    pooled_a.create(sandbox, spec).await.expect("create");
+    pooled_a
+        .boot(sandbox, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let session_id = engram_core::SessionId::new();
     pooled_a.bind_session(session_id, sandbox);
 
@@ -360,7 +363,7 @@ async fn eviction_finalize_survives_a_simulated_host_agent_death_mid_upload() {
     };
     let restored = SandboxId::new();
     pooled_b
-        .restore(restored, metadata, None)
+        .restore(restored, metadata, None, engram_core::BootPurpose::Session)
         .await
         .expect("restore from the redriven eviction-final checkpoint");
     let out = exec(

@@ -176,7 +176,7 @@ async fn start_agent_corrects_a_guest_clock_with_no_ptp_device() {
     };
     let sandbox_id = SandboxId::new();
     backend
-        .create(sandbox_id, spec)
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create sandbox");
     std::env::set_var("ENGRAM_FC_KEEP_JAIL_ON_FAILURE", "1");

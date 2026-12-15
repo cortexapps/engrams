@@ -199,7 +199,10 @@ async fn snapshot_restore_round_trips_per_vm_network() {
 
     // 1. create — provisions the TAP + reserves the /30
     let original_id = SandboxId::new();
-    backend.create(original_id, spec).await.expect("create");
+    backend
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // 2. let early-boot settle so the snapshot captures coherent state — poll the
     //    serial console (funneled to firecracker.log) for the kernel banner. The

@@ -120,7 +120,7 @@ async fn chained_restore_snapshot_lineage_holds() {
     // snapshot we restore the first hop from.
     let source_id = SandboxId::new();
     backend
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create source");
     // Fixed settle before S1. This test RE-snapshots a VM restored from S1, so

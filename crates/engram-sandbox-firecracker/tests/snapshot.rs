@@ -79,7 +79,10 @@ async fn snapshot_then_restore_round_trips_microvm() {
 
     // Step 1: create
     let original_id = SandboxId::new();
-    backend.create(original_id, spec).await.expect("create");
+    backend
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // Step 2: let the kernel reach early-boot before snapshotting —
     // snapshotting a half-initialised VM can hang on resume. Poll the serial
@@ -212,7 +215,10 @@ async fn balloon_inflate_shrinks_full_memory_dump() {
         swap_manifest: None,
     };
     let id = SandboxId::new();
-    backend.create(id, spec).await.expect("create");
+    backend
+        .boot(id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let _ = common::wait_for_log_contains(
         &work.path().join(id.to_string()).join("firecracker.log"),
         &["Linux version"],

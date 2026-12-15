@@ -87,7 +87,7 @@ use engram_core::types::sandbox::{
     SessionFileMetadata, SessionFileSpec, SessionFileStream,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
-use engram_core::SandboxError;
+use engram_core::{BootPurpose, SandboxError};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -2095,7 +2095,7 @@ impl FirecrackerBackend {
         sandbox_id: SandboxId,
         jail_dir: &Path,
         spec: SandboxSpec,
-        purpose: engram_core::BootPurpose,
+        purpose: BootPurpose,
     ) -> Result<(), SandboxError> {
         // Validate the spec carries a usable rootfs. We only accept an
         // ext4 image; a directory rootfs would need to be packed into
@@ -2171,7 +2171,7 @@ impl FirecrackerBackend {
         sandbox_id: SandboxId,
         jail_dir: &Path,
         mut spec: SandboxSpec,
-        purpose: engram_core::BootPurpose,
+        purpose: BootPurpose,
         net_setup: Option<&net::NetSetup>,
     ) -> Result<(), SandboxError> {
         // ADR 0035: resolve symbolic aux drives ("attach whatever generation
@@ -4304,7 +4304,7 @@ impl SandboxBackend for FirecrackerBackend {
         &self,
         sandbox_id: SandboxId,
         spec: SandboxSpec,
-        purpose: engram_core::BootPurpose,
+        purpose: BootPurpose,
     ) -> Result<(), SandboxError> {
         let jail_dir = self.work_dir.join(sandbox_id.to_string());
 
@@ -4741,6 +4741,7 @@ impl SandboxBackend for FirecrackerBackend {
         id: SandboxId,
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
+        _: BootPurpose,
     ) -> Result<(), SandboxError> {
         self.restore_with(id, metadata, disks, RestoreMode::Session)
             .await
@@ -6771,7 +6772,7 @@ mod tests {
         let mut sp = spec();
         sp.rootfs_source = Some(rootfs);
         sp.aux_ro_drives = vec![AuxRoDrive::reserved_slot(0)];
-        match b.create(SandboxId::new(), sp).await {
+        match b.boot(SandboxId::new(), sp, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("stages no bundles"), "{msg}");
             }
@@ -6797,7 +6798,7 @@ mod tests {
         let mut sp = spec();
         sp.rootfs_source = Some(rootfs);
         sp.aux_ro_drives = vec![AuxRoDrive::reserved_slot(0)];
-        match b.create(SandboxId::new(), sp).await {
+        match b.boot(SandboxId::new(), sp, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("sentinel"), "{msg}");
             }
@@ -6832,7 +6833,7 @@ mod tests {
         let mut sp = spec();
         sp.rootfs_source = Some(rootfs);
         sp.aux_ro_drives = vec![AuxRoDrive::reserved_slot(0)];
-        match b.create(SandboxId::new(), sp).await {
+        match b.boot(SandboxId::new(), sp, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 panic!("resolution should have passed, got InvalidSpec: {msg}")
             }
@@ -6863,7 +6864,7 @@ mod tests {
         let mut sp = spec();
         sp.rootfs_source = Some(rootfs.clone());
         sp.aux_ro_drives = vec![AuxRoDrive::reserved_slot(AuxRoDrive::AGENTD_SLOT_INDEX)];
-        match b.create(SandboxId::new(), sp).await {
+        match b.boot(SandboxId::new(), sp, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains(AuxRoDrive::AGENTD_STAMP_KEY), "{msg}");
             }
@@ -6896,7 +6897,7 @@ mod tests {
         // is much more useful than a Firecracker 400 from a deeper
         // call.
         let (b, _d) = backend();
-        match b.create(SandboxId::new(), spec()).await {
+        match b.boot(SandboxId::new(), spec(), BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("rootfs_source"), "got: {msg}");
             }
@@ -6912,7 +6913,7 @@ mod tests {
         let (b, dir) = backend();
         let mut s = spec();
         s.rootfs_source = Some(dir.path().to_path_buf());
-        match b.create(SandboxId::new(), s).await {
+        match b.boot(SandboxId::new(), s, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("directory"), "got: {msg}");
             }
@@ -6925,7 +6926,7 @@ mod tests {
         let (b, dir) = backend();
         let mut s = spec();
         s.rootfs_source = Some(dir.path().join("does-not-exist.ext4"));
-        match b.create(SandboxId::new(), s).await {
+        match b.boot(SandboxId::new(), s, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("does not exist"), "got: {msg}");
             }
@@ -6972,7 +6973,15 @@ mod tests {
             paused_at: None,
             peer_hints: Vec::new(),
         };
-        match b.restore(SandboxId::new(), metadata, test_disks()).await {
+        match b
+            .restore(
+                SandboxId::new(),
+                metadata,
+                test_disks(),
+                BootPurpose::Session,
+            )
+            .await
+        {
             Err(SandboxError::Snapshot(msg)) => {
                 assert!(
                     msg.contains("manifest"),
@@ -7134,7 +7143,15 @@ mod tests {
             paused_at: None,
             peer_hints: Vec::new(),
         };
-        match b.restore(SandboxId::new(), metadata, test_disks()).await {
+        match b
+            .restore(
+                SandboxId::new(),
+                metadata,
+                test_disks(),
+                BootPurpose::Session,
+            )
+            .await
+        {
             Err(SandboxError::Snapshot(msg)) => {
                 assert!(
                     msg.contains("not 'fc'") && msg.contains("cross-VMM"),

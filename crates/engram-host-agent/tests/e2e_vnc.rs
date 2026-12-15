@@ -502,7 +502,10 @@ async fn e2e_vnc_cold_via_pooled_backend() {
         swap_manifest: None,
     };
     let sandbox_id = SandboxId::new();
-    pooled.create(sandbox_id, spec).await.expect("create");
+    pooled
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // ---- 4. Wait for in-VM agentd (guest_endpoints resolves once vsock answers) ----
     let _endpoints = wait_for_guest_endpoints(&pooled, sandbox_id, Duration::from_secs(30)).await;

@@ -86,7 +86,10 @@ async fn session_fork_keeps_swap_across_a_checkpoint() {
     pooled.destroy(id).await.unwrap();
 
     let resumed = SandboxId::new();
-    pooled.restore(resumed, checkpoint, None).await.unwrap();
+    pooled
+        .restore(resumed, checkpoint, None, engram_core::BootPurpose::Session)
+        .await
+        .unwrap();
     exec(
         &pooled,
         resumed,
@@ -103,7 +106,7 @@ async fn a_checkpoint_reproduces_the_guest_disk_on_another_disk() {
     let (pooled, _volumes) = rig.pooled(common::session_disk(rig.work.path()).await);
     let sandbox = SandboxId::new();
     pooled
-        .create(sandbox, rig.spec().await)
+        .boot(sandbox, rig.spec().await, engram_core::BootPurpose::Session)
         .await
         .expect("create");
     pooled.bind_session(engram_core::SessionId::new(), sandbox);
@@ -135,7 +138,7 @@ async fn a_checkpoint_reproduces_the_guest_disk_on_another_disk() {
     let (other, _) = rig.pooled(other_disk);
     let resumed = SandboxId::new();
     other
-        .restore(resumed, checkpoint, None)
+        .restore(resumed, checkpoint, None, engram_core::BootPurpose::Session)
         .await
         .expect("restore on the other disk");
     let again = exec(&other, resumed, "sha256sum /root/data | cut -d' ' -f1").await;
@@ -154,7 +157,7 @@ async fn the_disk_pause_is_bounded_while_the_guest_writes_at_full_rate() {
     let (pooled, volumes) = rig.pooled(common::session_disk(rig.work.path()).await);
     let sandbox = SandboxId::new();
     pooled
-        .create(sandbox, rig.spec().await)
+        .boot(sandbox, rig.spec().await, engram_core::BootPurpose::Session)
         .await
         .expect("create");
     pooled.bind_session(engram_core::SessionId::new(), sandbox);
@@ -223,7 +226,7 @@ async fn a_host_agent_restart_keeps_the_guest_and_every_write() {
     let (generation_a, volumes) = rig.pooled(counted.clone());
     let sandbox = SandboxId::new();
     generation_a
-        .create(sandbox, rig.spec().await)
+        .boot(sandbox, rig.spec().await, engram_core::BootPurpose::Session)
         .await
         .expect("create");
     // Every line is the next integer, fsynced, so a lost write is a gap.

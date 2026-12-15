@@ -88,7 +88,7 @@ async fn round_trip(
     // Create + snapshot with the first binary.
     let original_id = SandboxId::new();
     creator
-        .create(original_id, spec)
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
         .await
         .unwrap_or_else(|e| panic!("{label}: create: {e:?}"));
     // Wait for the source VM to reach early boot before snapshotting — poll the

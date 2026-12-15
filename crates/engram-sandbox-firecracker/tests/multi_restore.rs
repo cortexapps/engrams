@@ -91,7 +91,7 @@ async fn serial_restore_from_one_canonical_n_times() {
     // Step 1: Create source + let it settle + snapshot + destroy.
     let source_id = SandboxId::new();
     backend
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create source");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -193,7 +193,7 @@ async fn concurrent_restores_from_one_snapshot_rekey_vsock() {
 
     let source_id = SandboxId::new();
     backend
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create source");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -306,7 +306,7 @@ async fn overlapping_restores_from_one_base_dont_collide_on_rootfs_symlink() {
 
     let source_id = SandboxId::new();
     backend
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create source");
     tokio::time::sleep(Duration::from_secs(2)).await;

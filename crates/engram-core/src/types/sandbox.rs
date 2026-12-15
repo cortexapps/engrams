@@ -41,7 +41,7 @@ pub struct SandboxProbe {
     pub control_alive: Option<bool>,
 }
 
-/// Spec for creating a sandbox via `SandboxBackend::create`.
+/// Spec for creating a sandbox via `SandboxBackend::boot`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SandboxSpec {
     /// Human-readable image identifier (e.g. `warm-2026-04-27`).
@@ -119,7 +119,7 @@ pub struct SandboxSpec {
     pub swap_manifest: Option<super::manifest::ManifestRef>,
 }
 
-/// A host-local decision for one cold boot. It never travels with a snapshot.
+/// The intended use of a VM when booting or restoring it. It never travels with a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootPurpose {
     Session,

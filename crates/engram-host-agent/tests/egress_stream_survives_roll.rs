@@ -299,7 +299,10 @@ async fn established_guest_stream_survives_a_host_agent_roll() {
         swap_manifest: None,
     };
     let sandbox = SandboxId::new();
-    pooled_a.create(sandbox, spec).await.expect("create");
+    pooled_a
+        .boot(sandbox, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let endpoints = wait_for_guest_endpoints(&pooled_a, sandbox, Duration::from_secs(30)).await;
     let guest_ip = endpoints.egress_identity;
 

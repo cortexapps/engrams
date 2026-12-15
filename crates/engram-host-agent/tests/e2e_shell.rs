@@ -307,7 +307,10 @@ async fn e2e_shell_cold_via_pooled_backend() {
         swap_manifest: None,
     };
     let sandbox_id = SandboxId::new();
-    pooled.create(sandbox_id, spec).await.expect("create");
+    pooled
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // ---- 4. Wait for in-VM agentd to come up so guest_endpoints resolves
     //         AND the bake's init has had a chance to spawn ttyd. ----
@@ -383,7 +386,10 @@ async fn e2e_shell_warm_via_pooled_backend() {
 
     // ---- Cold create + wait for VM to be ready ----
     let cold_id = SandboxId::new();
-    pooled.create(cold_id, spec).await.expect("create");
+    pooled
+        .boot(cold_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let _ = wait_for_guest_endpoints(&pooled, cold_id, Duration::from_secs(30)).await;
     sleep(Duration::from_secs(2)).await; // ttyd bind window
 
@@ -398,7 +404,7 @@ async fn e2e_shell_warm_via_pooled_backend() {
     //      to the netns'd 10.200.0.x. ----
     let warm_id = SandboxId::new();
     pooled
-        .restore(warm_id, metadata, None)
+        .restore(warm_id, metadata, None, engram_core::BootPurpose::Session)
         .await
         .expect("restore");
     let endpoints = wait_for_guest_endpoints(&pooled, warm_id, Duration::from_secs(30)).await;

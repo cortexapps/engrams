@@ -89,7 +89,7 @@ async fn restore_succeeds_with_different_work_dir_than_source() {
 
     let source_id = SandboxId::new();
     source
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create on source");
     // Wait for the kernel banner on the serial console rather than a fixed

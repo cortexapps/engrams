@@ -2040,12 +2040,14 @@ impl PooledBackend {
             // as its disks exist: the poller writes the source's sealed
             // chunks into the live volumes, then lands `state.bin` (the FC
             // load gate).
-            let (selected_mounts, hint_poller) = match purpose {
-                RestorePurpose::NewSession(mounts) => (Some(mounts), None),
-                RestorePurpose::WarmImage | RestorePurpose::Resume => (None, None),
+            let (boot, selected_mounts, hint_poller) = match purpose {
+                RestorePurpose::NewSession(mounts) => (BootPurpose::Session, Some(mounts), None),
+                RestorePurpose::WarmImage => (BootPurpose::BaseImage, None, None),
+                RestorePurpose::Resume => (BootPurpose::Session, None, None),
                 RestorePurpose::PostCopy(pending) => {
                     let live = self.live_volumes(id).await?;
                     (
+                        BootPurpose::Session,
                         None,
                         Some(AbortTaskOnDrop(self.spawn_postcopy_fetch_poller(
                             pending,
@@ -2121,7 +2123,7 @@ impl PooledBackend {
                         .restore_fresh(id, metadata, disks, selected_mounts)
                         .await?
                 } else {
-                    inner.restore(id, metadata, disks).await?
+                    inner.restore(id, metadata, disks, boot).await?
                 };
                 if post_copy_dest {
                     migration_roles.insert(id, crate::migration::MigrationRole::PostCopyDest);
@@ -6006,16 +6008,18 @@ impl SandboxBackend for PooledBackend {
         id: SandboxId,
         metadata: SnapshotMetadata,
         _disks: Option<engram_core::types::sandbox::SessionDisks>,
+        boot: BootPurpose,
     ) -> Result<(), SandboxError> {
         let mut metadata = metadata;
-        let purpose = match metadata.migration_source.take() {
-            None => RestorePurpose::Resume,
-            Some(mig) if mig.post_copy => {
+        let purpose = match (boot, metadata.migration_source.take()) {
+            (BootPurpose::BaseImage, None) => RestorePurpose::WarmImage,
+            (BootPurpose::Session, None) => RestorePurpose::Resume,
+            (BootPurpose::Session, Some(mig)) if mig.post_copy => {
                 RestorePurpose::PostCopy(self.postcopy_stage(&metadata, &mig).await?)
             }
-            Some(_) => {
+            (_, Some(_)) => {
                 return Err(SandboxError::InvalidSpec(
-                    "live restore requires post-copy".into(),
+                    "live restore requires a post-copy session".into(),
                 ))
             }
         };
@@ -7207,6 +7211,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 unreachable!("cold boot")
             }
@@ -7334,6 +7339,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -7440,6 +7446,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -7553,6 +7560,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -7698,6 +7706,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -7862,6 +7871,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -8013,6 +8023,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -8208,7 +8219,9 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                purpose: BootPurpose,
             ) -> Result<(), SandboxError> {
+                assert_eq!(purpose, BootPurpose::BaseImage);
                 self.restore_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
@@ -9089,6 +9102,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -9617,6 +9631,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -9774,6 +9789,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -9930,6 +9946,7 @@ mod tests {
                 _: SandboxId,
                 meta: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 // Capture what was on disk at the moment inner.restore ran.
                 let dest = self.dir_for(meta.id);
@@ -9990,7 +10007,7 @@ mod tests {
         // Restore — wrap must re-download state.bin + sidecar
         // before delegating to inner.
         pooled
-            .restore(SandboxId::new(), metadata, None)
+            .restore(SandboxId::new(), metadata, None, BootPurpose::Session)
             .await
             .unwrap();
 
@@ -10013,7 +10030,10 @@ mod tests {
         let pooled = PooledBackend::new(inner);
 
         let id = SandboxId::new();
-        pooled.create(id, live_spec("warm-test")).await.unwrap();
+        pooled
+            .boot(id, live_spec("warm-test"), BootPurpose::Session)
+            .await
+            .unwrap();
         // ProcessBackend's snapshot writes the directory structure
         // without a memory.bin (no guest RAM concept). The wrap
         // skips chunking silently and metadata.memory_manifest
@@ -10099,6 +10119,7 @@ mod tests {
                 _: SandboxId,
                 m: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 *self.captured.lock() = Some(m);
                 Ok(())
@@ -10182,7 +10203,12 @@ mod tests {
             peer_hints: Vec::new(),
         };
         pooled
-            .restore(SandboxId::new(), metadata.clone(), None)
+            .restore(
+                SandboxId::new(),
+                metadata.clone(),
+                None,
+                BootPurpose::Session,
+            )
             .await
             .unwrap();
 
@@ -10285,6 +10311,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 // Inner restore is irrelevant for this test — we
                 // only assert the materialize branch was a no-op.
@@ -10321,7 +10348,9 @@ mod tests {
             paused_at: None,
             peer_hints: Vec::new(),
         };
-        let _ = pooled.restore(SandboxId::new(), metadata, None).await;
+        let _ = pooled
+            .restore(SandboxId::new(), metadata, None, BootPurpose::Session)
+            .await;
         let after = tokio::fs::read(snap_dir.join("memory.bin")).await.unwrap();
         assert_eq!(after, original, "memory.bin must not be overwritten");
     }
@@ -10434,6 +10463,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -10493,7 +10523,10 @@ mod tests {
             swap_manifest: None,
         };
         spec.image_uri = Some("test:1".into());
-        pooled.create(SandboxId::new(), spec).await.unwrap();
+        pooled
+            .boot(SandboxId::new(), spec, BootPurpose::Session)
+            .await
+            .unwrap();
 
         // 7. The inner backend received the root volume, not the
         //    OCI-pulled rootfs.ext4, and the spec carries a fresh
@@ -10611,6 +10644,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -10861,6 +10895,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -11103,6 +11138,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -11303,6 +11339,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -11589,6 +11626,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             self.park("restore").await;
             Ok(())
@@ -12157,6 +12195,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -12653,6 +12692,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -12811,6 +12851,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -13052,6 +13093,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 unreachable!()
             }
@@ -13231,8 +13273,9 @@ mod tests {
             id: SandboxId,
             meta: SnapshotMetadata,
             disks: Option<engram_core::types::sandbox::SessionDisks>,
+            purpose: BootPurpose,
         ) -> Result<(), SandboxError> {
-            self.inner.restore(id, meta, disks).await
+            self.inner.restore(id, meta, disks, purpose).await
         }
         async fn destroy(&self, id: SandboxId) -> Result<(), SandboxError> {
             self.inner.destroy(id).await

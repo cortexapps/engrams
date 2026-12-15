@@ -706,7 +706,7 @@ async fn guests_reach_only_the_gateway_pinholes() {
     // destroyed; the restore resumes with that httpd running.
     let source = track(SandboxId::new());
     backend
-        .create(source, spec(&rootfs))
+        .boot(source, spec(&rootfs), engram_core::BootPurpose::Session)
         .await
         .expect("create source");
     exec(&backend, source, &serve("GUEST-WARM-REACHED")).await;
@@ -715,14 +715,19 @@ async fn guests_reach_only_the_gateway_pinholes() {
     backend.destroy(source).await.expect("destroy source");
     let warm = track(SandboxId::new());
     backend
-        .restore(warm, metadata, common::disks(&rootfs))
+        .restore(
+            warm,
+            metadata,
+            common::disks(&rootfs),
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("restore");
 
     // The cold guest gets a /30 distinct from the warm guest's inner one.
     let cold = track(SandboxId::new());
     backend
-        .create(cold, spec(&cold_rootfs))
+        .boot(cold, spec(&cold_rootfs), engram_core::BootPurpose::Session)
         .await
         .expect("create cold");
     exec(&backend, cold, &serve("GUEST-COLD-REACHED")).await;

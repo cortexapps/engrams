@@ -109,7 +109,10 @@ async fn substrate_base_shm_restore_round_trips_and_shares() {
     };
 
     let original_id = SandboxId::new();
-    backend.create(original_id, spec).await.expect("create");
+    backend
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     // Fixed settle before snapshot. The substrate tests re-capture VMs restored
     // from this snapshot, and a too-early (kernel-banner) snapshot leaves the
     // restored VM too fragile to re-snapshot (FC socket gone). Let early boot
@@ -385,7 +388,10 @@ async fn capture_of_substrate_vm_round_trips_and_diffs() {
 
     // Source VM -> snapshot -> chunked manifest (the substrate's source).
     let original_id = SandboxId::new();
-    backend.create(original_id, spec).await.expect("create");
+    backend
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     // Fixed settle before snapshot. The substrate tests re-capture VMs restored
     // from this snapshot, and a too-early (kernel-banner) snapshot leaves the
     // restored VM too fragile to re-snapshot (FC socket gone). Let early boot

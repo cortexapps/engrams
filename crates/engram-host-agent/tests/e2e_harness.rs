@@ -756,7 +756,10 @@ async fn e2e_harness_cold_via_pooled_backend() {
         swap_manifest: None,
     };
     let sandbox_id = SandboxId::new();
-    pooled.create(sandbox_id, spec).await.expect("create");
+    pooled
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let endpoints = wait_for_guest_endpoints(&pooled, sandbox_id, Duration::from_secs(30)).await;
 
     // Register the session in the proxy registry. For COLD path
@@ -852,14 +855,17 @@ async fn e2e_harness_warm_via_pooled_backend() {
     // `PooledBackend::snapshot` via `inner.wait_agent_ready` — see the
     // comment there for the cold-boot race it guards against.
     let cold_id = SandboxId::new();
-    pooled.create(cold_id, spec).await.expect("create");
+    pooled
+        .boot(cold_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let _ = wait_for_guest_endpoints(&pooled, cold_id, Duration::from_secs(30)).await;
     let metadata = pooled.snapshot(cold_id).await.expect("snapshot");
     pooled.destroy(cold_id).await.expect("destroy cold");
 
     let warm_id = SandboxId::new();
     pooled
-        .restore(warm_id, metadata, None)
+        .restore(warm_id, metadata, None, engram_core::BootPurpose::Session)
         .await
         .expect("restore");
     let warm_endpoints = wait_for_guest_endpoints(&pooled, warm_id, Duration::from_secs(30)).await;
@@ -988,7 +994,10 @@ async fn e2e_harness_dev_vm_mode_via_pooled_backend() {
         swap_manifest: None,
     };
     let sandbox_id = SandboxId::new();
-    pooled.create(sandbox_id, spec).await.expect("create");
+    pooled
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let _endpoints = wait_for_guest_endpoints(&pooled, sandbox_id, Duration::from_secs(30)).await;
 
     // The DevVm-mode AgentSpec: empty argv (resolve_harness → None),

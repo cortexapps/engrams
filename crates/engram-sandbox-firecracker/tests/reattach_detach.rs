@@ -103,7 +103,11 @@ async fn detached_vm_survives_backend_drop_and_reattaches() {
     let backend_a = FirecrackerBackend::new(work.path(), mk_cfg());
     let id = SandboxId::new();
     backend_a
-        .create(id, test_spec(local_rootfs.clone()))
+        .boot(
+            id,
+            test_spec(local_rootfs.clone()),
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("create");
     assert_eq!(backend_a.list().await.expect("list"), vec![id]);
