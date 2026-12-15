@@ -783,7 +783,36 @@ impl OrchestratorDriver {
         .await;
     }
 
-    async fn create_automation_profile(&self, image_id: &str, suffix: &str) -> String {
+    async fn public_mcp_grant(&self, provider: &str) -> Value {
+        let config = json!({
+            "provider": provider, "protocol":"http", "hosts":["docs.example.test"],
+            "credential":{"source":"none"}, "mcp":{"transport":"http","endpoint":"/mcp"},
+            "operations":[{"grants":["docs:read"],"match":{"mcpTool":"find","access":"read"}}]
+        });
+        self.rpc(
+            "IntegrationService",
+            "UpsertConnector",
+            json!({"configJson":config.to_string()}),
+        )
+        .await;
+        let catalog = self
+            .rpc("IntegrationService", "GetIntegrationCatalog", json!({}))
+            .await;
+        let row = catalog["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == provider)
+            .unwrap();
+        json!({"connectionId":row["defaultConnectionId"],"operation":"docs:read","surface":"mcp"})
+    }
+
+    async fn create_automation_profile(
+        &self,
+        image_id: &str,
+        suffix: &str,
+        grants: Vec<Value>,
+    ) -> String {
         let response = self
             .rpc(
                 "ProfileService",
@@ -796,7 +825,7 @@ impl OrchestratorDriver {
                     "includeUserTokens": false,
                     "envVars": {},
                     "skills": [],
-                    "capabilities": [],
+                    "integrationGrants": grants,
                     "network": {
                         "default": "deny",
                         "allowHosts": [],
@@ -1036,8 +1065,10 @@ async fn e2e_automation_webhook_launches_session() {
     let image = coordinator
         .enabled_image_summary(&Driver::image_uri())
         .await;
+    let provider = format!("docs{}", &suffix[..12]);
+    let grant = orchestrator.public_mcp_grant(&provider).await;
     let profile_id = orchestrator
-        .create_automation_profile(&image.id, &suffix)
+        .create_automation_profile(&image.id, &suffix, vec![grant])
         .await;
     let registration_id = format!("e2e-hook-{suffix}");
     let registration = orchestrator
@@ -1079,6 +1110,22 @@ async fn e2e_automation_webhook_launches_session() {
     let run = waited.unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(run["renderedPrompt"], "Webhook incident 42");
     let session_id = orchestrator.assert_task_session(&run).await;
+    let task = orchestrator
+        .rpc(
+            "TaskService",
+            "GetTask",
+            json!({"sessionId":session_id.to_string()}),
+        )
+        .await;
+    let session = task["task"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"] == session_id.to_string())
+        .unwrap();
+    let mcp = &session["mcpIntegrations"][0];
+    assert_eq!(mcp["name"], provider);
+    assert_eq!(mcp["powers"], json!(["docs:read"]));
     coordinator.delete(session_id).await;
 }
 
@@ -1095,7 +1142,7 @@ async fn e2e_automation_cron_launches_session() {
         .enabled_image_summary(&Driver::image_uri())
         .await;
     let profile_id = orchestrator
-        .create_automation_profile(&image.id, &suffix)
+        .create_automation_profile(&image.id, &suffix, vec![])
         .await;
     // Croner accepts a seconds field. The next occurrence is at most five
     // seconds away; the scanner's 15-second period remains the dominant wait.
