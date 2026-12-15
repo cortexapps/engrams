@@ -467,11 +467,16 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
           : grant,
       ),
     );
+  const supportsPersonal = (view: ConnectorView, surface: string, action: string) => {
+    const cap = view.capabilities.find((c) => c.action === action);
+    return cap?.personalSurfaces?.includes(surface) ?? !!view.userCredential;
+  };
   const enableProvider = (v: ConnectorView) => {
     const surface = selectedSurface(v.defaultConnectionId);
     const compatible = available(v, surface ?? v.surfaces?.[0] ?? "cli");
     const reads = compatible.filter((c) => c.access === "read");
-    const pick = reads.length ? reads : compatible.slice(0, 1);
+    const pick =
+      reads.length || v.mcpOauth || v.surfaces?.includes("mcp") ? reads : compatible.slice(0, 1);
     const next = [...integrationGrants];
     for (const cap of pick) {
       if (!capOn(v.defaultConnectionId, cap.action)) {
@@ -846,6 +851,11 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                   const id = v.defaultConnectionId;
                   const surface = selectedSurface(id) ?? v.surfaces?.[0] ?? "cli";
                   const compatible = available(v, surface);
+                  const personalAllowed = compatible
+                    .filter((c) => capOn(id, c.action))
+                    .every((c) => supportsPersonal(v, surface, c.action));
+                  const manualSelection =
+                    v.surfaces?.includes("mcp") && !compatible.some((c) => c.access === "read");
                   return (
                     <div
                       key={v.provider}
@@ -884,11 +894,15 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           >
                             {on ? "Enabled" : "Off"}
                           </Text>
-                          <Switch
-                            checked={on}
-                            aria-label={`Enable ${v.name}`}
-                            onCheckedChange={(c) => (c ? enableProvider(v) : disableProvider(v))}
-                          />
+                          {manualSelection && !on ? (
+                            <span>Choose powers below</span>
+                          ) : (
+                            <Switch
+                              checked={on}
+                              aria-label={`Enable ${v.name}`}
+                              onCheckedChange={(c) => (c ? enableProvider(v) : disableProvider(v))}
+                            />
+                          )}
                         </div>
                       </div>
                       {v.surfaces?.includes("both") && (
@@ -911,6 +925,18 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                                 toast.error("Remove incompatible powers first or choose Both.");
                                 return;
                               }
+                              if (
+                                userScopedOn(id) &&
+                                choices.some(
+                                  (c) =>
+                                    capOn(id, c.action) && !supportsPersonal(v, next, c.action),
+                                )
+                              ) {
+                                toast.error(
+                                  "Choose an organization account before switching surfaces.",
+                                );
+                                return;
+                              }
                               setSelectedSurfaces((prev) => ({ ...prev, [id]: next }));
                               setGrants(
                                 integrationGrants.map((g) =>
@@ -925,18 +951,28 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           </select>
                         </label>
                       )}
-                      {on && (
+                      {(on || manualSelection) && (
                         <div className="border-t">
                           <PowerSelector
                             view={{ ...v, capabilities: compatible }}
                             isOn={(action) => capOn(v.defaultConnectionId, action)}
-                            onToggle={(action, value) =>
-                              toggleCap(v.defaultConnectionId, action, value)
-                            }
+                            onToggle={(action, value) => {
+                              if (
+                                value &&
+                                userScopedOn(id) &&
+                                !supportsPersonal(v, surface, action)
+                              ) {
+                                toast.error(
+                                  "Choose an organization account before adding this power.",
+                                );
+                                return;
+                              }
+                              toggleCap(id, action, value);
+                            }}
                           />
                         </div>
                       )}
-                      {on && (v.userCredential || (v.mcpOauth && surface === "mcp")) && (
+                      {on && (personalAllowed || userScopedOn(id)) && (
                         <div className="flex items-center justify-between gap-3 border-t px-3 py-2">
                           <div className="min-w-0">
                             <Text variant="label" className="text-xs">
@@ -1018,8 +1054,18 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           This connection is disabled — sessions cannot use these powers. Test and
                           enable it again from{" "}
                           <Link
-                            to="/settings/integrations/$provider/$connectionId/setup"
-                            params={{ provider: connection.provider, connectionId: connection.id }}
+                            {...(connector.mcpOauth
+                              ? {
+                                  to: "/settings/integrations/$provider" as const,
+                                  params: { provider: connection.provider },
+                                }
+                              : {
+                                  to: "/settings/integrations/$provider/$connectionId/setup" as const,
+                                  params: {
+                                    provider: connection.provider,
+                                    connectionId: connection.id,
+                                  },
+                                })}
                             className="underline underline-offset-2"
                           >
                             its setup page

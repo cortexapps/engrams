@@ -143,7 +143,8 @@ export function SessionDetail() {
   const titleIsCustom = task?.titleIsCustom ?? false;
   const titleEditable = taskId !== null && !task?.parentTaskId;
   const [editingTitle, setEditingTitle] = useState(false);
-  const profileSnap = task?.sessions.find((ref) => ref.sessionId === id)?.profile ?? null;
+  const selectedSession = task?.sessions.find((ref) => ref.sessionId === id);
+  const profileSnap = selectedSession?.profile ?? null;
   // Normalize the embedded snapshot to the UI view once. Point-in-time by
   // design (ADR 0053) — what this session launched from, not the profile's
   // current state.
@@ -426,7 +427,7 @@ export function SessionDetail() {
               >
                 <SheetTitle className="sr-only">Session work pane</SheetTitle>
                 <WorkPane
-                  mcpIntegrations={task?.mcpIntegrations}
+                  mcpIntegrations={selectedSession?.mcpIntegrations}
                   sessionId={id}
                   taskId={taskId}
                   session={session}
@@ -511,7 +512,7 @@ export function SessionDetail() {
               className="min-w-0 overflow-hidden"
             >
               <WorkPane
-                mcpIntegrations={task?.mcpIntegrations}
+                mcpIntegrations={selectedSession?.mcpIntegrations}
                 sessionId={id}
                 taskId={taskId}
                 session={session}

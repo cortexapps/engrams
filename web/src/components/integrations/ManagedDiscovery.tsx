@@ -60,7 +60,10 @@ export function ManagedDiscovery({
       match: { mcpTool: t.name, access: t.read ? "read" : "write" },
     }));
     save.mutate(
-      { configJson: JSON.stringify({ ...config, operations: [...operations, ...additions] }) },
+      {
+        expectedConfigJson: configJson,
+        configJson: JSON.stringify({ ...config, operations: [...operations, ...additions] }),
+      },
       { onSuccess: () => setTools(undefined) },
     );
   }

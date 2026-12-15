@@ -31,6 +31,7 @@ function asEndpointRule(value: string): "google-api" | "non-google-api" | undefi
 
 export interface ConnectorCapabilityView {
   surfaces?: string[];
+  personalSurfaces?: string[];
   action: string;
   access: Access;
   asset?: string;
@@ -154,6 +155,7 @@ export function useConnectorViews(): ConnectorViewsResult {
       capabilities: e.capabilities.map((c) => ({
         action: c.action,
         surfaces: c.surfaces,
+        personalSurfaces: c.personalSurfaces,
         access: c.access === "write" ? "write" : "read",
         ...(c.asset ? { asset: c.asset } : {}),
         ...(c.label ? { label: c.label } : {}),

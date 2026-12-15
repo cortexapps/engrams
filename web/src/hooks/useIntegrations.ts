@@ -71,7 +71,8 @@ function useInvalidateCatalog() {
 /** Create or replace a custom connector (validated coordinator-side at load + server-side here). */
 export function useUpsertConnector() {
   const invalidate = useInvalidateConnectors();
-  return useMutation(upsertConnector, { onSuccess: invalidate });
+  const catalog = useInvalidateCatalog();
+  return useMutation(upsertConnector, { onSuccess: () => Promise.all([invalidate(), catalog()]) });
 }
 
 /** Delete a custom connector (idempotent; built-ins are rejected server-side). */
@@ -167,14 +168,19 @@ export function useIntegrationConnections() {
 
 function useInvalidateConnections() {
   const qc = useQueryClient();
+  const catalog = useInvalidateCatalog();
   return () =>
-    qc.invalidateQueries({
-      queryKey: createConnectQueryKey({
-        schema: listConnections,
-        input: {},
-        cardinality: "finite",
+    Promise.all([
+      catalog(),
+      qc.invalidateQueries({
+        queryKey: createConnectQueryKey({
+          schema: listConnections,
+          input: {},
+          cardinality: "finite",
+        }),
       }),
-    });
+      qc.invalidateQueries({ queryKey: ["profile-accounts"] }),
+    ]);
 }
 
 export function useCreateConnection() {
