@@ -19,13 +19,13 @@ pub(crate) async fn discover(
     if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1") {
         return Err("MCP is unavailable".into());
     }
-    tokio::time::timeout(Duration::from_secs(20), run(state, req))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            "MCP discovery failed. Check the endpoint, credentials and response limits.".into()
-        })
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (http, base, needles) = prepare(state, req).await.ok_or("MCP setup failed")?;
+        list_tools(http, base, needles).await
+    })
+    .await
+    .unwrap_or(Err("MCP discovery timed out"))
+    .map_err(str::to_owned)
 }
 
 struct Discovery {
@@ -37,20 +37,40 @@ struct Discovery {
 }
 
 impl Discovery {
-    async fn send(&mut self, body: Value) -> Option<Value> {
-        let mut request = self.base.try_clone()?;
+    async fn send(&mut self, body: Value) -> Result<Value, &'static str> {
+        let mut request = self.base.try_clone().ok_or("MCP setup failed")?;
         *request.body_mut() = Some(body.to_string().into());
         let headers = request.headers_mut();
         if let Some(session) = &self.session {
             headers.insert("mcp-session-id", session.clone());
         }
         if let Some(version) = &self.version {
-            headers.insert("mcp-protocol-version", version.parse().ok()?);
+            headers.insert(
+                "mcp-protocol-version",
+                version.parse().map_err(|_| "Invalid MCP response")?,
+            );
         }
-        let mut response = self.http.execute(request).await.ok()?;
+        let response = self
+            .http
+            .execute(request)
+            .await
+            .map_err(|_| "MCP server unreachable")?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err("MCP access denied");
+        }
         if !response.status().is_success() {
-            return None;
+            return Err("MCP request failed");
         }
+        self.decode_response(response, &body)
+            .await
+            .ok_or("Invalid MCP response")
+    }
+
+    async fn decode_response(
+        &mut self,
+        mut response: reqwest::Response,
+        body: &Value,
+    ) -> Option<Value> {
         if body.get("id").is_none() {
             return (response.status().as_u16() == 202).then_some(Value::Null);
         }
@@ -96,10 +116,10 @@ fn decode(bytes: &[u8], mime: &str, id: &Value) -> Option<Value> {
     engram_egress_proxy::mcp::result(bytes, id)
 }
 
-async fn run(
+async fn prepare(
     state: &SharedState,
     req: app::IntegrationOpServiceDiscoverMcpToolsRequest,
-) -> Option<app::DiscoverMcpToolsResponse> {
+) -> Option<(Client, reqwest::Request, Vec<String>)> {
     let host = &req.host;
     let path = &req.endpoint;
     if host.is_empty()
@@ -200,14 +220,14 @@ async fn run(
             }
         }
     }
-    list_tools(http, base, needles).await
+    Some((http, base, needles))
 }
 
 pub(in crate::providers) async fn list_tools(
     http: Client,
     base: reqwest::Request,
     needles: Vec<String>,
-) -> Option<app::DiscoverMcpToolsResponse> {
+) -> Result<app::DiscoverMcpToolsResponse, &'static str> {
     let mut client = Discovery {
         http,
         base,
@@ -216,9 +236,11 @@ pub(in crate::providers) async fn list_tools(
         session: None,
     };
     let init=client.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"engrams","version":"1"}}})).await?;
-    let version = init["protocolVersion"].as_str()?;
+    let version = init["protocolVersion"]
+        .as_str()
+        .ok_or("Invalid MCP response")?;
     if !matches!(version, "2025-11-25" | "2025-06-18" | "2025-03-26") {
-        return None;
+        return Err("Invalid MCP response");
     }
     client.version = Some(version.to_owned());
     client
@@ -231,8 +253,8 @@ pub(in crate::providers) async fn list_tools(
         let page = client
             .send(json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":params}))
             .await?;
-        for tool in page["tools"].as_array()? {
-            let name = tool["name"].as_str()?;
+        for tool in page["tools"].as_array().ok_or("Invalid MCP response")? {
+            let name = tool["name"].as_str().ok_or("Invalid MCP response")?;
             let description = tool["description"].as_str().unwrap_or("");
             if !engram_egress_proxy::mcp::valid_pattern(name)
                 || name.contains('*')
@@ -243,25 +265,72 @@ pub(in crate::providers) async fn list_tools(
                     .iter()
                     .any(|n| !n.is_empty() && (name.contains(n) || description.contains(n)))
             {
-                return None;
+                return Err("Invalid MCP response");
             }
             tools.push(app::DiscoveredMcpTool {
+                input_schema_json: inspect_schema(&tool["inputSchema"], &needles)?,
                 name: name.into(),
                 description: description.into(),
                 read_only_hint: tool["annotations"]["readOnlyHint"] == true,
             });
         }
         match page.get("nextCursor") {
-            None => return Some(app::DiscoverMcpToolsResponse { tools }),
-            Some(cursor) => params = json!({"cursor":cursor.as_str()?}),
+            None => return Ok(app::DiscoverMcpToolsResponse { tools }),
+            Some(cursor) => {
+                params = json!({"cursor":cursor.as_str().ok_or("Invalid MCP response")?})
+            }
         }
     }
-    None
+    Err("MCP pagination limit")
+}
+
+// Inspect decoded keys and strings before JSON escaping can obscure credential matches.
+fn inspect_schema(schema: &Value, needles: &[String]) -> Result<String, &'static str> {
+    fn reflects(value: &Value, secret: &str) -> bool {
+        match value {
+            Value::String(s) => s.contains(secret),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| k.contains(secret) || reflects(v, secret)),
+            Value::Array(items) => items.iter().any(|v| reflects(v, secret)),
+            _ => false,
+        }
+    }
+    if !schema.is_object() {
+        return Ok(String::new());
+    }
+    let json = schema.to_string();
+    if json.len() > 64 * 1024 {
+        return Ok(String::new());
+    }
+    if needles
+        .iter()
+        .any(|n| !n.is_empty() && (json.contains(n) || reflects(schema, n)))
+    {
+        return Err("Invalid MCP response");
+    }
+    Ok(json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_inspection_bounds_size_and_rejects_reflected_credentials() {
+        let secret = r"private\value";
+        let needles = vec![secret.to_owned()];
+        for schema in [
+            json!({"properties":{(secret):{}}}),
+            json!({"enum":[secret]}),
+        ] {
+            assert!(inspect_schema(&schema, &needles).is_err());
+        }
+        assert_eq!(
+            inspect_schema(&json!({"description":"x".repeat(65536)}), &needles).unwrap(),
+            ""
+        );
+    }
 
     #[test]
     fn discovery_requires_the_expected_envelope_and_encoding() {

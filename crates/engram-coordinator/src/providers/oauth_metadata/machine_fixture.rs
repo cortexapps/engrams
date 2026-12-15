@@ -204,6 +204,7 @@ async fn machine_grant_is_bound_and_renews_without_consent() {
             .unwrap();
             assert_eq!(list.tools[0].name, "list_items");
             assert!(list.tools[0].read_only_hint);
+            assert_eq!(list.tools[0].input_schema_json, r#"{"type":"object"}"#);
         })
         .await;
 }

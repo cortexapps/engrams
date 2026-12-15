@@ -889,9 +889,19 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
           { timeoutMs: 22000 },
         );
         return { tools };
-      } catch {
+      } catch (error) {
+        // Only pass fixed guidance to the browser. Upstream errors can contain secrets.
+        const hints = new Map([
+          ["MCP setup failed", "Check the server address and credential settings before retrying."],
+          ["MCP server unreachable", "Cannot reach the server. Check the HTTPS address and certificate."],
+          ["MCP access denied", "The server denied access. Check the credential and its permissions."],
+          ["MCP request failed", "The server rejected the request. Check the Streamable HTTP endpoint."],
+          ["Invalid MCP response", "The server returned an invalid or oversized MCP response. Check protocol support."],
+          ["MCP pagination limit", "The server returned too many pages. Narrow the account’s tool access."],
+          ["MCP discovery timed out", "Discovery timed out. Check the server and try again."],
+        ]);
         throw new ConnectError(
-          "MCP discovery failed. Check the endpoint and credentials.",
+          hints.get(ConnectError.from(error).rawMessage) ?? "MCP discovery failed. Check the endpoint and credentials.",
           Code.FailedPrecondition,
         );
       }

@@ -141,6 +141,7 @@ message DiscoveredMcpTool {
   string name = 1;
   string description = 2;
   bool read_only_hint = 3;
+  string input_schema_json = 4;
 }
 
 message DiscoverMcpToolsResponse {

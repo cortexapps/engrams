@@ -1757,7 +1757,11 @@ test("MCP discovery requires an admin and never sends stored secrets to a draft"
             calls++;
             expect(req.host).toBe("docs.example.test");
             expect(req.credential?.injects?.[0]).toMatchObject({ secretRef: "", draftSecret: "sample" });
-            return create(DiscoverMcpToolsResponseSchema, { tools: [{ name: "find", readOnlyHint: true }] });
+            if (calls === 2) throw new ConnectError("MCP access denied", Code.FailedPrecondition);
+            if (calls === 3) throw new ConnectError("private upstream message", Code.Internal);
+            return create(DiscoverMcpToolsResponseSchema, {
+              tools: [{ name: "find", readOnlyHint: true, inputSchemaJson: '{"type":"object"}' }],
+            });
           },
         },
       });
@@ -1779,12 +1783,16 @@ test("MCP discovery requires an admin and never sends stored secrets to a draft"
             draftValues: { KEY: "sample" },
           });
           expect(result.tools[0]?.name).toBe("find");
+          expect(result.tools[0]?.inputSchemaJson).toBe('{"type":"object"}');
+          const retry = () => s.client.discoverMcpTools({ ...req, draftValues: { KEY: "sample" } });
+          await expect(retry()).rejects.toThrow("The server denied access");
+          await expect(retry()).rejects.toThrow("MCP discovery failed. Check the endpoint and credentials.");
         }
       } finally {
         await s.close();
       }
     }
-    expect(calls).toBe(1);
+    expect(calls).toBe(3);
   } finally {
     if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
     else process.env.ENGRAM_MCP_ENABLED = old;
