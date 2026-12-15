@@ -123,33 +123,30 @@ fn unregister_session(state: &ControlState, session_id: engram_core::SessionId) 
 /// Full replace: register everything in the set, then drop any
 /// registered session NOT in the set (the stale-entry prune).
 ///
-/// A gated policy must translate before sync can change the registry.
-/// For other policies a translate failure follows the ADR 0111 posture. A config
-/// defect can reduce a session's policy but must never STRAND it. So
-/// a failed policy's session still lands in the keep-set: its
-/// existing registration (if any) stays live under the last policy
-/// that translated, instead of being pruned into a total egress
-/// lockout. The per-apply path (`ApplyPolicy`) keeps erroring loudly
-/// — only the bulk replace shields survivors.
+/// An invalid gated replacement must not leave the prior permission active.
+/// Keep ordinary registrations on translation failure and replay other sessions.
 fn sync_policies(
     state: &ControlState,
     policies: Vec<engram_core::types::egress::SessionEgressPolicy>,
 ) -> FromProxyd {
-    let mut translated = Vec::with_capacity(policies.len());
+    let mut rejected = std::collections::HashSet::new();
     let mut keep = std::collections::HashSet::with_capacity(policies.len());
     let mut failed = 0usize;
 
     let total = policies.len();
     for policy in policies {
         let session_id = policy.session_id;
-        // Shield the session from the prune below regardless of the
-        // translate outcome — a defective UPDATE must not evict a
-        // working registration.
         keep.insert(session_id);
         let gated = policy.requires_mcp_enforcement();
         match translate_policy(policy) {
-            Ok(entry) => translated.push(entry),
-            Err(e) if gated => return FromProxyd::Err(e.to_string()),
+            Ok(entry) if !rejected.contains(&session_id) => state.registry.register(entry),
+            Ok(_) => failed += 1,
+            Err(e) if gated => {
+                failed += 1;
+                rejected.insert(session_id);
+                unregister_session(state, session_id);
+                tracing::error!(%session_id,error=%e,"rejected gated policy during replay");
+            }
             Err(e) => {
                 failed += 1;
                 tracing::error!(
@@ -161,10 +158,7 @@ fn sync_policies(
             }
         }
     }
-    let applied = translated.len();
-    for entry in translated {
-        state.registry.register(entry);
-    }
+    let applied = total - failed;
     let mut pruned = 0usize;
     for stale in state
         .registry
@@ -265,7 +259,7 @@ fn translate_policy(
         {
             let ([host], [path]) = (entry.allow_hosts.as_slice(), entry.path_globs.as_slice())
             else {
-                return Err(InvalidGate);
+                return Err(InvalidGate("OAuth binding requires one host and path"));
             };
             if entry.mcp_tool.is_empty()
                 || !entry.allow_host_patterns.is_empty()
@@ -277,7 +271,7 @@ fn translate_policy(
                 || entry.purpose != CredentialPurpose::api()
                 || entry.expires_at.is_none()
             {
-                return Err(InvalidGate);
+                return Err(InvalidGate("invalid OAuth credential binding"));
             }
         }
     }
@@ -286,16 +280,16 @@ fn translate_policy(
             i.mcp_tool.is_empty() || i.secret.is_empty() || i.header_name.trim().is_empty()
         })
     {
-        return Err(InvalidGate);
+        return Err(InvalidGate("invalid MCP credential collection"));
     }
     let mut gates = vec![];
     for g in policy.gates {
         let allow = HostList::from_manifest(&g.allow_hosts, &g.allow_host_patterns)?;
         if g.allow_hosts.is_empty() && g.allow_host_patterns.is_empty() {
-            return Err(InvalidGate);
+            return Err(InvalidGate("missing gate host"));
         }
-        let graphql =
-            graphql_match(&g.graphql_operation, &g.graphql_field).map_err(|()| InvalidGate)?;
+        let graphql = graphql_match(&g.graphql_operation, &g.graphql_field)
+            .map_err(|()| InvalidGate("invalid GraphQL gate"))?;
         gates.push(GateEntry {
             allow,
             policy: RequestPolicy {
@@ -333,7 +327,7 @@ fn translate_policy(
         // on `/graphql`.
         let graphql = match graphql_match(&i.graphql_operation, &i.graphql_field) {
             Ok(g) => g,
-            Err(()) if gated => return Err(InvalidGate),
+            Err(()) if gated => return Err(InvalidGate("invalid GraphQL injection")),
             Err(()) => {
                 tracing::warn!(
                     op = %i.graphql_operation,
@@ -368,7 +362,7 @@ fn translate_policy(
             engram_egress_proxy::HostList::from_manifest(&o.allow_hosts, &o.allow_host_patterns)?;
         let graphql = match graphql_match(&o.graphql_operation, &o.graphql_field) {
             Ok(g) => g,
-            Err(()) if gated => return Err(InvalidGate),
+            Err(()) if gated => return Err(InvalidGate("invalid GraphQL observation")),
             Err(()) => {
                 tracing::warn!(
                     op = %o.graphql_operation,
@@ -380,7 +374,7 @@ fn translate_policy(
         // ADR 0059: a GraphQL observe gates success on the absence of top-level
         // `errors`; a REST observe on the 2xx status class (else Always).
         if o.mcp_tool.is_empty() == o.success_no_mcp_error || o.mcp_tool.contains('*') {
-            return Err(InvalidGate);
+            return Err(InvalidGate("invalid MCP observation"));
         }
         let success = if o.success_no_mcp_error {
             engram_egress_proxy::SuccessRule::NoMcpToolError
@@ -423,7 +417,7 @@ fn translate_policy(
                 || !engram_egress_proxy::mcp::valid_pattern(tool)
                 || !matches!(p.path_globs.as_slice(),[path] if path.starts_with('/') && !path.contains('*') && !path.contains('#'))
             {
-                return Err(InvalidGate);
+                return Err(InvalidGate("invalid MCP tool or endpoint"));
             }
         }
     }
@@ -490,18 +484,24 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_mcp_replay_preserves_the_live_registry() {
+    fn invalid_gate_revokes_stale_access_and_replays_valid_peers() {
         let state = state();
         let ip = Ipv4Addr::new(10, 200, 0, 2);
-        register_policy(&state.registry, policy(SessionId::new(), ip)).unwrap();
-        let mut unsupported = policy(SessionId::new(), Ipv4Addr::new(10, 200, 0, 3));
-        unsupported.gates.push(Default::default());
+        let other = Ipv4Addr::new(10, 200, 0, 3);
+        let mut bad = policy(SessionId::new(), ip);
+        register_policy(&state.registry, bad.clone()).unwrap();
+        bad.gates.push(engram_core::types::egress::EgressGateEntry {
+            allow_hosts: vec!["api.example.test".into()],
+            mcp_tool: "bad tool".into(),
+            ..Default::default()
+        });
+        assert!(register_policy(&state.registry, bad.clone()).is_err());
         assert!(matches!(
-            sync_policies(&state, vec![unsupported]),
-            FromProxyd::Err(_)
+            sync_policies(&state, vec![bad, policy(SessionId::new(), other)]),
+            FromProxyd::Ok
         ));
-        assert!(state.registry.lookup(ip).is_some());
-        assert_eq!(state.registry.live_count(), 1);
+        assert!(state.registry.lookup(ip).is_none());
+        assert!(state.registry.lookup(other).is_some());
     }
 
     #[test]
@@ -510,6 +510,7 @@ mod tests {
         let state = state();
         let ip = Ipv4Addr::new(10, 200, 0, 2);
         let mut p = policy(SessionId::new(), ip);
+        register_policy(&state.registry, p.clone()).unwrap();
         p.mcp_injects.push(EgressInjectEntry {
             secret: "placeholder".into(),
             header_name: "Authorization".into(),
@@ -530,10 +531,8 @@ mod tests {
             mcp_tool: "read".into(),
         });
         assert!(register_policy(&state.registry, p.clone()).is_err());
-        assert!(matches!(
-            sync_policies(&state, vec![p.clone()]),
-            FromProxyd::Err(_)
-        ));
+        assert_eq!(sync_policies(&state, vec![p.clone()]), FromProxyd::Ok);
+        assert!(state.registry.lookup(ip).is_none());
         // A replayed expired lease can renew, but cannot serve a request.
         p.mcp_injects[0].expires_at = Some(chrono::DateTime::UNIX_EPOCH);
         assert!(translate_policy(p.clone()).unwrap().injects[0].credential_unavailable());
