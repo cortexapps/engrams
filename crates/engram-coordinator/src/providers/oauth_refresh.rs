@@ -94,7 +94,7 @@ impl OAuthManager {
             .as_ref()
             .expect("a refreshable bundle carries its refresh spec");
         let mut form: Vec<(&str, String)> = Vec::new();
-        if bundle.kind != ConnectorOAuthKind::Oauth2JwtBearer {
+        if refresh.native.is_none() && bundle.kind != ConnectorOAuthKind::Oauth2JwtBearer {
             form.push((
                 "client_id",
                 self.resolve_refresh_secret(&refresh.client_id_ref).await?,
@@ -155,10 +155,19 @@ impl OAuthManager {
         // Refresh grants read from the response ROOT even when the initial
         // grant lived under a dot-path: providers that nest the first grant
         // (Slack `authed_user`) return refreshed tokens top-level.
-        match self
-            .token_grant(&refresh.token_url, &form, delimiter, "", refresh.body)
+        let result = if let Some(client) = &refresh.native {
+            self.resource_grant(
+                &refresh.token_url,
+                client,
+                form,
+                bundle.scope.as_deref().unwrap_or(""),
+            )
             .await
-        {
+        } else {
+            self.token_grant(&refresh.token_url, &form, delimiter, "", refresh.body)
+                .await
+        };
+        match result {
             Ok(grant) => {
                 let new_bundle = ConnectorOAuthBundle {
                     v: bundle.v,
@@ -265,7 +274,11 @@ impl OAuthManager {
         // swept. Static-token bundles have no expiry, so they never enter
         // the due set at all.
         let mut due = Vec::new();
-        for kind in [OAuthSubjectKind::Connector, OAuthSubjectKind::UserConnector] {
+        for kind in [
+            OAuthSubjectKind::Connector,
+            OAuthSubjectKind::UserConnector,
+            OAuthSubjectKind::Mcp,
+        ] {
             due.extend(
                 self.meta
                     .list_oauth_credentials_due_for_refresh(
@@ -431,15 +444,17 @@ impl OAuthManager {
             // A flight-mate (or another replica) already refreshed.
             return self.token_from_row(&current).await;
         }
-        // Cross-replica politeness only; failure to claim does not block an
-        // inline refresh — the CAS arbitrates.
-        let _ = self
+        let claim = self
             .meta
             .claim_oauth_refresh(key, now, now + CLAIM_TTL)
             .await;
+        if key.subject_kind == OAuthSubjectKind::Mcp && !claim? {
+            return Err(OAuthServiceError::Busy);
+        }
         match self.refresh_credential(&current).await {
             Ok(RefreshOutcome::Row(fresh)) => self.token_from_row(&fresh).await,
             Ok(RefreshOutcome::Broken) => Err(OAuthServiceError::Disconnected),
+            Err(error) if key.subject_kind == OAuthSubjectKind::Mcp => Err(error),
             Err(error) => {
                 tracing::warn!(
                     provider = %key.provider,
@@ -523,6 +538,7 @@ mod tests {
                     .with_timezone(&chrono::Utc)
             }),
             refresh: Some(ConnectorOAuthRefreshSpec {
+                native: None,
                 token_url: "https://x/token".into(),
                 client_id_ref: "a".into(),
                 client_secret_ref: "b".into(),

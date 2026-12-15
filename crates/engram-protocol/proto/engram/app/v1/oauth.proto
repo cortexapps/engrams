@@ -6,6 +6,9 @@ package engram.app.v1;
 // The orchestrator authenticates users and supplies their opaque subject id;
 // the coordinator owns provider drivers, encrypted storage, and lifecycle.
 service OAuthCredentialService {
+  rpc BeginMcpConsent(BeginMcpConsentRequest) returns (BeginMcpConsentResponse);
+  rpc CompleteMcpConsent(CompleteMcpConsentRequest) returns (CompleteMcpConsentResponse);
+
   // Fetch public metadata without sending any stored credentials.
   rpc DiscoverMcpAuthorization(DiscoverMcpAuthorizationRequest) returns (DiscoverMcpAuthorizationResponse);
   rpc BeginFlow(BeginFlowRequest) returns (BeginFlowResponse);
@@ -296,4 +299,35 @@ message DiscoverMcpAuthorizationResponse {
   repeated string grants = 9;
   repeated string client_auth_methods = 10;
   repeated string scopes = 11;
+}
+
+message BeginMcpConsentRequest {
+  string endpoint = 1;
+  string issuer = 2;
+  string redirect_uri = 3;
+  string client_metadata_url = 4;
+  string registered_client_id = 5;
+  repeated string scopes = 6;
+  string revision = 7;
+  string provider = 8;
+  bool allow_registration = 9;
+}
+
+message BeginMcpConsentResponse {
+  string state = 1;
+  string authorize_url = 2;
+  bytes sealed_flow = 3;
+  string resource = 4;
+  string client_id = 5;
+}
+
+message CompleteMcpConsentRequest {
+  string state = 1;
+  bytes sealed_flow = 2;
+  string code = 3;
+  string issuer = 4;
+}
+
+message CompleteMcpConsentResponse {
+  string revision = 1;
 }

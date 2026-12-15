@@ -3,6 +3,7 @@ pub mod integration_ops;
 pub mod integrations;
 pub mod oauth;
 pub mod oauth_client_credentials;
+pub(crate) mod oauth_consent;
 pub(crate) mod oauth_metadata;
 pub mod oauth_redirect;
 pub mod oauth_refresh;
@@ -167,6 +168,33 @@ pub(crate) async fn mint_inject_header(
             connection_id,
             provider,
         } => (connection_id, provider),
+        CredentialMintSource::OauthBinding {
+            revision,
+            provider,
+            endpoint,
+        } => {
+            if *purpose != CredentialPurpose::api() {
+                return Err("Invalid OAuth purpose".into());
+            }
+            let oauth = &state.providers.oauth;
+            let token = oauth
+                .bound_token(provider, revision, endpoint)
+                .await
+                .map_err(|_| "MCP authorization unavailable".to_string())?;
+            let now = state.services.clock.now_utc();
+            let lease = now + chrono::Duration::minutes(5);
+            let until = token.expires_at.map_or(lease, |expires| expires.min(lease));
+            if until <= now {
+                return Err("MCP authorization expired".into());
+            }
+            return Ok((
+                engram_core::traits::InjectHeader {
+                    name: String::new(),
+                    value: token.secret,
+                },
+                until,
+            ));
+        }
         // ADR 0106 addendum: connector OAuth — resolve the sealed, refreshed
         // access token. The raw token is the inject value; the entry's own
         // header template renders around it.
@@ -585,6 +613,7 @@ impl<'a> MintBatch<'a> {
             }
             CredentialMintSource::Connection { .. }
             | CredentialMintSource::OauthConnector { .. }
+            | CredentialMintSource::OauthBinding { .. }
             | CredentialMintSource::OauthUser { .. }
             | CredentialMintSource::Federated { .. } => {
                 (inj.header_name.clone(), inj.header_template.clone())

@@ -281,6 +281,40 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         }))
     }
 
+    async fn begin_mcp_consent(
+        &self,
+        req: Request<app::BeginMcpConsentRequest>,
+    ) -> Result<Response<app::BeginMcpConsentResponse>, Status> {
+        self.auth.check(&req)?;
+        if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1") {
+            return Err(Status::failed_precondition("MCP is unavailable"));
+        }
+        self.state
+            .providers
+            .oauth
+            .begin_mcp_consent(req.into_inner())
+            .await
+            .map(Response::new)
+            .ok_or_else(|| Status::failed_precondition("MCP authorization failed"))
+    }
+
+    async fn complete_mcp_consent(
+        &self,
+        req: Request<app::CompleteMcpConsentRequest>,
+    ) -> Result<Response<app::CompleteMcpConsentResponse>, Status> {
+        self.auth.check(&req)?;
+        if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1") {
+            return Err(Status::failed_precondition("MCP is unavailable"));
+        }
+        self.state
+            .providers
+            .oauth
+            .complete_mcp_consent(req.into_inner())
+            .await
+            .map(Response::new)
+            .ok_or_else(|| Status::failed_precondition("MCP authorization failed"))
+    }
+
     async fn discover_mcp_authorization(
         &self,
         req: Request<app::DiscoverMcpAuthorizationRequest>,

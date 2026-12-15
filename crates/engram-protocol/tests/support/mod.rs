@@ -117,6 +117,15 @@ pub fn credential_mint_source() -> impl Strategy<Value = CredentialMintSource> {
                     },
                 )
                 .boxed(),
+            CredentialMintSource::OauthBinding { .. } => (s(), s(), s())
+                .prop_map(
+                    |(revision, provider, endpoint)| CredentialMintSource::OauthBinding {
+                        revision,
+                        provider,
+                        endpoint,
+                    },
+                )
+                .boxed(),
             CredentialMintSource::Federated { .. } => (s(), s())
                 .prop_map(
                     |(connection_id, provider)| CredentialMintSource::Federated {
@@ -140,6 +149,11 @@ pub fn credential_mint_source() -> impl Strategy<Value = CredentialMintSource> {
             user_id: String::new(),
             connection_id: String::new(),
             provider: String::new(),
+        }),
+        shapes(CredentialMintSource::OauthBinding {
+            revision: String::new(),
+            provider: String::new(),
+            endpoint: String::new()
         }),
         shapes(CredentialMintSource::Federated {
             connection_id: String::new(),

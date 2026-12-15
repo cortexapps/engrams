@@ -252,6 +252,7 @@ async fn refresh_route_refreshes_an_expired_bundle_against_the_provider() {
             obtained_at: now - chrono::Duration::hours(24),
             expires_at: Some(now - chrono::Duration::hours(1)),
             refresh: Some(ConnectorOAuthRefreshSpec {
+                native: None,
                 token_url: format!("http://127.0.0.1:{}/oauth/token", addr.port()),
                 client_id_ref: "linear.client_id".into(),
                 client_secret_ref: "linear.client_secret".into(),

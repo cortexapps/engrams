@@ -197,6 +197,12 @@ pub enum CredentialMintSource {
         connection_id: String,
         provider: String,
     },
+    /// A resource-bound OAuth authorization. A replacement has a new revision.
+    OauthBinding {
+        revision: String,
+        provider: String,
+        endpoint: String,
+    },
 }
 
 impl CredentialMintSource {
@@ -207,7 +213,7 @@ impl CredentialMintSource {
     /// resolve it again, so the last token stays in use after that.
     pub fn expiry_is_hard(&self) -> bool {
         match self {
-            Self::Connection { .. } | Self::Federated { .. } => true,
+            Self::Connection { .. } | Self::Federated { .. } | Self::OauthBinding { .. } => true,
             Self::OauthConnector { .. } | Self::OauthUser { .. } => false,
         }
     }
@@ -363,10 +369,27 @@ impl IntegrationPolicy {
     }
 
     pub fn validate_mcp(&self) -> Result<(), &'static str> {
-        if self.injects.iter().any(|i| !i.mcp_tool.is_empty()) {
+        if self.injects.iter().any(|i| {
+            !i.mcp_tool.is_empty()
+                || matches!(
+                    i.mint_source,
+                    Some(CredentialMintSource::OauthBinding { .. })
+                )
+        }) {
             return Err("MCP credentials belong in mcp_injects");
         }
         for i in &self.mcp_injects {
+            if let Some(CredentialMintSource::OauthBinding { endpoint, .. }) = &i.mint_source {
+                let ([host], [path]) = (i.hosts.as_slice(), i.path_globs.as_slice()) else {
+                    return Err("A binding needs one endpoint");
+                };
+                if format!("https://{host}{path}") != *endpoint
+                    || !i.header_name.eq_ignore_ascii_case("authorization")
+                    || i.header_template != "Bearer {}"
+                {
+                    return Err("Invalid binding target");
+                }
+            }
             if i.mcp_tool.is_empty()
                 // The coordinator renders the provider header when it mints a connection token.
                 || (i.header_name.trim().is_empty() && !matches!(i.mint_source,Some(CredentialMintSource::Connection { .. })))
@@ -438,6 +461,28 @@ pub fn merge_harness_egress(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oauth_binding_requires_the_original_mcp_endpoint() {
+        let mut policy = IntegrationPolicy::parse(
+            r#"{"mcp_injects":[{
+              "hosts":["service.example"],"methods":["POST"],"path_globs":["/mcp?a=b"],
+              "mcp_tool":"find","header_name":"Authorization","header_template":"Bearer {}",
+              "mint_source":{"oauth_binding":{"provider":"docs","revision":"r","endpoint":"https://service.example/mcp?a=b"}}
+            }]}"#,
+        ).unwrap().unwrap();
+        policy.validate_mcp().unwrap();
+        assert!(policy.mcp_injects[0]
+            .mint_source
+            .as_ref()
+            .unwrap()
+            .expiry_is_hard());
+        policy.mcp_injects[0].path_globs = vec!["/mcp".into()];
+        assert!(policy.validate_mcp().is_err());
+        policy.mcp_injects[0].mcp_tool.clear();
+        policy.injects.append(&mut policy.mcp_injects);
+        assert!(policy.validate_mcp().is_err());
+    }
+
     #[test]
     fn previous_reader_cannot_widen_mcp_to_an_http_inject() {
         #[derive(serde::Deserialize)]
