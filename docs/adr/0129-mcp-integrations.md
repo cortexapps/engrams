@@ -13,6 +13,13 @@ credentials), **ADR 0127** (generic federated credentials), and **ADR 0128**
 
 ## Summary
 
+This decision defines MCP operations, tool grants, transport enforcement
+and harness configuration. [ADR 0130](0130-integration-identity-and-native-mcp-authorization.md)
+defines identity selection, endpoint credentials, OAuth discovery and
+registration, consent, machine access, refresh and revocation. Apply both
+decisions to the same connection. Selecting a surface cannot change the
+upstream identity.
+
 Engrams will support Model Context Protocol (MCP) servers as a first-class
 surface inside the existing connector and integration-power model. Both remote
 Streamable HTTP MCP servers (authenticated or public no-auth) and local stdio
@@ -115,18 +122,15 @@ Engrams already has the right primitives:
   egress proxy.
 - **Non-admin custom connector authoring.** Creating or editing custom MCP
   connectors stays admin-only (`upsertConnector`), matching all other custom
-  connectors. Non-admin members continue to supply personal credentials under
-  `Settings -> Credentials` (ADR 0115) for connectors declaring
-  `userCredential`.
+  connectors. Members can authorize their own accounts under ADR 0130.
 - **MCP resources, prompts, sampling, and elicitation in v1.** The egress proxy
   denies `resources/*`, `prompts/*`, `logging/*`, and unknown JSON-RPC methods
   fail-closed in v1. The match-shape design leaves room to add `mcpResource` or
   `mcpPrompt` later.
 - **Legacy HTTP+SSE (2024-11-05) transport.** Remote HTTP MCP targets MCP
   Streamable HTTP (single endpoint path).
-- **MCP dynamic client registration (RFC 7591 / RFC 9728).** OAuth-protected
-  MCP servers use the existing `oauth` facet (ADR 0106 / ADR 0115). Automatic
-  metadata discovery and DCR are a future extension of `OauthFacet`.
+- **Guest OAuth flows.** The control plane handles remote authorization
+  under ADR 0130. The guest needs only the server descriptor.
 - **Interactive per-tool write approval gates.** Integrations enforce authority
   through profile power grants, matching REST, GraphQL, and CLI integrations.
 
@@ -150,12 +154,12 @@ export type Credential =
   | NoneCredential;
 ```
 
-- `connectorStatus()` returns `"connected"` as soon as required `settings` are
-  complete (no secret or OAuth row is needed).
-- A `source: "none"` connector cannot declare `oauth` or `userCredential`.
-- At policy compile time, `source: "none"` emits entries in `policy.gates` (§3).
-  The proxy intercepts these hosts directly. The compiler must not also open
-  them through the general network allowlist.
+- A public endpoint requires its settings and no credential binding.
+  Reject credential material for that endpoint. Keep authenticated API
+  endpoints on the same connector separate.
+- Compile public HTTP MCP operations into `policy.gates` (§3). The proxy
+  intercepts these hosts directly. The compiler must not also open them
+  through the general network allowlist. Local stdio alone needs no gate.
 
 #### B. Third `Operation.match` shape: `McpToolMatch`
 
@@ -210,7 +214,7 @@ export type McpFacet =
       command: string;
       args?: string[];
       /** Binary provenance, reusing ADR 0058. */
-      binSource: "bundled" | "uploaded" | "image" | "npx";
+      binSource: "bundled" | "uploaded" | "image";
       /** Required when binSource === "uploaded" (mount_catalog bundle name). */
       bundle?: string;
       /** Harmless placeholder env values satisfying local auth gates; proxy overwrites on egress. */
@@ -234,7 +238,7 @@ Parse invariants in `parseConnector()` (admin-trust boundary):
   only if `binSource === "uploaded"`, and rejects `dummyEnv`/`env` keys that
   collide with reserved harness environment variables (`ENGRAM_*`, `CODEX_*`,
   `ANTHROPIC_*`, `OPENAI_*`).
-- A `transport: "stdio"` connector with `credential.source !== "none"` must
+- A stdio connector that requires authenticated outbound access must
   declare at least one HTTP/GraphQL operation (its outbound HTTPS calls are
   what the egress proxy authenticates and gates). A `source: "none"` stdio
   connector may declare `hosts: []` and one or more symbolic powers (or
@@ -242,42 +246,33 @@ Parse invariants in `parseConnector()` (admin-trust boundary):
 
 ### 2. Profile surface selection and `integrations` skill mounting
 
-Extend `ProfileIntegrationGrant` in `orchestrator/src/db/schema.ts` (stored in
-JSONB — **zero database migration**, riding `task.launch_policy`,
-`task_session`, and `integrationSnapshotHash` identically to `credentialScope`
-in ADR 0115):
-
-```ts
-export interface ProfileIntegrationGrant {
-  connectionId: string;
-  operation: string;
-  resourceConstraints: string[];
-  credentialScope?: "org" | "user";
-  /** Agent surface when a connector supports both CLI/HTTP and MCP. */
-  surface?: "cli" | "mcp" | "both";
-}
-```
+Store `surface?: "cli" | "mcp" | "both"` on each profile integration
+grant in JSONB. Carry the selection through the launch policy, session
+and snapshot hash. ADR 0130 defines the separate identity selection and
+the interpretation of legacy `credentialScope` values.
 
 #### Validation and defaults
 
 - All grants for one connection in a profile must carry the same `surface`.
 - `"mcp"` or `"both"` requires `connector.mcp` to be defined.
-- `"cli"` or `"both"` requires the connector to declare REST/GraphQL operations
-  or `connector.cli`.
-- When `surface` is omitted:
-  - Connectors that declare only `mcp` (no `cli`, no REST/GraphQL ops) default
-    to `"mcp"`.
-  - Dual-surface connectors default to `"cli"`. Existing profiles experience
-    zero behavior change.
+- `"cli"` or `"both"` requires a CLI surface. Outbound API operations
+  for a stdio server alone do not establish a CLI surface.
+- Default to MCP when it is the only surface. Default to CLI for a
+  dual-surface connection. Reject powers unavailable on the selection.
 
 #### Compilation and `integrations-cli` skill interaction
 
+Resolve each connection once using ADR 0130. Select operations by their
+declared surfaces and target endpoints. Derive all columns below from
+that plan. CLI-backed MCP operations still require tool enforcement even
+when the harness receives no native MCP server.
+
 | Effective surface | Egress policy compiled | `ENGRAM_CLI_INTEGRATIONS` & `integrations` skill | `ENGRAM_MCP_SERVERS` |
 | --- | --- | --- | --- |
-| `"cli"` | REST + GraphQL ops only | Included (mounts `integrations-cli` if `cli` facet exists) | Omitted |
+| `"cli"` | CLI operations, including explicitly declared MCP tools | Included (mounts `integrations-cli` if `cli` facet exists) | Omitted |
 | `"mcp"` (HTTP) | `mcpTool` ops + MCP host/endpoint only (raw API stays closed) | Omitted (`integrations-cli` bundle and `integrations` skill do **not** mount) | Included |
 | `"mcp"` (stdio) | Connector REST/GraphQL ops (for the stdio subprocess's outbound HTTPS) | Omitted (`integrations` skill stays un-wired even if a `bundled` stdio binary mounts `integrations-cli`, because `mount.json` gates the skill on `requires_env: "ENGRAM_CLI_INTEGRATIONS"`) | Included (+ `dummyEnv` + bundle) |
-| `"both"` | REST + GraphQL + `mcpTool` ops | Included, annotated with `mcpServer` (and `mcpDoc`) | Included |
+| `"both"` | Union of selected CLI and MCP operations | Included, annotated with `mcpServer` (and `mcpDoc`) | Included |
 
 When a provider is compiled in `"both"` mode, its `ENGRAM_CLI_INTEGRATIONS`
 entry carries `mcpServer: "<provider>"` (and optional `mcpDoc`). The
@@ -501,8 +496,7 @@ same stable JSON schema and needs no coordinator change.
 
 - **Admin-only custom connector authoring (`CustomConnectorModal` + `upsertConnector`)**:
   - Form mode and JSON Import gain:
-    - Credential mode `No auth` (`credential: { source: "none" }`) alongside
-      bearer/header secrets, OAuth, and user-scoped PAT/OAuth.
+    - Endpoint authentication options from ADR 0130, including public access.
     - An **MCP** section (`HTTP` endpoint URL, or `stdio` command/args,
       `binSource`, inline binary upload for `uploaded`, and `dummyEnv`).
     - Operation row kind `MCP tool` alongside `REST` and `GraphQL`, supporting
@@ -525,7 +519,7 @@ same stable JSON schema and needs no coordinator change.
   - MCP-only connectors display their powers identically to every other
     connector.
   - Dual-surface connectors display a `Surface: CLI | MCP | Both` control
-    beside `Credential scope: Org | User`.
+    beside the identity options defined in ADR 0130.
   - Session Overview reuses the existing integration provenance surface to list
     active MCP connections and granted powers.
 
@@ -543,18 +537,14 @@ and are explicit:
 
 Additional security notes:
 
-- **No OAuth discovery hijack on proxy-authenticated HTTP MCP**: because the
-  egress proxy injects `Authorization` before the request reaches upstream, a
-  connected server responds `200 OK` and never triggers interactive MCP OAuth
-  discovery inside the guest. If a credential expires or is revoked, the proxy
-  refreshes it host-side or returns `503 CredentialUnavailable`, and Settings ->
-  Integrations surfaces `needs_reconnect`.
+- **Guest metadata probes** can occur even when authentication succeeds.
+  Keep discovery URLs outside the MCP tool grant. If the host cannot
+  obtain the required credential, return `503 CredentialUnavailable`.
+  Never send an unauthenticated request as a fallback.
 - **Glob trust boundary**: `*`-globs on `mcpTool` are an explicit admin opt-in.
   Built-in connectors and **Discover tools** pin exact tool names.
-- **`binSource: "npx"`**: runtime package fetch inside the guest succeeds only
-  if the profile's network allowlist permits the package registry; under
-  default-deny networking it fails closed. Prefer `bundled`, `uploaded`, or
-  `image` for locked-down profiles.
+- **Stdio provenance** is limited to the image, a bundle or an approved
+  upload. Runtime package installation is unavailable.
 
 ## Alternatives Considered
 
@@ -626,9 +616,9 @@ connectors and integration powers.
   Remove the temporary refusal only when both HTTP paths enforce the rules
   and the host verifies the daemon protocol.
 
-- **Zero database migrations** in Phase 1–3 (`ProfileIntegrationGrant.surface`
-  lives in JSONB; `Connector` configs live in JSONB; `IntegrationPolicy` lives
-  in JSON).
+- The surface and tool fields fit in existing JSON. ADR 0130 requires
+  additive storage for identity bindings and client registrations.
+  Its reader and rollback requirements also apply to combined launches.
 - **JSON forward/backward compatibility**: every new field on
   `IntegrationPolicy`, `IntegrationInject`, and `IntegrationObserve`
   (`gates`, `mcp_tool`, `success_no_mcp_error`) carries `#[serde(default)]` and
@@ -645,6 +635,16 @@ connectors and integration powers.
   when a session has at least one active MCP server.
 
 ## Phasing
+
+Keep the harness probe, policy contracts and proxy enforcement as the
+first three changes. Introduce ADR 0130 before the connector rewrite.
+Then deliver endpoint and surface definitions, binding storage and the
+shared launch resolver in that order. Rebase the harness consumers on
+the resolved descriptors. Add OAuth metadata and client registration,
+then consent and machine access, before publishing the authoring UI.
+Extend the shared VM tests before activating built-in connectors.
+The phases below group the work by responsibility.
+
 
 ### Phase 0 — Harness spike (pre-code gate)
 
@@ -701,7 +701,13 @@ Record spike findings in this ADR before starting Phase 2.
   tools button) and profile editor (`Surface: CLI | MCP | Both` control).
 - Adopt the `mcp` facet on a split-coverage built-in connector (Datadog
   `profiling:read` alongside `pup` via `"both"`) and one dual-surface
-  connector (for example, Linear), then flip this ADR to `Accepted`.
+  connector (for example, Linear). Record the rollout checks below before
+  accepting this decision. Track identity acceptance separately in ADR 0130.
+
+## Implementation evidence before the identity rewrite
+
+The following results describe the initial implementation. Repeat affected
+checks after the shared resolver replaces the original compiler.
 
 ### Phase 0 results — pinned client probe
 
