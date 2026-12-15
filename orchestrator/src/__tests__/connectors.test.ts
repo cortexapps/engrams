@@ -903,7 +903,7 @@ describe("on-disk registry", () => {
     // emits one inject per header (DD-API-KEY + DD-APPLICATION-KEY) gated to that
     // op's path — so assert on the unique header/secret SET, not the entry count.
     const headers = [...new Set(policy.injects.map((i) => i.header_name))].sort();
-    expect(headers).toEqual(["DD-API-KEY", "DD-APPLICATION-KEY", "DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(headers).toEqual(["DD-API-KEY", "DD-APPLICATION-KEY"]);
     const refs = [...new Set(policy.injects.map((i) => i.secret_ref))].sort();
     expect(refs).toEqual(["datadog-api-key", "datadog-app-key"]);
     const apiHeaders = new Set(
@@ -917,7 +917,7 @@ describe("on-disk registry", () => {
         .filter((i) => i.hosts.includes("mcp.datadoghq.com"))
         .map((i) => i.header_name),
     );
-    expect([...mcpHeaders].sort()).toEqual(["DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(mcpHeaders.size).toBe(0);
   });
 
   test("the shipped datadog powers authorize span aggregation and only the profiling MCP toolset", () => {
@@ -929,8 +929,17 @@ describe("on-disk registry", () => {
     ).toBe(true);
 
     const profiling = compileIntegrationPolicy(["datadog:profiling:read"]);
-    const mcp = profiling.injects.filter((i) => i.hosts.includes("mcp.datadoghq.com"));
-    expect([...new Set(mcp.map((i) => i.header_name))].sort()).toEqual(["DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(profiling.injects).toEqual([]);
+    const mcp = (profiling.mcp_injects ?? []).filter((i) => i.hosts.includes("mcp.datadoghq.com"));
+    const tools = [
+      "get_profiling_profile_types", "get_profiling_services", "get_profiling_runtime_ids",
+      "get_profiling_service_insights", "explore_profiling_flame_graph", "explore_profiling_call_graph",
+      "explore_profiling_timeline", "get_profiling_timeseries", "get_profiling_tag_names",
+      "get_profiling_tag_values", "get_profiling_fields", "get_profiling_field_values",
+    ];
+    expect(mcp.map(i => `${i.mcp_tool}/${i.header_name}`).sort()).toEqual(
+      tools.flatMap(tool => [`${tool}/DD_API_KEY`, `${tool}/DD_APPLICATION_KEY`]).sort(),
+    );
     expect(mcp.every((i) => i.methods.includes("POST"))).toBe(true);
     expect(mcp.every((i) => i.path_globs[0] === "/api/unstable/mcp-server/mcp?toolsets=profiling")).toBe(true);
   });
@@ -1089,7 +1098,6 @@ describe("loadRegistry", () => {
     operations: [{ grants: ["issues:read"], match: { method: "GET", path: "/api/0/projects/*/issues/" } }],
   };
   const source = (rows: Array<{ provider: string; config: unknown }>) => ({ list: async () => rows });
-
 
   test("merges custom connectors with the built-in seeds", async () => {
     const reg = await loadRegistry(source([{ provider: "customco", config: customRaw }]));

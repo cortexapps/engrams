@@ -239,6 +239,9 @@ test("a saved OAuth target can await review without granting any tools", () => {
 test("built-in tools stay on their endpoint and respect the connection surface", () => {
   const registry = connectorRegistry();
   for (const surface of ["cli", "mcp", "both"] as const) {
+    const dd = [{ ...grant, provider: "datadog", operation: "profiling:read", surface }];
+    expect(policyFor(dd, registry).mcp_injects).toHaveLength(24);
+    expect(serversFor(dd, registry).servers).toHaveLength(surface === "cli" ? 0 : 1);
     const linear = [{ ...grant, provider: "linear", operation: "issues:read", surface }];
     if (surface !== "cli") {
       expect(() => policyFor(linear, registry)).toThrow("Connect");
