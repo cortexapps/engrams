@@ -337,3 +337,19 @@ Migration 0106 reserves a client registration for two minutes. First consent
 uses a 30-second RPC deadline. Only the current reservation can publish a
 client ID. A process failure after issuer registration and before publication
 can still leave an unused client at the issuer.
+
+### Destination approval and renewal
+
+Migration 0107 stores one approved OAuth destination per connector target.
+An administrator reviews the resource, issuer and authorization, token,
+registration and revocation URLs before the first grant. A changed URL
+requires a new review. A stale review cannot replace a later approval.
+The coordinator compares fresh metadata with the approved destination
+before registration or a grant. The callback checks the approval again.
+Existing grants retain the endpoints sealed into their original revision.
+
+Consent reserves the account before contacting the issuer. A disconnect
+invalidates the reservation, even while registration is in progress.
+The refresh scanner advances past an ineligible page. An explicit issuer
+failure releases the matching version and lease deadline. An interrupted
+exchange retains the lease until it expires.

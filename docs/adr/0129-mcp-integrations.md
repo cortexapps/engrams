@@ -895,3 +895,19 @@ The two VM tests destroy the source sandbox, restore into a new one and
 register the policy for its egress identity. They exercise transport and
 authorization. The fixture supplies the registration directly. It does not
 exercise the coordinator or a live model. VZ can use its disk fallback.
+
+### Connector reads and streaming lists
+
+Only built-in definitions are cached across operations. A fresh launch
+reads custom definitions from the database. A failed read stops planning.
+Restored sessions retain their recorded policy.
+
+The proxy inspects restricted tool lists for up to 30 seconds. HTTP/1.1
+and HTTP/2 use one decoder. A complete matching SSE reply ends the list
+even when the server keeps the stream open. The byte limit still applies
+to the full list, including events that precede the reply.
+
+The profile editor shows CLI and MCP account status separately. A new
+grant defaults to MCP when the provider uses native consent and the CLI
+account is absent. Existing grants retain their surface. The catalog
+identifies HTTP servers that need a tool grant when Both is selected.
