@@ -411,6 +411,10 @@ fn api_error_from_op_failure(msg: &str) -> ApiError {
     }
 }
 
+/// Concurrent requests share the retry budget until the operation finishes.
+/// A capacity dequeue is a new wake and can race the previous op's completion.
+pub(crate) const RESUME_KEY: &str = "wake";
+
 /// ADR 0079: the shared resume entry point — enqueue the resume verb
 /// (it queues BEHIND any in-flight op for the session: ordering by log,
 /// not poll) and observe the row for up to [`OP_OBSERVE_TIMEOUT`].
@@ -429,14 +433,24 @@ pub(crate) async fn enqueue_and_observe_resume_for(
     timeout: Duration,
 ) -> Result<ObservedResume, ApiError> {
     use engram_core::types::session_op::{EnqueueOutcome, OpKind};
-    let outcome =
-        crate::session_ops::enqueue(state, id, OpKind::Resume, serde_json::json!({}), None)
-            .await
-            .map_err(|e| ApiError::Internal(format!("resume enqueue failed: {e}")))?;
+    let outcome = crate::session_ops::enqueue(
+        state,
+        id,
+        OpKind::Resume,
+        serde_json::json!({}),
+        Some(RESUME_KEY),
+    )
+    .await
+    .map_err(|e| ApiError::Internal(format!("resume enqueue failed: {e}")))?;
     let op_id = match outcome {
         EnqueueOutcome::Claimed(op) | EnqueueOutcome::Queued(op) => Some(op.id),
-        // Key-less enqueues never dedup; defensive arm only.
-        EnqueueOutcome::Duplicate => None,
+        EnqueueOutcome::Duplicate => state
+            .services
+            .meta
+            .op_latest_for_kind(id, OpKind::Resume)
+            .await?
+            .filter(|op| op.idempotency_key.as_deref() == Some(RESUME_KEY))
+            .map(|op| op.id),
     };
     observe_resume_op(state, id, op_id, timeout).await
 }
@@ -2245,6 +2259,18 @@ mod evicting_gate_tests {
         assert!(
             err.to_string().contains("in flight"),
             "fallback must be the honest retryable in-flight 409, got: {err}",
+        );
+        let second = enqueue_and_observe_resume_for(&state, id, Duration::ZERO)
+            .await
+            .expect_err("another observer must wait on the same resume");
+        assert_eq!(second.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            mini.ops
+                .all()
+                .iter()
+                .filter(|o| o.kind == engram_core::types::session_op::OpKind::Resume)
+                .count(),
+            1
         );
         // The session must be untouched — in particular NOT resumed
         // and NOT transitioned.

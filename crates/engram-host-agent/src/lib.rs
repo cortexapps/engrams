@@ -338,13 +338,7 @@ impl HostAgent {
                 arc.reconcile_volumes().await;
                 arc
             };
-            // ADR 0084 P1b: the capture-job executor + durable-record
-            // registry. `pooled` (a `SandboxBackend`) is the executor's
-            // engine, unchanged — still `PooledBackend::
-            // build_base_snapshot` under the hood; this layer adds
-            // durable per-job records (surviving a host-agent restart)
-            // and a live-sandbox registry that replaces the retired
-            // `PooledBackend::is_base_capture` reaper exemption.
+            // The job registry keeps live capture VMs out of the reaper.
             // Unconditional (no chunk-store/diff-checkpoint gate like
             // checkpointing has): a job record's persistence doesn't
             // depend on any optional subsystem.

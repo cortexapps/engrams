@@ -67,7 +67,10 @@ async fn create_list_destroy_round_trip() {
 
     // create
     let id = SandboxId::new();
-    backend.create(id, spec).await.expect("create");
+    backend
+        .boot(id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // list reflects the new sandbox
     let listed = backend.list().await.expect("list");
@@ -155,7 +158,7 @@ async fn init_exit_fails_ready_with_kernel_panic() {
     let backend = FirecrackerBackend::new(work.path(), cfg);
     let id = SandboxId::new();
     backend
-        .create(
+        .boot(
             id,
             SandboxSpec {
                 image: "init-exit-fixture".into(),
@@ -174,6 +177,7 @@ async fn init_exit_fails_ready_with_kernel_panic() {
                 swap_source: None,
                 swap_manifest: None,
             },
+            engram_core::BootPurpose::Session,
         )
         .await
         .expect("boot exit fixture");

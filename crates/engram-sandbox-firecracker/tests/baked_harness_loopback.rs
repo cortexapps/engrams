@@ -163,7 +163,7 @@ async fn baked_noop_harness_emits_run_started() {
     };
     let sandbox_id = SandboxId::new();
     backend
-        .create(sandbox_id, spec)
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create sandbox");
 

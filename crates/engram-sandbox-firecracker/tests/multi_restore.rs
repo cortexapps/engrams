@@ -30,10 +30,10 @@
 //!
 //! ```sh
 //! eval "$(bash crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh)"
-//! cargo test -p engram-sandbox-firecracker --test multi_restore -- --ignored --nocapture
+//! cargo test -p engram-sandbox-firecracker --features agentless-tests --test multi_restore -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 
@@ -91,7 +91,7 @@ async fn serial_restore_from_one_canonical_n_times() {
     // Step 1: Create source + let it settle + snapshot + destroy.
     let source_id = SandboxId::new();
     backend
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create source");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -116,7 +116,7 @@ async fn serial_restore_from_one_canonical_n_times() {
     for i in 0..N {
         let id = SandboxId::new();
         backend
-            .restore(id, metadata.clone(), common::disks(&local_rootfs))
+            .restore_agentless(id, metadata.clone(), common::disks(&local_rootfs))
             .await
             .unwrap_or_else(|e| panic!("restore iter {i}: {e}"));
         assert!(
@@ -193,7 +193,7 @@ async fn concurrent_restores_from_one_snapshot_rekey_vsock() {
 
     let source_id = SandboxId::new();
     backend
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create source");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -207,7 +207,7 @@ async fn concurrent_restores_from_one_snapshot_rekey_vsock() {
     for i in 0..N {
         let id = SandboxId::new();
         backend
-            .restore(id, metadata.clone(), common::disks(&local_rootfs))
+            .restore_agentless(id, metadata.clone(), common::disks(&local_rootfs))
             .await
             .unwrap_or_else(|e| panic!("concurrent restore {i}: {e}"));
         ids.push(id);
@@ -306,7 +306,7 @@ async fn overlapping_restores_from_one_base_dont_collide_on_rootfs_symlink() {
 
     let source_id = SandboxId::new();
     backend
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create source");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -324,11 +324,7 @@ async fn overlapping_restores_from_one_base_dont_collide_on_rootfs_symlink() {
         let disks = common::disks(&local_rootfs);
         let id = SandboxId::new();
         handles.push(tokio::spawn(async move {
-            (
-                i,
-                id,
-                SandboxBackend::restore(b.as_ref(), id, md, disks).await,
-            )
+            (i, id, b.restore_agentless(id, md, disks).await)
         }));
     }
     let mut ids = Vec::new();

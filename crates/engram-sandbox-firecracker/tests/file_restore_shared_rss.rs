@@ -169,7 +169,10 @@ async fn file_backend_base_create_shares_residency_memfile() {
         swap_manifest: None,
     };
     let source = SandboxId::new();
-    backend.create(source, spec).await.expect("create");
+    backend
+        .boot(source, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     wait_for_fill(work.path(), &source).await;
     let metadata = match backend.snapshot(source).await {
         Ok(m) => m,

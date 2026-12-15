@@ -48,10 +48,7 @@ pub(crate) struct VmConfig {
     /// drives. Only entries with `sha256 = Some` attach (sentinels are
     /// skipped); attach order is `/dev/vdb`, `/dev/vdc`, …
     pub aux_ro_drives: Vec<AuxRoDrive>,
-    /// ADR 0112: per-residence sparse backing file for the guest's
-    /// ephemeral swap drive. Attached LAST (after the aux slots) as a
-    /// read-write virtio-blk image — the guest identifies it as the
-    /// only writable non-vda disk, same as FC. `None` = no swap.
+    /// The only writable non-root drive. Its contents travel with guest memory.
     pub swap_path: Option<std::path::PathBuf>,
     /// Directory the bundle payloads live in (`<sha>.squashfs`).
     pub bundle_dir: std::path::PathBuf,
@@ -87,36 +84,7 @@ impl VmConfig {
             rootfs_path: rootfs_path.into(),
             memory_mib,
             vcpus,
-            // Boot args tuned for fast VZ cold-boot. Mirrors what
-            // `apple/containerization` uses for its arm64 Linux
-            // guests:
-            //   - `console=hvc0` — kernel logs to virtio-console 0,
-            //     which we wire to host stderr.
-            //   - `tsc=reliable` — skip TSC calibration. Apple's
-            //     hypervisor exposes a stable timestamp counter; the
-            //     calibration loop wastes ~hundreds of ms.
-            //   - `panic=0` — kernel panic stops the VM (host
-            //     observes via vm-stopped event); no auto-reboot.
-            //   - `quiet` — suppresses non-critical kernel logs at
-            //     boot. Pair with a kernel built with
-            //     CONFIG_CONSOLE_LOGLEVEL_QUIET=4 for full silence.
-            //   - `init=/sbin/engram-init` — our minimal init shim
-            //     that mounts /proc /sys /dev, exports
-            //     ENGRAM_TRANSPORT, and exec's engram-agentd. The
-            //     bake injects this at /sbin/engram-init.
-            //   - `ip=dhcp` — Linux's IP_PNP path: kernel itself
-            //     brings up eth0 and DHCPs for an address against
-            //     VZ's NAT before userspace runs. The owned engram
-            //     kernel ships CONFIG_IP_PNP_DHCP=y so this is free.
-            //     Without it the rootfs would need iproute2 +
-            //     dhclient just to get on the network — `node:20-slim`
-            //     and the demo bakes carry neither, so the guest
-            //     was unreachable. The init shim still has to write
-            //     /etc/resolv.conf because IP_PNP doesn't touch the
-            //     userspace resolver.
-            kernel_cmdline: "console=hvc0 tsc=reliable panic=0 root=/dev/vda rw \
-                             quiet init=/sbin/engram-init ip=dhcp"
-                .into(),
+            kernel_cmdline: Self::kernel_args(None),
             aux_ro_drives: Vec::new(),
             swap_path: None,
             bundle_dir: std::path::PathBuf::new(),
@@ -139,23 +107,15 @@ impl VmConfig {
         self
     }
 
-    /// ADR 0096 D6: pass the host egress, DNS, and metadata-proxy ports
-    /// as `ENGRAM_EGRESS=<proxy>:<dns>:<metadata>` on the kernel cmdline. Env-form
-    /// (UPPERCASE=value) so the kernel hands it to PID 1's environment
-    /// (a dotted param would be swallowed as a module option); the init
-    /// shim reads it and installs the in-guest DNAT redirect. `None` is
-    /// a no-op.
-    pub fn with_egress_ports(mut self, ports: Option<(u16, u16, u16)>) -> Self {
+    /// Kernel DHCP brings up networking even on images without a DHCP client.
+    pub(crate) fn kernel_args(ports: Option<(u16, u16, u16)>) -> String {
+        let mut args = String::from("console=hvc0 tsc=reliable panic=0 root=/dev/vda rw quiet init=/sbin/engram-init ip=dhcp");
         if let Some((proxy, dns, metadata)) = ports {
-            self.kernel_cmdline
-                .push_str(&format!(" ENGRAM_EGRESS={proxy}:{dns}:{metadata}"));
+            args.push_str(&format!(" ENGRAM_EGRESS={proxy}:{dns}:{metadata}"));
         }
-        self
+        args
     }
 
-    /// ADR 0061: attach these skill bundles (resolved `AuxRoDrive`s) from
-    /// `bundle_dir`. Sentinels (`sha256 = None`) are skipped at attach.
-    /// ADR 0112: attach an ephemeral swap backing file.
     pub fn with_swap_path(mut self, path: Option<std::path::PathBuf>) -> Self {
         self.swap_path = path;
         self
@@ -298,6 +258,8 @@ mod vm_delegate {
 /// onto the queue — that's the only safe way to talk to a
 /// `VZVirtualMachine`, per Apple's contract.
 pub(crate) struct VzVm {
+    /// The warm snapshot must describe the arguments used at boot.
+    pub(crate) kernel_cmdline: String,
     vm: Retained<VZVirtualMachine>,
     queue: DispatchRetained<DispatchQueue>,
     /// ADR 0096 crash detection: set by the [`VmStopDelegate`] when the
@@ -406,6 +368,7 @@ impl VzVm {
         }
 
         Ok(Self {
+            kernel_cmdline: cfg.kernel_cmdline,
             vm,
             queue,
             dead,

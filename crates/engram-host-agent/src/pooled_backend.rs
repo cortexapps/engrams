@@ -2,7 +2,7 @@
 //! sandbox: its session disks, the image cache, the chunk store, the
 //! checkpoint chain, and the optional egress proxy. The inner backend
 //! (VZ or FC) only attaches the devices this layer provisions.
-use crate::session_disks::{Disks, SessionDiskPolicy};
+use crate::session_disks::{Disks, SessionDiskPolicy, SnapshotDisks};
 use engram_core::types::sandbox::SessionDisks;
 use engram_core::types::snapshot::{DiskRole, MIGRATION_DISK_BLOCK_BYTES};
 use engram_host_core::session_volumes::{Lineage, PendingCheckpoint, Source};
@@ -22,12 +22,12 @@ use engram_core::types::sandbox::{
     SessionFileSpec, SessionFileStream,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
-use engram_core::{SandboxError, SandboxId, SessionId};
+use engram_core::{BootPurpose, SandboxError, SandboxId, SessionId};
 use engram_fill::{Class, FillEngine};
 use tokio::fs;
 use tracing::Instrument as _;
 
-use crate::capture_lock::{CaptureGate, CaptureUser};
+use crate::capture_lock::CaptureGate;
 use crate::egress::HostEgress;
 use crate::image_cache::{CachedImage, ImageCache};
 
@@ -371,14 +371,6 @@ mod first_touch_tests {
     }
 }
 
-/// The sidecar's `trace_lineage_id`: the session whose traces this
-/// snapshot's restores read.
-async fn read_trace_lineage(src: &Path) -> Option<SessionId> {
-    let bytes = fs::read(src.join("manifest.json")).await.ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    serde_json::from_value(value.get("trace_lineage_id")?.clone()).ok()
-}
-
 /// The chunk indices published under `key` for `session`, in touch
 /// order; empty when none were, or the record is unreadable.
 async fn first_touch_indices(store: &ChunkStore, session: SessionId, key: &str) -> Vec<u32> {
@@ -538,40 +530,7 @@ fn disk_err(e: std::io::Error) -> SandboxError {
     SandboxError::Vm(format!("session disk: {e}").into())
 }
 
-/// What the snapshot's sidecar says about swap.
-struct SidecarSwap {
-    swap_mib: u64,
-    /// The captured guest was a base capture: its swap was never a
-    /// session's state, so a fresh device is the right one.
-    base_capture: bool,
-}
-
-async fn read_sidecar_swap(src: &Path) -> Result<SidecarSwap, SandboxError> {
-    let bytes = fs::read(src.join("manifest.json"))
-        .await
-        .map_err(|e| SandboxError::Snapshot(format!("read snapshot sidecar: {e}")))?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| SandboxError::Snapshot(format!("parse snapshot sidecar: {e}")))?;
-    let spec = value
-        .get("spec")
-        .ok_or_else(|| SandboxError::Snapshot("sidecar spec is absent".into()))?;
-    Ok(SidecarSwap {
-        swap_mib: spec.get("swap_mib").and_then(|v| v.as_u64()).unwrap_or(0),
-        base_capture: spec
-            .get("env")
-            .and_then(|v| v.get("ENGRAM_BASE_CAPTURE"))
-            .and_then(|v| v.as_str())
-            == Some("1"),
-    })
-}
-
-/// ADR 0045 C2 (destination): a staged post-copy restore awaiting its
-/// fetch poller spawn (keyed by the restore metadata's snapshot id;
-/// consumed inside `restore_with` once the session volumes exist). The
-/// fields drive the Linux-only poller; non-Linux builds never
-/// construct one.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Clone)]
+/// The restore owns the poller inputs until it has provisioned the disks.
 struct PostCopyDestPending {
     hot_trace_file: String,
     source_addr: String,
@@ -913,8 +872,6 @@ pub struct PooledBackend {
     migrate_peer: Arc<std::sync::OnceLock<Arc<crate::migrate_peer::PeerServer>>>,
     /// Presetups awaiting their capture.
     pending_presetups: Arc<DashMap<SandboxId, PendingPresetup>>,
-    /// Staged post-copy restores awaiting their fetch poller.
-    postcopy_dests: Arc<DashMap<engram_core::types::SnapshotId, PostCopyDestPending>>,
     /// Sandboxes playing a post-copy role; both roles fence the normal
     /// lifecycle drivers. Mirrored into the FC sandbox manifest for
     /// reattach.
@@ -1275,45 +1232,90 @@ fn parse_hot_hint(bytes: &[u8]) -> Option<Vec<[u8; 32]>> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum CapturePurpose {
+    PeriodicCheckpoint,
+    SnapshotRpc,
+    Eviction,
+    Held,
+    BaseImage,
+}
+
+impl CapturePurpose {
+    fn disks(self) -> SnapshotDisks {
+        match self {
+            Self::BaseImage => SnapshotDisks::Image,
+            Self::PeriodicCheckpoint | Self::SnapshotRpc | Self::Eviction | Self::Held => {
+                SnapshotDisks::Session
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PeriodicCheckpoint => "periodic_checkpoint",
+            Self::SnapshotRpc => "snapshot_rpc",
+            Self::Eviction => "eviction_capture",
+            Self::Held => "held_capture",
+            Self::BaseImage => "base_image",
+        }
+    }
+}
+
 enum RestorePurpose {
     Resume,
-    PostCopy,
-    NewSession,
+    PostCopy(PostCopyDestPending),
+    NewSession(Vec<engram_core::types::sandbox::AuxRoDrive>),
     WarmImage,
 }
 
 impl RestorePurpose {
+    fn disks(&self) -> SnapshotDisks {
+        match self {
+            Self::NewSession(_) | Self::WarmImage => SnapshotDisks::Image,
+            Self::Resume | Self::PostCopy(_) => SnapshotDisks::Session,
+        }
+    }
+
     #[cfg(feature = "durability")]
     fn chain_seed(
-        self,
+        &self,
         manifest: engram_core::types::manifest::ManifestRef,
     ) -> Option<ChainSeed<'static>> {
         match self {
             // A shared base must never get two writers for its next version.
-            Self::NewSession | Self::WarmImage => Some(ChainSeed::Fork(manifest)),
+            Self::NewSession(_) | Self::WarmImage => Some(ChainSeed::Fork(manifest)),
             Self::Resume => Some(ChainSeed::Manifest(manifest)),
             // The peer can change pages until the destination drains.
-            Self::PostCopy => None,
+            Self::PostCopy(_) => None,
         }
     }
 
-    fn lineage<P: SessionDiskPolicy>(self) -> Lineage {
+    fn lineage<P: SessionDiskPolicy>(&self) -> Lineage {
         match self {
-            Self::NewSession => P::NEW_LINEAGE,
-            Self::WarmImage | Self::Resume | Self::PostCopy => Lineage::Published,
+            Self::NewSession(_) => P::NEW_LINEAGE,
+            Self::WarmImage | Self::Resume | Self::PostCopy(_) => Lineage::Published,
         }
     }
+}
+
+#[cfg(test)]
+fn post_copy_purpose() -> RestorePurpose {
+    RestorePurpose::PostCopy(PostCopyDestPending {
+        hot_trace_file: String::new(),
+        source_addr: String::new(),
+        export_id: String::new(),
+    })
 }
 
 #[cfg(test)]
 #[test]
 fn only_new_sessions_use_the_deployment_lineage() {
     fn check<P: SessionDiskPolicy>(expected: Lineage) {
-        assert_eq!(RestorePurpose::NewSession.lineage::<P>(), expected);
+        assert_eq!(RestorePurpose::NewSession(vec![]).lineage::<P>(), expected);
         for purpose in [
             RestorePurpose::WarmImage,
             RestorePurpose::Resume,
-            RestorePurpose::PostCopy,
+            post_copy_purpose(),
         ] {
             assert_eq!(purpose.lineage::<P>(), Lineage::Published);
         }
@@ -1327,13 +1329,39 @@ fn only_new_sessions_use_the_deployment_lineage() {
 #[test]
 fn restore_seeds_only_the_correct_lineage() {
     let base = engram_core::types::manifest::ManifestRef::new();
-    for purpose in [RestorePurpose::NewSession, RestorePurpose::WarmImage] {
+    for purpose in [
+        RestorePurpose::NewSession(vec![]),
+        RestorePurpose::WarmImage,
+    ] {
         assert!(matches!(purpose.chain_seed(base), Some(ChainSeed::Fork(id)) if id == base));
     }
     assert!(
         matches!(RestorePurpose::Resume.chain_seed(base), Some(ChainSeed::Manifest(id)) if id == base)
     );
-    assert!(RestorePurpose::PostCopy.chain_seed(base).is_none());
+    assert!(post_copy_purpose().chain_seed(base).is_none());
+}
+
+#[test]
+fn only_image_restores_can_allocate_empty_swap() {
+    let manifest = engram_core::types::manifest::ManifestRef::new();
+    for purpose in [
+        RestorePurpose::NewSession(vec![]),
+        RestorePurpose::WarmImage,
+    ] {
+        let disks = purpose.disks();
+        assert!(matches!(
+            disks.swap_source(Some(1), None),
+            Ok(Some(Source::Empty {
+                size_bytes: 1_048_576
+            }))
+        ));
+        assert!(disks.swap_source(Some(1), Some(manifest)).is_err());
+    }
+    for purpose in [RestorePurpose::Resume, post_copy_purpose()] {
+        let disks = purpose.disks();
+        assert!(matches!(disks.swap_source(None, None), Ok(None)));
+        assert!(disks.swap_source(None, Some(manifest)).is_err());
+    }
 }
 
 impl PooledBackend {
@@ -1851,24 +1879,24 @@ impl PooledBackend {
         id: SandboxId,
         metadata: SnapshotMetadata,
         purpose: RestorePurpose,
-        selected_mounts: Vec<engram_core::types::sandbox::AuxRoDrive>,
     ) -> Result<(), SandboxError> {
         #[cfg(feature = "durability")]
         let seed = metadata
             .memory_manifest
             .and_then(|manifest| purpose.chain_seed(manifest));
-        let fresh = purpose == RestorePurpose::NewSession;
-        let new_id = id;
-        let post_copy_dest = self.postcopy_dests.contains_key(&metadata.id)
-            || self
-                .inner
-                .snapshot_path_for(metadata.id)
+
+        let src = self.inner.snapshot_path_for(metadata.id);
+        // Firecracker also recognizes a destination staged before a retry.
+        let post_copy_dest = matches!(purpose, RestorePurpose::PostCopy(_))
+            || src
                 .join(engram_sandbox_firecracker::MIGRATION_PEER_FILE)
                 .exists();
         // A resume serves memory lazily (UFFD faults / peer); a fresh
         // create maps a contiguous `memory.bin`. One decision drives both
         // the prefetch gate and the materialize gate.
-        let memory_is_lazy = self.inner.restore_memory_is_lazy_for(fresh);
+        let memory_is_lazy = self
+            .inner
+            .restore_memory_is_lazy_for(matches!(purpose, RestorePurpose::NewSession(_)));
 
         // A fresh create materializes the whole memory file before the VM
         // starts, so its prefetch is on the critical path. A lazy restore faults after
@@ -1889,7 +1917,6 @@ impl PooledBackend {
             }
         }
 
-        let src = self.inner.snapshot_path_for(metadata.id);
         // A hinted peer holds the session's chunks on local disk: the disk
         // stages and every memory fetch of a lazy restore ask it before
         // the store.
@@ -1922,19 +1949,26 @@ impl PooledBackend {
             }
         }
 
+        // Validate the disk pair before registering fetches or staging memory.
+        let plan = if self.volumes.is_some() {
+            Some(purpose.disks().plan(&src, &metadata).await?)
+        } else {
+            None
+        };
         if let (true, Some(fill)) = (memory_is_lazy, self.fill.clone()) {
-            let session = read_trace_lineage(&src).await;
-            let md = metadata.clone();
+            let session = plan.as_ref().and_then(|p| p.trace_lineage_id);
+            let memory_manifest = metadata.memory_manifest;
+            let snapshot_id = metadata.id;
             // An earlier restore's fetches for this id end before this
             // restore registers its own.
             self.drop_restore_fetches(id);
-            if let Some(memory) = md.memory_manifest {
+            if let Some(memory) = memory_manifest {
                 self.sandbox_registrations
                     .insert(id, fill.register_sandbox(memory.manifest_id));
             }
             // Faults through the substrate, the prefix and the rest ask the
             // peer.
-            let fill = match (peer.clone(), md.memory_manifest) {
+            let fill = match (peer.clone(), memory_manifest) {
                 (Some(peer), Some(memory)) => {
                     self.peer_registrations.insert(
                         id,
@@ -1948,7 +1982,7 @@ impl PooledBackend {
                 async move {
                     if let Err(e) = Self::prefetch_memory_chunks(
                         &fill,
-                        md.memory_manifest,
+                        memory_manifest,
                         Class::Hydrate,
                         session,
                     )
@@ -1956,7 +1990,7 @@ impl PooledBackend {
                     {
                         tracing::warn!(
                             error = %e,
-                            snapshot_id = %md.id,
+                            snapshot_id = %snapshot_id,
                             "background memory prefetch failed; faults fetch on demand",
                         );
                     }
@@ -1981,9 +2015,9 @@ impl PooledBackend {
             _ => None,
         };
 
-        let disks = if self.volumes.is_some() {
+        let disks = if let Some(plan) = plan {
             match tracing::Instrument::instrument(
-                self.provision_for_restore(id, &metadata, &src, purpose, peer),
+                self.provision_for_restore(id, plan, purpose.lineage::<Disks>(), peer),
                 tracing::info_span!(
                     "restore.provision_disks",
                     peer_chunks = tracing::field::Empty
@@ -2006,16 +2040,22 @@ impl PooledBackend {
             // as its disks exist: the poller writes the source's sealed
             // chunks into the live volumes, then lands `state.bin` (the FC
             // load gate).
-            let hint_poller = match self.postcopy_dests.remove(&metadata.id) {
-                Some((_, pending)) => {
+            let (boot, selected_mounts, hint_poller) = match purpose {
+                RestorePurpose::NewSession(mounts) => (BootPurpose::Session, Some(mounts), None),
+                RestorePurpose::WarmImage => (BootPurpose::BaseImage, None, None),
+                RestorePurpose::Resume => (BootPurpose::Session, None, None),
+                RestorePurpose::PostCopy(pending) => {
                     let live = self.live_volumes(id).await?;
-                    Some(AbortTaskOnDrop(self.spawn_postcopy_fetch_poller(
-                        pending,
-                        src.clone(),
-                        live,
-                    )))
+                    (
+                        BootPurpose::Session,
+                        None,
+                        Some(AbortTaskOnDrop(self.spawn_postcopy_fetch_poller(
+                            pending,
+                            src.clone(),
+                            live,
+                        ))),
+                    )
                 }
-                None => None,
             };
 
             if memory_is_lazy {
@@ -2037,7 +2077,7 @@ impl PooledBackend {
             // Every generation the snapshot pins, and every selected mount
             // of a fresh create, is staged before FC opens the embedded path.
             let mut pinned: Vec<AuxBundleRef> = metadata.aux_bundles.clone();
-            pinned.extend(selected_mounts.iter().filter_map(|m| {
+            pinned.extend(selected_mounts.iter().flatten().filter_map(|m| {
                 m.sha256.as_ref().map(|sha| AuxBundleRef {
                     drive_id: m.drive_id.clone(),
                     sha256: sha.clone(),
@@ -2070,32 +2110,31 @@ impl PooledBackend {
             let migration_roles = self.migration_roles.clone();
             let hint_pollers = self.hint_pollers.clone();
             let finish = post_copy_dest.then(|| crate::postcopy_finish::PostCopyFinish {
-                id: new_id,
+                id,
                 inner: self.inner.clone(),
                 finisher: self.finisher_with_class(Class::Background),
                 source_manifest: metadata.memory_manifest,
                 migration_roles: self.migration_roles.clone(),
                 drained_dests: self.drained_dests.clone(),
             });
-            let disks = disks.clone();
             tokio::spawn(async move {
-                if fresh {
+                if let Some(selected_mounts) = selected_mounts {
                     inner
-                        .restore_fresh(new_id, metadata, disks, selected_mounts)
+                        .restore_fresh(id, metadata, disks, selected_mounts)
                         .await?
                 } else {
-                    inner.restore(new_id, metadata, disks).await?
+                    inner.restore(id, metadata, disks, boot).await?
                 };
                 if post_copy_dest {
-                    migration_roles.insert(new_id, crate::migration::MigrationRole::PostCopyDest);
+                    migration_roles.insert(id, crate::migration::MigrationRole::PostCopyDest);
                 }
-                if let (Some(finish), Some(sock)) = (finish, inner.post_copy_control_sock(new_id)) {
+                if let (Some(finish), Some(sock)) = (finish, inner.post_copy_control_sock(id)) {
                     let observed = observe_post_copy_drain(
                         sock.clone(),
                         hint_poller,
                         move |outcome| async move { finish.complete(outcome, &sock).await },
                     );
-                    hint_pollers.insert(new_id, observed);
+                    hint_pollers.insert(id, observed);
                 }
                 Ok(())
             })
@@ -2175,69 +2214,29 @@ impl PooledBackend {
     async fn provision_for_restore(
         &self,
         id: SandboxId,
-        metadata: &SnapshotMetadata,
-        src: &Path,
-        purpose: RestorePurpose,
+        mut plan: crate::session_disks::RestoreDisks,
+        lineage: Lineage,
         peer: Option<Arc<dyn engram_fill::PeerSource>>,
     ) -> Result<SessionDisks, SandboxError> {
-        let manifest = metadata.disk_manifest.ok_or_else(|| {
-            SandboxError::MemoryImageUnusable("snapshot has no disk manifest".into())
-        })?;
-        let fresh = purpose == RestorePurpose::NewSession;
-        let root = if matches!(
-            purpose,
-            RestorePurpose::NewSession | RestorePurpose::WarmImage
-        ) {
-            Source::Fork { manifest }
-        } else {
-            let first_touch = match (read_trace_lineage(src).await, self.chunk_store.as_ref()) {
+        if let Source::Continue { first_touch, .. } = &mut plan.root {
+            *first_touch = match (plan.trace_lineage_id, self.chunk_store.as_ref()) {
                 (Some(session), Some(store)) => {
                     let key = engram_chunk_store::FirstTouch::disk_key(session.as_uuid());
                     first_touch_indices(store, session, &key).await
                 }
                 _ => Vec::new(),
             };
-            Source::Continue {
-                manifest,
-                first_touch,
-            }
-        };
-        let sidecar = read_sidecar_swap(src).await?;
-        let swap = match (metadata.swap_manifest, sidecar.swap_mib) {
-            (Some(_), 0) => {
-                return Err(SandboxError::MemoryImageUnusable(
-                    "swap manifest has no device geometry".into(),
-                ));
-            }
-            (None, 0) => None,
-            (Some(_), _) if fresh => {
-                return Err(SandboxError::Snapshot(
-                    "base snapshot contains swap state".into(),
-                ));
-            }
-            (Some(manifest), _) => Some(Source::Continue {
-                manifest,
-                first_touch: Vec::new(),
-            }),
-            (None, _) if !fresh && !sidecar.base_capture => {
-                return Err(SandboxError::MemoryImageUnusable(
-                    "swap restore has no manifest; refusing a stale device".into(),
-                ));
-            }
-            (None, mib) => Some(Source::Empty {
-                size_bytes: mib << 20,
-            }),
-        };
+        }
         let peer = peer.map(crate::peer_fill::CountingPeer::new);
         let started = crate::time_source::metrics_now();
         let provisioned = self
             .volumes()?
             .provision_with_peer(
                 id,
-                root,
-                swap,
+                plan.root,
+                plan.swap,
                 peer.clone().map(|p| p as Arc<dyn engram_fill::PeerSource>),
-                purpose.lineage::<Disks>(),
+                lineage,
             )
             .await
             .map_err(|e| SandboxError::Vm(format!("provision session disks: {e}").into()));
@@ -2300,7 +2299,6 @@ impl PooledBackend {
             migrations: Arc::new(crate::migration::MigrationRegistry::default()),
             migrate_peer: Arc::new(std::sync::OnceLock::new()),
             pending_presetups: Arc::new(DashMap::new()),
-            postcopy_dests: Arc::new(DashMap::new()),
             migration_roles: Arc::new(DashMap::new()),
             drained_dests: Arc::new(DashMap::new()),
             hint_pollers: Arc::new(DashMap::new()),
@@ -2337,7 +2335,10 @@ impl PooledBackend {
         let mut taken: Vec<(DiskRole, PendingCheckpoint)> = Vec::new();
         let diffed = async {
             let mut precopy = std::collections::BTreeMap::new();
-            for role in volumes.roles(id).await.map_err(disk_err)? {
+            for &role in SnapshotDisks::Session
+                .capture_roles(volumes, id, self.inner.as_ref())
+                .await?
+            {
                 let pending = volumes
                     .take_precopy(id, role)
                     .instrument(tracing::info_span!("presetup.precopy_snapshot", %role))
@@ -2392,7 +2393,10 @@ impl PooledBackend {
             return Ok(Vec::new());
         };
         let mut live = Vec::new();
-        for role in volumes.roles(id).await.map_err(disk_err)? {
+        for &role in SnapshotDisks::Session
+            .capture_roles(volumes, id, self.inner.as_ref())
+            .await?
+        {
             live.push((role, volumes.live(id, role).await.map_err(disk_err)?));
         }
         Ok(live)
@@ -2548,9 +2552,7 @@ impl PooledBackend {
         let mut stragglers = 0usize;
         for (id, gate) in gates {
             let remaining = deadline.saturating_sub(start.elapsed());
-            match tokio::time::timeout(remaining, gate.serialize(id, CaptureUser::ShutdownDrain))
-                .await
-            {
+            match tokio::time::timeout(remaining, gate.serialize(id, "shutdown_drain")).await {
                 // Acquiring proves no capture holds the lock; release
                 // immediately (the quiesce flag keeps it that way).
                 Ok(_guard) => {}
@@ -2606,33 +2608,10 @@ impl PooledBackend {
         f
     }
 
-    /// ADR 0088 addendum: the deferred-finish flavor of `snapshot()`,
-    /// used by the cold-base seed so its multi-GiB upload runs
-    /// CONCURRENTLY with the warm hook instead of blocking it. The
-    /// capture_phase (pause → dump to local NVMe → resume) stays
-    /// synchronous — the FC dirty bitmap is consumed inside it, which
-    /// is exactly what makes hook-dirtied pages the final Diff's dirty
-    /// set — then `finish()` (disk flush upload, memory chunk upload,
-    /// portable blobs, chain seed) runs on a spawned task holding the
-    /// capture-lock guard, so the final snapshot's own `capture_phase`
-    /// naturally serializes behind it even if the hook is instant.
-    ///
-    /// Callers MUST `join()` (never drop/abort) before taking another
-    /// snapshot of `id` and before reporting the capture durable:
-    /// - join-before-final-snapshot ⇒ the chain is seeded
-    ///   (`advance_checkpoint_state` is finish()'s last step) so the
-    ///   final capture stays a Diff;
-    /// - aborting mid-finish could leak a snapshot dir the
-    ///   `inflight_snapshots` bookkeeping no longer tracks;
-    /// - a joined `Ok` is the SAME durability barrier `snapshot()`
-    ///   provides, moved in wall-clock only.
-    pub(crate) async fn snapshot_deferred(
-        &self,
-        id: SandboxId,
-    ) -> Result<DeferredSnapshot, SandboxError> {
-        let (capture_guard, cap) = self
-            .capture_phase(id, CaptureUser::DeferredSnapshot)
-            .await?;
+    /// Upload the cold seed while the warm hook runs. Join before the
+    /// final capture so its diff has a durable parent.
+    async fn snapshot_deferred(&self, id: SandboxId) -> Result<DeferredSnapshot, SandboxError> {
+        let (capture_guard, cap) = self.capture_phase(id, CapturePurpose::BaseImage).await?;
         self.spawn_first_touch_publish(id);
         // The cold-base seed's multi-GiB upload: no session waits for it.
         let finisher = self.finisher_with_class(Class::Background);
@@ -2758,9 +2737,7 @@ impl PooledBackend {
             let gate = self.capture_gate(record.sandbox_id);
             let f = finalizer.clone();
             tokio::spawn(async move {
-                let guard = gate
-                    .serialize(record.sandbox_id, CaptureUser::FinalizeRedrive)
-                    .await;
+                let guard = gate.serialize(record.sandbox_id, "finalize_redrive").await;
                 crate::eviction_finalize::run_eviction_finalize(f, record, guard).await;
             });
         }
@@ -2807,16 +2784,13 @@ impl PooledBackend {
         });
     }
 
-    /// ADR 0045 D5: pause + drain + FC capture. Returns the capture lock,
-    /// which the post phase must hold wherever it runs, and the artifacts
-    /// the post phase consumes. The quiesce guard ends on return. A
-    /// [`CaptureUser::HeldCapture`] leaves the guest paused.
+    /// The caller holds the serial lock through upload. A held source stays paused.
     #[tracing::instrument(
         name = "host.capture_phase",
         skip_all,
         fields(
             sandbox_id = %id,
-            user = user.as_str(),
+            user = purpose.label(),
             snap_type = tracing::field::Empty,
             paused_ms = tracing::field::Empty,
         )
@@ -2824,15 +2798,15 @@ impl PooledBackend {
     async fn capture_phase(
         &self,
         id: SandboxId,
-        user: CaptureUser,
+        purpose: CapturePurpose,
     ) -> Result<(tokio::sync::OwnedMutexGuard<()>, SnapshotCapture), SandboxError> {
-        let hold = user == CaptureUser::HeldCapture;
+        let hold = purpose == CapturePurpose::Held;
         let gate = self.capture_gate(id);
         // ADR 0038 B0: time the lock wait — the gridlock signal. With
         // B1 periodic checkpoints skip rather than queue, so a long tail
         // here is an eviction/drain blocked on an in-flight capture.
         let lock_wait = crate::time_source::metrics_now();
-        let capture_guard = gate.serialize(id, user).await;
+        let capture_guard = gate.serialize(id, purpose.label()).await;
         if self.held_snapshots.contains_key(&id)
             || self.migration_role(id) == Some(crate::migration::MigrationRole::HeldSource)
         {
@@ -2919,33 +2893,7 @@ impl PooledBackend {
             }
         }
 
-        // ADR 0021 P1.6 follow-up: gate snapshot on agentd readiness.
-        //
-        // The pre-flush pause below freezes vCPUs. If the guest is still
-        // in early boot (kernel → engram-init → agentd start) at that
-        // moment, the snapshot captures a half-initialised kernel — in
-        // particular, agentd may not have completed `bind(AF_VSOCK)` —
-        // and the resumed kernel comes up with a half-initialised vsock
-        // driver. `panic=1 reboot=k` then trips `KVM_EXIT_SHUTDOWN`
-        // ~1 s after `load_snapshot` returns; every subsequent
-        // host→guest dial fails ECONNREFUSED.
-        //
-        // Reachable in prod via:
-        //   1. SIGTERM-during-cold-boot. `shutdown.rs` checkpoints all
-        //      sandboxes from `backend.list()` after a 5 s drain — a
-        //      sandbox still booting at SIGTERM gets snapshotted mid-
-        //      bind without this gate.
-        //   2. coord-driven `snapshot(id)` fired quickly after create
-        //      (any fast-rebake / probe path).
-        //
-        // `wait_agent_ready` blocks until agentd has dialled the host's
-        // ready port (port 1027) — proving the guest's vsock stack is
-        // operational end-to-end. On warm-restored sandboxes the watch
-        // is pre-set true (FC's `restore_in_jail`), so this is a no-op
-        // for warm re-snapshot paths. The FC backend is the only one
-        // with the per-sandbox agent_ready watch; non-FC backends
-        // (Process, future) return `InvalidSpec` from the default trait
-        // impl, which we treat as "no readiness concept here, proceed."
+        // A guest paused before its vsock bind can panic on every restore.
         match self
             .inner
             .wait_agent_ready(id)
@@ -2957,7 +2905,7 @@ impl PooledBackend {
             Err(e) => return Err(SandboxError::Snapshot(format!("wait_agent_ready: {e}"))),
         }
 
-        let _quiesce = gate.quiesce(id, user).await;
+        let _quiesce = gate.quiesce(id, purpose.label()).await;
         // The pause instant is the coherence cut for memory, disk, and
         // the event log: the coordinator resolves the session_events
         // cursor against it.
@@ -2988,10 +2936,11 @@ impl PooledBackend {
         // finisher after the guest resumes, so the pause is O(snapshot).
         // The content is fixed here, paired with the memory capture below.
         if let Some(volumes) = self.volumes.as_ref() {
-            for role in volumes.roles(id).await.map_err(disk_err)? {
-                if role == DiskRole::Swap && self.inner.is_base_capture(id) {
-                    continue;
-                }
+            for &role in purpose
+                .disks()
+                .capture_roles(volumes, id, self.inner.as_ref())
+                .await?
+            {
                 let pending = volumes
                     .take(id, role)
                     .instrument(tracing::info_span!("capture.disk_take", %role))
@@ -3097,16 +3046,12 @@ impl PooledBackend {
         crate::page_idle::hot_hashes(chain, &offsets, &[])
     }
 
-    /// ADR 0045 C2 (destination): stage the presetup's restore package
-    /// — the sidecar, the inline session manifest, and the peer spec —
-    /// then arm the fetch poller (spawned inside `restore_with` once
-    /// the session volumes exist). No export artifacts exist yet: the
-    /// source hasn't paused.
+    /// Stage the source metadata before provisioning the destination disks.
     async fn postcopy_stage(
         &self,
         metadata: &SnapshotMetadata,
         mig: &engram_core::types::snapshot::MigrationSourceInfo,
-    ) -> Result<(), SandboxError> {
+    ) -> Result<PostCopyDestPending, SandboxError> {
         let (Some(peer_addr), Some(peer_token)) = (&mig.peer_addr, &mig.peer_token) else {
             return Err(SandboxError::InvalidSpec(
                 "post-copy rider missing peer_addr/peer_token".into(),
@@ -3147,15 +3092,11 @@ impl PooledBackend {
         )
         .await
         .map_err(|e| SandboxError::Snapshot(format!("write peer spec: {e}")))?;
-        self.postcopy_dests.insert(
-            metadata.id,
-            PostCopyDestPending {
-                hot_trace_file,
-                source_addr: mig.source_addr.clone(),
-                export_id: mig.export_id.clone(),
-            },
-        );
-        Ok(())
+        Ok(PostCopyDestPending {
+            hot_trace_file,
+            source_addr: mig.source_addr.clone(),
+            export_id: mig.export_id.clone(),
+        })
     }
 
     /// The destination's fetch poller. While the source guest still
@@ -3669,10 +3610,7 @@ impl PooledBackend {
             // invalidates + creates (bitmap reset) → seed stale head"
             // would rebuild exactly the corrupt diff this protocol
             // exists to prevent.
-            let _guard = self
-                .capture_gate(id)
-                .serialize(id, CaptureUser::ChainRehydrate)
-                .await;
+            let _guard = self.capture_gate(id).serialize(id, "chain_rehydrate").await;
             if self.checkpoint_chains.contains_key(&id) {
                 continue;
             }
@@ -3758,38 +3696,29 @@ impl PooledBackend {
         self.last_snapshot_unix_ms.contains_key(&id)
     }
 
-    /// ADR 0028 Fix A: one periodic checkpoint — the same capture
-    /// `snapshot()` runs for evictions (diff-flavored once the chain
-    /// is seeded), self-committed because the durable record +
-    /// heartbeat re-advertise own the reference, not a coord
-    /// commit/abort pipeline.
+    /// The heartbeat publishes the checkpoint, so it needs no coordinator commit.
     pub async fn checkpoint_sandbox(
         &self,
         id: SandboxId,
     ) -> Result<SnapshotMetadata, SandboxError> {
-        use engram_core::traits::SandboxBackend as _;
         let metadata = self
-            .snapshot_with_class(
-                id,
-                // No session waits for a periodic checkpoint: its uploads
-                // yield to every other transfer on the host.
-                Class::Background,
-                CaptureUser::PeriodicCheckpoint,
-            )
+            .capture_and_upload(id, CapturePurpose::PeriodicCheckpoint)
             .await?;
         let _ = self.commit_snapshot(id).await;
         Ok(metadata)
     }
 
-    /// Capture and upload under the capture lock, using the caller's upload class.
-    pub(crate) async fn snapshot_with_class(
+    async fn capture_and_upload(
         &self,
         id: SandboxId,
-        class: Class,
-        user: CaptureUser,
+        purpose: CapturePurpose,
     ) -> Result<SnapshotMetadata, SandboxError> {
-        let (_capture_guard, cap) = self.capture_phase(id, user).await?;
+        let (_capture_guard, cap) = self.capture_phase(id, purpose).await?;
         self.spawn_first_touch_publish(id);
+        let class = match purpose {
+            CapturePurpose::PeriodicCheckpoint => Class::Background,
+            _ => Class::Prefix,
+        };
         self.finisher_with_class(class).finish(id, cap).await
     }
 
@@ -4851,7 +4780,12 @@ impl SandboxBackend for PooledBackend {
         self.inner.guest_memory_stats().await
     }
 
-    async fn create(&self, id: SandboxId, mut spec: SandboxSpec) -> Result<(), SandboxError> {
+    async fn boot(
+        &self,
+        id: SandboxId,
+        mut spec: SandboxSpec,
+        purpose: BootPurpose,
+    ) -> Result<(), SandboxError> {
         let phase_total = crate::time_source::metrics_now();
         let mut image_resolve = std::time::Duration::ZERO;
         let mut materialize = std::time::Duration::ZERO;
@@ -4878,7 +4812,7 @@ impl SandboxBackend for PooledBackend {
                     spec.rootfs_source = Some(legacy_rootfs_path(cached)?);
                 }
                 materialize += t.elapsed();
-                return self.inner.create(id, spec).await;
+                return self.inner.boot(id, spec, purpose).await;
             };
             let root = match spec.rootfs_manifest {
                 Some(manifest) => Source::Continue {
@@ -4926,7 +4860,7 @@ impl SandboxBackend for PooledBackend {
             spec.rootfs_manifest = Some(provisioned.root_manifest);
             spec.swap_source = provisioned.swap;
             spec.swap_manifest = provisioned.swap_manifest;
-            let created = self.inner.create(id, spec).await;
+            let created = self.inner.boot(id, spec, purpose).await;
             match &created {
                 // A create from a manifest hydrates like a resume.
                 Ok(()) => self.settle_disks(id),
@@ -5008,7 +4942,7 @@ impl SandboxBackend for PooledBackend {
         if let Some(metadata) = self.held_snapshots.get(&id) {
             return Ok(metadata.clone());
         }
-        let (_guard, cap) = self.capture_phase(id, CaptureUser::HeldCapture).await?;
+        let (_guard, cap) = self.capture_phase(id, CapturePurpose::Held).await?;
         let metadata = self
             .finisher_with_class(Class::Prefix)
             .finish(id, cap)
@@ -5019,7 +4953,7 @@ impl SandboxBackend for PooledBackend {
 
     async fn snapshot(&self, id: SandboxId) -> Result<SnapshotMetadata, SandboxError> {
         // A Snapshot RPC serves a waiting session.
-        self.snapshot_with_class(id, Class::Prefix, CaptureUser::SnapshotRpc)
+        self.capture_and_upload(id, CapturePurpose::SnapshotRpc)
             .await
     }
 
@@ -5059,7 +4993,7 @@ impl SandboxBackend for PooledBackend {
             ));
         };
 
-        let (capture_guard, cap) = self.capture_phase(id, CaptureUser::EvictionCapture).await?;
+        let (capture_guard, cap) = self.capture_phase(id, CapturePurpose::Eviction).await?;
         self.spawn_first_touch_publish(id);
         // Idempotent re-pause; best-effort (a failure leaves the orphan
         // running until destroy, which is today's behavior).
@@ -5397,8 +5331,8 @@ impl SandboxBackend for PooledBackend {
 
             // Checkpoint fence: held for the export's lifetime.
             let gate = self.capture_gate(id);
-            let capture_guard = gate.serialize(id, CaptureUser::PostCopyCapture).await;
-            let _quiesce = gate.quiesce(id, CaptureUser::PostCopyCapture).await;
+            let capture_guard = gate.serialize(id, "post_copy_capture").await;
+            let _quiesce = gate.quiesce(id, "post_copy_capture").await;
 
             // Blackout leg 1: pause. (PR 10 decomposition.)
             let t_pause = crate::time_source::metrics_now();
@@ -5457,7 +5391,10 @@ impl SandboxBackend for PooledBackend {
             let t_seal = crate::time_source::metrics_now();
             let mut disk_seal = std::collections::BTreeMap::new();
             let volumes = self.volumes()?;
-            for role in volumes.roles(id).await.map_err(disk_err)? {
+            for &role in SnapshotDisks::Session
+                .capture_roles(volumes, id, self.inner.as_ref())
+                .await?
+            {
                 let checkpoint = volumes
                     .take(id, role)
                     .await
@@ -6071,30 +6008,22 @@ impl SandboxBackend for PooledBackend {
         id: SandboxId,
         metadata: SnapshotMetadata,
         _disks: Option<engram_core::types::sandbox::SessionDisks>,
+        boot: BootPurpose,
     ) -> Result<(), SandboxError> {
         let mut metadata = metadata;
-        let migration = metadata.migration_source.take();
-        if let Some(mig) = &migration {
-            if !mig.post_copy {
-                return Err(SandboxError::InvalidSpec(
-                    "live restore requires post-copy".into(),
-                ));
+        let purpose = match (boot, metadata.migration_source.take()) {
+            (BootPurpose::BaseImage, None) => RestorePurpose::WarmImage,
+            (BootPurpose::Session, None) => RestorePurpose::Resume,
+            (BootPurpose::Session, Some(mig)) if mig.post_copy => {
+                RestorePurpose::PostCopy(self.postcopy_stage(&metadata, &mig).await?)
             }
-            // ADR 0045 C2: the post-copy destination. Stage the
-            // presetup's package (no export exists yet — the source
-            // hasn't paused), arm the role fence, and spawn the
-            // fetch poller that lands state.bin + the drained disk
-            // manifest once the capture seals. The FC load gate
-            // (restore_in_jail) waits on those files; the handler
-            // parks at the page server for the SEAL.
-            self.postcopy_stage(&metadata, mig).await?;
-        }
-        let purpose = if migration.is_some() {
-            RestorePurpose::PostCopy
-        } else {
-            RestorePurpose::Resume
+            (_, Some(_)) => {
+                return Err(SandboxError::InvalidSpec(
+                    "live restore requires a post-copy session".into(),
+                ))
+            }
         };
-        self.restore_with(id, metadata, purpose, Vec::new()).await
+        self.restore_with(id, metadata, purpose).await
     }
 
     async fn restore_fresh(
@@ -6104,12 +6033,11 @@ impl SandboxBackend for PooledBackend {
         _disks: Option<engram_core::types::sandbox::SessionDisks>,
         selected_mounts: Vec<engram_core::types::sandbox::AuxRoDrive>,
     ) -> Result<(), SandboxError> {
-        self.restore_with(id, metadata, RestorePurpose::NewSession, selected_mounts)
+        self.restore_with(id, metadata, RestorePurpose::NewSession(selected_mounts))
             .await
     }
 
     async fn destroy(&self, id: SandboxId) -> Result<(), SandboxError> {
-        // A held source forgets its swap policy and metadata with the VM.
         self.held_snapshots.remove(&id);
         self.hint_pollers.remove(&id);
         self.memory_prefetches.remove(&id);
@@ -6204,10 +6132,7 @@ impl SandboxBackend for PooledBackend {
     }
 
     async fn start_agent(&self, id: SandboxId, mut agent: AgentSpec) -> Result<(), SandboxError> {
-        let _quiesce = self
-            .capture_gate(id)
-            .quiesce(id, CaptureUser::StartAgent)
-            .await;
+        let _quiesce = self.capture_gate(id).quiesce(id, "start_agent").await;
         // ADR 0021 P1.2: only the host-agent knows the per-host egress-
         // proxy CA, so it stamps the PEM onto the AgentSpec right
         // before the backend sees it. Each backend rides it into the
@@ -6222,36 +6147,8 @@ impl SandboxBackend for PooledBackend {
         self.inner.start_agent(id, agent).await
     }
 
-    /// ADR 0084 §B: cold-base / warm-overlay split.
-    ///
-    /// `req.cold_base_plan` (computed entirely coordinator-side —
-    /// `ColdBasePlan`'s doc) drives the stage plan:
-    ///
-    /// - `NotApplicable` (non-FC claiming host, or an FC host with no
-    ///   `fc_snapshot_version` reported): unchanged single-stage path —
-    ///   cold-boot (or the caller never even reaches this since a
-    ///   non-diffing backend can't have been claimed a `Hit`/`Miss`; see
-    ///   the hard-error gate below), run the hook if any, ONE snapshot
-    ///   call at the end. Warm-less images take this same single path
-    ///   naturally (`warm.is_none()` just skips the hook step) — no
-    ///   special-casing needed since there's only ever one snapshot call
-    ///   in this arm.
-    /// - `Miss { content_key }`: cold-boot, and — ONLY if this is a WARM
-    ///   image (a warm-less image's single final snapshot IS the cold
-    ///   base, see above) — take an extra Full snapshot BEFORE the hook
-    ///   runs (chain auto-seeds off it, `self.snapshot`'s own
-    ///   `advance_checkpoint_state` post-capture bookkeeping — no new
-    ///   plumbing needed), then run the hook, then the final overlay
-    ///   snapshot (now a cheap Diff, chain already seeded).
-    /// - `Hit { content_key, snapshot }`: `self.restore(snapshot)`
-    ///   instead of cold-booting (chain auto-seeds sparse off the
-    ///   restored base's OWN memory manifest — the same machinery a
-    ///   plain session resume uses), run the hook, take the final
-    ///   overlay snapshot (a cheap Diff). No cold boot at all.
-    ///
-    /// Every arm ends with exactly one snapshot call whose metadata
-    /// becomes [`engram_core::types::capture_job::CaptureJobResult::
-    /// snapshot`] — the artifact the enabled image points at.
+    /// Reuse a cold base when available. On a miss, capture it before the
+    /// warm hook so the final image only uploads the pages the hook changed.
     #[tracing::instrument(name = "host.build_base_snapshot", skip_all)]
     async fn build_base_snapshot(
         &self,
@@ -6261,14 +6158,12 @@ impl SandboxBackend for PooledBackend {
         use engram_core::types::capture_job::{CaptureJobResult, CapturedColdBase, ColdBasePlan};
 
         let engram_core::traits::sandbox::BuildBaseSnapshotRequest {
-            mut spec,
+            spec,
             warm,
             capture_env,
             capture_egress,
             cold_base_plan,
         } = req;
-
-        spec.env.insert("ENGRAM_BASE_CAPTURE".into(), "1".into());
 
         // ADR 0084 decision 11: a `Hit`/`Miss` plan means placement
         // pinned this host as FC-capable (`fc_snapshot_version` +
@@ -6309,28 +6204,11 @@ impl SandboxBackend for PooledBackend {
         // reclaim target below derives from guest RAM size.
         let guest_mem_mib = u64::from(spec.memory.max_mib);
 
-        // ---- stage 1: a LIVE VM at (or converging toward) agentd-ready
-        // — restore the cold base on a Hit (no cold boot at all), else
-        // cold-boot fresh (Miss / NotApplicable). ----
-        //
-        // ADR 0084 P1b: the teardown reconcile no longer exempts capture
-        // VMs via a `base_captures` DashMap tracked here — the host-
-        // agent's capture-job executor (`capture_job.rs`) tracks
-        // `(job_id, sandbox_id)` for the whole job lifetime and the
-        // reconcile consults IT instead (`CaptureJobExecutor::
-        // is_live_sandbox`), so the exemption survives exactly as long
-        // as a live job record says it should, not as long as this one
-        // call happens to run.
         let id = match &cold_base_plan {
             ColdBasePlan::Hit { snapshot, .. } => {
                 let id = SandboxId::new();
-                self.restore_with(
-                    id,
-                    (**snapshot).clone(),
-                    RestorePurpose::WarmImage,
-                    Vec::new(),
-                )
-                .await?;
+                self.restore_with(id, (**snapshot).clone(), RestorePurpose::WarmImage)
+                    .await?;
                 // ADR 0088 addendum: a balloon-era cold base was dumped
                 // with the balloon INFLATED — the deflate happens inside
                 // the teardown-covered capture block below (so a deflate
@@ -6340,7 +6218,7 @@ impl SandboxBackend for PooledBackend {
             }
             ColdBasePlan::Miss { .. } | ColdBasePlan::NotApplicable => {
                 let id = SandboxId::new();
-                self.create(id, spec).await?;
+                self.boot(id, spec, BootPurpose::BaseImage).await?;
                 id
             }
         };
@@ -6669,7 +6547,7 @@ impl SandboxBackend for PooledBackend {
             // when a chain was seeded above (warm Miss's pre-hook Full,
             // or the Hit restore's sparse seed), a Full when neither ran
             // (warm-less, or `NotApplicable`).
-            let final_meta = self.snapshot(id).await.map_err(|e| {
+            let final_meta = self.capture_and_upload(id, CapturePurpose::BaseImage).await.map_err(|e| {
                 SandboxError::CaptureFailed(engram_core::types::CaptureFailure {
                     kind: engram_core::types::CaptureFailureKind::SnapshotFailed,
                     stage: None,
@@ -6803,7 +6681,7 @@ impl SandboxBackend for PooledBackend {
         //    harness baked into the rootfs at /opt/engram/harness/.
         //    Fresh flavor (ADR 0035 §3): aux bundles swap to the host's
         //    current generation so new sessions run the latest skills.
-        self.restore_with(id, metadata, RestorePurpose::NewSession, selected_mounts)
+        self.restore_with(id, metadata, RestorePurpose::NewSession(selected_mounts))
             .await?;
 
         // ADR 0080: let the captured agentd adopt the agentd bundle
@@ -7034,7 +6912,7 @@ mod tests {
             .unwrap();
 
         pooled.quiesce_captures_for_shutdown();
-        let err = match pooled.capture_phase(id, CaptureUser::EvictionCapture).await {
+        let err = match pooled.capture_phase(id, CapturePurpose::Eviction).await {
             Ok(_) => panic!("a quiesced capture must refuse"),
             Err(e) => e,
         };
@@ -7068,7 +6946,7 @@ mod tests {
         // A capture in flight that outlives the deadline is a straggler.
         let guard = pooled
             .capture_gate(id)
-            .serialize(id, CaptureUser::PeriodicCheckpoint)
+            .serialize(id, CapturePurpose::PeriodicCheckpoint.label())
             .await;
         let stragglers = pooled
             .drain_captures_for_shutdown(std::time::Duration::from_millis(50))
@@ -7301,7 +7179,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn wait_agent_ready(&self, _: SandboxId) -> Result<(), SandboxError> {
@@ -7328,6 +7211,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 unreachable!("cold boot")
             }
@@ -7389,7 +7273,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn wait_agent_ready(&self, _: SandboxId) -> Result<(), SandboxError> {
@@ -7450,6 +7339,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -7522,7 +7412,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -7551,6 +7446,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -7628,7 +7524,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -7659,6 +7560,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -7755,7 +7657,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -7799,6 +7706,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -7886,7 +7794,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -7958,6 +7871,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -8035,7 +7949,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -8104,6 +8023,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -8226,7 +8146,14 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                spec: SandboxSpec,
+                purpose: BootPurpose,
+            ) -> Result<(), SandboxError> {
+                assert_eq!(purpose, BootPurpose::BaseImage);
+                assert!(spec.env.is_empty());
                 self.create_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
@@ -8292,7 +8219,9 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                purpose: BootPurpose,
             ) -> Result<(), SandboxError> {
+                assert_eq!(purpose, BootPurpose::BaseImage);
                 self.restore_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
@@ -8860,7 +8789,7 @@ mod tests {
         let volumes = volumes_with_a_root(tmp.path(), id).await;
         let guard = pooled
             .capture_gate(id)
-            .serialize(id, CaptureUser::PeriodicCheckpoint)
+            .serialize(id, CapturePurpose::PeriodicCheckpoint.label())
             .await;
         assert!(pooled.migrations.insert(crate::migration::MigrationExport {
             export_id: "hot-export".into(),
@@ -9147,7 +9076,12 @@ mod tests {
         ) -> Result<Vec<u8>, SandboxError> {
             Ok(b"{}".to_vec())
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
         async fn exec_stream(
@@ -9168,6 +9102,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -9211,6 +9146,79 @@ mod tests {
         let live = volumes.live(id, DiskRole::Root).await.unwrap();
         live.write_chunk(ChunkIndex(0), root_block()).await.unwrap();
         volumes
+    }
+
+    #[tokio::test]
+    async fn session_checkpoint_requires_and_restores_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = SandboxId::new();
+        let blob = Arc::new(engram_storage_local::LocalBlobStorage::new(
+            tmp.path().join("blob"),
+        ));
+        let chunks = ChunkStore::new(blob);
+        let volumes = Arc::new(SessionVolumes::new(
+            Arc::new(
+                engram_host_core::FileDisk::new(
+                    tmp.path().join("volumes"),
+                    MIGRATION_DISK_BLOCK_BYTES,
+                )
+                .unwrap(),
+            ),
+            FillEngine::new(chunks.clone(), Default::default()),
+        ));
+        let empty = Source::Empty {
+            size_bytes: 1 << 20,
+        };
+        volumes
+            .provision(id, empty.clone(), Some(empty))
+            .await
+            .unwrap();
+        let swap = volumes.live(id, DiskRole::Swap).await.unwrap();
+        swap.write_chunk(ChunkIndex(0), root_block()).await.unwrap();
+        let backend = PooledBackend::new(Arc::new(FakeCaptureBackend {
+            payload: finalize_payload(),
+            staging_root: tmp.path().join("snapshots"),
+            destroy_calls: Default::default(),
+        }))
+        .with_chunk_store(chunks)
+        .with_session_volumes(volumes.clone());
+
+        let mut checkpoint = backend.checkpoint_sandbox(id).await.unwrap();
+        assert!(checkpoint.swap_manifest.is_some());
+        let src = backend.inner.snapshot_path_for(checkpoint.id);
+        fs::write(
+            src.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "spec": {"swap_mib": 1}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let dest = SandboxId::new();
+        volumes.release(id).await.unwrap();
+        let plan = RestorePurpose::Resume
+            .disks()
+            .plan(&src, &checkpoint)
+            .await
+            .unwrap();
+        backend
+            .provision_for_restore(dest, plan, Lineage::Published, None)
+            .await
+            .unwrap();
+        let restored = volumes.live(dest, DiskRole::Swap).await.unwrap();
+        assert_eq!(
+            restored.read_chunk(ChunkIndex(0)).await.unwrap(),
+            root_block()
+        );
+
+        checkpoint.swap_manifest = None;
+        for purpose in [RestorePurpose::Resume, post_copy_purpose()] {
+            let result = backend
+                .restore_with(SandboxId::new(), checkpoint.clone(), purpose)
+                .await;
+            assert!(matches!(result, Err(SandboxError::MemoryImageUnusable(_))));
+        }
     }
 
     /// The bytes `volumes_with_a_root` writes into block 0.
@@ -9543,7 +9551,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -9618,6 +9631,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -9703,7 +9717,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -9770,6 +9789,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -9854,7 +9874,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -9921,6 +9946,7 @@ mod tests {
                 _: SandboxId,
                 meta: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 // Capture what was on disk at the moment inner.restore ran.
                 let dest = self.dir_for(meta.id);
@@ -9981,7 +10007,7 @@ mod tests {
         // Restore — wrap must re-download state.bin + sidecar
         // before delegating to inner.
         pooled
-            .restore(SandboxId::new(), metadata, None)
+            .restore(SandboxId::new(), metadata, None, BootPurpose::Session)
             .await
             .unwrap();
 
@@ -10004,7 +10030,10 @@ mod tests {
         let pooled = PooledBackend::new(inner);
 
         let id = SandboxId::new();
-        pooled.create(id, live_spec("warm-test")).await.unwrap();
+        pooled
+            .boot(id, live_spec("warm-test"), BootPurpose::Session)
+            .await
+            .unwrap();
         // ProcessBackend's snapshot writes the directory structure
         // without a memory.bin (no guest RAM concept). The wrap
         // skips chunking silently and metadata.memory_manifest
@@ -10064,7 +10093,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -10085,6 +10119,7 @@ mod tests {
                 _: SandboxId,
                 m: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 *self.captured.lock() = Some(m);
                 Ok(())
@@ -10168,7 +10203,12 @@ mod tests {
             peer_hints: Vec::new(),
         };
         pooled
-            .restore(SandboxId::new(), metadata.clone(), None)
+            .restore(
+                SandboxId::new(),
+                metadata.clone(),
+                None,
+                BootPurpose::Session,
+            )
             .await
             .unwrap();
 
@@ -10245,7 +10285,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -10266,6 +10311,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 // Inner restore is irrelevant for this test — we
                 // only assert the materialize branch was a no-op.
@@ -10302,7 +10348,9 @@ mod tests {
             paused_at: None,
             peer_hints: Vec::new(),
         };
-        let _ = pooled.restore(SandboxId::new(), metadata, None).await;
+        let _ = pooled
+            .restore(SandboxId::new(), metadata, None, BootPurpose::Session)
+            .await;
         let after = tokio::fs::read(snap_dir.join("memory.bin")).await.unwrap();
         assert_eq!(after, original, "memory.bin must not be overwritten");
     }
@@ -10385,7 +10433,13 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _id: SandboxId,
+                spec: SandboxSpec,
+                purpose: BootPurpose,
+            ) -> Result<(), SandboxError> {
+                assert_eq!(purpose, BootPurpose::Session);
                 *self.captured.lock() = Some(spec);
                 Ok(())
             }
@@ -10409,6 +10463,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -10468,7 +10523,10 @@ mod tests {
             swap_manifest: None,
         };
         spec.image_uri = Some("test:1".into());
-        pooled.create(SandboxId::new(), spec).await.unwrap();
+        pooled
+            .boot(SandboxId::new(), spec, BootPurpose::Session)
+            .await
+            .unwrap();
 
         // 7. The inner backend received the root volume, not the
         //    OCI-pulled rootfs.ext4, and the spec carries a fresh
@@ -10560,7 +10618,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -10581,6 +10644,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -10805,7 +10869,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -10826,6 +10895,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -11042,7 +11112,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -11063,6 +11138,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -11189,7 +11265,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -11258,6 +11339,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
@@ -11517,7 +11599,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             false
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Ok(())
         }
         async fn exec_stream(
@@ -11539,6 +11626,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             self.park("restore").await;
             Ok(())
@@ -11640,7 +11728,7 @@ mod tests {
         let id = inner.id;
         let restore = tokio::spawn(async move {
             caller
-                .restore_with(id, metadata, RestorePurpose::Resume, vec![])
+                .restore_with(id, metadata, RestorePurpose::Resume)
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), inner.entered.notified())
@@ -11671,14 +11759,15 @@ mod tests {
         let pooled = PooledBackend::new(inner.clone());
         let spawn = pooled
             .capture_gate(inner.id)
-            .quiesce(inner.id, CaptureUser::StartAgent)
+            .quiesce(inner.id, "start_agent")
             .await;
         assert!(
             pooled.capture_in_flight(inner.id),
             "a harness spawn defers the periodic checkpoint"
         );
         drop(spawn);
-        let mut capture = Box::pin(pooled.capture_phase(inner.id, CaptureUser::PeriodicCheckpoint));
+        let mut capture =
+            Box::pin(pooled.capture_phase(inner.id, CapturePurpose::PeriodicCheckpoint));
         assert!(futures::poll!(&mut capture).is_pending());
         let agent = AgentSpec {
             argv: vec![],
@@ -11718,7 +11807,7 @@ mod tests {
             last_activity: Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO)),
             capture_guard: pooled
                 .capture_gate(id)
-                .serialize(id, CaptureUser::PeriodicCheckpoint)
+                .serialize(id, CapturePurpose::PeriodicCheckpoint.label())
                 .await,
         }));
         export_id
@@ -11801,7 +11890,7 @@ mod tests {
             Some(crate::migration::MigrationRole::PostCopyDest)
         );
         let refused = pooled
-            .capture_phase(id, CaptureUser::PeriodicCheckpoint)
+            .capture_phase(id, CapturePurpose::PeriodicCheckpoint)
             .await
             .err()
             .expect("a post-copy destination refuses captures");
@@ -12055,7 +12144,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             true
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
         async fn exec_stream(
@@ -12101,6 +12195,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -12577,7 +12672,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             true
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
         async fn exec_stream(
@@ -12592,6 +12692,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -12721,7 +12822,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             self.inner.captures_guest_memory()
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
         async fn exec_stream(
@@ -12745,6 +12851,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -12912,7 +13019,7 @@ mod tests {
         use engram_core::traits::sandbox::SandboxBackend;
         use engram_core::types::sandbox::{AgentSpec, ExecRequest, ExecStream, SandboxSpec};
         use engram_core::types::snapshot::SnapshotMetadata;
-        use engram_core::{SandboxError, SandboxId};
+        use engram_core::{BootPurpose, SandboxError, SandboxId};
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
@@ -12960,7 +13067,12 @@ mod tests {
             }
 
             // ---- unused required surface ----
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 unreachable!()
             }
             async fn exec_stream(
@@ -12981,6 +13093,7 @@ mod tests {
                 _: SandboxId,
                 _: SnapshotMetadata,
                 _disks: Option<engram_core::types::sandbox::SessionDisks>,
+                _: BootPurpose,
             ) -> Result<(), SandboxError> {
                 unreachable!()
             }
@@ -13099,8 +13212,13 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             self.inner.captures_guest_memory()
         }
-        async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
-            self.inner.create(id, spec).await
+        async fn boot(
+            &self,
+            id: SandboxId,
+            spec: SandboxSpec,
+            purpose: BootPurpose,
+        ) -> Result<(), SandboxError> {
+            self.inner.boot(id, spec, purpose).await
         }
         async fn exec_stream(
             &self,
@@ -13155,8 +13273,9 @@ mod tests {
             id: SandboxId,
             meta: SnapshotMetadata,
             disks: Option<engram_core::types::sandbox::SessionDisks>,
+            purpose: BootPurpose,
         ) -> Result<(), SandboxError> {
-            self.inner.restore(id, meta, disks).await
+            self.inner.restore(id, meta, disks, purpose).await
         }
         async fn destroy(&self, id: SandboxId) -> Result<(), SandboxError> {
             self.inner.destroy(id).await

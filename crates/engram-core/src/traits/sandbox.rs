@@ -13,8 +13,8 @@ use crate::types::endpoints::GuestEndpoints;
 use crate::types::ids::SandboxId;
 use crate::types::image::WarmConfig;
 use crate::types::sandbox::{
-    AgentSpec, ExecEvent, ExecHandle, ExecRequest, ExecStream, SandboxProbe, SandboxSpec,
-    SessionDisks, SessionFileMetadata, SessionFileSpec, SessionFileStream,
+    AgentSpec, BootPurpose, ExecEvent, ExecHandle, ExecRequest, ExecStream, SandboxProbe,
+    SandboxSpec, SessionDisks, SessionFileMetadata, SessionFileSpec, SessionFileStream,
 };
 use crate::types::snapshot::SnapshotMetadata;
 
@@ -160,10 +160,13 @@ pub enum AgentRefresh {
 
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
-    /// Boot a sandbox under `id`, which the caller mints. Every host
-    /// resource the sandbox owns (volumes, jail, sockets) is named by
-    /// `id` before the backend sees it.
-    async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError>;
+    /// The caller mints the ID before provisioning resources for this boot.
+    async fn boot(
+        &self,
+        id: SandboxId,
+        spec: SandboxSpec,
+        purpose: BootPurpose,
+    ) -> Result<(), SandboxError>;
 
     /// Start the long-running agent process for this sandbox (the
     /// harness adapter — Claude Code, the dev noop). Idempotent:
@@ -176,7 +179,7 @@ pub trait SandboxBackend: Send + Sync {
     /// session is." The caller supplies the per-session agent at
     /// checkout time.
     ///
-    /// **Why this is separate from `create`.** The coordinator
+    /// **Why this is separate from `boot`.** The coordinator
     /// wires routing (e.g. `HarnessHub::bind_session`) before the
     /// agent has a chance to dial out, so an attach can resolve
     /// its target without racing against the spawn.
@@ -553,6 +556,8 @@ pub trait SandboxBackend: Send + Sync {
     /// caller. `None` asks the layer that owns the disks to provision
     /// them; a backend that attaches disks and owns none refuses it.
     ///
+    /// The caller supplies the intended boot purpose even if a warm
+    /// restore must fall back to a cold boot.
     /// This is the *resume* flavor: aux RO bundles stay on the
     /// generation the snapshot pinned (live guest processes may hold
     /// fds into them). Fresh session creates go through
@@ -562,6 +567,7 @@ pub trait SandboxBackend: Send + Sync {
         id: SandboxId,
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
+        purpose: BootPurpose,
     ) -> Result<(), SandboxError>;
 
     /// ADR 0035/0055: restore for a *fresh* session (the base-snapshot path) —
@@ -578,7 +584,8 @@ pub trait SandboxBackend: Send + Sync {
         disks: Option<SessionDisks>,
         _selected_mounts: Vec<crate::types::sandbox::AuxRoDrive>,
     ) -> Result<(), SandboxError> {
-        self.restore(id, metadata, disks).await
+        self.restore(id, metadata, disks, BootPurpose::Session)
+            .await
     }
 
     /// ADR 0020 P1: block until the guest's agentd has dialled its
@@ -866,11 +873,6 @@ pub trait SandboxBackend: Send + Sync {
     /// backend doesn't track it).
     fn rootfs_device(&self, _id: SandboxId) -> Option<PathBuf> {
         None
-    }
-
-    /// Base captures must not carry guest swap state.
-    fn is_base_capture(&self, _id: SandboxId) -> bool {
-        false
     }
 
     /// Host block device that serves swap, when attached.

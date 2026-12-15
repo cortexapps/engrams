@@ -36,13 +36,77 @@ use futures::StreamExt;
 const DISK_PAUSE_BOUND: Duration = Duration::from_secs(2);
 
 #[tokio::test]
+#[ignore = "requires Firecracker, KVM and a thin pool"]
+async fn session_fork_keeps_swap_across_a_checkpoint() {
+    use engram_core::traits::sandbox::BuildBaseSnapshotRequest;
+    use engram_core::types::capture_job::ColdBasePlan;
+
+    if std::env::var_os("ENGRAM_TEST_THIN_POOL").is_none() {
+        return;
+    }
+    let Some(rig) = Rig::gate().await else { return };
+    let (pooled, _) = rig.pooled(common::session_disk(rig.work.path()).await);
+    let mut spec = rig.spec().await;
+    spec.swap_mib = Some(16);
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let image = pooled
+        .build_base_snapshot(
+            BuildBaseSnapshotRequest {
+                spec,
+                warm: None,
+                capture_env: Default::default(),
+                capture_egress: None,
+                cold_base_plan: ColdBasePlan::NotApplicable,
+            },
+            tx,
+        )
+        .await
+        .unwrap()
+        .snapshot;
+    assert!(image.swap_manifest.is_none());
+
+    let id = SandboxId::new();
+    pooled.restore_fresh(id, image, None, vec![]).await.unwrap();
+    pooled.bind_session(engram_core::SessionId::new(), id);
+    // The fixture has exactly one writable non-root disk. A swap header
+    // lets us check its contents without inducing memory pressure.
+    let device = exec(
+        &pooled,
+        id,
+        r#"for d in /sys/block/vd*; do
+        [ "$d" = /sys/block/vda ] || [ "$(cat "$d/ro")" != 0 ] || echo "/dev/${d##*/}"
+    done"#,
+    )
+    .await;
+    let device = device.trim();
+    assert!(matches!(device, "/dev/vdb" | "/dev/vdc"));
+    exec(&pooled, id, &format!("mkswap {device} && swapon {device}")).await;
+    let checkpoint = pooled.checkpoint_sandbox(id).await.unwrap();
+    assert!(checkpoint.swap_manifest.is_some());
+    pooled.destroy(id).await.unwrap();
+
+    let resumed = SandboxId::new();
+    pooled
+        .restore(resumed, checkpoint, None, engram_core::BootPurpose::Session)
+        .await
+        .unwrap();
+    exec(
+        &pooled,
+        resumed,
+        &format!("swapoff {device} && echo 3 >/proc/sys/vm/drop_caches && swapon {device}"),
+    )
+    .await;
+    pooled.destroy(resumed).await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires Linux + KVM + firecracker; bakes a rootfs and boots microVMs"]
 async fn a_checkpoint_reproduces_the_guest_disk_on_another_disk() {
     let Some(rig) = Rig::gate().await else { return };
     let (pooled, _volumes) = rig.pooled(common::session_disk(rig.work.path()).await);
     let sandbox = SandboxId::new();
     pooled
-        .create(sandbox, rig.spec().await)
+        .boot(sandbox, rig.spec().await, engram_core::BootPurpose::Session)
         .await
         .expect("create");
     pooled.bind_session(engram_core::SessionId::new(), sandbox);
@@ -74,7 +138,7 @@ async fn a_checkpoint_reproduces_the_guest_disk_on_another_disk() {
     let (other, _) = rig.pooled(other_disk);
     let resumed = SandboxId::new();
     other
-        .restore(resumed, checkpoint, None)
+        .restore(resumed, checkpoint, None, engram_core::BootPurpose::Session)
         .await
         .expect("restore on the other disk");
     let again = exec(&other, resumed, "sha256sum /root/data | cut -d' ' -f1").await;
@@ -93,7 +157,7 @@ async fn the_disk_pause_is_bounded_while_the_guest_writes_at_full_rate() {
     let (pooled, volumes) = rig.pooled(common::session_disk(rig.work.path()).await);
     let sandbox = SandboxId::new();
     pooled
-        .create(sandbox, rig.spec().await)
+        .boot(sandbox, rig.spec().await, engram_core::BootPurpose::Session)
         .await
         .expect("create");
     pooled.bind_session(engram_core::SessionId::new(), sandbox);
@@ -162,7 +226,7 @@ async fn a_host_agent_restart_keeps_the_guest_and_every_write() {
     let (generation_a, volumes) = rig.pooled(counted.clone());
     let sandbox = SandboxId::new();
     generation_a
-        .create(sandbox, rig.spec().await)
+        .boot(sandbox, rig.spec().await, engram_core::BootPurpose::Session)
         .await
         .expect("create");
     // Every line is the next integer, fsynced, so a lost write is a gap.

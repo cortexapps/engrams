@@ -12,10 +12,10 @@
 //! ```sh
 //! eval "$(bash crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh)"
 //! cargo build -p engram-uffd-handler
-//! cargo test -p engram-sandbox-firecracker --test snapshot -- --ignored --nocapture
+//! cargo test -p engram-sandbox-firecracker --features agentless-tests --test snapshot -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 
@@ -79,7 +79,10 @@ async fn snapshot_then_restore_round_trips_microvm() {
 
     // Step 1: create
     let original_id = SandboxId::new();
-    backend.create(original_id, spec).await.expect("create");
+    backend
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // Step 2: let the kernel reach early-boot before snapshotting —
     // snapshotting a half-initialised VM can hang on resume. Poll the serial
@@ -132,7 +135,7 @@ async fn snapshot_then_restore_round_trips_microvm() {
     std::fs::remove_file(snap_dir.join("memory.bin")).expect("remove memory.bin");
     let restored_id = SandboxId::new();
     backend
-        .restore(restored_id, metadata.clone(), common::disks(&local_rootfs))
+        .restore_agentless(restored_id, metadata.clone(), common::disks(&local_rootfs))
         .await
         .expect("restore");
     assert_ne!(
@@ -212,7 +215,10 @@ async fn balloon_inflate_shrinks_full_memory_dump() {
         swap_manifest: None,
     };
     let id = SandboxId::new();
-    backend.create(id, spec).await.expect("create");
+    backend
+        .boot(id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let _ = common::wait_for_log_contains(
         &work.path().join(id.to_string()).join("firecracker.log"),
         &["Linux version"],

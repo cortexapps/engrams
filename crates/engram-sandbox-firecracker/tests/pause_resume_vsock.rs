@@ -125,7 +125,10 @@ async fn vsock_delivers_after_plain_pause_resume() {
         swap_manifest: None,
     };
     let sandbox_id = SandboxId::new();
-    backend.create(sandbox_id, spec).await.expect("create");
+    backend
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     std::env::set_var("ENGRAM_FC_KEEP_JAIL_ON_FAILURE", "1");
 
     // ---- 3. Baseline: exec over vsock works before the pause ----

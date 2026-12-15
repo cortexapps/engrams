@@ -1093,6 +1093,7 @@ jobs:
           # well within the runner's RAM.
           cargo nextest run \
             -p engram-sandbox-firecracker \
+            --features agentless-tests \
             --test boot \
             --test lifecycle \
             --test reattach_detach \
@@ -1263,6 +1264,7 @@ jobs:
           # ADR 0027 coverage is unchanged (same tests, still run, once).
           sudo -E env "PATH=$PATH" cargo nextest run \
             -p engram-sandbox-firecracker \
+            --features agentless-tests \
             --test snapshot_net \
             --test patch_drive_swap \
             --test netns_isolation \

@@ -200,7 +200,10 @@ async fn survivor_chain_rehydrates_across_a_roll_and_torn_captures_fall_back_to_
     };
     std::env::set_var("ENGRAM_FC_KEEP_JAIL_ON_FAILURE", "1");
     let sandbox = SandboxId::new();
-    pooled_a.create(sandbox, spec).await.expect("create");
+    pooled_a
+        .boot(sandbox, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     let session_id = engram_core::SessionId::new();
     pooled_a.bind_session(session_id, sandbox);
 
@@ -261,7 +264,12 @@ async fn survivor_chain_rehydrates_across_a_roll_and_torn_captures_fall_back_to_
     pooled_b.destroy(sandbox).await.expect("destroy survivor");
     let restored = SandboxId::new();
     pooled_b
-        .restore(restored, ckpt2.clone(), None)
+        .restore(
+            restored,
+            ckpt2.clone(),
+            None,
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("restore from the roll-spanning diff checkpoint");
     let out = exec(

@@ -27,10 +27,10 @@
 //! eval "$(bash crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh)"
 //! cargo build -p engram-uffd-handler
 //! export ENGRAM_FC_FORK_BIN=/path/to/forked/firecracker
-//! cargo test -p engram-sandbox-firecracker --test substrate_uffd_base -- --ignored --nocapture
+//! cargo test -p engram-sandbox-firecracker --features agentless-tests --test substrate_uffd_base -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 
@@ -109,7 +109,10 @@ async fn substrate_base_shm_restore_round_trips_and_shares() {
     };
 
     let original_id = SandboxId::new();
-    backend.create(original_id, spec).await.expect("create");
+    backend
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     // Fixed settle before snapshot. The substrate tests re-capture VMs restored
     // from this snapshot, and a too-early (kernel-banner) snapshot leaves the
     // restored VM too fragile to re-snapshot (FC socket gone). Let early boot
@@ -166,7 +169,7 @@ async fn substrate_base_shm_restore_round_trips_and_shares() {
 
     let restored_id = SandboxId::new();
     match backend
-        .restore(
+        .restore_agentless(
             restored_id,
             restore_metadata.clone(),
             common::disks(&local_rootfs),
@@ -226,7 +229,7 @@ async fn substrate_base_shm_restore_round_trips_and_shares() {
     // already-populated base (SEEK_HOLE fast path + shared CONTINUE).
     let sibling_id = SandboxId::new();
     match backend
-        .restore(
+        .restore_agentless(
             sibling_id,
             restore_metadata.clone(),
             common::disks(&local_rootfs),
@@ -274,7 +277,7 @@ async fn substrate_base_shm_restore_round_trips_and_shares() {
     mismatched_metadata.base_memory_manifest = Some(mismatched_base);
     let fallback_id = SandboxId::new();
     match backend
-        .restore(
+        .restore_agentless(
             fallback_id,
             mismatched_metadata,
             common::disks(&local_rootfs),
@@ -385,7 +388,10 @@ async fn capture_of_substrate_vm_round_trips_and_diffs() {
 
     // Source VM -> snapshot -> chunked manifest (the substrate's source).
     let original_id = SandboxId::new();
-    backend.create(original_id, spec).await.expect("create");
+    backend
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     // Fixed settle before snapshot. The substrate tests re-capture VMs restored
     // from this snapshot, and a too-early (kernel-banner) snapshot leaves the
     // restored VM too fragile to re-snapshot (FC socket gone). Let early boot
@@ -407,7 +413,7 @@ async fn capture_of_substrate_vm_round_trips_and_diffs() {
     // Restore #1 onto the substrate; let the guest run + COW-dirty pages.
     let substrate_vm = SandboxId::new();
     backend
-        .restore(
+        .restore_agentless(
             substrate_vm,
             restore_metadata.clone(),
             common::disks(&local_rootfs),
@@ -474,7 +480,7 @@ async fn capture_of_substrate_vm_round_trips_and_diffs() {
 
     let revived = SandboxId::new();
     backend
-        .restore(revived, meta2, common::disks(&local_rootfs))
+        .restore_agentless(revived, meta2, common::disks(&local_rootfs))
         .await
         .expect("restore FROM the capture-of-substrate snapshot");
     // Poll list() until both VMs appear rather than sleeping a fixed window; the

@@ -19,7 +19,7 @@ pub struct HostAgentConfig {
     /// is acceptable when the coordinator is in dev (auth disabled).
     pub coordinator_token: Option<String>,
     /// Local address the harness-channel TCP listener binds. Harnesses
-    /// spawned by `SandboxBackend::create()` (via `SandboxSpec::agent`)
+    /// spawned by `SandboxBackend::start_agent`
     /// dial this from the same host. `127.0.0.1:0` (the default) lets
     /// the OS pick a free port; the host-agent reads back the bound
     /// address and plumbs it into the agent's env. Override to a fixed

@@ -433,7 +433,10 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         swap_manifest: None,
     };
     let sandbox_id = SandboxId::new();
-    backend.create(sandbox_id, spec).await.expect("create");
+    backend
+        .boot(sandbox_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     // Poll for guest_endpoints — the in-VM agent takes a few seconds to
     // bind on vsock and answer the GuestIp RPC after kernel boot.
     let mut endpoints = None;

@@ -140,7 +140,10 @@ async fn diff_snapshot_chain_rebases_and_restores_faithfully() {
     };
     std::env::set_var("ENGRAM_FC_KEEP_JAIL_ON_FAILURE", "1");
     let vm1 = SandboxId::new();
-    backend.create(vm1, spec).await.expect("create");
+    backend
+        .boot(vm1, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // ---- 3. Marker 1 in guest RAM, then the Full baseline capture ----
     let sum1 = plant_marker(&backend, vm1, 1).await;
@@ -209,7 +212,12 @@ async fn diff_snapshot_chain_rebases_and_restores_faithfully() {
     let t = Instant::now();
     let vm2 = SandboxId::new();
     backend
-        .restore(vm2, meta2, common::disks(&rootfs))
+        .restore(
+            vm2,
+            meta2,
+            common::disks(&rootfs),
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("restore from rebased diff1");
     eprintln!("SPIKE: restore(full+diff1) {} ms", t.elapsed().as_millis());
@@ -268,7 +276,12 @@ async fn diff_snapshot_chain_rebases_and_restores_faithfully() {
     common::chunk_memory(&backend.snapshot_path_for(meta3.id), work.path()).await;
     let vm3 = SandboxId::new();
     backend
-        .restore(vm3, meta3, common::disks(&rootfs))
+        .restore(
+            vm3,
+            meta3,
+            common::disks(&rootfs),
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("restore from chained diff2");
     let out = exec(

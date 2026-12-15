@@ -19,10 +19,10 @@
 //! eval "$(bash crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh)"
 //! export ENGRAM_FC_STOCK_BIN=/path/to/stock/firecracker
 //! export ENGRAM_FC_FORK_BIN=/path/to/forked/firecracker
-//! cargo test -p engram-sandbox-firecracker --test stock_fork_snapshot_compat -- --ignored --nocapture
+//! cargo test -p engram-sandbox-firecracker --features agentless-tests --test stock_fork_snapshot_compat -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 
@@ -88,7 +88,7 @@ async fn round_trip(
     // Create + snapshot with the first binary.
     let original_id = SandboxId::new();
     creator
-        .create(original_id, spec)
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
         .await
         .unwrap_or_else(|e| panic!("{label}: create: {e:?}"));
     // Wait for the source VM to reach early boot before snapshotting — poll the
@@ -123,7 +123,7 @@ async fn round_trip(
     std::env::set_var("ENGRAM_FC_KEEP_JAIL_ON_FAILURE", "1");
     let restored_id = SandboxId::new();
     match restorer
-        .restore(restored_id, metadata, common::disks(&local_rootfs))
+        .restore_agentless(restored_id, metadata, common::disks(&local_rootfs))
         .await
     {
         Ok(()) => {}

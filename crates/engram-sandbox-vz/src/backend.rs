@@ -21,7 +21,7 @@ use engram_core::types::sandbox::{
     SessionFileSpec, SessionFileStream,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
-use engram_core::SandboxError;
+use engram_core::{BootPurpose, SandboxError};
 use engram_host_core::{guest_client, ENGRAM_AGENTD_PORT};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -258,19 +258,24 @@ impl VzBackend {
             .join(snapshot_id.to_string())
     }
 
-    /// The kernel cmdline a VM built today boots with. The warm block
-    /// records it, and a restore whose value differs goes cold: the
-    /// resumed guest's in-memory state (its egress DNAT rules) reflects
-    /// the saved cmdline, and only the init shim applies today's.
-    fn current_kernel_cmdline(&self) -> String {
-        VmConfig::new(
-            self.cfg.kernel_path.clone(),
-            std::path::PathBuf::new(),
-            0,
-            0,
-        )
-        .with_egress_ports(self.cfg.egress_ports)
-        .kernel_cmdline
+    /// The warm restore gate and the VM must use the same kernel arguments.
+    fn kernel_args(&self, purpose: BootPurpose) -> String {
+        let mut args = VmConfig::kernel_args(self.cfg.egress_ports);
+        purpose.append_kernel_args(&mut args);
+        args
+    }
+
+    fn vm_config(
+        &self,
+        purpose: BootPurpose,
+        root: PathBuf,
+        memory_mib: u32,
+        vcpus: u32,
+    ) -> VmConfig {
+        VmConfig {
+            kernel_cmdline: self.kernel_args(purpose),
+            ..VmConfig::new(self.cfg.kernel_path.clone(), root, memory_mib, vcpus)
+        }
     }
 
     /// One request to the in-guest agentd, bounded by `within`. `None`:
@@ -370,16 +375,17 @@ impl VzBackend {
     /// nothing and the restore cold-boots.
     fn warm_gate(
         &self,
-        manifest: &crate::snapshot::VzSnapshotManifest,
+        warm: Option<crate::snapshot::WarmMachineState>,
+        purpose: BootPurpose,
         src: &Path,
     ) -> Result<crate::snapshot::WarmMachineState, String> {
-        let Some(w) = manifest.warm.clone() else {
+        let Some(w) = warm else {
             return Err("manifest has no warm block (the save failed)".into());
         };
         if !src.join(crate::snapshot::MACHINE_STATE_FILENAME).exists() {
             return Err("machine.vzs missing from the snapshot dir".into());
         }
-        let current = self.current_kernel_cmdline();
+        let current = self.kernel_args(purpose);
         if w.kernel_cmdline != current {
             return Err(format!(
                 "kernel cmdline drift since save (saved {:?}, current {:?}) — cold reboot \
@@ -423,23 +429,19 @@ impl VzBackend {
         new_id: SandboxId,
         src: &Path,
         w: &crate::snapshot::WarmMachineState,
+        purpose: BootPurpose,
         disks: &SessionDisks,
         spec: &SandboxSpec,
     ) -> Result<(), SandboxError> {
         // The config must match the saved device shape, so the swap drive
         // follows the warm block's size, not today's spec.
         let swap_path = Self::swap_disk(w.swap_mib, disks.swap.clone())?;
-        let vm_cfg = VmConfig::new(
-            self.cfg.kernel_path.clone(),
-            disks.root.clone(),
-            w.memory_mib,
-            w.vcpus,
-        )
-        .with_swap_path(swap_path)
-        .with_aux_ro_drives(w.aux_ro_drives.clone(), self.cfg.bundle_dir.clone())
-        .with_egress_ports(self.cfg.egress_ports)
-        .with_machine_identifier(w.machine_identifier.clone())
-        .with_mac_address(w.mac_address.clone());
+        let vm_cfg = self
+            .vm_config(purpose, disks.root.clone(), w.memory_mib, w.vcpus)
+            .with_swap_path(swap_path)
+            .with_aux_ro_drives(w.aux_ro_drives.clone(), self.cfg.bundle_dir.clone())
+            .with_machine_identifier(w.machine_identifier.clone())
+            .with_mac_address(w.mac_address.clone());
         let vm = Arc::new(VzVm::new(vm_cfg)?);
         vm.restore(&src.join(crate::snapshot::MACHINE_STATE_FILENAME))
             .await?;
@@ -474,6 +476,7 @@ impl VzBackend {
         new_id: SandboxId,
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
+        purpose: BootPurpose,
         mounts_override: Option<Vec<AuxRoDrive>>,
     ) -> Result<(), SandboxError> {
         let disks = disks.ok_or_else(|| {
@@ -488,7 +491,7 @@ impl VzBackend {
         let src = self.snapshot_dir_for(metadata.id);
         let manifest = crate::snapshot::read_manifest(&src).await?;
         let warm_requested = mounts_override.is_none();
-        let mut spec = manifest.spec.clone();
+        let mut spec = manifest.spec;
         spec.rootfs_source = Some(disks.root.clone());
         spec.swap_source = disks.swap.clone();
         if let Some(mounts) = mounts_override {
@@ -501,7 +504,7 @@ impl VzBackend {
         // written the caller's disk, so a cold boot of it is not a
         // pristine fallback.
         if warm_requested {
-            match self.warm_gate(&manifest, &src) {
+            match self.warm_gate(manifest.warm, purpose, &src) {
                 Err(reason) => {
                     tracing::info!(
                         snapshot_id = %metadata.id,
@@ -510,7 +513,9 @@ impl VzBackend {
                     );
                 }
                 Ok(w) => {
-                    return self.try_warm_restore(new_id, &src, &w, &disks, &spec).await;
+                    return self
+                        .try_warm_restore(new_id, &src, &w, purpose, &disks, &spec)
+                        .await;
                 }
             }
         }
@@ -522,10 +527,10 @@ impl VzBackend {
         let (memory_mib, vcpus) = self.sizing(&spec);
         let (machine_identifier, mac_address) = mint_vm_identity();
         let swap_path = Self::swap_disk(spec.swap_mib, disks.swap)?;
-        let vm_cfg = VmConfig::new(self.cfg.kernel_path.clone(), disks.root, memory_mib, vcpus)
+        let vm_cfg = self
+            .vm_config(purpose, disks.root, memory_mib, vcpus)
             .with_swap_path(swap_path)
             .with_aux_ro_drives(spec.aux_ro_drives.clone(), self.cfg.bundle_dir.clone())
-            .with_egress_ports(self.cfg.egress_ports)
             .with_machine_identifier(machine_identifier.clone())
             .with_mac_address(mac_address.clone());
         let vm = Arc::new(VzVm::new(vm_cfg)?);
@@ -619,7 +624,12 @@ impl SandboxBackend for VzBackend {
         &self.cfg.bundle_dir
     }
 
-    async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+    async fn boot(
+        &self,
+        id: SandboxId,
+        spec: SandboxSpec,
+        purpose: BootPurpose,
+    ) -> Result<(), SandboxError> {
         warn_vz_soft_egress_once(&spec.network);
         let rootfs_path = spec.rootfs_source.clone().ok_or_else(|| {
             SandboxError::InvalidSpec(
@@ -656,10 +666,10 @@ impl SandboxBackend for VzBackend {
         let (machine_identifier, mac_address) = mint_vm_identity();
         let resolved_aux_ro_drives = aux_ro_drives.clone();
         let swap_path = Self::swap_disk(spec.swap_mib, spec.swap_source.clone())?;
-        let vm_cfg = VmConfig::new(self.cfg.kernel_path.clone(), rootfs_path, memory_mib, vcpus)
+        let vm_cfg = self
+            .vm_config(purpose, rootfs_path, memory_mib, vcpus)
             .with_swap_path(swap_path)
             .with_aux_ro_drives(aux_ro_drives, self.cfg.bundle_dir.clone())
-            .with_egress_ports(self.cfg.egress_ports)
             .with_machine_identifier(machine_identifier.clone())
             .with_mac_address(mac_address.clone());
         // An error before the insert below drops the VM: no half-registered
@@ -905,7 +915,7 @@ impl SandboxBackend for VzBackend {
                 Ok(()) => Some(crate::snapshot::WarmMachineState {
                     machine_identifier: machine_identifier.clone(),
                     mac_address: mac_address.clone(),
-                    kernel_cmdline: self.current_kernel_cmdline(),
+                    kernel_cmdline: vm.kernel_cmdline.clone(),
                     aux_ro_drives: resolved_aux.clone(),
                     memory_mib,
                     vcpus,
@@ -949,8 +959,9 @@ impl SandboxBackend for VzBackend {
         id: SandboxId,
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
+        purpose: BootPurpose,
     ) -> Result<(), SandboxError> {
-        self.restore_impl(id, metadata, disks, None).await
+        self.restore_impl(id, metadata, disks, purpose, None).await
     }
 
     async fn restore_fresh(
@@ -960,8 +971,14 @@ impl SandboxBackend for VzBackend {
         disks: Option<SessionDisks>,
         selected_mounts: Vec<AuxRoDrive>,
     ) -> Result<(), SandboxError> {
-        self.restore_impl(id, metadata, disks, Some(selected_mounts))
-            .await
+        self.restore_impl(
+            id,
+            metadata,
+            disks,
+            BootPurpose::Session,
+            Some(selected_mounts),
+        )
+        .await
     }
 
     async fn destroy(&self, id: SandboxId) -> Result<(), SandboxError> {
@@ -1393,6 +1410,35 @@ mod tests {
 
         assert!(matches!(stream.next().await, Some(ExecEvent::Exit(None))));
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn warm_gate_matches_the_requested_kernel_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(crate::snapshot::MACHINE_STATE_FILENAME);
+        std::fs::write(&state, []).unwrap();
+        let backend = VzBackend::new(dir.path(), VzConfig::with_kernel(&state)).unwrap();
+        for saved in [BootPurpose::Session, BootPurpose::BaseImage] {
+            let warm = crate::snapshot::WarmMachineState {
+                machine_identifier: vec![1],
+                mac_address: "0a:00:00:00:00:01".into(),
+                kernel_cmdline: backend
+                    .vm_config(saved, state.clone(), 1024, 2)
+                    .kernel_cmdline,
+                aux_ro_drives: vec![],
+                memory_mib: 1024,
+                vcpus: 2,
+                swap_mib: Some(64),
+            };
+            for requested in [BootPurpose::Session, BootPurpose::BaseImage] {
+                assert_eq!(
+                    backend
+                        .warm_gate(Some(warm.clone()), requested, dir.path())
+                        .is_ok(),
+                    requested == saved
+                );
+            }
+        }
     }
 
     #[test]

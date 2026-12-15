@@ -18,13 +18,13 @@
 //! Same sudo+KVM gating as `host_startup` and `proxy_e2e`. Run via:
 //!
 //!   sudo -E env "PATH=$PATH" cargo test \
-//!       -p engram-sandbox-firecracker --test snapshot_net -- --ignored
+//!       -p engram-sandbox-firecracker --features agentless-tests --test snapshot_net -- --ignored
 //!
 //! …or via the canonical script (which handles sudo wrapping):
 //!
 //!   bash crates/engram-sandbox-firecracker/scripts/run-boot-test.sh snapshot_net
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 
@@ -199,7 +199,10 @@ async fn snapshot_restore_round_trips_per_vm_network() {
 
     // 1. create — provisions the TAP + reserves the /30
     let original_id = SandboxId::new();
-    backend.create(original_id, spec).await.expect("create");
+    backend
+        .boot(original_id, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // 2. let early-boot settle so the snapshot captures coherent state — poll the
     //    serial console (funneled to firecracker.log) for the kernel banner. The
@@ -243,7 +246,7 @@ async fn snapshot_restore_round_trips_per_vm_network() {
     //    under the same name
     let restored_id = SandboxId::new();
     backend
-        .restore(restored_id, metadata.clone(), common::disks(&local_rootfs))
+        .restore_agentless(restored_id, metadata.clone(), common::disks(&local_rootfs))
         .await
         .expect("restore");
     assert_ne!(

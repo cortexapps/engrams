@@ -48,7 +48,7 @@ use engram_core::types::sandbox::{
     SessionFileSpec, SessionFileStream, MAX_SESSION_FILE_BYTES,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
-use engram_core::SandboxError;
+use engram_core::{BootPurpose, SandboxError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -376,7 +376,12 @@ impl SandboxBackend for ProcessBackend {
         engram_core::traits::HarnessDial::HostTcp
     }
 
-    async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+    async fn boot(
+        &self,
+        id: SandboxId,
+        spec: SandboxSpec,
+        _: BootPurpose,
+    ) -> Result<(), SandboxError> {
         let cwd = self.cwd_for(id);
         tokio::fs::create_dir_all(&cwd).await?;
         if let Some(src) = spec.rootfs_source.as_deref() {
@@ -918,6 +923,7 @@ impl SandboxBackend for ProcessBackend {
         id: SandboxId,
         metadata: SnapshotMetadata,
         _disks: Option<engram_core::types::sandbox::SessionDisks>,
+        _: BootPurpose,
     ) -> Result<(), SandboxError> {
         // ADR 0007 Phase 6: backend looks up its own staging dir.
         let src = self.snapshot_dir_for(metadata.id);
@@ -1902,7 +1908,10 @@ mod tests {
 
         let (backend, dir) = backend();
         let sandbox_id = SandboxId::new();
-        backend.create(sandbox_id, spec()).await.unwrap();
+        backend
+            .boot(sandbox_id, spec(), BootPurpose::Session)
+            .await
+            .unwrap();
         let upload_id = uuid::Uuid::new_v4();
         let root = PathBuf::from(format!("/tmp/uploads/{upload_id}"));
         let path = root.join("process.bin");
@@ -2053,7 +2062,7 @@ mod tests {
 
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let req = durable_exec(
             "mid-run-ticket",
             &[
@@ -2099,7 +2108,7 @@ mod tests {
     async fn durable_exec_attach_after_exit_replays_output_and_exact_exit() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let req = durable_exec(
             "completed-ticket",
             &[
@@ -2129,7 +2138,7 @@ mod tests {
     async fn completed_records_beyond_retention_evict_oldest_first() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         for i in 0..(EXEC_COMPLETED_RETENTION + 2) {
             let req = durable_exec(&format!("retained-{i}"), &["sh", "-c", "printf done"]);
             let (out, _, exit) = collect_exec_stream(b.exec_stream(id, req).await.unwrap()).await;
@@ -2159,7 +2168,7 @@ mod tests {
     async fn attaching_oldest_completed_record_exempts_it_from_pruning() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let oldest_command = "printf 'spawn\\n' >> marker; printf oldest";
 
         for i in 0..=EXEC_COMPLETED_RETENTION {
@@ -2199,7 +2208,7 @@ mod tests {
     async fn durable_exec_command_mismatch_refuses_without_second_spawn() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let first = durable_exec(
             "mismatch-ticket",
             &["sh", "-c", "printf 'first\\n' >> marker"],
@@ -2224,7 +2233,7 @@ mod tests {
     async fn durable_exec_unknown_ticket_with_offsets_refuses_without_spawn() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let mut req = durable_exec(
             "missing-ticket",
             &["sh", "-c", "printf spawned > must-not-exist"],
@@ -2240,7 +2249,7 @@ mod tests {
     async fn durable_exec_cancel_kills_the_process_group() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let stream = b
             .exec_stream(
                 id,
@@ -2298,7 +2307,7 @@ mod tests {
     async fn durable_exec_dropped_consumer_does_not_kill_command() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let req = durable_exec(
             "drop-ticket",
             &[
@@ -2328,7 +2337,7 @@ mod tests {
     async fn durable_exec_offset_beyond_retained_output_refuses_gap() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let req = durable_exec("gap-ticket", &["sh", "-c", "printf abc"]);
         let _ = collect_exec_stream(b.exec_stream(id, req.clone()).await.unwrap()).await;
 
@@ -2344,7 +2353,7 @@ mod tests {
     async fn create_then_exec_captures_stdout() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let h = b.exec(id, exec(&["sh", "-c", "echo hi"])).await.unwrap();
         assert_eq!(h.exit_status, Some(0));
         assert_eq!(String::from_utf8(h.stdout).unwrap(), "hi\n");
@@ -2355,7 +2364,7 @@ mod tests {
     async fn nonzero_exit_propagates() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let h = b.exec(id, exec(&["sh", "-c", "exit 7"])).await.unwrap();
         assert_eq!(h.exit_status, Some(7));
     }
@@ -2364,7 +2373,7 @@ mod tests {
     async fn stderr_is_separated_from_stdout() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let h = b
             .exec(id, exec(&["sh", "-c", "echo out; echo err 1>&2"]))
             .await
@@ -2382,7 +2391,7 @@ mod tests {
         // requested a timeout. Either way the process is dead.
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let req = ExecRequest {
             command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
             stdin: None,
@@ -2407,7 +2416,7 @@ mod tests {
     async fn stdin_is_forwarded_to_command() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let req = ExecRequest {
             command: vec!["sh".into(), "-c".into(), "cat".into()],
             stdin: Some(b"piped-payload\n".to_vec()),
@@ -2428,9 +2437,9 @@ mod tests {
     async fn exec_uses_per_sandbox_cwd() {
         let (b, _d) = backend();
         let id1 = SandboxId::new();
-        b.create(id1, spec()).await.unwrap();
+        b.boot(id1, spec(), BootPurpose::Session).await.unwrap();
         let id2 = SandboxId::new();
-        b.create(id2, spec()).await.unwrap();
+        b.boot(id2, spec(), BootPurpose::Session).await.unwrap();
         b.exec(id1, exec(&["sh", "-c", "echo s1 > marker"]))
             .await
             .unwrap();
@@ -2449,7 +2458,7 @@ mod tests {
         let mut s = spec();
         s.env.insert("GREETING".into(), "from-spec".into());
         let id = SandboxId::new();
-        b.create(id, s).await.unwrap();
+        b.boot(id, s, BootPurpose::Session).await.unwrap();
         let mut req_env = HashMap::new();
         req_env.insert("GREETING".into(), "from-request".into());
         let req = ExecRequest {
@@ -2478,7 +2487,7 @@ mod tests {
     async fn exec_with_empty_argv_is_invalid_spec() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let req = ExecRequest {
             command: vec![],
             stdin: None,
@@ -2498,7 +2507,7 @@ mod tests {
     async fn destroy_removes_cwd_and_state() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         b.exec(id, exec(&["sh", "-c", "echo x > f"])).await.unwrap();
         let cwd = b.cwd_for(id);
         assert!(cwd.exists());
@@ -2518,7 +2527,7 @@ mod tests {
         let (b, _d) = backend();
         let pid_file = "agent.pid";
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         // Agent argv is supplied at start_agent time, not on the
         // SandboxSpec — see the trait docs for why.
         let agent = AgentSpec {
@@ -2594,7 +2603,10 @@ mod tests {
         assert!(backend.work_dir.is_absolute());
 
         let id = SandboxId::new();
-        backend.create(id, spec()).await.expect("create sandbox");
+        backend
+            .boot(id, spec(), BootPurpose::Session)
+            .await
+            .expect("create sandbox");
         let harness = backend.cwd_for(id).join("opt/engram/dyn/0/harness");
         fs::create_dir_all(harness.parent().expect("harness parent"))
             .expect("create harness directory");
@@ -2641,9 +2653,9 @@ mod tests {
         let (b, _d) = backend();
         assert!(b.list().await.unwrap().is_empty());
         let a = SandboxId::new();
-        b.create(a, spec()).await.unwrap();
+        b.boot(a, spec(), BootPurpose::Session).await.unwrap();
         let z = SandboxId::new();
-        b.create(z, spec()).await.unwrap();
+        b.boot(z, spec(), BootPurpose::Session).await.unwrap();
         let mut listed = b.list().await.unwrap();
         listed.sort();
         let mut expected = vec![a, z];
@@ -2658,7 +2670,7 @@ mod tests {
     async fn snapshot_then_restore_round_trips_workspace() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         b.exec(
             id,
             exec(&[
@@ -2685,7 +2697,9 @@ mod tests {
         b.destroy(id).await.unwrap();
 
         let restored = SandboxId::new();
-        b.restore(restored, meta, None).await.unwrap();
+        b.restore(restored, meta, None, BootPurpose::Session)
+            .await
+            .unwrap();
         let h_top = b.exec(restored, exec(&["cat", "greeting"])).await.unwrap();
         assert_eq!(String::from_utf8(h_top.stdout).unwrap(), "hello\n");
         let h_nested = b.exec(restored, exec(&["cat", "sub/file"])).await.unwrap();
@@ -2731,7 +2745,9 @@ mod tests {
             paused_at: None,
             peer_hints: Vec::new(),
         };
-        let res = b.restore(SandboxId::new(), meta, None).await;
+        let res = b
+            .restore(SandboxId::new(), meta, None, BootPurpose::Session)
+            .await;
         assert!(matches!(res, Err(SandboxError::Snapshot(_))));
     }
 
@@ -2746,7 +2762,7 @@ mod tests {
 
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let stream = b
             .exec_stream(
                 id,
@@ -2812,7 +2828,7 @@ mod tests {
         let mut s = spec();
         s.rootfs_source = Some(img.path().to_path_buf());
         let id = SandboxId::new();
-        b.create(id, s).await.unwrap();
+        b.boot(id, s, BootPurpose::Session).await.unwrap();
 
         // Verify visibility from inside the sandbox via exec.
         let h = b
@@ -2832,7 +2848,7 @@ mod tests {
         // tests don't have to know about images.
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         let h = b
             .exec(id, exec(&["sh", "-c", "ls -A | wc -l"]))
             .await
@@ -2850,7 +2866,7 @@ mod tests {
         let (b, _d) = backend();
         let mut s = spec();
         s.rootfs_source = Some("/no/such/starter/dir".into());
-        match b.create(SandboxId::new(), s).await {
+        match b.boot(SandboxId::new(), s, BootPurpose::Session).await {
             Err(SandboxError::Vm(e)) => {
                 assert!(e.to_string().contains("materialize"));
             }
@@ -2862,7 +2878,7 @@ mod tests {
     async fn workdir_is_resolved_relative_to_sandbox_cwd() {
         let (b, _d) = backend();
         let id = SandboxId::new();
-        b.create(id, spec()).await.unwrap();
+        b.boot(id, spec(), BootPurpose::Session).await.unwrap();
         b.exec(id, exec(&["mkdir", "-p", "deep/nested"]))
             .await
             .unwrap();

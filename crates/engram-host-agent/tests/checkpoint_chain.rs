@@ -150,7 +150,10 @@ async fn checkpoint_chain_seeds_diffs_and_restores_mid_chain() {
     };
     std::env::set_var("ENGRAM_FC_KEEP_JAIL_ON_FAILURE", "1");
     let sandbox = SandboxId::new();
-    pooled.create(sandbox, spec).await.expect("create");
+    pooled
+        .boot(sandbox, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     // The durable record only writes for session-bound sandboxes.
     let session_id = engram_core::SessionId::new();
     pooled.bind_session(session_id, sandbox);
@@ -231,7 +234,12 @@ async fn checkpoint_chain_seeds_diffs_and_restores_mid_chain() {
     let t = Instant::now();
     let restored = SandboxId::new();
     pooled
-        .restore(restored, ckpt2.clone(), None)
+        .restore(
+            restored,
+            ckpt2.clone(),
+            None,
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("restore from diff checkpoint");
     eprintln!("CHAIN: restore(ckpt2) {} ms", t.elapsed().as_millis());
@@ -284,7 +292,12 @@ async fn checkpoint_chain_seeds_diffs_and_restores_mid_chain() {
     pooled.destroy(restored).await.expect("destroy restored");
     let restored2 = SandboxId::new();
     pooled
-        .restore(restored2, ckpt3.clone(), None)
+        .restore(
+            restored2,
+            ckpt3.clone(),
+            None,
+            engram_core::BootPurpose::Session,
+        )
         .await
         .expect("restore from sparse diff checkpoint");
     let out = exec(
@@ -372,7 +385,7 @@ async fn checkpoint_chain_seeds_diffs_and_restores_mid_chain() {
     pooled.destroy(fresh_b).await.expect("destroy fresh_b");
     let restored3 = SandboxId::new();
     pooled
-        .restore(restored3, ckpt_a, None)
+        .restore(restored3, ckpt_a, None, engram_core::BootPurpose::Session)
         .await
         .expect("restore from seed-at-create forked checkpoint");
     let out = exec(

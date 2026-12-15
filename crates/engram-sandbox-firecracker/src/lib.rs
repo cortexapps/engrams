@@ -87,7 +87,7 @@ use engram_core::types::sandbox::{
     SessionFileMetadata, SessionFileSpec, SessionFileStream,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
-use engram_core::SandboxError;
+use engram_core::{BootPurpose, SandboxError};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -871,18 +871,22 @@ pub struct FirecrackerBackend {
     >,
 }
 
+enum RestoreMode {
+    /// Map the image memory file and patch the selected slots while paused.
+    Fresh(Vec<AuxRoDrive>),
+    Session,
+    PostCopy(PathBuf),
+    #[cfg(feature = "agentless-tests")]
+    /// The guest has no agent. Only the VMM can report readiness.
+    Agentless,
+}
+
 /// Restore-time inputs that the capture-time sidecar cannot carry.
 struct RestoreInputs {
     /// The disks this residence attaches; the sidecar's paths name the
     /// source residence's.
     disks: SessionDisks,
-    /// Fresh-create flavor: map the image's memory file, and swap pinned
-    /// aux bundles to this host's current generation, load-paused (ADR
-    /// 0035 §3). A resume serves memory through the UFFD handler.
-    fresh: bool,
-    /// Per-session skills assigned to reserved slots, patched in
-    /// load-paused. Empty on resume.
-    selected_mounts: Vec<AuxRoDrive>,
+    mode: RestoreMode,
     /// The image's base memory manifest. `Some` ⇒ substrate restores
     /// continue base-identical pages against the shared per-image base
     /// shm; `None` ⇒ canonical == session.
@@ -1111,18 +1115,25 @@ impl FirecrackerBackend {
         Ok(())
     }
 
-    /// Shared body of [`SandboxBackend::restore`] (resume flavor,
-    /// `fresh = false`) and [`SandboxBackend::restore_fresh`]
-    /// (fresh-create flavor, `true`).
-    /// See ADR 0035 §3 for why the flavors attach aux bundles
-    /// differently.
+    /// Load a VM that runs without the guest agent. Session callers use
+    /// [`SandboxBackend::restore`] so they wait for the agent to answer.
+    #[cfg(feature = "agentless-tests")]
+    pub async fn restore_agentless(
+        &self,
+        id: SandboxId,
+        metadata: SnapshotMetadata,
+        disks: Option<SessionDisks>,
+    ) -> Result<(), SandboxError> {
+        self.restore_with(id, metadata, disks, RestoreMode::Agentless)
+            .await
+    }
+
     async fn restore_with(
         &self,
         sandbox_id: SandboxId,
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
-        fresh: bool,
-        selected_mounts: Vec<AuxRoDrive>,
+        mode: RestoreMode,
     ) -> Result<(), SandboxError> {
         let disks = disks.ok_or_else(|| {
             SandboxError::Snapshot("restore requires the session's disk paths".into())
@@ -1147,8 +1158,7 @@ impl FirecrackerBackend {
         let jail_dir = self.work_dir.join(sandbox_id.to_string());
         let inputs = RestoreInputs {
             disks,
-            fresh,
-            selected_mounts,
+            mode,
             base_memory_manifest: metadata.base_memory_manifest,
         };
         match self
@@ -1650,6 +1660,52 @@ impl FirecrackerBackend {
         }
     }
 
+    async fn verify_resume(
+        path: &Path,
+        child: &mut Child,
+        guard: &mut SpawnKillGuard,
+    ) -> Result<(), SandboxError> {
+        tokio::select! {
+            biased;
+            status = child.wait() => {
+                let status = status.map_err(SandboxError::Io)?;
+                // wait reaped the child. Its PID is free for reuse.
+                guard.disarm();
+                // A guest panic can give Firecracker exit code zero. Neither
+                // exit code proves the saved memory is unusable on another host.
+                Err(SandboxError::Unavailable(format!(
+                    "Firecracker exited before the guest answered on resume: {status}"
+                )))
+            }
+            ready = Self::wait_for_pong(|| Self::connect_fc_vsock_once(path, ENGRAM_AGENTD_PORT)) => ready,
+        }
+    }
+
+    async fn wait_for_pong<S, F>(dial: impl Fn() -> F) -> Result<(), SandboxError>
+    where
+        F: std::future::Future<Output = Result<S, SandboxError>>,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let probe = || async {
+            let mut conn = dial().await.ok()?;
+            match engram_host_core::guest_client::request(&mut conn, &WireRequest::Ping).await {
+                Ok(engram_agentd::WireResponse::Pong) => Some(()),
+                _ => None,
+            }
+        };
+        let poll = async {
+            while !matches!(
+                tokio::time::timeout(Duration::from_secs(1), probe()).await,
+                Ok(Some(()))
+            ) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), poll)
+            .await
+            .map_err(|_| SandboxError::Unavailable("guest agent did not answer ping".into()))
+    }
+
     /// One CONNECT-handshake attempt. See [`Self::connect_fc_vsock`] for the
     /// retry wrapper and why a fresh dial is always safe.
     async fn connect_fc_vsock_once(
@@ -2042,6 +2098,7 @@ impl FirecrackerBackend {
         sandbox_id: SandboxId,
         jail_dir: &Path,
         spec: SandboxSpec,
+        purpose: BootPurpose,
     ) -> Result<(), SandboxError> {
         // Validate the spec carries a usable rootfs. We only accept an
         // ext4 image; a directory rootfs would need to be packed into
@@ -2093,7 +2150,7 @@ impl FirecrackerBackend {
         };
 
         let result = self
-            .create_in_jail_after_net(sandbox_id, jail_dir, spec, net_setup.as_ref())
+            .create_in_jail_after_net(sandbox_id, jail_dir, spec, purpose, net_setup.as_ref())
             .await;
         match result {
             Ok(()) => Ok(()),
@@ -2117,6 +2174,7 @@ impl FirecrackerBackend {
         sandbox_id: SandboxId,
         jail_dir: &Path,
         mut spec: SandboxSpec,
+        purpose: BootPurpose,
         net_setup: Option<&net::NetSetup>,
     ) -> Result<(), SandboxError> {
         // ADR 0035: resolve symbolic aux drives ("attach whatever generation
@@ -2227,13 +2285,7 @@ impl FirecrackerBackend {
             boot_args.push_str(" engram_otel=");
             boot_args.push_str(ep);
         }
-        if spec
-            .env
-            .get("ENGRAM_BASE_CAPTURE")
-            .is_some_and(|v| v == "1")
-        {
-            boot_args.push_str(" engram_base_capture=1");
-        }
+        purpose.append_kernel_args(&mut boot_args);
         api.put_boot_source(&BootSource {
             kernel_image_path: self.config.kernel_image_path.to_string_lossy().into_owned(),
             boot_args,
@@ -2753,7 +2805,7 @@ impl FirecrackerBackend {
         manifest: &FcSnapshotManifest,
         inputs: RestoreInputs,
     ) -> Result<(), SandboxError> {
-        let post_copy = snapshot_dir.join(MIGRATION_PEER_FILE).exists();
+        let post_copy = matches!(inputs.mode, RestoreMode::PostCopy(_));
         let mut load_started = false;
         let result = self
             .restore_in_jail_inner(
@@ -2793,10 +2845,22 @@ impl FirecrackerBackend {
     ) -> Result<(), SandboxError> {
         let RestoreInputs {
             disks,
-            fresh,
-            selected_mounts,
+            mode,
             base_memory_manifest,
         } = inputs;
+        let (fresh, selected_mounts, peer) = match &mode {
+            RestoreMode::Fresh(mounts) => (true, mounts.as_slice(), None),
+            RestoreMode::PostCopy(path) => {
+                let bytes = tokio::fs::read(path).await?;
+                let peer: MigrationPeerSpec = serde_json::from_slice(&bytes).map_err(|e| {
+                    SandboxError::Snapshot(format!("parse {MIGRATION_PEER_FILE}: {e}"))
+                })?;
+                (false, &[][..], Some(peer))
+            }
+            RestoreMode::Session => (false, &[][..], None),
+            #[cfg(feature = "agentless-tests")]
+            RestoreMode::Agentless => (false, &[][..], None),
+        };
         let state_path = snapshot_dir.join("state.bin");
         let mem_path = snapshot_dir.join("memory.bin");
 
@@ -2878,7 +2942,7 @@ impl FirecrackerBackend {
         // Per-session skills: each selection names a reserved slot and a
         // content sha. Plan a `patch_drive` over the slot's sentinel and
         // record it on the live spec so an eviction snapshot pins it.
-        for sel in &selected_mounts {
+        for sel in selected_mounts {
             let staged = self.staged_bundle_path(sel)?;
             if !tokio::fs::try_exists(&staged).await.unwrap_or(false) {
                 return Err(SandboxError::Snapshot(format!(
@@ -2905,8 +2969,7 @@ impl FirecrackerBackend {
         }
         // A post-copy destination starts restoring before the source
         // pauses; state.bin lands later and the pre-load gate waits for it.
-        let post_copy = snapshot_dir.join(MIGRATION_PEER_FILE).exists();
-        if !post_copy && !state_path.exists() {
+        if peer.is_none() && !state_path.exists() {
             return Err(SandboxError::Snapshot(format!(
                 "snapshot state.bin missing at {}",
                 state_path.display()
@@ -2984,17 +3047,6 @@ impl FirecrackerBackend {
             };
             let session_json = migration_manifest.clone().or_else(|| staged(session_ref));
             let canonical_json = staged(canonical_ref);
-            // A post-copy destination also stages the peer spec: the
-            // handler dials the source's page server.
-            let peer_spec: Option<MigrationPeerSpec> = {
-                let p = snapshot_dir.join(MIGRATION_PEER_FILE);
-                match tokio::fs::read(&p).await {
-                    Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| {
-                        SandboxError::Snapshot(format!("parse {MIGRATION_PEER_FILE}: {e}"))
-                    })?),
-                    Err(_) => None,
-                }
-            };
             let trace_key = manifest.trace_lineage_id.map(|sid| sid.as_uuid());
             let (handler, uffd_guard) = self
                 .spawn_uffd_handler(
@@ -3005,7 +3057,7 @@ impl FirecrackerBackend {
                     session_json.as_deref(),
                     trace_key,
                     jail_dir,
-                    peer_spec.as_ref(),
+                    peer.as_ref(),
                 )
                 .await?;
             Ok(Some((handler, uffd_uds, uffd_guard)))
@@ -3015,7 +3067,7 @@ impl FirecrackerBackend {
 
         // On a failure the other leg's success tuple drops here and its
         // guards reap its resources.
-        let (netns_guard, socket, child, mut fc_guard, uffd_leg) = match (setup_res, uffd_res) {
+        let (netns_guard, socket, mut child, mut fc_guard, uffd_leg) = match (setup_res, uffd_res) {
             (Ok((netns_guard, socket, child, fc_guard)), Ok(uffd)) => {
                 (netns_guard, socket, child, fc_guard, uffd)
             }
@@ -3129,7 +3181,7 @@ impl FirecrackerBackend {
                     // Post-copy: the handler binds its UDS once sealed and
                     // state.bin lands once fetched from the source. Wait for
                     // both.
-                    if post_copy {
+                    if peer.is_some() {
                         let budget = Duration::from_secs(240);
                         let started = std::time::Instant::now();
                         loop {
@@ -3237,6 +3289,13 @@ impl FirecrackerBackend {
             Err(e) => return Err(e),
         };
 
+        // A loaded VM can exit on the first guest page fault. Check it
+        // while the spawn guards still own rollback. Post-copy has a
+        // separate handoff protocol once the destination starts running.
+        if matches!(mode, RestoreMode::Session) {
+            Self::verify_resume(&vsock_uds_path, &mut child, &mut fc_guard).await?;
+        }
+
         // The host-side accept loops that served the source VM died with
         // it; the guest's post-resume reconnects need new ones.
         let vsock_cid = self.next_cid.fetch_add(1, Ordering::Relaxed);
@@ -3294,7 +3353,8 @@ impl FirecrackerBackend {
                         vm_cidr_network: ns.vm_cidr.network(),
                         snat_cidr_network: ns.snat_cidr.network(),
                     }),
-                post_copy.then_some(sandbox_manifest::ROLE_POST_COPY_DEST),
+                peer.is_some()
+                    .then_some(sandbox_manifest::ROLE_POST_COPY_DEST),
             )
         });
         self.commit_sandbox(sandbox_id, record, || {
@@ -3433,13 +3493,11 @@ fn describe_agentd_rpc_recv_failure(e: &std::io::Error) -> String {
     }
 }
 
-/// Preserve the host's base-capture marker while removing environment secrets.
+/// Snapshot diagnostics keep environment keys only.
 fn snapshot_spec(spec: &SandboxSpec) -> SandboxSpec {
     let mut result = spec.clone();
-    for (key, value) in &mut result.env {
-        if key != "ENGRAM_BASE_CAPTURE" || value != "1" {
-            *value = "<redacted>".into();
-        }
+    for value in result.env.values_mut() {
+        *value = "<redacted>".into();
     }
     result
 }
@@ -4243,7 +4301,12 @@ impl SandboxBackend for FirecrackerBackend {
     fn captures_guest_memory(&self) -> bool {
         true
     }
-    async fn create(&self, sandbox_id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+    async fn boot(
+        &self,
+        sandbox_id: SandboxId,
+        spec: SandboxSpec,
+        purpose: BootPurpose,
+    ) -> Result<(), SandboxError> {
         let jail_dir = self.work_dir.join(sandbox_id.to_string());
 
         // Two-pipe observability: span for forensics (one
@@ -4257,7 +4320,9 @@ impl SandboxBackend for FirecrackerBackend {
         let span = tracing::info_span!("fc.create", %sandbox_id);
         let _guard = span.enter();
 
-        let result = self.create_in_jail(sandbox_id, &jail_dir, spec).await;
+        let result = self
+            .create_in_jail(sandbox_id, &jail_dir, spec, purpose)
+            .await;
         let elapsed = start.elapsed().as_secs_f64();
 
         let outcome = match &result {
@@ -4482,16 +4547,6 @@ impl SandboxBackend for FirecrackerBackend {
         path.starts_with("/dev").then_some(path)
     }
 
-    fn is_base_capture(&self, id: SandboxId) -> bool {
-        self.sandboxes.get(&id).is_some_and(|live| {
-            live.state
-                .spec
-                .env
-                .get("ENGRAM_BASE_CAPTURE")
-                .is_some_and(|v| v == "1")
-        })
-    }
-
     fn swap_device(&self, id: SandboxId) -> Option<PathBuf> {
         let path = self.sandboxes.get(&id)?.state.spec.swap_source.clone()?;
         path.starts_with("/dev").then_some(path)
@@ -4687,9 +4742,15 @@ impl SandboxBackend for FirecrackerBackend {
         id: SandboxId,
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
+        _: BootPurpose,
     ) -> Result<(), SandboxError> {
-        self.restore_with(id, metadata, disks, /*fresh=*/ false, Vec::new())
-            .await
+        let path = self.snapshot_dir_for(metadata.id).join(MIGRATION_PEER_FILE);
+        let mode = if tokio::fs::try_exists(&path).await? {
+            RestoreMode::PostCopy(path)
+        } else {
+            RestoreMode::Session
+        };
+        self.restore_with(id, metadata, disks, mode).await
     }
 
     async fn restore_fresh(
@@ -4702,7 +4763,7 @@ impl SandboxBackend for FirecrackerBackend {
         // ADR 0035 §3 + 0055: fresh creates track the host's current bundle
         // generations AND patch the per-session selected skills into reserved
         // slots; both swaps happen load-paused inside restore_in_jail.
-        self.restore_with(id, metadata, disks, /*fresh=*/ true, selected_mounts)
+        self.restore_with(id, metadata, disks, RestoreMode::Fresh(selected_mounts))
             .await
     }
 
@@ -4996,42 +5057,11 @@ impl SandboxBackend for FirecrackerBackend {
             return Ok(AgentRefresh::UpToDate);
         }
 
-        // Re-exec in flight: poll until the new agentd's listener
-        // answers a Ping. ~10 ms typical (copy+exec of a small static
-        // binary), so poll tight — this sits on the session-create
-        // path. The 10 s ceiling is pure paranoia.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let probe = async {
-                let mut conn = Self::connect_fc_vsock(
-                    &self.sandboxes,
-                    id,
-                    &vsock_uds_path,
-                    ENGRAM_AGENTD_PORT,
-                )
-                .await
-                .ok()?;
-                engram_agentd::write_msg(&mut conn, &WireRequest::Ping)
-                    .await
-                    .ok()?;
-                match engram_agentd::read_msg(&mut conn).await {
-                    Ok(engram_agentd::WireResponse::Pong) => Some(()),
-                    _ => None,
-                }
-            };
-            match tokio::time::timeout(Duration::from_millis(1000), probe).await {
-                Ok(Some(())) => {
-                    tracing::info!(sandbox_id = %id, "agentd re-exec'd onto the staged bundle generation");
-                    return Ok(AgentRefresh::Restarted);
-                }
-                _ if tokio::time::Instant::now() >= deadline => {
-                    return Err(SandboxError::Vm(
-                        "refresh_agent: agentd never answered after re-exec".into(),
-                    ));
-                }
-                _ => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
-        }
+        Self::wait_for_pong(|| {
+            Self::connect_fc_vsock(&self.sandboxes, id, &vsock_uds_path, ENGRAM_AGENTD_PORT)
+        })
+        .await?;
+        Ok(AgentRefresh::Restarted)
     }
 
     /// Ask agentd to ensure `ttyd` is running and accepting on its
@@ -6298,14 +6328,6 @@ impl FirecrackerBackend {
         // contract as rootfs.
         let source_swap_canonical = live_swap_canonical;
         let source_vsock_canonical = Some(live_vsock_uds);
-        // ADR 0014 sec-hardening: `spec.env` carries session secrets
-        // (CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, etc.) verbatim
-        // — keeping them in the on-disk sidecar would leak them to
-        // any operator with read access to /var/lib/engram. Restore
-        // doesn't replay env (the running VM's process state already
-        // baked it in), so we clear values before serialize. Keys
-        // stay for diagnostic value (operators can see "this snapshot
-        // had ANTHROPIC_API_KEY set" without the secret itself).
         let redacted_spec = snapshot_spec(&spec);
         let manifest = FcSnapshotManifest {
             sandbox_id: id,
@@ -6711,16 +6733,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_redaction_preserves_only_the_base_capture_marker() {
+    fn snapshot_redacts_all_environment_values() {
         let mut original = spec();
-        original
-            .env
-            .insert("ENGRAM_BASE_CAPTURE".into(), "1".into());
+        original.env.insert("FLAG".into(), "1".into());
         original
             .env
             .insert("TEST_TOKEN".into(), "private-value".into());
         let redacted = snapshot_spec(&original);
-        assert_eq!(redacted.env["ENGRAM_BASE_CAPTURE"], "1");
+        assert_eq!(redacted.env["FLAG"], "<redacted>");
         assert_eq!(redacted.env["TEST_TOKEN"], "<redacted>");
     }
 
@@ -6758,7 +6778,7 @@ mod tests {
         let mut sp = spec();
         sp.rootfs_source = Some(rootfs);
         sp.aux_ro_drives = vec![AuxRoDrive::reserved_slot(0)];
-        match b.create(SandboxId::new(), sp).await {
+        match b.boot(SandboxId::new(), sp, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("stages no bundles"), "{msg}");
             }
@@ -6784,7 +6804,7 @@ mod tests {
         let mut sp = spec();
         sp.rootfs_source = Some(rootfs);
         sp.aux_ro_drives = vec![AuxRoDrive::reserved_slot(0)];
-        match b.create(SandboxId::new(), sp).await {
+        match b.boot(SandboxId::new(), sp, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("sentinel"), "{msg}");
             }
@@ -6819,7 +6839,7 @@ mod tests {
         let mut sp = spec();
         sp.rootfs_source = Some(rootfs);
         sp.aux_ro_drives = vec![AuxRoDrive::reserved_slot(0)];
-        match b.create(SandboxId::new(), sp).await {
+        match b.boot(SandboxId::new(), sp, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 panic!("resolution should have passed, got InvalidSpec: {msg}")
             }
@@ -6850,7 +6870,7 @@ mod tests {
         let mut sp = spec();
         sp.rootfs_source = Some(rootfs.clone());
         sp.aux_ro_drives = vec![AuxRoDrive::reserved_slot(AuxRoDrive::AGENTD_SLOT_INDEX)];
-        match b.create(SandboxId::new(), sp).await {
+        match b.boot(SandboxId::new(), sp, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains(AuxRoDrive::AGENTD_STAMP_KEY), "{msg}");
             }
@@ -6883,7 +6903,7 @@ mod tests {
         // is much more useful than a Firecracker 400 from a deeper
         // call.
         let (b, _d) = backend();
-        match b.create(SandboxId::new(), spec()).await {
+        match b.boot(SandboxId::new(), spec(), BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("rootfs_source"), "got: {msg}");
             }
@@ -6899,7 +6919,7 @@ mod tests {
         let (b, dir) = backend();
         let mut s = spec();
         s.rootfs_source = Some(dir.path().to_path_buf());
-        match b.create(SandboxId::new(), s).await {
+        match b.boot(SandboxId::new(), s, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("directory"), "got: {msg}");
             }
@@ -6912,7 +6932,7 @@ mod tests {
         let (b, dir) = backend();
         let mut s = spec();
         s.rootfs_source = Some(dir.path().join("does-not-exist.ext4"));
-        match b.create(SandboxId::new(), s).await {
+        match b.boot(SandboxId::new(), s, BootPurpose::Session).await {
             Err(SandboxError::InvalidSpec(msg)) => {
                 assert!(msg.contains("does not exist"), "got: {msg}");
             }
@@ -6959,7 +6979,15 @@ mod tests {
             paused_at: None,
             peer_hints: Vec::new(),
         };
-        match b.restore(SandboxId::new(), metadata, test_disks()).await {
+        match b
+            .restore(
+                SandboxId::new(),
+                metadata,
+                test_disks(),
+                BootPurpose::Session,
+            )
+            .await
+        {
             Err(SandboxError::Snapshot(msg)) => {
                 assert!(
                     msg.contains("manifest"),
@@ -7013,11 +7041,15 @@ mod tests {
             source_vsock_canonical: None,
         };
         // Setup fails before any load request: a resume has no state.bin, a
-        // post-copy destination (which waits for state.bin) cannot spawn FC.
+        // post-copy destination has an invalid peer file.
         for post_copy in [false, true] {
-            if post_copy {
-                std::fs::write(work.path().join(MIGRATION_PEER_FILE), b"{}").unwrap();
-            }
+            let mode = if post_copy {
+                let path = work.path().join(MIGRATION_PEER_FILE);
+                std::fs::write(&path, b"{}").unwrap();
+                RestoreMode::PostCopy(path)
+            } else {
+                RestoreMode::Session
+            };
             let error = backend
                 .restore_in_jail(
                     manifest.sandbox_id,
@@ -7026,8 +7058,7 @@ mod tests {
                     &manifest,
                     RestoreInputs {
                         disks: test_disks().unwrap(),
-                        fresh: false,
-                        selected_mounts: Vec::new(),
+                        mode,
                         base_memory_manifest: None,
                     },
                 )
@@ -7122,7 +7153,15 @@ mod tests {
             paused_at: None,
             peer_hints: Vec::new(),
         };
-        match b.restore(SandboxId::new(), metadata, test_disks()).await {
+        match b
+            .restore(
+                SandboxId::new(),
+                metadata,
+                test_disks(),
+                BootPurpose::Session,
+            )
+            .await
+        {
             Err(SandboxError::Snapshot(msg)) => {
                 assert!(
                     msg.contains("not 'fc'") && msg.contains("cross-VMM"),
@@ -8854,6 +8893,24 @@ Pss:             8200000 kB
         be.destroy(id).await.expect("retried destroy is Ok");
         assert!(!pid_alive(fc_pid), "FC process stays dead after retry");
         assert!(!be.sandboxes.contains_key(&id), "map entry stays absent");
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_a_dead_vm_even_on_successful_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        for program in ["true", "false"] {
+            let mut child = Command::new(program).spawn().unwrap();
+            let mut guard = SpawnKillGuard::new(child.id().unwrap());
+            let error = FirecrackerBackend::verify_resume(
+                &dir.path().join("vsock"),
+                &mut child,
+                &mut guard,
+            )
+            .await
+            .unwrap_err();
+            assert!(!guard.armed);
+            assert!(matches!(error, SandboxError::Unavailable(_)));
+        }
     }
 
     /// Issue #197: the `SpawnKillGuard` is now armed INSIDE the spawn

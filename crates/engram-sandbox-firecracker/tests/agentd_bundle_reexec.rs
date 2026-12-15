@@ -160,7 +160,10 @@ async fn agentd_rolls_via_bundle_without_recapture() {
         swap_manifest: None,
     };
     let original = SandboxId::new();
-    backend.create(original, spec).await.expect("create");
+    backend
+        .boot(original, spec, engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
 
     // Property 1: the guest runs the v1 generation, staged from the bundle.
     let booted = exec_sh(&backend, original, "cat /run/engram/agentd.sha256").await;

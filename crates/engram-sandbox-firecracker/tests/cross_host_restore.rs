@@ -23,11 +23,11 @@
 //!
 //! ```sh
 //! eval "$(bash crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh)"
-//! cargo test -p engram-sandbox-firecracker --test cross_host_restore \
+//! cargo test -p engram-sandbox-firecracker --features agentless-tests --test cross_host_restore \
 //!     -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 
@@ -89,7 +89,7 @@ async fn restore_succeeds_with_different_work_dir_than_source() {
 
     let source_id = SandboxId::new();
     source
-        .create(source_id, spec)
+        .boot(source_id, spec, engram_core::BootPurpose::Session)
         .await
         .expect("create on source");
     // Wait for the kernel banner on the serial console rather than a fixed
@@ -155,7 +155,7 @@ async fn restore_succeeds_with_different_work_dir_than_source() {
 
     let restored_id = SandboxId::new();
     receiver
-        .restore(restored_id, metadata.clone(), common::disks(&local_rootfs))
+        .restore_agentless(restored_id, metadata.clone(), common::disks(&local_rootfs))
         .await
         .expect("cross-host restore should succeed");
 

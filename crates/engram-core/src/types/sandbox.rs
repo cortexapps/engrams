@@ -41,7 +41,7 @@ pub struct SandboxProbe {
     pub control_alive: Option<bool>,
 }
 
-/// Spec for creating a sandbox via `SandboxBackend::create`.
+/// Spec for creating a sandbox via `SandboxBackend::boot`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SandboxSpec {
     /// Human-readable image identifier (e.g. `warm-2026-04-27`).
@@ -117,6 +117,23 @@ pub struct SandboxSpec {
     /// Start the swap from this lineage instead of blank.
     #[serde(default)]
     pub swap_manifest: Option<super::manifest::ManifestRef>,
+}
+
+/// The intended use of a VM when booting or restoring it. It never travels with a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootPurpose {
+    Session,
+    BaseImage,
+}
+
+impl BootPurpose {
+    /// Image builders leave swap inactive until a session binds its own disk.
+    pub fn append_kernel_args(self, args: &mut String) {
+        match self {
+            Self::Session => {}
+            Self::BaseImage => args.push_str(" engram_base_capture=1"),
+        }
+    }
 }
 
 /// The device paths of a session's disks, provisioned by the layer
@@ -610,6 +627,15 @@ mod tests {
             sha256: None,
         };
         assert_eq!(bogus.slot_index(), None);
+    }
+
+    #[test]
+    fn only_an_image_boot_defers_swap() {
+        let mut args = String::from("quiet");
+        BootPurpose::Session.append_kernel_args(&mut args);
+        assert_eq!(args, "quiet");
+        BootPurpose::BaseImage.append_kernel_args(&mut args);
+        assert_eq!(args, "quiet engram_base_capture=1");
     }
 
     fn spec_with_aux_drives(drives: Vec<AuxRoDrive>) -> SandboxSpec {

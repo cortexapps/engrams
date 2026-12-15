@@ -1,38 +1,6 @@
-//! ADR 0084 P1b: capture as a durable, heartbeat-dispatched host-owned
-//! job.
-//!
-//! Base-snapshot capture used to run inside a streaming `BuildBaseSnapshot`
-//! RPC (`grpc_server.rs`, deleted this commit): the coordinator called
-//! `HostClient::build_base_snapshot` and consumed a `CaptureProgress`
-//! stream; a dropped client stream did NOT cancel the host-side capture —
-//! it ran to completion, its terminal frame sent into the void — while
-//! the coordinator's own retry booted a SECOND capture VM with no
-//! anti-affinity or awareness that the first attempt was still running.
-//!
-//! This module makes capture a durable job instead: the coordinator
-//! dispatches `(job_id, epoch)` assignments over `HeartbeatAck.
-//! capture_assignments`; the host claims the full dispatch
-//! (`HttpCoordClient::claim_capture_job`, the authed HTTP channel — secrets
-//! ride only that response, never PG/heartbeat/the durable record below)
-//! and runs [`engram_core::traits::sandbox::SandboxBackend::
-//! build_base_snapshot`] UNCHANGED — this module is a layer ABOVE that
-//! seam, not a reimplementation of it. What's new:
-//!
-//! - [`CaptureJobRecord`]: a durable, write+fsync+rename record at
-//!   `<records_dir>/capture-jobs/<job_id>.json` (the `CheckpointRecord`
-//!   pattern verbatim) — survives a host-agent restart mid-capture.
-//! - [`CaptureJobExecutor`]: drains `build_base_snapshot`'s progress
-//!   channel into the durable record + an in-memory report the heartbeat
-//!   loop reads every tick (re-advertised until the coordinator acks it),
-//!   and tracks each job's live `(epoch, sandbox_id)` so a reassignment
-//!   to a higher epoch destroys the stale attempt first (the
-//!   duplicate-capture-VM class becomes unrepresentable host-side).
-//! - The reaper exemption ADR 0050 E relied on (`PooledBackend::
-//!   is_base_capture`, deleted) is replaced by
-//!   [`CaptureJobExecutor::is_live_sandbox`] — "this sandbox belongs to a
-//!   live (non-terminal) job", checked against the SAME in-memory
-//!   registry the executor drives from, not a separate flag on the
-//!   backend.
+//! The host claims image capture jobs by epoch. Only the claim response carries secrets.
+//! The heartbeat reports durable progress until the coordinator acknowledges it.
+//! The executor protects the live VM from the reaper and destroys it on reassignment.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -314,11 +282,7 @@ impl CaptureJobExecutor {
         self.reports.iter().map(|e| e.value().clone()).collect()
     }
 
-    /// True while `id` is the live sandbox of a non-terminal job — the
-    /// teardown reconcile's exemption predicate (replaces `PooledBackend
-    /// ::is_base_capture`). Exempt only while the job lives, never
-    /// forever: cleared the instant the executor task finishes (success
-    /// or failure) or a stale attempt is cancelled by a reassignment.
+    /// The reaper exempts only VMs owned by a running job.
     pub fn is_live_sandbox(&self, id: SandboxId) -> bool {
         self.running
             .lock()
@@ -676,7 +640,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             false
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: engram_core::BootPurpose,
+        ) -> Result<(), SandboxError> {
             self.create_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -698,6 +667,7 @@ mod tests {
             _: SandboxId,
             _: SnapshotMetadata,
             _disks: Option<engram_core::types::sandbox::SessionDisks>,
+            _: engram_core::BootPurpose,
         ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
@@ -719,7 +689,8 @@ mod tests {
         ) -> Result<engram_core::types::capture_job::CaptureJobResult, SandboxError> {
             let _ = req;
             let id = SandboxId::new();
-            self.create(id, live_spec("mock")).await?;
+            self.boot(id, live_spec("mock"), engram_core::BootPurpose::BaseImage)
+                .await?;
             let _ = progress
                 .send(CaptureProgress {
                     phase: engram_core::types::CapturePhase::Boot,
@@ -798,10 +769,6 @@ mod tests {
         }
     }
 
-    /// Regression (ported from the retired `PooledBackend::
-    /// is_base_capture` test): a capture VM must be exempt from the
-    /// teardown reconcile for its whole lifetime, and the exemption must
-    /// be cleared once the job finishes.
     #[tokio::test]
     async fn capture_vm_is_exempt_from_reconcile_then_cleared() {
         let backend = Arc::new(MockBackend {
