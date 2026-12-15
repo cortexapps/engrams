@@ -73,7 +73,7 @@ Region, role and authentication method. A caller cannot override them.
 | --- | --- | --- |
 | Agent session | Task selection, then profile, then deployment default | Refuse the launch or report a turn error. |
 | Task title | Administrator's title model | Keep the existing title. |
-| Automation decision | Explicit compatible model or administrator's decision model | Apply the block's error policy. |
+| Automation decision | Saved selection or explicit inheritance of the decision default | Apply the block's error policy. |
 | Slack Smart Routing | The decision block before session creation | Use the configured default or ask the user to select a profile. |
 
 Keep the ADR 0117 meaning of a saved profile with no router. It selects
@@ -85,8 +85,11 @@ error. Do not reinterpret a native model alias as a Bedrock target.
 
 Use the same resolver for the web, CLI, API, saved profiles, automation
 runs, editor dry runs and draft sessions. PR review uses the session path.
-A child session inherits the parent's route unless the request supplies
-an allowed override. Check the resulting route again.
+A child inherits the route of the calling session.
+Read it from the task session row by task ID and caller session ID. A
+task can have workers on different routes. Its first launch snapshot
+cannot identify which worker made the call. Treat an allowed override
+as a new selection. Check the resulting route and current policy again.
 
 In a mixed deployment the background defaults are independent of the
 session route. Show them when an administrator enables Bedrock. In
@@ -128,12 +131,17 @@ The [Responses API](https://docs.aws.amazon.com/bedrock/latest/userguide/inferen
 has no Runtime model list and does not accept application inference profiles.
 Leave application profiles and additional endpoint families for later work.
 
-Require explicit approval for cross-Region inference. Resolve each profile
-with `GetInferenceProfile` from the selected source Region. Show and check
-all [destination Regions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html).
-Reject an unapproved destination. Enforce residency restrictions in AWS
-policies as well. A regional URL alone cannot guarantee where AWS runs
-inference.
+For a fixed Region policy, allow in-Region models and explicitly approved
+geographic profiles. Resolve each profile with `GetInferenceProfile`
+from the source Region. Record the approved destinations in the revision.
+Block new launches and renewals on a change outside that set, even when
+a previous catalog is available. Enforce the same limits in AWS.
+
+[Global profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html)
+can gain [destination Regions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html).
+Their authorization includes a Region-independent resource. Exclude them
+under a fixed Region policy. Allow them only if the operator explicitly
+accepts all current and future commercial destinations for that target.
 
 Keep the transactional refresh and the `enabled` and `user_enabled` gates
 from ADR 0117. New targets start disabled. An incomplete refresh leaves
@@ -159,9 +167,13 @@ Pin Claude's tiers and subagents to the target. Make the Codex provider
 name and URL follow the route. Neither client needs AWS SDK credentials.
 
 The host must report support for the rule and its credential method.
-Require the proxy to acknowledge the complete rule before start or resume.
-An absent proxy, an unknown rule or a failed installation blocks the
-session. The Process backend can test compilation with fakes only.
+Apply [ADR 0111](0111-honest-egress-registration.md) to this mandatory rule.
+Persist the rule before acknowledging it. Require a positive result for
+the exact binding and rule revision on initial apply, adoption and replay.
+The current bulk sync can report success while retaining a previous
+policy. A failed or missing result must block the affected binding until
+the proxy confirms the required rule. Preserve unrelated sessions. A
+missing proxy blocks launch and resume. Use Process for fake tests only.
 
 For each request the proxy performs these checks before authentication.
 
@@ -200,7 +212,10 @@ Grant the inference role only the required `bedrock:InvokeModel` and
 and its backing model resources for cross-Region inference and the default
 project for Responses where required. Restrict the STS session policy to
 the selected target and its required resources. Check the account and role
-before use. Apply AWS [bearer token controls](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-permissions.html)
+before use. Scope backing models to the approved profile with the
+`bedrock:InferenceProfileArn` condition where applicable. Reject a target
+if its policy exceeds the [STS session limits](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html).
+Never broaden a policy to fit. Apply AWS [bearer token controls](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-permissions.html)
 to permit only short-term tokens in this mode.
 
 Use [AWS's token generator](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-generate.html)
@@ -209,8 +224,18 @@ the role session's permissions. Its lifetime cannot exceed the remaining
 session lifetime or 12 hours. Track the earliest expiry and allow for clock
 skew. The browser and guest never receive the token.
 
-The broker and proxy use the existing credential refresh path with a new
-source for a session's model route.
+Extend the credential refresh path for model routes. The current
+deployment bearer authenticates membership in the fleet. It does not
+identify the calling host. Require an authenticated, encrypted channel
+on both the broker and proxy hops. Bind the caller's verified identity
+to the assigned host. Refuse Bedrock configuration where the deployment
+cannot supply these guarantees.
+
+Use the session, host, sandbox and [binding epoch](0073-binding-epoch-and-durable-delivery.md)
+to identify the assignment. The host's own lease epoch can change during
+an agent roll. It cannot identify a session assignment. Check the binding
+and rule revision on apply, replay, removal, renewal and each reply.
+Ignore a late result for a previous assignment.
 
 1. Persist only the rule and a reference to the saved route in the session
    and host egress records. The proxy requests a credential before first
@@ -234,14 +259,19 @@ control new launches, including children. Changing them leaves existing
 sessions on their saved route. To stop an existing route, an operator
 can revoke its revision. A revoked revision cannot resume or mint again.
 
-Limit the proxy's authorization to five minutes, even if the AWS
-credential lasts longer. Renew it in the background while the session
-is active. Check the assignment, session and revision on each renewal.
-A renewal can reuse a valid credential. An explicit denial stops new
-requests immediately. If the control plane is unreachable, the proxy
-refuses new requests when the authorization or credential expires,
-whichever comes first. Thus a disconnected proxy can continue to admit
-requests for at most five minutes after revocation.
+Keep authorization and AWS credential expiry separate. Limit a grant to
+the earlier of five minutes from issue and the coordinator's current
+[binding lease deadline](0116-binding-leases-and-explicit-release.md).
+The normal host lease defaults to 45 seconds. Renew before the deadline
+with an allowance for clock skew. A renewal checks the assignment and
+revision but can reuse a valid credential. If ownership moves early,
+withhold the new grant until the old proxy confirms removal or its last
+grant expires. Record that deadline durably before returning a grant.
+
+Check the shared binding again just before each outbound request, including
+new streams on an existing HTTP/2 connection. An explicit denial revokes
+it immediately. A transient error cannot extend either deadline. A late
+renewal cannot restore a revoked grant. Only submitted calls may finish.
 
 On eviction, reassignment or session end, remove the old binding and
 discard its credentials. Restore the rule from the saved route and mint
@@ -258,17 +288,26 @@ the programmatic model gate and active revision on each call. Use the
 Messages API with a tested structured output model for both purposes.
 A disabled purpose makes no inference call.
 
-**Task titles.** Keep the existing prompt limit, title schema, retry limit
-and custom title precedence. Ask a compatible Bedrock model for the title
-and validate the result. On failure keep the original title. Do not send
-the prompt to a second provider.
+**Task titles.** Save the route or a decision to skip with the source
+session and event before the first call. A retry or listener restart
+must use the saved selection. If policy now forbids it, skip generation.
+Keep the prompt limit, title schema, retry limit and custom title
+precedence. On failure keep the original title.
 
 **Automation decisions.** Make the decision client a capability of a
 router. Use it for authoring, dry runs and execution. Replace the checks
 for a particular router in the block registry, draft catalog, workflow
 dependencies and settings. Keep the checkpointed step. A replay reuses a
 recorded answer. A retry before the checkpoint can incur another charge.
-Pin the route and model version for retries and recheck current policy.
+
+An existing `decide` block with no model selects its pinned OpenRouter
+model. Preserve that meaning for old definitions and run snapshots.
+Reject an incompatible selection until the author migrates it. Only a
+new explicit choice can inherit a decision default.
+
+Record the resolved route, model and scoring version in the existing
+run snapshot before any decision call. Retry against that selection and
+recheck policy. Preserve the step order and names from ADR 0119.
 
 The Bedrock adapter submits the state and prepared questions to a model
 with structured output. Validate the entire response before mapping it
@@ -290,7 +329,11 @@ on existing graphs. Require an explicit migration for incompatible pins.
 For custom workflows, the author must opt in to the Bedrock decision
 model and review the thresholds in a dry run. Show the model version
 and identify its probabilities as estimates. Save the version with the
-graph. Require a new opt-in for a change of model or scoring rules.
+graph. Record human approval separately from the graph. The drafting
+agent can save a graph under its owner's identity ([ADR 0120](0120-automation-drafting-session.md)).
+Bind approval to the reviewed definition, route, model and scoring version.
+An agent preview cannot substitute for an authorized dry run. Require
+fresh approval after any change to those inputs.
 Workflow authors assess their own questions. The release tests below
 cover the common output contract and the built-in routing decisions.
 
@@ -299,7 +342,10 @@ relationship to the error rate of the existing decision model. Version
 the model, prompt, calibration and thresholds together. Fit calibration on
 labeled examples and evaluate on a separate set. Until the replacement
 meets the release criteria below, keep automatic routing off for that
-version. Use the existing default or profile picker. Keep channel
+version. Apply the same rule when the picker times out. If the user
+requested a choice, the score falls below the approved threshold or
+the version lacks approval, use an allowed default or stop without
+launching. An unanswered question gives no new authority. Keep channel
 overrides and continued sessions unchanged. Report the actual provider
 and omit confidence claims without evidence.
 
@@ -311,7 +357,10 @@ workflow steps, live sessions and resumable sessions. Reject activation
 until the operator resolves each conflict. Do not terminate a session or
 rewrite a saved selection. Pause new launches and inference dispatches
 during the final check. Wait for in-flight calls to other providers to
-finish before activating the policy across all replicas.
+finish. Store the transition and policy revision in Postgres. Require
+every dispatcher to check the current revision before admitting work.
+A stale or restarting worker must wait until it can confirm the policy.
+Only report activation after all dispatchers enforce it.
 
 In this mode, enforce the policy in the orchestrator and coordinator.
 
@@ -365,10 +414,15 @@ URLs from diagnostics. Test error responses and streamed chunks for
 credential disclosure. Keep AWS invocation logging and retention under
 the operator's control.
 
-Report token counts independently of cost. Use the price for the actual
-Bedrock target and Region when known. Mark cost unknown when a rate or
-required usage field is absent. Do not apply native provider prices or
-report a missing price as zero.
+Record usage per upstream attempt at the proxy for sessions and in the
+orchestrator for background calls. Keep missing fields unknown. A
+cancelled stream can have partial usage. Harness events summarize turns
+and must not be added to the same attempts. Label estimates separately
+from AWS billing.
+
+Use the price for the actual Bedrock target and Region when known.
+Mark cost unknown when a rate or required usage field is absent.
+Do not apply native provider prices or report a missing price as zero.
 
 ## Alternatives considered
 
@@ -389,20 +443,22 @@ APIs if the bundled clients pass the compatibility tests.
 
 ## Rolling deploy and rollback
 
-1. Add nullable route references and revision-scoped catalog data. Leave
-   existing rows and wire values intact. Upgrade readers before writers.
-   Verify that the coordinator, host, proxy and harness can all consume
-   the new policy before enabling a route. Check the actual adopted proxy
-   version during a host roll.
-2. Keep new writes off while an older reader can receive the new format.
-   Use the existing wire and reattach compatibility checks. An older
-   binary must never discard a required rule and allow traffic. Test the
-   previous release's session records and persisted egress policies.
-3. On rollback, stop new Bedrock launches first. Keep compatible readers
-   and credential refresh available for live and resumable sessions.
-   Block a downgrade that would strand a session or remove enforcement.
-   Keep Bedrock-only policy in force until an operator explicitly changes
-   it. Retain data until no deployed reader needs it.
+1. Ship the readers and enforcement checks one release before enabling
+   new writes. Keep existing rows and formats readable. Test the previous
+   release's session records and persisted egress policies. Check both
+   the coordinator and host wire version and the separate proxy control
+   protocol on adoption. Update their compatibility fixtures when a
+   format changes. A reader must reject an unknown required rule.
+2. Record the minimum compatible release for each enabled method and
+   for Bedrock-only mode. Check it before rollout and rollback across
+   workers, orchestrators, coordinators, hosts, proxies and harnesses.
+   [ADR 0126](0126-reattach-generation-and-upgrade-drain.md) protects
+   live VM adoption. Queued work, saved routes and evicted sessions also
+   require compatible readers when there are no live VMs.
+3. Stop new Bedrock launches first on rollback. Retain the data, readers
+   and credential service for existing sessions. Refuse a downgrade
+   below the required release while any saved work depends on it. Keep
+   Bedrock-only policy active until an operator explicitly changes it.
 
 ## Phased implementation and acceptance
 
@@ -428,18 +484,32 @@ IAM, the target and the selected Region work together.
   model IDs, ambiguous bodies, concurrent refresh, hard expiry, stale host
   requests, missing proxy and mixed versions. Assert zero upstream calls
   for rejected requests. Wire the Firecracker tests into the KVM lane.
+  Use Firecracker for isolation evidence and VZ for functional parity.
+- Partition a host through reassignment. Delay an old grant and removal
+  past a new binding on the same host. Try a new stream on a connection
+  opened before denial. Test an invalid rule and a lost acknowledgment
+  on both adopted and restarted proxies.
+- Pause the upstream after one small, safe event. Require that event to
+  arrive before resuming the stream, even with a long credential. Verify
+  redaction across chunk boundaries on both HTTP versions. Count one
+  attempt per upstream request and test a missing final usage event.
 
 ### Phase 2. Titles and decisions
 
 - Test title generation and failure, all three question types, malformed
   answers, dry runs, retries, replay, routing overrides and human choice.
   Verify the saved graph and the editor use the same provider rules.
+- Change defaults during title redelivery and between a decision call
+  and its checkpoint. Verify that neither retry changes provider. Test
+  an old graph without a model and a draft that copies approval fields.
+  Spawn a child of the second of two workers on different routes.
 - Before testing, set a maximum error rate and minimum coverage for each
   built-in decision. Compare with the current model on the same held-out
   examples. Report calibration, accuracy, abstentions, coverage, latency
-  and cost. Check requests for human choice separately. Enable automatic
-  decisions only for versions that pass. Repeat after a model or prompt
-  change.
+  and cost. Include unanswered pickers in the evaluation.
+  Test a request for human choice and a change to the confidence threshold.
+  Enable automatic decisions only for versions that pass. Repeat after a
+  model or prompt change.
 
 ### Phase 3. Bedrock-only deployments
 
@@ -448,7 +518,9 @@ credentials configured and traffic captured at test endpoints. Exercise
 all purposes, including Slack routing before launch, a child session,
 automation drafting, PR review and direct coordinator admission. Force
 throttling, denied access, expired credentials and a rollback. Require
-zero inference requests to other providers in both runs.
+zero inference requests to other providers in both runs. Attempt a
+downgrade with no live VMs, one evicted session, a queued title and
+a configured alternative provider. It must stop before dispatch.
 
 ### Phase 4. SigV4
 
