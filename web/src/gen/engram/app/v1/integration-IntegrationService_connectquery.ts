@@ -5,6 +5,11 @@
 import { IntegrationService } from "./integration_pb";
 
 /**
+ * @generated from rpc engram.app.v1.IntegrationService.DiscoverMcpTools
+ */
+export const discoverMcpTools = IntegrationService.method.discoverMcpTools;
+
+/**
  * Built-in seeds (read-only) ∪ admin-authored connectors. Admin-only; each row
  * carries the derived connected/available `status`.
  *

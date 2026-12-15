@@ -317,6 +317,7 @@ function buildTask(
     localTaskName: string | null;
     canonicalTaskName: string | null;
     spawningSessionId: string | null;
+    launchPolicy?: import("../db/schema.ts").TaskLaunchPolicy | null;
   },
   sessionRefs: readonly SessionRef[],
   sessionMap: Map<string, Session>,
@@ -393,7 +394,18 @@ function buildTask(
     } as TaskSessionRef;
   });
 
+  const policy = row.launchPolicy;
+  const mcpIntegrations = [];
+  if (policy?.mcpServersJson) {
+    const servers: {name:string}[] = JSON.parse(policy.mcpServersJson);
+    for (const {name} of servers) {
+      const ids = new Set(policy.integrationConnections.filter(c => c.provider === name).map(c => c.id));
+      const powers = policy.integrationGrants.filter(g => ids.has(g.connectionId) && g.surface !== "cli").map(g => g.operation);
+      mcpIntegrations.push({name, powers});
+    }
+  }
   return create(TaskSchema, {
+    mcpIntegrations,
     id: row.id,
     type: row.type,
     ...(title != null ? { title } : {}),

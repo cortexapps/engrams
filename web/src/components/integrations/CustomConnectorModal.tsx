@@ -1,16 +1,5 @@
-/**
- * CustomConnectorModal — add a custom connector, in one of two modes.
- *
- *  - Form: author a brokered (inject-only) connector. Mint providers are
- *    built-in only, so `credential.source` is forced to `inject`. Collects the
- *    provider identity (monogram + color + optional logo), the egress hosts,
- *    the header/template/org-secret + write-only credential, and the
- *    operations grid. The logo bytes upload after the connector exists.
- *  - Import JSON: paste a full connector definition, for the connectors the
- *    form cannot build (a federated connector, settings).
- *
- * Both modes send the connector JSON to `parseConnector` server-side (the
- * admin-trust boundary).
+/** Administrators can define HTTP and stdio servers or import a connector.
+ * The orchestrator validates both inputs. Draft secrets stay outside the definition.
  */
 
 import { memo, useCallback, useMemo, useState } from "react";
@@ -45,7 +34,11 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Text } from "@/components/ui/text";
-import { useUpsertConnector, useUploadConnectorLogo } from "@/hooks/useIntegrations";
+import {
+  useDiscoverMcpTools,
+  useUpsertConnector,
+  useUploadConnectorLogo,
+} from "@/hooks/useIntegrations";
 import { useUploadSkill } from "@/hooks/useSkills";
 import { usePutOrgSecret } from "@/hooks/useOrgSecrets";
 import { accessOf, defaultIconMono, humanizeAction, powerAccess } from "@/lib/connectorModel";
@@ -338,6 +331,22 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
   const putSecret = usePutOrgSecret();
   const uploadLogo = useUploadConnectorLogo();
 
+  const discovery = useDiscoverMcpTools();
+  const [transport, setTransport] = useState("");
+  const [noAuth, setNoAuth] = useState(false);
+  const [endpoint, setEndpoint] = useState("/mcp");
+  const [serverHost, setServerHost] = useState("");
+  const [command, setCommand] = useState("");
+  const [args, setArgs] = useState("");
+  const [source, setSource] = useState("image");
+  const [binary, setBinary] = useState<File | null>(null);
+  const [dummy, setDummy] = useState("");
+  const [serverEnv, setServerEnv] = useState("");
+  const [wild, setWild] = useState(false);
+  const [reviewed, setReviewed] = useState(false);
+  const [tools, setTools] = useState<
+    Array<{ name: string; grant: string; read: boolean; description: string }>
+  >([]);
   const [name, setName] = useState("");
   const [category, setCategory] = useState(CATEGORIES[1]!);
   const [hosts, setHosts] = useState("");
@@ -379,15 +388,25 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
   const hasGraphql = ops.some((o) => o.grant.trim() && o.kind === "graphql");
   const valid = Boolean(
     name.trim() &&
-    hosts.trim() &&
-    ops.some((o) => o.grant.trim()) &&
+    (hosts.trim() || (noAuth && transport === "stdio")) &&
+    (ops.some((o) => o.grant.trim()) || (transport && tools.length)) &&
+    (transport !== "http" || (tools.length && endpoint.startsWith("/"))) &&
+    (transport !== "stdio" || (command.trim() && (source !== "uploaded" || binary))) &&
+    (!transport ||
+      !tools.length ||
+      (reviewed &&
+        tools.every((t) => t.grant.trim() && t.name.trim() && (wild || !t.name.includes("*"))))) &&
     // A GraphQL op needs a field; the server rejects an empty one anyway.
     ops.every((o) => !o.grant.trim() || o.kind !== "graphql" || o.field.trim()) &&
-    creds.some((c) => c.header.trim()) &&
+    (noAuth || creds.some((c) => c.header.trim())) &&
     cliValid,
   );
   const pending =
-    upsert.isPending || putSecret.isPending || uploadLogo.isPending || uploadSkill.isPending;
+    discovery.isPending ||
+    upsert.isPending ||
+    putSecret.isPending ||
+    uploadLogo.isPending ||
+    uploadSkill.isPending;
   // Stable identities so the memoized rows above can actually bail out. They
   // use functional setState, so they never need to close over the current list.
   const patchCred = useCallback(
@@ -407,19 +426,67 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
     [],
   );
 
+  const single = creds.filter((c) => c.header.trim()).length === 1;
+  const resolved = (noAuth ? [] : creds)
+    .filter((c) => c.header.trim())
+    .map((c) => ({
+      ...c,
+      ref:
+        c.secretRef.trim() ||
+        (single ? `${provider}-token` : `${provider}-${sanitizeRef(c.header)}`),
+    }));
+  const credential = noAuth
+    ? { source: "none" }
+    : {
+        source: "inject",
+        injects: resolved.map((c) => ({
+          header: c.header.trim(),
+          secretRef: c.ref,
+          template: c.template,
+        })),
+      };
+  const remote = { transport: "http", endpoint, host: serverHost || splitList(hosts)[0] };
+  const discover = async () => {
+    setError(null);
+    try {
+      const config = {
+        provider,
+        protocol: "http",
+        hosts: splitList(hosts),
+        credential,
+        mcp: remote,
+        operations: [{ grants: ["tools:read"], match: { mcpTool: "discovery" } }],
+      };
+      const response = await discovery.mutateAsync({
+        provider,
+        configJson: JSON.stringify(config),
+        draftValues: Object.fromEntries(resolved.map((c) => [c.ref, c.credVal])),
+      });
+      setTools((previous) => [
+        ...previous,
+        ...response.tools
+          .filter((t) => !previous.some((p) => p.name === t.name))
+          .map((t) => ({
+            name: t.name,
+            description: t.description,
+            grant: t.readOnlyHint ? "tools:read" : "tools:write",
+            read: t.readOnlyHint,
+          })),
+      ]);
+      setReviewed(false);
+    } catch {
+      setError(
+        "Discovery failed. Check the endpoint and enter draft credentials for every header.",
+      );
+    } finally {
+      discovery.reset();
+    }
+  };
+
   const save = async () => {
     setError(null);
     // Each header gets its own org secret. A blank name defaults to
     // `${provider}-token` for a single header, else `${provider}-<header>`.
-    const single = creds.filter((c) => c.header.trim()).length === 1;
-    const resolved = creds
-      .filter((c) => c.header.trim())
-      .map((c) => ({
-        ...c,
-        ref:
-          c.secretRef.trim() ||
-          (single ? `${provider}-token` : `${provider}-${sanitizeRef(c.header)}`),
-      }));
     const operations = ops
       .filter((o) => o.grant.trim())
       .map((o) => {
@@ -462,21 +529,47 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
           cli = { bins: binEntries, binSource: "bundled", ...envPart, doc: cliDoc.trim() };
         }
       }
+      const bundle = provider + "-mcp";
+      const basenameIfUploaded = source === "uploaded" ? basename(command) : command;
+      if (transport === "stdio" && source === "uploaded" && binary) {
+        await uploadSkill.mutateAsync({
+          name: bundle,
+          description: name + " MCP server",
+          payloadTar: new Uint8Array(await binary.arrayBuffer()),
+          bins: [command],
+        });
+      }
       const connector = {
         provider,
         protocol: "http",
         display: { name: name.trim(), category, icon: { mono: monogram, color } },
-        credential: {
-          source: "inject",
-          injects: resolved.map((c) => ({
-            header: c.header.trim(),
-            secretRef: c.ref,
-            template: c.template,
-          })),
-        },
+        credential,
+        ...(transport === "http"
+          ? { mcp: remote }
+          : transport === "stdio"
+            ? {
+                mcp: {
+                  transport,
+                  command: basenameIfUploaded,
+                  args: args ? args.split("\n") : [],
+                  binSource: source,
+                  ...(source === "uploaded" ? { bundle } : {}),
+                  env: parseEnvLines(serverEnv),
+                  dummyEnv: parseEnvLines(dummy),
+                },
+              }
+            : {}),
         hosts: splitList(hosts),
         ...(hasGraphql ? { graphqlEndpoint: graphqlEndpoint.trim() || "/graphql" } : {}),
-        operations,
+        operations: [
+          ...operations,
+          ...(transport
+            ? tools.map((tool) => ({
+                grants: [tool.grant.trim()],
+                match: { mcpTool: tool.name, access: tool.read ? "read" : "write" },
+              }))
+            : []),
+        ],
         ...(cli ? { cli } : {}),
       };
       await upsert.mutateAsync({ configJson: JSON.stringify(connector) });
@@ -500,9 +593,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>Custom connector</DialogTitle>
-          <DialogDescription>
-            For any HTTP API. Map each power to the calls it unlocks.
-          </DialogDescription>
+          <DialogDescription>Map each power to API calls or MCP tools.</DialogDescription>
         </DialogHeader>
 
         <Tabs defaultValue="form" className="gap-4">
@@ -624,39 +715,238 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                   placeholder="sentry.io, *.sentry.io"
                   spellCheck={false}
                   value={hosts}
-                  onChange={(e) => setHosts(e.target.value)}
+                  onChange={(e) => {
+                    setHosts(e.target.value);
+                    setReviewed(false);
+                  }}
                 />
               </label>
 
-              {/* credential headers — one or more, each backed by its own org secret */}
-              <div className="flex flex-col gap-2">
-                <h3 className="text-sm font-semibold">Credential header(s)</h3>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  Each header is injected at the egress proxy from its own org secret. Most APIs
-                  need one; some (e.g. Datadog) need several.
-                </p>
-                {creds.map((c) => (
-                  <CredentialRow
-                    key={c.id}
-                    cred={c}
-                    provider={provider}
-                    canRemove={creds.length > 1}
-                    onPatch={patchCred}
-                    onRemove={removeCred}
-                  />
-                ))}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="self-start"
-                  onClick={() => setCreds((r) => [...r, newCred()])}
-                >
-                  <PlusIcon className="size-3.5" />
-                  Header
-                </Button>
-              </div>
-
+              <label className="flex gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={noAuth}
+                  onChange={(e) => setNoAuth(e.target.checked)}
+                />{" "}
+                No authentication
+              </label>
+              {!noAuth && (
+                <div className="flex flex-col gap-2">
+                  <h3 className="text-sm font-semibold">Credential header(s)</h3>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Each header is injected at the egress proxy from its own org secret. Most APIs
+                    need one; some (e.g. Datadog) need several.
+                  </p>
+                  {creds.map((c) => (
+                    <CredentialRow
+                      key={c.id}
+                      cred={c}
+                      provider={provider}
+                      canRemove={creds.length > 1}
+                      onPatch={patchCred}
+                      onRemove={removeCred}
+                    />
+                  ))}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="self-start"
+                    onClick={() => setCreds((r) => [...r, newCred()])}
+                  >
+                    <PlusIcon className="size-3.5" />
+                    Header
+                  </Button>
+                </div>
+              )}
+              <section className="flex flex-col gap-3 rounded-lg border p-3 text-sm">
+                <label className="flex items-center justify-between">
+                  MCP server
+                  <select
+                    className="rounded border bg-background p-1"
+                    value={transport}
+                    onChange={(e) => {
+                      setTransport(e.target.value);
+                      setReviewed(false);
+                    }}
+                  >
+                    <option value="">Off</option>
+                    <option value="http">Streamable HTTP</option>
+                    <option value="stdio">Local stdio</option>
+                  </select>
+                </label>
+                {transport === "http" && (
+                  <>
+                    <label>
+                      Server host
+                      <Input
+                        placeholder={splitList(hosts)[0] || "mcp.example.com"}
+                        value={serverHost}
+                        onChange={(e) => {
+                          setServerHost(e.target.value);
+                          setReviewed(false);
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Endpoint
+                      <Input
+                        value={endpoint}
+                        onChange={(e) => {
+                          setEndpoint(e.target.value);
+                          setReviewed(false);
+                        }}
+                      />
+                    </label>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={pending || !hosts.trim() || !name.trim()}
+                      onClick={discover}
+                    >
+                      {discovery.isPending ? "Discovering…" : "Discover tools"}
+                    </Button>
+                  </>
+                )}
+                {transport === "stdio" && (
+                  <>
+                    <label>
+                      Binary source{" "}
+                      <select
+                        className="rounded border bg-background p-1"
+                        value={source}
+                        onChange={(e) => setSource(e.target.value)}
+                      >
+                        <option value="image">Image</option>
+                        <option value="bundled">Integrations bundle</option>
+                        <option value="uploaded">Upload</option>
+                      </select>
+                    </label>
+                    {source === "uploaded" && (
+                      <label>
+                        Binary archive
+                        <Input
+                          type="file"
+                          onChange={(e) => setBinary(e.target.files?.[0] ?? null)}
+                        />
+                      </label>
+                    )}
+                    <label>
+                      {source === "uploaded" ? "Archive path" : "Command"}
+                      <Input value={command} onChange={(e) => setCommand(e.target.value)} />
+                    </label>
+                    <label>
+                      Arguments, one per line
+                      <textarea
+                        className="block w-full rounded border p-2"
+                        value={args}
+                        onChange={(e) => setArgs(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      Non-secret settings, one KEY=value per line
+                      <textarea
+                        className="block w-full rounded border p-2"
+                        value={serverEnv}
+                        onChange={(e) => setServerEnv(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      Placeholder environment, one KEY=value per line
+                      <textarea
+                        className="block w-full rounded border p-2"
+                        value={dummy}
+                        onChange={(e) => setDummy(e.target.value)}
+                      />
+                    </label>
+                  </>
+                )}
+                {transport && (
+                  <>
+                    {tools.map((tool, index) => {
+                      const patch = (change: Partial<typeof tool>) => {
+                        setTools((all) =>
+                          all.map((t, i) => (i === index ? { ...t, ...change } : t)),
+                        );
+                        setReviewed(false);
+                      };
+                      return (
+                        <div key={index} className="space-y-1">
+                          <div className="flex gap-2">
+                            <Input
+                              aria-label="Tool name"
+                              placeholder="Tool name"
+                              value={tool.name}
+                              onChange={(e) => patch({ name: e.target.value })}
+                            />
+                            <Input
+                              aria-label="Power"
+                              placeholder="Power"
+                              value={tool.grant}
+                              onChange={(e) => patch({ grant: e.target.value })}
+                            />
+                            <select
+                              className="rounded border bg-background"
+                              aria-label="Access"
+                              value={tool.read ? "read" : "write"}
+                              onChange={(e) => patch({ read: e.target.value === "read" })}
+                            >
+                              <option value="read">Read</option>
+                              <option value="write">Write</option>
+                            </select>
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              aria-label="Remove tool"
+                              onClick={() => {
+                                setTools((all) => all.filter((_, i) => index !== i));
+                                setReviewed(false);
+                              }}
+                            >
+                              <XIcon />
+                            </Button>
+                          </div>
+                          <p className="text-xs text-muted-foreground">{tool.description}</p>
+                        </div>
+                      );
+                    })}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => {
+                        setTools((all) => [
+                          ...all,
+                          { name: "", grant: "tools:write", read: false, description: "" },
+                        ]);
+                        setReviewed(false);
+                      }}
+                    >
+                      Add MCP tool
+                    </Button>
+                    {tools.some((t) => t.name.includes("*")) && (
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={wild}
+                          onChange={(e) => setWild(e.target.checked)}
+                        />{" "}
+                        Allow wildcards, including future matching tools
+                      </label>
+                    )}
+                    {!!tools.length && (
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={reviewed}
+                          onChange={(e) => setReviewed(e.target.checked)}
+                        />{" "}
+                        I reviewed the tool names, powers and access levels
+                      </label>
+                    )}
+                  </>
+                )}
+              </section>
               {/* operations */}
               <div className="flex flex-col gap-2">
                 <h3 className="text-sm font-semibold">Operations</h3>

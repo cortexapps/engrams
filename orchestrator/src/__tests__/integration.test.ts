@@ -1731,3 +1731,51 @@ describe("federated connectors: Test and the trust setup", () => {
     }
   });
 });
+
+import { create } from "@bufbuild/protobuf";
+import { DiscoverMcpToolsResponseSchema } from "../gen/engram/app/v1/integration_op_pb.ts";
+
+test("MCP discovery requires an admin and never sends stored secrets to a draft", async () => {
+  const old = process.env.ENGRAM_MCP_ENABLED;
+  const configJson = JSON.stringify({
+    provider: "docs",
+    protocol: "http",
+    hosts: ["docs.example.test"],
+    mcp: { transport: "http", endpoint: "/mcp" },
+    credential: { source: "inject", injects: [{ header: "X-Key", secretRef: "KEY" }] },
+    operations: [{ grants: ["docs:read"], match: { mcpTool: "find" } }],
+  });
+  let calls = 0;
+  try {
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    for (const admin of [false, true]) {
+      const s = await spawn({
+        getSession: makeGetSession("a", admin ? "admin" : "user"),
+        connectors: fakeStore().store,
+        connections: fakeConnectionStore(),
+        discovery: {
+          async discoverMcpTools(req) {
+            calls++;
+            expect(req.host).toBe("docs.example.test");
+            expect(req.credential?.injects?.[0]).toMatchObject({ secretRef: "", draftSecret: "sample" });
+            return create(DiscoverMcpToolsResponseSchema, { tools: [{ name: "find", readOnlyHint: true }] });
+          },
+        },
+      });
+      try {
+        const req = { provider: "docs", configJson };
+        await expectErr(s.client.discoverMcpTools(req), admin ? Code.InvalidArgument : Code.PermissionDenied);
+        if (admin) {
+          const result = await s.client.discoverMcpTools({ ...req, draftValues: { KEY: "sample" } });
+          expect(result.tools[0]?.name).toBe("find");
+        }
+      } finally {
+        await s.close();
+      }
+    }
+    expect(calls).toBe(1);
+  } finally {
+    if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+    else process.env.ENGRAM_MCP_ENABLED = old;
+  }
+});
