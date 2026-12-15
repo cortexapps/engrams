@@ -123,7 +123,7 @@ async fn round_trip(
     std::env::set_var("ENGRAM_FC_KEEP_JAIL_ON_FAILURE", "1");
     let restored_id = SandboxId::new();
     match restorer
-        .restore(restored_id, metadata, common::disks(&local_rootfs))
+        .restore_agentless(restored_id, metadata, common::disks(&local_rootfs))
         .await
     {
         Ok(()) => {}

@@ -871,18 +871,20 @@ pub struct FirecrackerBackend {
     >,
 }
 
+enum RestoreMode {
+    /// Map the image memory file and patch the selected slots while paused.
+    Fresh(Vec<AuxRoDrive>),
+    Session,
+    /// The guest has no agent. Only the VMM can report readiness.
+    Agentless,
+}
+
 /// Restore-time inputs that the capture-time sidecar cannot carry.
 struct RestoreInputs {
     /// The disks this residence attaches; the sidecar's paths name the
     /// source residence's.
     disks: SessionDisks,
-    /// Fresh-create flavor: map the image's memory file, and swap pinned
-    /// aux bundles to this host's current generation, load-paused (ADR
-    /// 0035 §3). A resume serves memory through the UFFD handler.
-    fresh: bool,
-    /// Per-session skills assigned to reserved slots, patched in
-    /// load-paused. Empty on resume.
-    selected_mounts: Vec<AuxRoDrive>,
+    mode: RestoreMode,
     /// The image's base memory manifest. `Some` ⇒ substrate restores
     /// continue base-identical pages against the shared per-image base
     /// shm; `None` ⇒ canonical == session.
@@ -1111,18 +1113,24 @@ impl FirecrackerBackend {
         Ok(())
     }
 
-    /// Shared body of [`SandboxBackend::restore`] (resume flavor,
-    /// `fresh = false`) and [`SandboxBackend::restore_fresh`]
-    /// (fresh-create flavor, `true`).
-    /// See ADR 0035 §3 for why the flavors attach aux bundles
-    /// differently.
+    /// Load a VM that runs without the guest agent. Session callers use
+    /// [`SandboxBackend::restore`] so they wait for the agent to answer.
+    pub async fn restore_agentless(
+        &self,
+        id: SandboxId,
+        metadata: SnapshotMetadata,
+        disks: Option<SessionDisks>,
+    ) -> Result<(), SandboxError> {
+        self.restore_with(id, metadata, disks, RestoreMode::Agentless)
+            .await
+    }
+
     async fn restore_with(
         &self,
         sandbox_id: SandboxId,
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
-        fresh: bool,
-        selected_mounts: Vec<AuxRoDrive>,
+        mode: RestoreMode,
     ) -> Result<(), SandboxError> {
         let disks = disks.ok_or_else(|| {
             SandboxError::Snapshot("restore requires the session's disk paths".into())
@@ -1147,8 +1155,7 @@ impl FirecrackerBackend {
         let jail_dir = self.work_dir.join(sandbox_id.to_string());
         let inputs = RestoreInputs {
             disks,
-            fresh,
-            selected_mounts,
+            mode,
             base_memory_manifest: metadata.base_memory_manifest,
         };
         match self
@@ -2835,10 +2842,13 @@ impl FirecrackerBackend {
     ) -> Result<(), SandboxError> {
         let RestoreInputs {
             disks,
-            fresh,
-            selected_mounts,
+            mode,
             base_memory_manifest,
         } = inputs;
+        let (fresh, selected_mounts) = match &mode {
+            RestoreMode::Fresh(mounts) => (true, mounts.as_slice()),
+            RestoreMode::Session | RestoreMode::Agentless => (false, &[][..]),
+        };
         let state_path = snapshot_dir.join("state.bin");
         let mem_path = snapshot_dir.join("memory.bin");
 
@@ -2920,7 +2930,7 @@ impl FirecrackerBackend {
         // Per-session skills: each selection names a reserved slot and a
         // content sha. Plan a `patch_drive` over the slot's sentinel and
         // record it on the live spec so an eviction snapshot pins it.
-        for sel in &selected_mounts {
+        for sel in selected_mounts {
             let staged = self.staged_bundle_path(sel)?;
             if !tokio::fs::try_exists(&staged).await.unwrap_or(false) {
                 return Err(SandboxError::Snapshot(format!(
@@ -3282,7 +3292,7 @@ impl FirecrackerBackend {
         // A loaded VM can exit on the first guest page fault. Check it
         // while the spawn guards still own rollback. Post-copy has a
         // separate handoff protocol once the destination starts running.
-        if !fresh && !post_copy {
+        if matches!(mode, RestoreMode::Session) && !post_copy {
             Self::verify_resume(&vsock_uds_path, &mut child, &mut fc_guard).await?;
         }
 
@@ -4732,7 +4742,7 @@ impl SandboxBackend for FirecrackerBackend {
         metadata: SnapshotMetadata,
         disks: Option<SessionDisks>,
     ) -> Result<(), SandboxError> {
-        self.restore_with(id, metadata, disks, /*fresh=*/ false, Vec::new())
+        self.restore_with(id, metadata, disks, RestoreMode::Session)
             .await
     }
 
@@ -4746,7 +4756,7 @@ impl SandboxBackend for FirecrackerBackend {
         // ADR 0035 §3 + 0055: fresh creates track the host's current bundle
         // generations AND patch the per-session selected skills into reserved
         // slots; both swaps happen load-paused inside restore_in_jail.
-        self.restore_with(id, metadata, disks, /*fresh=*/ true, selected_mounts)
+        self.restore_with(id, metadata, disks, RestoreMode::Fresh(selected_mounts))
             .await
     }
 
@@ -7029,8 +7039,7 @@ mod tests {
                     &manifest,
                     RestoreInputs {
                         disks: test_disks().unwrap(),
-                        fresh: false,
-                        selected_mounts: Vec::new(),
+                        mode: RestoreMode::Session,
                         base_memory_manifest: None,
                     },
                 )
