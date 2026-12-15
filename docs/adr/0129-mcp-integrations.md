@@ -347,7 +347,7 @@ pub struct EgressGateEntry {
 - Direct API callers using per-session `session_value` headers can also set
   `mcp_tool` on an `IntegrationInject` in `mcp_injects` to gate a session-scoped MCP server
   without creating an org connector.
-- Conflict rule: `compileIntegrationPolicy()` and proxy evaluation reject a
+- Conflict rule: `projectPolicy()` and proxy evaluation reject a
   host+path combination that mixes a `gate` entry with an `inject` entry, so a
   no-auth gate can never silently bypass credential injection on an
   authenticated endpoint.
@@ -419,8 +419,8 @@ An endpoint is MCP-gated (`is_mcp_endpoint`) when any matching `inject`,
 
 ### 4. Harness delivery (`ENGRAM_MCP_SERVERS`)
 
-`compileMcpIntegrations()` in `orchestrator/src/connectors/registry.ts` (peer
-of `compileCliIntegrations()`) produces:
+`projectSession()` in `orchestrator/src/connectors/plan.ts` projects the same
+resolved grants into policy, CLI and MCP configuration. Its `projectMcp()` step produces
 
 - `servers`: enabled MCP server descriptors, serialized into one `harness_env`
   variable `ENGRAM_MCP_SERVERS` (zero secrets, zero `CreateSessionRequest`
@@ -599,7 +599,7 @@ connectors and integration powers.
 
 ## Rolling-Deploy and Rollback Safety
 
-- **Deploy enforcement before writers.** Wire v41 appends `mcp_injects`
+- **Deploy enforcement before writers.** Wire v41 (retained by v42) appends `mcp_injects`
   and `gates` to the session policy. Both the stored and wire policies keep
   MCP credentials in `mcp_injects` only. An older reader skips this collection.
   Putting an MCP matcher in ordinary `injects` would let that reader authorize
@@ -673,9 +673,9 @@ Record spike findings in this ADR before starting Phase 2.
   observation, HTTP/1.1 + HTTP/2 tests). Verify `cargo check` and tests with
   both default features and `--no-default-features` (ADR 0128).
 - **Orchestrator**: add `NoneCredential`, `McpToolMatch`, `McpFacet`,
-  `ProfileIntegrationGrant.surface`, `compileIntegrationPolicy` (`gates` +
+  `ProfileIntegrationGrant.surface`, `projectPolicy` (`gates` +
   `mcp_tool` + surface filtering + conflict check), and
-  `compileMcpIntegrations`. Update `compileCliIntegrations` to skip `"mcp"`
+  `projectMcp`. Update `projectCli` to skip `"mcp"`
   connectors and annotate `"both"` connectors.
 
 ### Phase 2 — Harness consumers and Firecracker / VZ e2e
@@ -911,3 +911,15 @@ The profile editor shows CLI and MCP account status separately. A new
 grant defaults to MCP when the provider uses native consent and the CLI
 account is absent. Existing grants retain their surface. The catalog
 identifies HTTP servers that need a tool grant when Both is selected.
+
+### Admission and replay checks
+
+Profile save resolves surfaces and credential requirements without acquiring
+credentials. Preflight and launch assess the same connections and project the
+same policy. The feature switch applies to the operations, including MCP
+operations used by a CLI. Server names cannot end in an underscore because
+the harness uses two underscores to separate the server from the tool.
+
+On bulk replay, the daemon removes any stale registration for an invalid
+gated policy, logs the rejection, and processes valid peers. An individual
+apply still rejects an invalid policy before replacing a registration.

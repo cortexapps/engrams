@@ -353,3 +353,11 @@ invalidates the reservation, even while registration is in progress.
 The refresh scanner advances past an ineligible page. An explicit issuer
 failure releases the matching version and lease deadline. An interrupted
 exchange retains the lease until it expires.
+
+### Disconnect recovery
+
+A failed disconnect keeps the account slot unavailable until the coordinator
+confirms local revocation. If the issuer still needs cleanup, first record
+a retirement job for the old revision. Only then release the slot. A new
+connection uses a different revision. Machine grants require an expiry and
+discard any refresh token because renewal authenticates the client again.
