@@ -1,3 +1,4 @@
+import { ClientRegistration, emptyClient, registrationConfig } from "./ClientRegistration";
 /** Administrators can define HTTP and stdio servers or import a connector.
  * The orchestrator validates both inputs. Draft secrets stay outside the definition.
  */
@@ -337,7 +338,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
   const [named, setNamed] = useState(false);
   const [issuer, setIssuer] = useState("");
   const [scopes, setScopes] = useState("");
-  const [registration, setRegistration] = useState(false);
+  const [client, setClient] = useState(emptyClient);
   const [endpoint, setEndpoint] = useState("/mcp");
   const [serverHost, setServerHost] = useState("");
   const [command, setCommand] = useState("");
@@ -461,7 +462,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
           authorization: {
             issuer: issuer.trim(),
             scopes: scopes.split(/[ ,]+/).filter(Boolean),
-            allowRegistration: registration,
+            ...registrationConfig(client),
           },
         }
       : {}),
@@ -841,14 +842,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                             placeholder="read write"
                           />
                         </label>
-                        <label className="flex gap-2 text-sm">
-                          <input
-                            type="checkbox"
-                            checked={registration}
-                            onChange={(e) => setRegistration(e.target.checked)}
-                          />
-                          Allow public client registration at this issuer
-                        </label>
+                        <ClientRegistration value={client} onChange={setClient} />
                         {!cliOn && (
                           <label className="flex gap-2 text-sm">
                             <input

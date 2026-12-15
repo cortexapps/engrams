@@ -50,6 +50,32 @@ fn scopes_valid(scopes: &[String]) -> bool {
         })
 }
 
+fn client_authentication(
+    config: app::McpClientAuthentication,
+    metadata: &app::DiscoverMcpAuthorizationResponse,
+) -> Option<ResourceAuthentication> {
+    let secret_ref = config.secret_ref;
+    let name = secret_ref.strip_prefix("mcp.")?;
+    if !(1..=120).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        || config.token_endpoint != metadata.token_endpoint
+        || !metadata.client_auth_methods.contains(&config.method)
+    {
+        return None;
+    }
+    match config.method.as_str() {
+        "client_secret_basic" => Some(ResourceAuthentication::Basic { secret_ref }),
+        "client_secret_post" => Some(ResourceAuthentication::Post { secret_ref }),
+        "private_key_jwt" => Some(ResourceAuthentication::Assertion {
+            secret_ref,
+            key_id: config.key_id,
+        }),
+        _ => None,
+    }
+}
+
 async fn public_client(
     req: &app::BeginMcpConsentRequest,
     metadata: &app::DiscoverMcpAuthorizationResponse,
@@ -150,7 +176,20 @@ impl OAuthManager {
         if url.query().is_some() {
             return None;
         }
-        let client_id = public_client(&req, &metadata).await?;
+        let (client_id, authentication, client_auth_method) = match req.authentication {
+            Some(config) => {
+                if req.allow_registration {
+                    return None;
+                }
+                let method = config.method.clone();
+                (
+                    req.registered_client_id,
+                    Some(client_authentication(config, &metadata)?),
+                    method,
+                )
+            }
+            None => (public_client(&req, &metadata).await?, None, "none".into()),
+        };
         if client_id.trim().is_empty() || client_id.len() > 4096 {
             return None;
         }
@@ -167,7 +206,7 @@ impl OAuthManager {
             token_url: metadata.token_endpoint,
             scope: req.scopes.join(" "),
             client: ResourceClient {
-                authentication: None,
+                authentication,
                 endpoint: req.endpoint,
                 client_id: client_id.clone(),
                 revocation_endpoint: metadata.revocation_endpoint,
@@ -203,6 +242,7 @@ impl OAuthManager {
             sealed_flow,
             resource: metadata.resource,
             client_id,
+            client_auth_method,
         })
     }
 
@@ -236,22 +276,20 @@ impl OAuthManager {
             provider: flow.provider,
         };
         validate_key(&key).ok()?;
-        let grant = self
-            .resource_grant(
-                &flow.token_url,
-                &flow.client,
-                vec![
-                    ("grant_type", "authorization_code".into()),
-                    ("code", req.code),
-                    ("code_verifier", flow.verifier),
-                    ("redirect_uri", flow.redirect_uri),
-                ],
-                &flow.scope,
-            )
-            .await
-            .ok()?;
-        self.store_resource_grant(&key, flow.client, flow.token_url, flow.scope, grant)
-            .await?;
+        self.store_resource_grant(
+            &key,
+            flow.client,
+            flow.token_url,
+            flow.scope,
+            vec![
+                ("grant_type", "authorization_code".into()),
+                ("code", req.code),
+                ("code_verifier", flow.verifier),
+                ("redirect_uri", flow.redirect_uri),
+            ],
+            ConnectorOAuthKind::Oauth2AuthorizationCode,
+        )
+        .await?;
         Some(app::CompleteMcpConsentResponse {
             revision: flow.revision,
         })
@@ -263,13 +301,13 @@ impl OAuthManager {
         client: ResourceClient,
         token_url: String,
         scope: String,
-        grant: TokenGrant,
+        form: Vec<(&str, String)>,
+        kind: ConnectorOAuthKind,
     ) -> Option<()> {
-        let kind = if client.authentication.is_some() {
-            ConnectorOAuthKind::Oauth2ClientCredentials
-        } else {
-            ConnectorOAuthKind::Oauth2AuthorizationCode
-        };
+        let grant = self
+            .resource_grant(&token_url, &client, form, &scope, kind)
+            .await
+            .ok()?;
         let bundle = ConnectorOAuthBundle {
             v: engram_core::types::connector_oauth::RESOURCE_OAUTH_BUNDLE_VERSION,
             kind,
@@ -319,7 +357,6 @@ impl OAuthManager {
             || !scopes_valid(&req.scopes)
             || req.client_id.trim().is_empty()
             || req.client_id.len() > 4096
-            || !req.secret_ref.starts_with("mcp.")
         {
             return None;
         }
@@ -329,24 +366,21 @@ impl OAuthManager {
         })
         .await?;
         if metadata.resource != req.resource
-            || metadata.token_endpoint != req.token_endpoint
             || !metadata.grants.iter().any(|v| v == "client_credentials")
-            || !metadata.client_auth_methods.contains(&req.method)
             || (!metadata.scopes.is_empty()
                 && req.scopes.iter().any(|s| !metadata.scopes.contains(s)))
         {
             return None;
         }
-        let secret_ref = req.secret_ref;
-        let authentication = Some(match req.method.as_str() {
-            "client_secret_basic" => ResourceAuthentication::Basic { secret_ref },
-            "client_secret_post" => ResourceAuthentication::Post { secret_ref },
-            "private_key_jwt" => ResourceAuthentication::Assertion {
-                secret_ref,
+        let authentication = Some(client_authentication(
+            app::McpClientAuthentication {
+                method: req.method,
+                secret_ref: req.secret_ref,
                 key_id: req.key_id,
+                token_endpoint: req.token_endpoint,
             },
-            _ => return None,
-        });
+            &metadata,
+        )?);
         let client = ResourceClient {
             endpoint: req.endpoint,
             revocation_endpoint: metadata.revocation_endpoint,
@@ -359,12 +393,15 @@ impl OAuthManager {
         if !scope.is_empty() {
             form.push(("scope", scope.clone()));
         }
-        let grant = self
-            .resource_grant(&metadata.token_endpoint, &client, form, &scope)
-            .await
-            .ok()?;
-        self.store_resource_grant(&key, client, metadata.token_endpoint, scope, grant)
-            .await?;
+        self.store_resource_grant(
+            &key,
+            client,
+            metadata.token_endpoint,
+            scope,
+            form,
+            ConnectorOAuthKind::Oauth2ClientCredentials,
+        )
+        .await?;
         Some(app::GrantMcpClientResponse {
             revision: req.revision,
         })
@@ -464,6 +501,7 @@ impl OAuthManager {
         client: &ResourceClient,
         mut form: Vec<(&str, String)>,
         scope: &str,
+        kind: ConnectorOAuthKind,
     ) -> Result<TokenGrant, OAuthServiceError> {
         let url = https(url).ok_or(OAuthServiceError::InvalidBundle)?;
         form.push(("resource", client.resource.clone()));
@@ -483,7 +521,7 @@ impl OAuthManager {
         }
         let grant =
             token(value, scope, self.clock.now_utc()).ok_or(OAuthServiceError::InvalidBundle)?;
-        if client.authentication.is_some()
+        if kind == ConnectorOAuthKind::Oauth2ClientCredentials
             && (grant.expires_at.is_none() || grant.refresh_token.is_some())
         {
             return Err(OAuthServiceError::InvalidBundle);
@@ -551,6 +589,33 @@ fn token(json: Value, requested: &str, now: chrono::DateTime<chrono::Utc>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_authentication_requires_an_approved_destination_and_method() {
+        let metadata = app::DiscoverMcpAuthorizationResponse {
+            token_endpoint: "https://issuer.example/token".into(),
+            client_auth_methods: vec!["client_secret_basic".into()],
+            ..Default::default()
+        };
+        let mut config = app::McpClientAuthentication {
+            method: "client_secret_basic".into(),
+            secret_ref: "mcp.example".into(),
+            token_endpoint: metadata.token_endpoint.clone(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            client_authentication(config.clone(), &metadata),
+            Some(ResourceAuthentication::Basic { .. })
+        ));
+        config.method = "client_secret_post".into();
+        assert!(client_authentication(config.clone(), &metadata).is_none());
+        config.method = "client_secret_basic".into();
+        config.token_endpoint.push_str("/other");
+        assert!(client_authentication(config.clone(), &metadata).is_none());
+        config.token_endpoint = metadata.token_endpoint.clone();
+        config.secret_ref = "other.secret".into();
+        assert!(client_authentication(config, &metadata).is_none());
+    }
+
     #[test]
     fn basic_encodes_each_component_before_joining() {
         assert_eq!(form_component("a:b +%"), "a%3Ab+%2B%25");

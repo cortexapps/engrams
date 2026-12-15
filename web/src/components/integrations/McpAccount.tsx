@@ -8,6 +8,7 @@ interface Account {
   revoking: boolean;
   hasBinding: boolean;
   method?: string;
+  redirectUri?: string;
   issuer: string;
   scopes: string[];
 }
@@ -61,6 +62,11 @@ export function McpAccount({
           <div className="break-all text-sm">
             {account.data.issuer} {account.data.scopes.join(", ")}
           </div>
+          {account.data.redirectUri && (
+            <p className="break-all text-sm">
+              Register this redirect URL with the issuer <code>{account.data.redirectUri}</code>
+            </p>
+          )}
           <div className="flex items-center gap-2">
             {account.data.connected && (
               <span className="text-sm">

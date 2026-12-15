@@ -161,6 +161,7 @@ impl OAuthManager {
                 client,
                 form,
                 bundle.scope.as_deref().unwrap_or(""),
+                bundle.kind,
             )
             .await
         } else {
