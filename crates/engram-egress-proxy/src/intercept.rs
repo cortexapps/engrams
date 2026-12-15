@@ -445,7 +445,16 @@ where
             if prefix.len() != head_end + len {
                 return Err(reject());
             }
-            Some(mcp::Request::parse(&method, &prefix[head_end..]).ok_or_else(reject)?)
+            let resume = String::from_utf8_lossy(&prefix[..head_end])
+                .lines()
+                .any(|line| {
+                    line.split_once(':')
+                        .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("last-event-id"))
+                });
+            Some(
+                mcp::Request::parse_http(&method, &prefix[head_end..], resume)
+                    .ok_or_else(reject)?,
+            )
         } else {
             None
         };
@@ -548,7 +557,7 @@ where
         let resp_buf = pump_and_observe(
             client_tls,
             upstream_tls,
-            OBSERVE_RESPONSE_BUDGET,
+            mcp.is_none(),
             &response_redactions,
             head_request,
         )
@@ -747,7 +756,11 @@ async fn process_h2_stream(
         let body = read_h2_body(&mut request_body, mcp::REQUEST_LIMIT).await;
         if let Ok((data, None)) = body {
             if h2_response_is_inspectable(&parts.headers) {
-                mcp = mcp::Request::parse(&method, &data);
+                mcp = mcp::Request::parse_http(
+                    &method,
+                    &data,
+                    parts.headers.contains_key("last-event-id"),
+                );
             }
             if mcp.is_none() {
                 deny_h2(
@@ -927,6 +940,14 @@ async fn process_h2_stream(
         let response = response.await?;
         let status = response.status().as_u16();
         let (mut response_parts, mut response_body) = response.into_parts();
+        if !filters.is_empty() && status >= 400 {
+            redact_h2_headers(&mut response_parts.headers, &response_redactions);
+            response_parts
+                .headers
+                .retain(|name, _| mcp_error_header(name.as_str()));
+            respond.send_response(http::Response::from_parts(response_parts, ()), true)?;
+            return Ok(());
+        }
         if (!response_redactions.is_empty() || !firing.is_empty() || !filters.is_empty())
             && !h2_response_is_inspectable(&response_parts.headers)
         {
@@ -940,14 +961,6 @@ async fn process_h2_stream(
         redact_h2_headers(&mut response_parts.headers, &response_redactions);
         if let Some(mcp::Request::List(id)) = &mcp {
             if !filters.is_empty() {
-                if status == 404 {
-                    deny_h2(
-                        &mut respond,
-                        http::StatusCode::NOT_FOUND,
-                        "MCP session expired.",
-                    )?;
-                    return Ok(());
-                }
                 let mime = response_parts
                     .headers
                     .get(http::header::CONTENT_TYPE)
@@ -1148,6 +1161,10 @@ async fn evaluate_stream<'a>(
             if let mcp::Request::Call { name, .. } = req {
                 return Err(InterceptError::McpToolDenied(name.clone()));
             }
+            return Err(denied());
+        }
+        // A cursor can replay a tools/list response without its original request ID.
+        if matches!(req, mcp::Request::Resume) && !filters.contains(&"*") {
             return Err(denied());
         }
         if !matches!(req, mcp::Request::List(_)) || filters.contains(&"*") {
@@ -2438,6 +2455,13 @@ fn response_headers_are_inspectable(headers: &[u8]) -> bool {
     })
 }
 
+fn mcp_error_header(name: &str) -> bool {
+    matches!(
+        name,
+        "www-authenticate" | "retry-after" | "mcp-session-id" | "mcp-protocol-version"
+    )
+}
+
 async fn filtered_h1_list<R: AsyncRead + Unpin>(
     reader: &mut R,
     id: &serde_json::Value,
@@ -2446,6 +2470,22 @@ async fn filtered_h1_list<R: AsyncRead + Unpin>(
 ) -> Option<Vec<u8>> {
     let mut raw = read_response_prefix(reader).await.ok()?;
     let end = head_end_of(&raw)?;
+    let mut lines = std::str::from_utf8(&raw[..end - 4]).ok()?.split("\r\n");
+    let status =
+        http::StatusCode::from_bytes(lines.next()?.split_whitespace().nth(1)?.as_bytes()).ok()?;
+    if status.is_client_error() || status.is_server_error() {
+        let mut out = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        for line in lines {
+            let (name, _) = line.split_once(':')?;
+            if mcp_error_header(&name.to_ascii_lowercase()) {
+                out.extend_from_slice(line.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        redact_bytes(&mut out, needles);
+        out.extend_from_slice(b"Connection: close\r\nContent-Length: 0\r\n\r\n");
+        return Some(out);
+    }
     if !response_headers_are_inspectable(&raw[..end]) {
         return None;
     }
@@ -2481,12 +2521,7 @@ async fn filtered_h1_list<R: AsyncRead + Unpin>(
         out.extend_from_slice(line.as_bytes());
     }
     let parsed = observe::parse_response(&raw)?;
-    // Clients must see 404 to initialize a new session.
-    let mut body = if parsed.status == 404 {
-        vec![]
-    } else {
-        mcp::filter(&parsed.body, mime?, id, patterns)?
-    };
+    let mut body = mcp::filter(&parsed.body, mime?, id, patterns)?;
     redact_bytes(&mut out, needles);
     redact_bytes(&mut body, needles);
     out.extend_from_slice(
@@ -2701,7 +2736,7 @@ const OBSERVE_RESPONSE_BUDGET: usize = 256 * 1024;
 async fn pump_and_observe<C, U>(
     client_tls: C,
     upstream_tls: U,
-    budget: usize,
+    forward_body: bool,
     response_redactions: &[Vec<u8>],
     head_request: bool,
 ) -> Result<Vec<u8>, InterceptError>
@@ -2717,10 +2752,13 @@ where
     let c2u = tokio::spawn(async move {
         let mut client_rd = client_rd;
         let mut up_wr = up_wr;
-        let _ = tokio::io::copy(&mut client_rd, &mut up_wr).await;
+        if forward_body {
+            let _ = tokio::io::copy(&mut client_rd, &mut up_wr).await;
+        }
         let _ = up_wr.shutdown().await;
     });
 
+    let budget = OBSERVE_RESPONSE_BUDGET;
     let response_result = async {
         let mut resp_buf = Vec::new();
         let mut redactor = Http1ResponseRedactor::new(response_redactions, head_request);
@@ -3285,6 +3323,17 @@ mod hardening_tests {
     }
 
     #[tokio::test]
+    async fn filtered_list_preserves_challenges_without_the_error_body() {
+        let mut raw=&b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nsecret"[..];
+        let reply = filtered_h1_list(&mut raw, &serde_json::json!(1), &["read"], &[])
+            .await
+            .unwrap();
+        let text = String::from_utf8(reply).unwrap();
+        assert!(text.starts_with("HTTP/1.1 401 ") && text.contains("WWW-Authenticate: Bearer"));
+        assert!(!text.contains("secret"));
+    }
+
+    #[tokio::test]
     async fn h2_public_mcp_filters_sse_and_denies_ungranted_calls() {
         let (guest, down) = tokio::io::duplex(65536);
         let (up, server) = tokio::io::duplex(65536);
@@ -3330,6 +3379,12 @@ mod hardening_tests {
         });
         let (mut guest, conn) = h2::client::handshake(guest).await.unwrap();
         let connection = tokio::spawn(conn);
+        let resume = http::Request::get("https://api.example/mcp")
+            .header("last-event-id", "cursor")
+            .body(())
+            .unwrap();
+        let (reply, _) = guest.send_request(resume, true).unwrap();
+        assert_eq!(reply.await.unwrap().status(), 403);
         for (payload, status) in [
             (
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete"}}"#,

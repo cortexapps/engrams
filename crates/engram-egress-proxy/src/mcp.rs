@@ -40,6 +40,7 @@ struct Params {
 #[derive(Debug)]
 pub enum Request {
     Lifecycle,
+    Resume,
     List(Value),
     Call {
         name: String,
@@ -49,7 +50,16 @@ pub enum Request {
 }
 
 impl Request {
-    pub fn parse(method: &str, body: &[u8]) -> Option<Self> {
+    pub fn parse_http(method: &str, body: &[u8], last_event_id: bool) -> Option<Self> {
+        let request = Self::parse(method, body)?;
+        Some(if method == "GET" && last_event_id {
+            Self::Resume
+        } else {
+            request
+        })
+    }
+
+    fn parse(method: &str, body: &[u8]) -> Option<Self> {
         if matches!(method, "GET" | "DELETE") && body.is_empty() {
             return Some(Self::Lifecycle);
         }
@@ -260,7 +270,14 @@ mod tests {
         .unwrap();
         assert!(call.permits("get_*"));
         assert!(!call.permits("get"));
-        assert!(Request::parse("GET", b"").is_some());
+        assert!(matches!(
+            Request::parse_http("GET", b"", true),
+            Some(Request::Resume)
+        ));
+        assert!(matches!(
+            Request::parse_http("GET", b"", false),
+            Some(Request::Lifecycle)
+        ));
         assert!(Request::parse("DELETE", b"").is_some());
         assert!(Request::parse("GET", b"{}").is_none());
     }
