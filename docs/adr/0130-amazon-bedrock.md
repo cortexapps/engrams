@@ -10,11 +10,15 @@ Builds on [ADR 0117](0117-first-class-model-routers.md) (model routers),
 
 ## Summary
 
-An administrator can let users select Amazon Bedrock for a session. The
-administrator can also require Bedrock for every model call that Engrams
-manages. The second choice includes calls made before a session exists.
-For example, Slack Smart Routing can send the opening message to a model
-to select a profile. A setting on that profile comes too late.
+Any administrator-approved Bedrock model can serve any inference purpose
+for which it has the required capabilities. Check each purpose separately.
+For example, a model can generate task titles even if it cannot call tools.
+One model can serve several purposes, or each can use a different model.
+
+An administrator can also require Bedrock for every model call that
+Engrams manages. This includes calls made before a session exists. For
+example, Slack Smart Routing can send the opening message to a model to
+select a profile. A setting on that profile comes too late.
 
 Add `bedrock` to the model router registry. Start with Claude Code and
 Codex sessions. Add task titles and automation decisions, then let an
@@ -65,16 +69,23 @@ branches. The Bedrock adapter must preserve the meaning of these values.
 
 The orchestrator resolves a route before it sends input to any model.
 The deployment sets the allowed providers. Administrators set defaults
-within that set. A route identifies the router, target, protocol and
-configuration revision. A Bedrock revision binds the AWS account, source
-Region, role and authentication method. A caller cannot override them.
+within that set. A route identifies the purpose, router, target, protocol,
+API operation, adapter version and configuration revision. A Bedrock
+revision binds the AWS account, source Region, endpoint, role and
+authentication method. A caller cannot override them.
 
-| Purpose | Selection | If the Bedrock route cannot run |
-| --- | --- | --- |
-| Agent session | Task selection, then profile, then deployment default | Refuse the launch or report a turn error. |
-| Task title | Administrator's title model | Keep the existing title. |
-| Automation decision | Saved selection or explicit inheritance of the decision default | Apply the block's error policy. |
-| Slack Smart Routing | The decision block before session creation | Use the configured default or ask the user to select a profile. |
+| Purpose | Selection | Required capabilities | If the Bedrock route cannot run |
+| --- | --- | --- | --- |
+| Agent session | Task, then profile, then deployment default | Harness protocol, streaming, tool calls and results, and follow-up turns with local history | Refuse the launch or report a turn error. |
+| Task title | Administrator's title model | Text input and a result that passes the title schema | Keep the existing title. |
+| Automation decision | Saved selection or explicit inheritance of the decision default | Valid answers, scores and distributions for the requested question types | Apply the block's error policy. |
+| Slack Smart Routing | Administrator's routing model before session creation | Decision capabilities and a passing routing evaluation for this version | Use the default profile or ask the user to select one. |
+
+Each caller declares its inputs, expected output and required features.
+Apply this rule to new purposes as well. The resolver selects an adapter
+that meets these requirements for the chosen target. If several qualify,
+use a stable order for that caller. Save the route before dispatch.
+Keep the same adapter on retry.
 
 Keep the ADR 0117 meaning of a saved profile with no router. It selects
 the native provider. A deployment default applies to new launches without
@@ -98,35 +109,51 @@ an earlier routing decision on OpenRouter. Let the administrator disable
 these calls from the first release. Never infer consent to use a different
 provider from the presence of its key.
 
-### 2. Bind a regional catalog to the router
+### 2. Discover models and check compatibility by purpose
 
 Start with one active Bedrock configuration per deployment. The operator
 specifies the source Region, a dedicated inference role and the allowed
-targets. Derive the regional host from the AWS endpoint rules. Start with
-the public `bedrock-runtime.{region}.amazonaws.com` endpoint in the AWS
-commercial partition. Do not accept an arbitrary base URL from a profile.
+targets. Derive the public `bedrock-runtime.{region}.amazonaws.com` host
+from the AWS endpoint rules for the commercial partition. Do not accept
+an arbitrary base URL from a profile.
 
-| Consumer | Router protocol | Base path | Allowed request |
+The first session adapters use two [Bedrock Runtime APIs](https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html).
+
+| Bundled client | Router protocol | Base path | Allowed request |
 | --- | --- | --- | --- |
 | Claude Code | `anthropic_messages` | `/anthropic` | `POST /anthropic/v1/messages` |
 | Codex | `openai_responses` | `/openai/v1` | `POST /openai/v1/responses` |
 
-These are [Bedrock Runtime APIs](https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html).
-They allow the harnesses to keep their current streaming protocols.
-Support a protocol on a target only after a probe verifies the required
-features. A model that supports chat completions can lack Responses support.
+Any harness that declares a compatible protocol can use the route. Do not
+infer compatibility from a model family or harness name. For example,
+Chat Completions support alone cannot satisfy a Responses client. A
+harness can add an adapter for another API such as `ConverseStream` if
+it preserves the required stream, tool and history behavior. The host
+must support the corresponding request checks before use.
 
 Replace the registry's fixed key check and parser with provider operations
-for readiness, target discovery and route compilation. A router declares
-the subset of protocols it serves. Store the supported subset on each
-target. Intersect it with the harness protocols for display and launch.
-The settings page shows configuration, last successful refresh and errors.
-It must distinguish successful discovery from permission to invoke a model.
+for readiness, target discovery and route compilation. Discover foundation
+models and system-defined inference profiles with `ListFoundationModels`
+and `ListInferenceProfiles`. Read all pages. Use the operator's target
+policy as the upper bound. Do not filter the catalog by agent features
+or a fixed list of model IDs in code. A new model that works with an
+existing adapter needs no code change.
 
-Use the operator's target list as the upper bound. Resolve foundation model
-IDs and system-defined inference profile IDs with `ListFoundationModels`
-and `ListInferenceProfiles`. Read all pages. Intersect the results with a
-tested list of protocol and tool capabilities.
+Use [model metadata](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_FoundationModelSummary.html)
+for facts such as input and output types and streaming support. Verify
+the remaining requirements with an operator-authorized probe for the
+purpose. Use test data and the same target, endpoint, permissions and
+adapter as the proposed route. Catalog refresh alone makes no inference
+calls. Record the configuration revision, target, purpose, API operation,
+client version and adapter version with the result. Recheck when those
+inputs or the required features change. An unknown capability blocks
+only the routes that need it.
+
+Use the same checks for display and dispatch. Show the configuration,
+last successful refresh, errors and why a target is unavailable for a
+purpose. Discovery alone proves neither permission to invoke a model
+nor support for an API.
+
 The [Responses API](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html)
 has no Runtime model list and does not accept application inference profiles.
 Leave application profiles and additional endpoint families for later work.
@@ -155,9 +182,9 @@ target. Keep prior revisions available for sessions that refer to them.
 
 Record the resolved route with the task session before the coordinator
 creates the VM. Send the coordinator a typed inference rule with the same
-revision, target, protocol, destination and credential method. Keep router
-authority separate from connector grants. Reject conflicting grants or
-secret substitutions on the reserved destination.
+revision, target, protocol, API operation, destination and credential
+method. Keep router authority separate from connector grants. Reject
+conflicting grants or secret substitutions on the reserved destination.
 
 Keep `ENGRAM_MODEL_ROUTER_*` as the harness interface. Supply a fixed
 non-secret value where a client requires an API key. Never register that
@@ -179,11 +206,15 @@ For each request the proxy performs these checks before authentication.
 
 1. Match the session, TLS server name, authority, port, method and exact
    path. Deny redirects, tunnels, upgrades and other operations on this
-   host. Permit only query parameters verified for the bundled clients.
+   host. Permit only query parameters verified for the selected adapter.
 2. Read a bounded JSON request. Reject ambiguous framing, unsupported
-   encodings, duplicate keys and a missing or different `model`. Compare
-   the exact target ID, including any inference profile prefix. Limit
-   concurrent buffered bytes per session and per host.
+   encodings and duplicate keys. Match the exact target, including any
+   profile prefix. Messages and Responses require `model` in the body.
+   For APIs that put the target in the path, such as
+   [ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html),
+   build the expected path from the saved target. Reject missing or
+   conflicting targets. Limit concurrent buffered bytes per session
+   and per host.
 3. For Responses, require `store: false` on the outgoing request. Set it
    when absent. Reject `store: true`, `previous_response_id` and background
    jobs. Bedrock stores responses by default in a project shared by
@@ -210,11 +241,11 @@ storage role or accept a role ARN from a session.
 Grant the inference role only the required `bedrock:InvokeModel` and
 `bedrock:InvokeModelWithResponseStream` permissions. Include the profile
 and its backing model resources for cross-Region inference and the default
-project for Responses where required. Restrict the STS session policy to
-the selected target and its required resources. Check the account and role
-before use. Scope backing models to the approved profile with the
-`bedrock:InferenceProfileArn` condition where applicable. Reject a target
-if its policy exceeds the [STS session limits](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html).
+project where the selected API requires it. Restrict the STS session
+policy to the selected target and its required resources. Check the
+account and role before use. Where applicable, restrict backing models
+to the approved profile with the `bedrock:InferenceProfileArn` condition.
+Reject a target if its policy exceeds the [STS session limits](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html).
 Never broaden a policy to fit. Apply AWS [bearer token controls](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-permissions.html)
 to permit only short-term tokens in this mode.
 
@@ -284,9 +315,21 @@ traffic. A new binding needs fresh authorization.
 The orchestrator makes its own calls with the same route validation and
 credential issuer. Authorize them by purpose and configured model with
 separate cache entries. They have no guest, session grant or proxy. Check
-the programmatic model gate and active revision on each call. Use the
-Messages API with a tested structured output model for both purposes.
-A disabled purpose makes no inference call.
+the programmatic model gate and active revision on each call. A disabled
+purpose makes no inference call.
+
+Use [Converse](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)
+as the default adapter for titles and decisions when it meets the
+requirements. Also accept compatible Messages, Responses, Chat Completions
+or model-specific `InvokeModel` adapters. Each adapter builds the request
+from the saved route and maps the result to the caller's schema. Apply
+the same target and storage rules as for sessions. Adding an adapter here
+does not grant a guest access to its API.
+
+Use [structured output](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html)
+when available. An adapter can also parse a complete JSON response from
+a text model. Validate every result locally before use. Reject incomplete
+or invalid output. Neither purpose requires session tools or streaming.
 
 **Task titles.** Save the route or a decision to skip with the source
 session and event before the first call. A retry or listener restart
@@ -302,16 +345,16 @@ recorded answer. A retry before the checkpoint can incur another charge.
 
 An existing `decide` block with no model selects its pinned OpenRouter
 model. Preserve that meaning for old definitions and run snapshots.
-Reject an incompatible selection until the author migrates it. Only a
-new explicit choice can inherit a decision default.
+Reject an incompatible selection until the author migrates it. For new
+selections, save the router and target together or explicitly inherit
+the decision default. Use the same choices in the editor and dry run.
 
 Record the resolved route, model and scoring version in the existing
 run snapshot before any decision call. Retry against that selection and
 recheck policy. Preserve the step order and names from ADR 0119.
 
-The Bedrock adapter submits the state and prepared questions to a model
-with structured output. Validate the entire response before mapping it
-to the block's existing fields.
+The selected adapter submits the state and prepared questions. Validate
+the entire response before mapping it to the block's existing fields.
 
 | Question | Required result |
 | --- | --- |
@@ -337,17 +380,21 @@ fresh approval after any change to those inputs.
 Workflow authors assess their own questions. The release tests below
 cover the common output contract and the built-in routing decisions.
 
-**Slack Smart Routing.** A model's estimate of confidence has no proven
-relationship to the error rate of the existing decision model. Version
-the model, prompt, calibration and thresholds together. Fit calibration on
-labeled examples and evaluate on a separate set. Until the replacement
-meets the release criteria below, keep automatic routing off for that
-version. Apply the same rule when the picker times out. If the user
-requested a choice, the score falls below the approved threshold or
-the version lacks approval, use an allowed default or stop without
-launching. An unanswered question gives no new authority. Keep channel
-overrides and continued sessions unchanged. Report the actual provider
-and omit confidence claims without evidence.
+**Slack Smart Routing.** Give the built-in `decide` block an explicit
+routing model selection when the administrator enables Bedrock for this
+purpose. Keep existing run snapshots unchanged. A change to the general
+decision default must not change the routing model.
+
+A model's estimate of confidence has no proven relationship to the error
+rate of the existing decision model. Version the route, model, prompt,
+calibration and thresholds together. Fit calibration on labeled examples
+and evaluate on a separate set. Keep automatic routing off until that
+version meets the release criteria below. Apply the same rule when the
+picker times out. If the user requested a choice, the score falls below
+the approved threshold or the version lacks approval, use an allowed
+default or stop without launching. An unanswered question gives no new
+authority. Keep channel overrides and continued sessions unchanged.
+Report the actual provider and omit confidence claims without evidence.
 
 ### 6. Enforce Bedrock-only operation
 
@@ -437,9 +484,10 @@ Do not apply native provider prices or report a missing price as zero.
   behind those checks. Both methods need continuous compatibility tests.
 
 A Claude-specific Bedrock mode would leave Codex and the orchestrator
-without a route. A separate model gateway would add another service that
-handles prompts and credentials. Neither is necessary for the two Runtime
-APIs if the bundled clients pass the compatibility tests.
+without a route. A single tool-use filter would hide models that can
+generate titles. A separate model gateway would add another service that
+handles prompts and credentials. The harnesses and orchestrator can
+adapt requests directly to compatible Bedrock APIs.
 
 ## Rolling deploy and rollback
 
@@ -473,6 +521,11 @@ IAM, the target and the selected Region work together.
   required headers, query fields, tool schemas, usage and stream events.
   Complete a tool call and a follow-up turn with local history. Block
   any unsupported client and target combination.
+- Discover a new model ID without a code change. Verify that it starts
+  disabled. After approval and a successful probe, offer it to each
+  compatible harness, including a custom harness. Reject a protocol
+  mismatch before VM creation. Check that a failed probe for one API
+  leaves other verified routes available.
 - Add the catalog, launch policy, broker, proxy rule, harness changes and
   settings. Test human and programmatic policy, catalog failures, disabled
   background inference, native launches and OpenRouter regressions.
@@ -496,6 +549,12 @@ IAM, the target and the selected Region work together.
 
 ### Phase 2. Titles and decisions
 
+- Use a model without agent tools for a title through Converse. Verify
+  that it remains unavailable for a session that needs tools. Test one
+  model for both titles and decisions, then select different models.
+  Include a non-Anthropic model and a second API. Verify that a new
+  target needs no change to the caller. Reject malformed JSON with and
+  without native schema support.
 - Test title generation and failure, all three question types, malformed
   answers, dry runs, retries, replay, routing overrides and human choice.
   Verify the saved graph and the editor use the same provider rules.
@@ -508,8 +567,9 @@ IAM, the target and the selected Region work together.
   examples. Report calibration, accuracy, abstentions, coverage, latency
   and cost. Include unanswered pickers in the evaluation.
   Test a request for human choice and a change to the confidence threshold.
-  Enable automatic decisions only for versions that pass. Repeat after a
-  model or prompt change.
+  Enable automatic routing only for versions that pass. Repeat after a
+  route, model or prompt change. Confirm that approval for a custom
+  decision cannot enable Slack Smart Routing.
 
 ### Phase 3. Bedrock-only deployments
 
@@ -527,6 +587,7 @@ a configured alternative provider. It must stop before dispatch.
 Check canonical requests against fixed signing vectors. Verify that a
 changed host, body or signed header invalidates the signature. Repeat
 the session and orchestrator tests with bearer use denied in IAM.
-Verify both Runtime APIs with temporary credentials and a refresh.
+Verify each supported adapter and purpose with temporary credentials
+and a refresh. Repeat the target checks for body and path parameters.
 Keep each unverified combination disabled. Record the implementation
 chain and change this ADR to Accepted after both methods pass.
