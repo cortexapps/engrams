@@ -238,3 +238,43 @@ Reject all three.
 - Demonstrate a personal Linear MCP call, an unattended machine call to
   a supporting server, custom connector setup and existing CLI workflows.
   Record the implementation commits and canary results before acceptance.
+
+## Implementation and verification
+
+The implementation uses the existing coordinator credential store.
+The orchestrator migrations add account slots, browser consent state and
+public registration IDs. Organization ownership is local to the deployment.
+A personal slot includes the authenticated member. The host receives a
+revision and an endpoint. It cannot select a different account at renewal.
+
+| Change | Commits |
+| --- | --- |
+| Identity contract and operation resolver | `169464065`, `31954c18d` |
+| Account storage and trusted metadata | `4a38f26ad`, `d813e4320` |
+| Sealed consent, refresh and browser routes | `0d5279d3a`, `02672e14b` |
+| Discovery and provider setup | `ae2408efc`, `9804f3972`, `c10d33c4a`, `793eeb846` |
+| Machine and named accounts | `b33fb877f`, `d2b449a60` |
+| Revocation, restore and launch identity | `57c65a830`, `c5b6d7de8`, `6bb5c1f93`, `9f646366a` |
+| Confidential consent clients | `d217340b7` |
+
+The local Linear check used personal consent and public client registration.
+The issuer advertised no client credentials grant. The account API rejected
+signed-out requests, cross-origin changes and a personal machine grant.
+The public discovery check returned three tools. Postgres tests cover
+independent named slots, concurrent publication, callback replay and revoked
+revisions. See [the VM check](0129-mcp-integrations.md#restore-and-provider-checks).
+
+### Limits before acceptance
+
+- Automatic registration supports public clients. Provision confidential
+  clients manually. Record the approved token endpoint and an organization
+  secret name. A coordinator must confirm the selected authentication
+  method before the browser can start confidential consent.
+- Native bindings are required. Optional omission remains a legacy API
+  behavior. Account status identifies ownership and method. It does not
+  verify an upstream display name.
+- Disconnect invalidates the source of new leases. A host can use the
+  previous lease until expiry. Membership changes still need a path to
+  revoke personal authority for existing sessions.
+- Complete the live machine, confidential consent and provider checks.
+  Exercise rollback and mixed readers before enabling production writes.
