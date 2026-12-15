@@ -43,6 +43,20 @@ export type ResolvedConnection = ReturnType<typeof destination> & {
   publishCli: boolean;
 };
 
+/** One operation targets either the MCP endpoint or the connection's API hosts. */
+export function operationHosts(connection: ResolvedConnection, op: Operation): string[] | undefined {
+  const { hosts, remote } = connection;
+  if (isTool(op.match)) return remote ? [remote.host] : undefined;
+  if (!op.match && connection.connector.mcp?.transport === "stdio") return undefined;
+  return hosts.filter((host) => hosts.length === 1 || host !== remote?.host);
+}
+
+export function selectedHosts(connection: ResolvedConnection): string[] {
+  return [...new Set(connection.powers.flatMap(({ operations }) =>
+    operations.flatMap((op) => operationHosts(connection, op) ?? []),
+  ))];
+}
+
 export function resolveConnections(
   grants: readonly IntegrationGrantSelection[],
   registry: Map<string, Connector>,

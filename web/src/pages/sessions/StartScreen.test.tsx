@@ -2,7 +2,7 @@
 // the last-launched profile, renders the collapsible "this session can" receipt,
 // and launching calls CreateTask with the selected profile + prompt.
 
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { cleanup, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRouterTransport } from "@connectrpc/connect";
@@ -189,11 +189,17 @@ function installTransport(opts: { harnessUserEnv?: boolean; harnessOAuth?: boole
 describe("StartScreen", () => {
   beforeEach(() => localStorage.clear());
   afterEach(() => {
+    vi.unstubAllGlobals();
     cleanup();
     localStorage.clear();
   });
 
   test("preselects the first profile and launches with the prompt", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json([
+        { ...personalAccounts[0], personal: false, hosts: ["selected.example.test"] },
+      ]),
+    );
     const { transport, created } = installTransport();
     renderWithProviders(<StartScreen />, { transport });
     const user = userEvent.setup();
@@ -204,7 +210,8 @@ describe("StartScreen", () => {
     // The receipt summary is visible; expanding reveals the derived power + host.
     await user.click(screen.getByText(/this session can/i));
     expect(await screen.findByText(/write pulls/i)).toBeTruthy();
-    expect(screen.getByText("api.github.com")).toBeTruthy();
+    expect(await screen.findByText("selected.example.test")).toBeTruthy();
+    expect(screen.queryByText("api.github.com")).toBeNull();
 
     await user.type(screen.getByLabelText("Task"), "Fix the flaky test and open a PR.");
     await user.click(screen.getByTestId("launch-task"));

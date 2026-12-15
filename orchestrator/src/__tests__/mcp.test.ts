@@ -1,3 +1,4 @@
+import { resolveConnections, selectedHosts } from "../connectors/resolve.ts";
 import { policyFor, sessionFor, serversFor } from "./projections.ts";
 import { requestIdentity } from "../auth/execution.ts";
 import { expect, test } from "bun:test";
@@ -51,6 +52,7 @@ test("public MCP gates grant no unrestricted host and carry no credentials", () 
       mcp_tool: "find",
     },
   ]);
+  expect(selectedHosts(resolveConnections([grant],r)[0]!)).toEqual(base.hosts);
   expect(p.network.allow_hosts).toEqual([]);
   expect(p.injects).toEqual([]);
   expect(connectorStatus(r.get("docs")!, new Set(), [])).toBe("connected");
@@ -106,6 +108,7 @@ test("local stdio has no network authority", () => {
   });
   const p = policyFor([grant], r);
   expect(p.network.allow_hosts).toEqual([]);
+  expect(selectedHosts(resolveConnections([grant],r)[0]!)).toEqual([]);
   expect(p.gates).toBeUndefined();
   expect(serversFor([grant], r).bundles).toEqual(["integrations-cli"]);
 });
@@ -243,6 +246,9 @@ test("built-in tools stay on their endpoint and respect the connection surface",
     const policy = policyFor(linear, registry, {
       bindings: new Map([[grant.connectionId, binding("revision")]]),
     });
+    const [connection] = resolveConnections(linear, registry);
+    const expectedHosts = new Set([...policy.injects, ...(policy.mcp_injects ?? [])].flatMap(i => i.hosts));
+    expect(new Set(selectedHosts(connection!))).toEqual(expectedHosts);
     expect(policy.injects.length > 0).toBe(surface !== "mcp");
     for (const inject of policy.injects) expect(inject.hosts).toEqual(["api.linear.app"]);
     const remote = policy.mcp_injects ?? [];

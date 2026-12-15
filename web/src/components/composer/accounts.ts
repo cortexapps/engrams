@@ -2,6 +2,7 @@ export interface ProfileAccount {
   method?: string;
   surface?: string;
   powers?: string[];
+  hosts?: string[];
   tools?: string[];
   writes?: string[];
   id: string;

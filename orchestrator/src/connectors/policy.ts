@@ -1,7 +1,7 @@
 import { ConnectError, Code } from "@connectrpc/connect";
 import { connectorExtension, type ExtensionGrant } from "./extensions.ts";
 import { isTool } from "./mcp.ts";
-import { type ResolvedConnection } from "./resolve.ts";
+import { operationHosts, type ResolvedConnection } from "./resolve.ts";
 import { hostPatternsOverlap, matchersOverlap } from "./matchers.ts";
 import {
   isGraphqlMatch,
@@ -65,8 +65,8 @@ export function projectPolicy(
   // ADR 0057: hosts opened by a granted power (folded into the egress allow-list
   // below — you must be able to REACH a host you inject a credential onto).
   const grantedHosts = new Set<string>();
-  for (const { connector, hosts: available, remote: destination, powers } of plan) {
-    const target = destination?.host;
+  for (const connection of plan) {
+    const { connector, remote: destination, powers } = connection;
     for (const { grant, operations } of powers) {
       if (connectorExtension(connector.provider)) {
         if (!grant.connection) {
@@ -97,12 +97,8 @@ export function projectPolicy(
       }
       for (const op of operations) {
         const tool = isTool(op.match) ? op.match.mcpTool : undefined;
-        if (tool && !remote) continue;
-        if (connector.mcp?.transport === "stdio" && !op.match) continue;
-        const hosts =
-          tool && target
-            ? [target]
-            : available.filter((h) => available.length === 1 || h !== target);
+        const hosts = operationHosts(connection, op);
+        if (!hosts) continue;
         const rule = tool ? { mcp_tool: tool } : {};
         if (tool && !remote?.authorization && federated && !federatedReady)
           throw new Error("MCP credential is unavailable");

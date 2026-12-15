@@ -21,7 +21,7 @@ import { useNavigate, useParams, Link } from "@tanstack/react-router";
 import { Controller, useController, useForm, type Control } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
-import { DraftAccess } from "../../components/composer/AccessSummary";
+import { DraftAccess, useDraftAccess } from "../../components/composer/AccessSummary";
 import { McpReadiness } from "../../components/integrations/McpAccount";
 import { toast } from "sonner";
 import {
@@ -376,11 +376,17 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
     }),
     [networkDefault, allowHostsText, allowPatternsText],
   );
+  const preview = useDraftAccess(integrationGrants);
   const policy = useMemo(
     () =>
       derivePolicy(
         {
           capabilities,
+          destinations: integrationGrants.length
+            ? preview.isError
+              ? undefined
+              : preview.data
+            : [],
           network,
           secrets: secretRows.map((r) => ({ ref: r.ref, envVar: r.envVar, mode: r.mode })),
         },
@@ -398,7 +404,17 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
           ],
         },
       ),
-    [capabilities, network, secretRows, views, harnessDescriptor, routerDescriptor],
+    [
+      capabilities,
+      integrationGrants.length,
+      preview.isError,
+      preview.data,
+      network,
+      secretRows,
+      views,
+      harnessDescriptor,
+      routerDescriptor,
+    ],
   );
   const connected = views.filter(
     (view) => (view.status === "connected" || view.mcpOauth) && view.connectionModel !== "named",
@@ -870,7 +886,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
             title="Integrations"
             sub="Enable an integration to bind its credential and open its egress — then choose exactly which powers sessions get."
           >
-            {integrationGrants.length > 0 && <DraftAccess grants={integrationGrants} />}
+            {integrationGrants.length > 0 && <DraftAccess preview={preview} />}
             {connected.length === 0 && namedConnections.length === 0 ? (
               <EmptyIntegrations />
             ) : (
@@ -926,10 +942,15 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                                 )}
                                 {credentialPosture(v)}
                               </span>
-                              <span className="inline-flex items-center gap-1">
-                                <GlobeIcon className="size-3" />
-                                {v.hosts.join(", ")}
-                              </span>
+                              {!preview.isError &&
+                                preview.data
+                                  ?.find((a) => a.id === v.defaultConnectionId)
+                                  ?.hosts?.map((host) => (
+                                    <span key={host} className="inline-flex items-center gap-1">
+                                      <GlobeIcon className="size-3" />
+                                      {host}
+                                    </span>
+                                  ))}
                             </div>
                           ) : (
                             <div className="truncate text-xs text-muted-foreground">{v.blurb}</div>
@@ -1211,9 +1232,13 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                 <span className="text-muted-foreground">
                   {networkDefault === "allow"
                     ? "Hosts not matched below remain reachable."
-                    : policy.derivedHosts.length === 0
-                      ? "No powers granted — sessions are fully sandboxed."
-                      : `${policy.derivedHosts.length} host${policy.derivedHosts.length === 1 ? "" : "s"} opened by granted powers.`}
+                    : !policy.hostsKnown
+                      ? preview.isError
+                        ? "Integration hosts unavailable."
+                        : "Checking integration hosts…"
+                      : policy.derivedHosts.length === 0
+                        ? "No hosts added by integration powers."
+                        : `${policy.derivedHosts.length} host${policy.derivedHosts.length === 1 ? "" : "s"} opened by granted powers.`}
                 </span>
               </div>
             </div>

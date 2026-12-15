@@ -1,5 +1,6 @@
 import { mcpEnabled } from "../integrations/selection.ts";
 import { matchesTarget } from "../integrations/authorization.ts";
+import { selectedHosts } from "../connectors/resolve.ts";
 import { projectMcp } from "../connectors/harness.ts";
 import { abilityFor } from "../authz/ability.ts";
 import type { ProfileIntegrationGrant } from "../db/schema.ts";
@@ -151,6 +152,7 @@ async function previewAccess(
         name: names.get(item.connectionId) ?? connector.display.name,
         method,
         surface: item.surface,
+        hosts: selectedHosts(item),
         powers: item.powers.map(({grant}) => grant.operation),
         tools: server?.allowedTools,
         writes: server?.writeTools,

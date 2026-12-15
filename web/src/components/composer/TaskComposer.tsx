@@ -198,9 +198,15 @@ export function TaskComposer({
     .filter((mode) => mode.id !== "default")
     .map((mode) => ({ id: mode.id, label: mode.label || mode.id }));
 
+  const preflight = useAccessPreview(selected?.id, selected?.integrationGrants);
   const policy: DerivedPolicy | null = selected
     ? derivePolicy(
         {
+          destinations: selected.integrationGrants?.length
+            ? preflight.isError
+              ? undefined
+              : preflight.data
+            : [],
           capabilities: defaultCapabilitiesForGrants(selected.integrationGrants ?? [], views),
           network: {
             default: selected.network?.default === "allow" ? "allow" : "deny",
@@ -247,7 +253,6 @@ export function TaskComposer({
         credential.provider === effectiveOAuth &&
         credential.connected,
     );
-  const preflight = useAccessPreview(selected?.id, selected?.integrationGrants);
   const { userScopedProviders, connectorsMissing, missingMcp, blocked } = accountWarnings(
     preflight.data ?? [],
     credentials?.flatMap((c) =>
@@ -683,7 +688,7 @@ function PolicyReceipt({
               {policy.capCount} {policy.capCount === 1 ? "power" : "powers"}
             </span>
           )}
-          {policy.reachable.length > 0 && (
+          {policy.hostsKnown && policy.reachable.length > 0 && (
             <span className="text-2xs text-muted-foreground">
               {policy.reachable.length} {policy.reachable.length === 1 ? "host" : "hosts"}
             </span>
@@ -724,25 +729,29 @@ function PolicyReceipt({
               ))}
             </div>
           ))}
-          {policy.reachable.length > 0 && (
-            <div
-              className={cn(
-                "flex flex-col gap-1.5",
-                policy.providers.length > 0 && "border-t pt-2.5",
-              )}
-            >
-              <h3 className="text-sm font-semibold">Reaches</h3>
-              <div className="flex flex-wrap gap-1.5">
-                {policy.reachable.map((host) => (
-                  <span
-                    key={host}
-                    className="rounded-sm border bg-secondary px-2 py-px font-mono text-2xs"
-                  >
-                    {host}
-                  </span>
-                ))}
+          {!policy.hostsKnown ? (
+            <p>Integration hosts not confirmed.</p>
+          ) : (
+            policy.reachable.length > 0 && (
+              <div
+                className={cn(
+                  "flex flex-col gap-1.5",
+                  policy.providers.length > 0 && "border-t pt-2.5",
+                )}
+              >
+                <h3 className="text-sm font-semibold">Reaches</h3>
+                <div className="flex flex-wrap gap-1.5">
+                  {policy.reachable.map((host) => (
+                    <span
+                      key={host}
+                      className="rounded-sm border bg-secondary px-2 py-px font-mono text-2xs"
+                    >
+                      {host}
+                    </span>
+                  ))}
+                </div>
               </div>
-            </div>
+            )
           )}
           {imageName && (
             <span className="font-mono text-2xs text-muted-foreground">Boots {imageName}</span>

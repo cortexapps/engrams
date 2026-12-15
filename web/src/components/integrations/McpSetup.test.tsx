@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";
 import { RemoteSetup, parseEndpoint } from "./RemoteSetup";
-import { DraftAccess } from "../composer/AccessSummary";
+import { DraftAccess, useDraftAccess } from "../composer/AccessSummary";
 import { variableIssue } from "./StdioFields";
 import { ToolReview, compareTools } from "./ToolReview";
 import { McpAccount, McpReadiness, accountReadiness } from "./McpAccount";
@@ -218,19 +218,22 @@ test("draft access follows unsaved selections and clears on change", async () =>
   vi.stubGlobal("fetch", api);
   function Picker() {
     const [power, update] = useState("docs:read");
+    const preview = useDraftAccess([
+      { connectionId: "a", operation: power, resourceConstraints: [] },
+    ]);
     return (
       <>
-        <DraftAccess grants={[{ connectionId: "a", operation: power, resourceConstraints: [] }]} />
+        <DraftAccess preview={preview} />
         <button onClick={() => update("docs:write")}>Change power</button>
       </>
     );
   }
   const user = renderPanel(<Picker />);
-  await user.click(screen.getByText("Preview selected access"));
   expect(await screen.findByText(/MCP tools · find/)).toBeTruthy();
   expect(JSON.parse(api.mock.calls[0]?.[1].body)[0].operation).toBe("docs:read");
   await user.click(screen.getByText("Change power"));
   expect(screen.queryByText(/MCP tools · find/)).toBeNull();
+  expect(JSON.parse(api.mock.calls[1]?.[1].body)[0].operation).toBe("docs:write");
 });
 test("local settings and placeholders cannot overwrite one another", () => {
   expect(

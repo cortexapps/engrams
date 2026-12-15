@@ -1,10 +1,3 @@
-/**
- * Profiles list (redesign) — each profile is a wide clickable row: icon chip,
- * name + description, and a meta strip of provider tiles + power/write counts +
- * reachable-host count + image, derived from the same policy compile the editor
- * shows. Archived profiles collapse below.
- */
-
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { toast } from "sonner";
@@ -20,7 +13,6 @@ import {
 
 import { useProfiles, useDeleteProfile } from "../../hooks/useProfiles";
 import { useEnabledImages } from "../../hooks/useEnabledImages";
-import { useHarnessCatalog } from "../../hooks/useHarnessCatalog";
 import {
   useConnectorViews,
   type ConnectorView,
@@ -88,11 +80,6 @@ function Row({
   imageName: string;
   onArchive?: (id: string) => void;
 }) {
-  // ADR 0063 addendum: the profile's harness opens its own model-API hosts
-  // (merged server-side at create); include them so the card's reach count
-  // matches what a session actually gets. The query is deduped across rows.
-  const { data: harnesses } = useHarnessCatalog(true);
-  const harnessEgress = harnesses?.find((h) => h.name === p.harness)?.descriptor?.egress;
   const policy = derivePolicy(
     {
       capabilities: defaultCapabilitiesForGrants(p.integrationGrants ?? [], views),
@@ -104,10 +91,6 @@ function Row({
       secrets: [],
     },
     views,
-    {
-      allowHosts: harnessEgress?.allowHosts ?? [],
-      allowHostPatterns: harnessEgress?.allowHostPatterns ?? [],
-    },
   );
 
   const inner = (
@@ -158,11 +141,7 @@ function Row({
           )}
           <Meta
             icon={<GlobeIcon className="size-3 opacity-75" />}
-            text={
-              policy.reachable.length === 0
-                ? "fully sandboxed"
-                : `${policy.reachable.length} host${policy.reachable.length === 1 ? "" : "s"}`
-            }
+            text={p.network?.default === "allow" ? "open network" : "restricted network"}
           />
           <Meta icon={<BoxIcon className="size-3 opacity-75" />} text={imageName} />
         </div>

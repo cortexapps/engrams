@@ -85,10 +85,10 @@ function identity(a: ProfileAccount, automation: boolean) {
   return a.method ? "Organization by consent" : "Organization";
 }
 
-export function DraftAccess({ grants }: { grants: readonly unknown[] }) {
-  const preview = useQuery({
+export function useDraftAccess(grants: readonly unknown[]) {
+  return useQuery({
     queryKey: ["draft-access", grants],
-    enabled: false,
+    enabled: grants.length > 0,
     retry: false,
     gcTime: 0,
     queryFn: async ({ signal }): Promise<ProfileAccount[]> => {
@@ -102,6 +102,9 @@ export function DraftAccess({ grants }: { grants: readonly unknown[] }) {
       return response.json();
     },
   });
+}
+
+export function DraftAccess({ preview }: { preview: ReturnType<typeof useDraftAccess> }) {
   return (
     <div className="grid gap-2">
       <Button
@@ -111,7 +114,7 @@ export function DraftAccess({ grants }: { grants: readonly unknown[] }) {
         disabled={preview.isFetching}
         onClick={() => void preview.refetch()}
       >
-        {preview.isFetching ? "Checking access…" : "Preview selected access"}
+        {preview.isFetching ? "Checking access…" : "Refresh access"}
       </Button>
       {preview.isError ? (
         <p role="alert">Cannot preview access. Check the selected powers and connections.</p>
