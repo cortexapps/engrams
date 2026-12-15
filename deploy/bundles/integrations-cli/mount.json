@@ -16,6 +16,7 @@
         "bin/sentry",
         "bin/pd",
         "bin/inc",
+        "bin/pylon",
         "bin/cloudflare",
         "bin/vercel",
         "bin/netlify",
