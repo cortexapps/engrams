@@ -1,0 +1,75 @@
+#!/bin/sh
+# The proxy supplies the token for the configured Pylon region.
+set -eu
+
+usage() {
+    cat <<'HELP'
+Usage:
+  pylon issue ID
+  pylon messages ID [cursor=... limit=...]
+  pylon search issues|accounts|contacts|users < search.json
+  pylon api GET /path [name=value ...]
+  pylon api POST|PATCH /path < body.json
+
+Each call requires the matching profile grant. Messages can include internal
+notes. POST /issues/ID/note adds a note. POST /issues/ID/reply sends a reply.
+HELP
+}
+
+invalid() {
+    usage >&2
+    exit 2
+}
+
+case "${1:-}" in
+    ""|-h|--help|help) usage; exit 0 ;;
+    issue|messages)
+        [ "$#" -ge 2 ] || invalid
+        case "$2" in ""|*[!a-zA-Z0-9_-]*) invalid ;; esac
+        method=GET
+        route="/issues/$2"
+        if [ "$1" = messages ]; then route="$route/messages"; fi
+        shift 2 ;;
+    search)
+        [ "$#" -eq 2 ] || invalid
+        case "$2" in issues|accounts|contacts|users) ;; *) invalid ;; esac
+        method=POST
+        route="/$2/search"
+        shift 2 ;;
+    api)
+        [ "$#" -ge 3 ] || invalid
+        method=$2
+        route=$3
+        shift 3 ;;
+    *) invalid ;;
+esac
+
+case "$route" in /*) ;; *) invalid ;; esac
+case "$method" in
+    GET)
+        for field do
+            case "$field" in *=*) ;; *) invalid ;; esac
+            case "${field%%=*}" in ""|*[!a-zA-Z0-9_]*) invalid ;; esac
+            shift
+            set -- "$@" --data-urlencode "$field"
+        done
+        set -- --get "$@" ;;
+    POST|PATCH)
+        [ "$#" -eq 0 ] || invalid
+        set -- --request "$method" --header 'Content-Type: application/json' --data-binary @- ;;
+    *) invalid ;;
+esac
+
+# Keep the response body on stdout even when the API rejects the request.
+exec 3>&1
+result=$(curl -q --silent --globoff --write-out '%{stderr}%{response_code} %{errormsg}' \
+    --header "Authorization: Bearer ${PYLON_API_TOKEN:-x-engrams-managed}" \
+    "$@" "https://${PYLON_API_HOST:-api.usepylon.com}$route" 2>&1 >&3) || {
+    rc=$?
+    echo "pylon: $result" >&2
+    exit "$rc"
+}
+case "${result%% *}" in
+    2??) ;;
+    *) echo "pylon: HTTP ${result%% *}" >&2; exit 22 ;;
+esac

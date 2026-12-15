@@ -1,0 +1,60 @@
+{
+  "provider": "pylon",
+  "protocol": "http",
+  "display": {
+    "name": "Pylon",
+    "category": "Customer support",
+    "blurb": "Search support issues, read conversations and customer records, update issues, add internal notes, and send replies.",
+    "icon": { "mono": "PY", "color": "#234B41" }
+  },
+  "credential": {
+    "source": "inject",
+    "injects": [
+      { "header": "Authorization", "template": "Bearer {}", "secretRef": "pylon.api_token" }
+    ]
+  },
+  "settings": [
+    {
+      "name": "api_host",
+      "label": "API region",
+      "kind": "host",
+      "options": [
+        { "value": "api.usepylon.com", "label": "US" },
+        { "value": "api.eu.usepylon.com", "label": "EU" }
+      ],
+      "default": "api.usepylon.com",
+      "env": "PYLON_API_HOST",
+      "hint": "Select the region where Pylon hosts your workspace."
+    }
+  ],
+  "hosts": [],
+  "test": { "method": "GET", "path": "/me" },
+  "operations": [
+    { "grants": ["issues:read"], "match": { "method": "GET", "path": "segment-path:/issues" } },
+    { "grants": ["issues:read"], "match": { "method": "GET", "path": "segment-path:/issues/*" } },
+    { "grants": ["issues:read"], "match": { "method": "GET", "path": "segment-path:/issue-statuses" } },
+    { "grants": ["issues:read"], "match": { "method": "POST", "path": "segment-path:/issues/search" } },
+    { "grants": ["messages:read"], "match": { "method": "GET", "path": "segment-path:/issues/*/messages" } },
+    { "grants": ["messages:read"], "match": { "method": "GET", "path": "segment-path:/issues/*/messages/*" } },
+    { "grants": ["issues:create"], "match": { "method": "POST", "path": "segment-path:/issues" } },
+    { "grants": ["issues:write"], "match": { "method": "PATCH", "path": "segment-path:/issues/*" } },
+    { "grants": ["notes:write"], "match": { "method": "POST", "path": "segment-path:/issues/*/note" } },
+    { "grants": ["replies:write"], "match": { "method": "POST", "path": "segment-path:/issues/*/reply" } },
+    { "grants": ["accounts:read"], "match": { "method": "GET", "path": "segment-path:/accounts" } },
+    { "grants": ["accounts:read"], "match": { "method": "GET", "path": "segment-path:/accounts/*" } },
+    { "grants": ["accounts:read"], "match": { "method": "POST", "path": "segment-path:/accounts/search" } },
+    { "grants": ["contacts:read"], "match": { "method": "GET", "path": "segment-path:/contacts" } },
+    { "grants": ["contacts:read"], "match": { "method": "GET", "path": "segment-path:/contacts/*" } },
+    { "grants": ["contacts:read"], "match": { "method": "POST", "path": "segment-path:/contacts/search" } },
+    { "grants": ["users:read"], "match": { "method": "GET", "path": "segment-path:/users" } },
+    { "grants": ["users:read"], "match": { "method": "GET", "path": "segment-path:/users/*" } },
+    { "grants": ["users:read"], "match": { "method": "POST", "path": "segment-path:/users/search" } }
+  ],
+  "cli": {
+    "bins": ["pylon"],
+    "binSource": "bundled",
+    "dummyEnv": { "PYLON_API_TOKEN": "x-engrams-managed" },
+    "credentialDelivery": "inject",
+    "doc": "Use `pylon` without a login. The proxy supplies the token for the selected region. Run `pylon --help` for syntax. Responses are JSON.\n\nWith `issues:read`, run `pylon issue ID` or `echo '{\"search_text\":\"login\"}' | pylon search issues`. GET /issues requires start_time and end_time. Use `pylon messages ID limit=10` with `messages:read`. Messages can include internal notes. Use public_only=true to request public messages. Use `pylon api GET /accounts`, /contacts or /users with `accounts:read`, `contacts:read` or `users:read`. Pass a JSON filter on stdin to search those resources.\n\nFor writes, use `pylon api METHOD PATH < body.json`. Use POST /issues with `issues:create` (title and body_html), PATCH /issues/ID with `issues:write`, POST /issues/ID/note with `notes:write` (body_html), or POST /issues/ID/reply with `replies:write` (body_html and message_id). Replies reach customers. Check the issue before repeating a write if the response is lost."
+  }
+}
