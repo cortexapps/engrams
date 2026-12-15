@@ -56,11 +56,15 @@ pub(crate) fn take(
         return Ok(None);
     };
     let mut values = BTreeMap::new();
+    let label = |index: usize| match index.checked_sub(policy.injects.len()) {
+        Some(i) => format!("mcp_injects[{i}]"),
+        None => format!("injects[{index}]"),
+    };
     for (index, inject) in policy.all_injects().enumerate() {
         let Some(key) = &inject.session_value else {
             continue;
         };
-        let field = format!("integration_policy.injects[{index}]");
+        let field = format!("integration_policy.{}", label(index));
         if inject.mint_source.is_some() || !inject.secret_ref.is_empty() {
             return Err(bad(format!(
                 "{field} has `session_value` and another source; set exactly one"
@@ -94,9 +98,10 @@ pub(crate) fn take(
                     || other.session_value != inject.session_value)
         }) {
             return Err(bad(format!(
-                "{field} sets header `{}` for a host that injects[{other}] also sets it \
+                "{field} sets header `{}` for a host that {} also sets it \
                  for; the proxy would refuse every such request",
-                inject.header_name
+                inject.header_name,
+                label(other)
             )));
         }
         // Two entries may name one key, for example one value for two hosts
@@ -253,7 +258,7 @@ mod tests {
         assert_eq!(values.get("GIT_AUTH"), Some("Bearer fixture"));
         assert!(!map.unwrap_or_default().contains_key("GIT_AUTH"));
         policy.mcp_injects[1].session_value = Some("OTHER".into());
-        assert!(take_err(&policy, "fixture").contains("sets header"));
+        assert!(take_err(&policy, "fixture").contains("mcp_injects[0] sets header"));
     }
 
     #[test]
