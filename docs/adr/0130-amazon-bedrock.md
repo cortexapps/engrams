@@ -1,0 +1,460 @@
+# ADR 0130: Amazon Bedrock for agent sessions and orchestrator inference
+
+Status: Proposed (2026-12-15)
+
+Builds on [ADR 0117](0117-first-class-model-routers.md) (model routers),
+[ADR 0119](0119-block-based-automation-workflow-engine.md) (automations),
+[ADR 0121](0121-node-local-egress-proxyd.md) (host egress),
+[ADR 0122](0122-aws-backend-support.md) (AWS clients) and
+[ADR 0127](0127-generic-federated-credentials.md) (credential minting).
+
+## Summary
+
+An administrator can let users select Amazon Bedrock for a session. The
+administrator can also require Bedrock for every model call that Engrams
+manages. The second choice includes calls made before a session exists.
+For example, Slack Smart Routing can send the opening message to a model
+to select a profile. A setting on that profile comes too late.
+
+Add `bedrock` to the model router registry. Start with Claude Code and
+Codex sessions. Add task titles and automation decisions, then let an
+operator enforce a Bedrock-only deployment. Use short-term Bedrock bearer
+tokens from an AWS Identity and Access Management (IAM) role first. Add
+AWS Signature Version 4 (SigV4) for deployments that prohibit bearer
+tokens. Both methods keep AWS credentials outside the guest.
+
+## Context
+
+The orchestrator already chooses a harness and a model router separately.
+It checks model policy before launch. The harness receives a model, an API
+base URL, a protocol and a placeholder. The host proxy supplies the secret.
+Three parts of this path need changes for Bedrock.
+
+- `orchestrator/src/model-routers/registry.ts` requires a secret name and
+  both protocols. `connected.ts` checks for that secret. `catalog.ts`
+  parses every catalog as an OpenRouter response.
+- `orchestrator/src/rpc/task-create.ts` permits the router host and brokers
+  a key for that host. Any program in a guest can construct another request
+  to the same host. A launch check alone cannot restrict its model.
+- The Claude harness sets all model tiers and the subagent model. The Codex
+  harness writes an OpenRouter provider into its configuration even though
+  the wire protocol is the OpenAI Responses API.
+
+Two other callers bypass the harness. The task title consumer sends part
+of the first prompt to OpenRouter. The automation `decide` block uses the
+OpenRouter Decisions API. Other blocks use its probabilities to choose
+branches. The Bedrock adapter must preserve the meaning of these values.
+
+## Goals and non-goals
+
+- Let the same deployment offer native providers, OpenRouter and Bedrock.
+  Preserve current behavior until an operator configures Bedrock.
+- Let a deployment run all managed inference with only AWS access. A
+  failed Bedrock call must never cause a call to another provider.
+- Keep the same session, tool, usage and resume behavior on Firecracker
+  and VZ. A deployment can use Bedrock without moving its storage to AWS.
+- Keep the existing harnesses and proxy. Do not give the guest general
+  AWS access or add a public signing service or an inference relay.
+- Limit the guarantee to model calls that Engrams manages. It does not
+  establish network isolation for arbitrary user programs, external tools
+  or third-party services. Those require their own egress policies.
+
+## Decision
+
+### 1. Select a route for each purpose
+
+The orchestrator resolves a route before it sends input to any model.
+The deployment sets the allowed providers. Administrators set defaults
+within that set. A route identifies the router, target, protocol and
+configuration revision. A Bedrock revision binds the AWS account, source
+Region, role and authentication method. A caller cannot override them.
+
+| Purpose | Selection | If the Bedrock route cannot run |
+| --- | --- | --- |
+| Agent session | Task selection, then profile, then deployment default | Refuse the launch or report a turn error. |
+| Task title | Administrator's title model | Keep the existing title. |
+| Automation decision | Explicit compatible model or administrator's decision model | Apply the block's error policy. |
+| Slack Smart Routing | The decision block before session creation | Use the configured default or ask the user to select a profile. |
+
+Keep the ADR 0117 meaning of a saved profile with no router. It selects
+the native provider. A deployment default applies to new launches without
+a profile and to profiles that explicitly inherit the default. Save that
+choice separately. An administrator must update a native profile before
+using it in a Bedrock-only deployment. An incompatible selection is an
+error. Do not reinterpret a native model alias as a Bedrock target.
+
+Use the same resolver for the web, CLI, API, saved profiles, automation
+runs, editor dry runs and draft sessions. PR review uses the session path.
+A child session inherits the parent's route unless the request supplies
+an allowed override. Check the resulting route again.
+
+In a mixed deployment the background defaults are independent of the
+session route. Show them when an administrator enables Bedrock. In
+particular, choosing Bedrock for a session can still leave its title or
+an earlier routing decision on OpenRouter. Let the administrator disable
+these calls from the first release. Never infer consent to use a different
+provider from the presence of its key.
+
+### 2. Bind a regional catalog to the router
+
+Start with one active Bedrock configuration per deployment. The operator
+specifies the source Region, a dedicated inference role and the allowed
+targets. Derive the regional host from the AWS endpoint rules. Start with
+the public `bedrock-runtime.{region}.amazonaws.com` endpoint in the AWS
+commercial partition. Do not accept an arbitrary base URL from a profile.
+
+| Consumer | Router protocol | Base path | Allowed request |
+| --- | --- | --- | --- |
+| Claude Code | `anthropic_messages` | `/anthropic` | `POST /anthropic/v1/messages` |
+| Codex | `openai_responses` | `/openai/v1` | `POST /openai/v1/responses` |
+
+These are [Bedrock Runtime APIs](https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html).
+They allow the harnesses to keep their current streaming protocols.
+Support a protocol on a target only after a probe verifies the required
+features. A model that supports chat completions can lack Responses support.
+
+Replace the registry's fixed key check and parser with provider operations
+for readiness, target discovery and route compilation. A router declares
+the subset of protocols it serves. Store the supported subset on each
+target. Intersect it with the harness protocols for display and launch.
+The settings page shows configuration, last successful refresh and errors.
+It must distinguish successful discovery from permission to invoke a model.
+
+Use the operator's target list as the upper bound. Resolve foundation model
+IDs and system-defined inference profile IDs with `ListFoundationModels`
+and `ListInferenceProfiles`. Read all pages. Intersect the results with a
+tested list of protocol and tool capabilities.
+The [Responses API](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html)
+has no Runtime model list and does not accept application inference profiles.
+Leave application profiles and additional endpoint families for later work.
+
+Require explicit approval for cross-Region inference. Resolve each profile
+with `GetInferenceProfile` from the selected source Region. Show and check
+all [destination Regions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html).
+Reject an unapproved destination. Enforce residency restrictions in AWS
+policies as well. A regional URL alone cannot guarantee where AWS runs
+inference.
+
+Keep the transactional refresh and the `enabled` and `user_enabled` gates
+from ADR 0117. New targets start disabled. An incomplete refresh leaves
+the last complete catalog intact. A complete refresh marks missing targets
+unavailable. Check current policy separately from the catalog at launch.
+Scope catalog and policy to the configuration revision so a change of
+account, Region or role cannot inherit approval for an identically named
+target. Keep prior revisions available for sessions that refer to them.
+
+### 3. Compile and enforce the session route
+
+Record the resolved route with the task session before the coordinator
+creates the VM. Send the coordinator a typed inference rule with the same
+revision, target, protocol, destination and credential method. Keep router
+authority separate from connector grants. Reject conflicting grants or
+secret substitutions on the reserved destination.
+
+Keep `ENGRAM_MODEL_ROUTER_*` as the harness interface. Supply a fixed
+non-secret value where a client requires an API key. Never register that
+value for general placeholder substitution. Remove native provider
+credentials, endpoint overrides and native model hosts from the launch.
+Pin Claude's tiers and subagents to the target. Make the Codex provider
+name and URL follow the route. Neither client needs AWS SDK credentials.
+
+The host must report support for the rule and its credential method.
+Require the proxy to acknowledge the complete rule before start or resume.
+An absent proxy, an unknown rule or a failed installation blocks the
+session. The Process backend can test compilation with fakes only.
+
+For each request the proxy performs these checks before authentication.
+
+1. Match the session, TLS server name, authority, port, method and exact
+   path. Deny redirects, tunnels, upgrades and other operations on this
+   host. Permit only query parameters verified for the bundled clients.
+2. Read a bounded JSON request. Reject ambiguous framing, unsupported
+   encodings, duplicate keys and a missing or different `model`. Compare
+   the exact target ID, including any inference profile prefix. Limit
+   concurrent buffered bytes per session and per host.
+3. For Responses, require `store: false` on the outgoing request. Set it
+   when absent. Reject `store: true`, `previous_response_id` and background
+   jobs. Bedrock stores responses by default in a project shared by
+   callers. The client must send its own history. Keep tool execution in
+   the sandbox and reject unsupported server-side tools.
+4. Build the outbound request from allowed headers. Remove client
+   authentication and AWS signing fields. Apply the configured credential
+   to the final request. Stream the response with backpressure and cancel
+   upstream work when the caller disconnects. Never replay a submitted
+   inference request in the proxy.
+
+Apply the same rules to HTTP/1.1 and HTTP/2. Bind them to the session
+even if a broader network grant allows the host. Never forward an
+unvalidated request to that host without inspection.
+
+### 4. Use short-term tokens first
+
+The orchestrator's credential broker uses a workload identity to assume
+the configured inference role through AWS Security Token Service (STS).
+The operator grants the workload permission to assume only that role.
+Keep discovery permissions on the control plane. Do not reuse the host's
+storage role or accept a role ARN from a session.
+
+Grant the inference role only the required `bedrock:InvokeModel` and
+`bedrock:InvokeModelWithResponseStream` permissions. Include the profile
+and its backing model resources for cross-Region inference and the default
+project for Responses where required. Restrict the STS session policy to
+the selected target and its required resources. Check the account and role
+before use. Apply AWS [bearer token controls](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-permissions.html)
+to permit only short-term tokens in this mode.
+
+Use [AWS's token generator](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-generate.html)
+with the assumed credentials and source Region. A short-term token inherits
+the role session's permissions. Its lifetime cannot exceed the remaining
+session lifetime or 12 hours. Track the earliest expiry and allow for clock
+skew. The browser and guest never receive the token.
+
+The broker and proxy use the existing credential refresh path with a new
+source for a session's model route.
+
+1. Persist only the rule and a reference to the saved route in the session
+   and host egress records. The proxy requests a credential before first
+   use. Keep the rule in force while the credential is absent.
+2. The coordinator authenticates the host and checks the current assignment,
+   live session and exact rule. The broker checks the saved session route,
+   revision and purpose. It rejects an expired or revoked authorization.
+   A connector grant cannot authorize this request.
+3. Return a bearer value and expiry through the authenticated, encrypted
+   control path. The proxy sets the bearer token in `Authorization` once,
+   after all request checks. The caller cannot supply a second header.
+4. Cache only in trusted memory. Key by session, assignment, purpose, route
+   revision and target. Combine concurrent refreshes. Use the same refresh
+   window in the broker and proxy so the broker returns a fresh token.
+   Retry a transient mint failure with backoff only until hard expiry.
+   Reject new calls after expiry or an explicit denial. Let an authorized
+   stream finish without changing its credentials.
+
+**Launch policy and revocation.** The two model switches in ADR 0117
+control new launches, including children. Changing them leaves existing
+sessions on their saved route. To stop an existing route, an operator
+can revoke its revision. A revoked revision cannot resume or mint again.
+
+Limit the proxy's authorization to five minutes, even if the AWS
+credential lasts longer. Renew it in the background while the session
+is active. Check the assignment, session and revision on each renewal.
+A renewal can reuse a valid credential. An explicit denial stops new
+requests immediately. If the control plane is unreachable, the proxy
+refuses new requests when the authorization or credential expires,
+whichever comes first. Thus a disconnected proxy can continue to admit
+requests for at most five minutes after revocation.
+
+On eviction, reassignment or session end, remove the old binding and
+discard its credentials. Restore the rule from the saved route and mint
+again after assignment. A host-agent roll can keep the existing proxy and
+its active streams. A new proxy must recover the rule before accepting
+traffic. A new binding needs fresh authorization.
+
+### 5. Route orchestrator calls through Bedrock
+
+The orchestrator makes its own calls with the same route validation and
+credential issuer. Authorize them by purpose and configured model with
+separate cache entries. They have no guest, session grant or proxy. Check
+the programmatic model gate and active revision on each call. Use the
+Messages API with a tested structured output model for both purposes.
+A disabled purpose makes no inference call.
+
+**Task titles.** Keep the existing prompt limit, title schema, retry limit
+and custom title precedence. Ask a compatible Bedrock model for the title
+and validate the result. On failure keep the original title. Do not send
+the prompt to a second provider.
+
+**Automation decisions.** Make the decision client a capability of a
+router. Use it for authoring, dry runs and execution. Replace the checks
+for a particular router in the block registry, draft catalog, workflow
+dependencies and settings. Keep the checkpointed step. A replay reuses a
+recorded answer. A retry before the checkpoint can incur another charge.
+Pin the route and model version for retries and recheck current policy.
+
+The Bedrock adapter submits the state and prepared questions to a model
+with structured output. Validate the entire response before mapping it
+to the block's existing fields.
+
+| Question | Required result |
+| --- | --- |
+| `choice` | A supplied option, a probability for each option and a ranking by probability. |
+| `score` | A score within the supplied scale, its level and a distribution over the levels. |
+| `yes_no` | A probability of yes and the boolean from the existing threshold. |
+
+Require the exact question IDs, finite probabilities in range and complete
+distributions that sum to one within a documented tolerance. Reject missing
+confidence data instead of filling it with certainty. A disabled decision
+route returns `decided: false`. For an invalid answer or exhausted retries,
+honor `onError` (`fail` or `undecided`). Preserve explicit model selections
+on existing graphs. Require an explicit migration for incompatible pins.
+
+For custom workflows, the author must opt in to the Bedrock decision
+model and review the thresholds in a dry run. Show the model version
+and identify its probabilities as estimates. Save the version with the
+graph. Require a new opt-in for a change of model or scoring rules.
+Workflow authors assess their own questions. The release tests below
+cover the common output contract and the built-in routing decisions.
+
+**Slack Smart Routing.** A model's estimate of confidence has no proven
+relationship to the error rate of the existing decision model. Version
+the model, prompt, calibration and thresholds together. Fit calibration on
+labeled examples and evaluate on a separate set. Until the replacement
+meets the release criteria below, keep automatic routing off for that
+version. Use the existing default or profile picker. Keep channel
+overrides and continued sessions unchanged. Report the actual provider
+and omit confidence claims without evidence.
+
+### 6. Enforce Bedrock-only operation
+
+Make this an explicit deployment policy. A check before activation reports
+incompatible profiles, automations, pinned models, grants, unfinished
+workflow steps, live sessions and resumable sessions. Reject activation
+until the operator resolves each conflict. Do not terminate a session or
+rewrite a saved selection. Pause new launches and inference dispatches
+during the final check. Wait for in-flight calls to other providers to
+finish before activating the policy across all replicas.
+
+In this mode, enforce the policy in the orchestrator and coordinator.
+
+- Reject native and other router selections, incompatible harnesses and
+  direct session requests without a verified Bedrock route. This includes
+  the operator CLI path that can call the coordinator directly. Validate
+  the saved route on resume, reattach and child creation. A guest-supplied
+  environment variable cannot establish a route.
+- Block other managed inference clients, their discovery jobs and built-in
+  model connector grants, including OpenRouter chat. Check before each
+  dispatch, including queued work and retries. An old key can remain in
+  the secret store without enabling traffic.
+- If a required policy, role or capability is missing, refuse the operation.
+  Keep the local fallback for optional features. Never switch providers,
+  targets, Regions or authentication methods after a failure.
+
+### 7. Add SigV4 as a second authentication method
+
+An operator can select `sigv4` instead of `bearer` on a new configuration
+revision. Use the same IAM role selection, STS session restrictions,
+request checks and expiry rules. A deployment that denies
+`bedrock:CallWithBearerToken` must work without generating a bearer token.
+
+Add a separate typed response for temporary signing credentials. Deliver
+the access key ID, secret access key, session token and expiry only to the
+authorized signer. Keep this material out of the header injection and
+placeholder types. Use the host proxy for session traffic and the
+orchestrator for its own requests.
+
+Use AWS signing libraries to [sign the final request](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
+Bind the service, Region, host, method, path, query, headers and payload
+hash. Include the STS session token. No component can change signed bytes
+after this step. A new attempt needs a new signature. Keep Rust SDK
+configuration in `engram-aws` under the TLS rules of ADR 0122.
+
+This resolves the signing question in [ADR 0058](0058-cli-and-mcp-integrations.md)
+for Bedrock inference only. General connector signing and delivery of AWS
+credentials to guest CLIs remain out of scope.
+
+## Security and accounting
+
+The guest can choose prompt content and run tools. It cannot select the
+AWS identity, use the proxy as a general signer or invoke a second model
+with the route's credentials. IAM limits the resources even if a client
+sends an unexpected request. The proxy enforces the narrower session rule.
+
+Record the purpose, target, Region, credential method, policy outcome,
+latency, AWS request ID when available and token usage. Retain only safe
+error fields. Exclude bodies, credentials, signed headers and presigned
+URLs from diagnostics. Test error responses and streamed chunks for
+credential disclosure. Keep AWS invocation logging and retention under
+the operator's control.
+
+Report token counts independently of cost. Use the price for the actual
+Bedrock target and Region when known. Mark cost unknown when a rate or
+required usage field is absent. Do not apply native provider prices or
+report a missing price as zero.
+
+## Alternatives considered
+
+- **Short-term bearer tokens only.** This reuses header injection and
+  lets both clients keep their protocols. Some organizations deny all
+  bearer authentication. They could not use this route.
+- **SigV4 only from the first release.** This meets those organizations'
+  policies, but requires a new credential type and two signing paths before
+  the first session can run.
+- **Both methods, in sequence (chosen).** The first release establishes
+  the request checks and token lifecycle. The second method adds signing
+  behind those checks. Both methods need continuous compatibility tests.
+
+A Claude-specific Bedrock mode would leave Codex and the orchestrator
+without a route. A separate model gateway would add another service that
+handles prompts and credentials. Neither is necessary for the two Runtime
+APIs if the bundled clients pass the compatibility tests.
+
+## Rolling deploy and rollback
+
+1. Add nullable route references and revision-scoped catalog data. Leave
+   existing rows and wire values intact. Upgrade readers before writers.
+   Verify that the coordinator, host, proxy and harness can all consume
+   the new policy before enabling a route. Check the actual adopted proxy
+   version during a host roll.
+2. Keep new writes off while an older reader can receive the new format.
+   Use the existing wire and reattach compatibility checks. An older
+   binary must never discard a required rule and allow traffic. Test the
+   previous release's session records and persisted egress policies.
+3. On rollback, stop new Bedrock launches first. Keep compatible readers
+   and credential refresh available for live and resumable sessions.
+   Block a downgrade that would strand a session or remove enforcement.
+   Keep Bedrock-only policy in force until an operator explicitly changes
+   it. Retain data until no deployed reader needs it.
+
+## Phased implementation and acceptance
+
+Each phase records its test evidence here. A probe with a local server
+can verify the client contract. Only a live AWS test can establish that
+IAM, the target and the selected Region work together.
+
+### Phase 1. Agent sessions with short-term tokens
+
+- First probe the bundled Claude Code and Codex versions against a local
+  endpoint and then an approved Bedrock account. Record request paths,
+  required headers, query fields, tool schemas, usage and stream events.
+  Complete a tool call and a follow-up turn with local history. Block
+  any unsupported client and target combination.
+- Add the catalog, launch policy, broker, proxy rule, harness changes and
+  settings. Test human and programmatic policy, catalog failures, disabled
+  background inference, native launches and OpenRouter regressions.
+- Exercise both harnesses on Firecracker and VZ. Check streaming, tool use,
+  cancellation, credential refresh, checkpoint, eviction, resume, a host
+  roll and reassignment. Verify the actual destination and the absence of
+  AWS credentials from the guest, snapshots and persisted policy.
+- Use fake clocks and local AWS fixtures in CI. Test wrong hosts, paths,
+  model IDs, ambiguous bodies, concurrent refresh, hard expiry, stale host
+  requests, missing proxy and mixed versions. Assert zero upstream calls
+  for rejected requests. Wire the Firecracker tests into the KVM lane.
+
+### Phase 2. Titles and decisions
+
+- Test title generation and failure, all three question types, malformed
+  answers, dry runs, retries, replay, routing overrides and human choice.
+  Verify the saved graph and the editor use the same provider rules.
+- Before testing, set a maximum error rate and minimum coverage for each
+  built-in decision. Compare with the current model on the same held-out
+  examples. Report calibration, accuracy, abstentions, coverage, latency
+  and cost. Check requests for human choice separately. Enable automatic
+  decisions only for versions that pass. Repeat after a model or prompt
+  change.
+
+### Phase 3. Bedrock-only deployments
+
+Run a deployment without other provider keys. Repeat with valid alternative
+credentials configured and traffic captured at test endpoints. Exercise
+all purposes, including Slack routing before launch, a child session,
+automation drafting, PR review and direct coordinator admission. Force
+throttling, denied access, expired credentials and a rollback. Require
+zero inference requests to other providers in both runs.
+
+### Phase 4. SigV4
+
+Check canonical requests against fixed signing vectors. Verify that a
+changed host, body or signed header invalidates the signature. Repeat
+the session and orchestrator tests with bearer use denied in IAM.
+Verify both Runtime APIs with temporary credentials and a refresh.
+Keep each unverified combination disabled. Record the implementation
+chain and change this ADR to Accepted after both methods pass.
