@@ -40,11 +40,9 @@ pub(crate) async fn wake_after_boot(
     finished_done: bool,
 ) {
     use engram_core::types::session_op::OpKind;
-    match op.kind {
-        OpKind::CreateBoot => {}
-        OpKind::Resume
-            if op.payload.get("flavor").and_then(|f| f.as_str()) == Some("for_delivery") => {}
-        _ => return,
+    // A delivery can join a resume that another caller started.
+    if !matches!(op.kind, OpKind::CreateBoot | OpKind::Resume) {
+        return;
     }
     // A failed but resumable boot must preserve delivery backoff.
     if !finished_done

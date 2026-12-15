@@ -201,59 +201,25 @@ pub(super) async fn deliver(ctx: &OpCtx<'_>) -> OpOutcome {
         };
         #[cfg(feature = "durability")]
         if !deliverable {
-            // Not Active and not inline-ascendable. For the resumable
-            // states, enqueue a Resume op and retry: the resume row
-            // queues BEHIND this running op, and when this op requeues
-            // with backoff its `not_before` gates it out of
-            // `op_claim_head` (`WHERE not_before <= now() ORDER BY id`),
-            // so the RESUME — higher id but due — is the claimable head
-            // and runs first; this op's retry then finds the session
-            // Active and forwards. Ordering by log, not poll — and the
-            // outbox row is deliberately NOT deferred on this arm, so
-            // the retry forwards the moment it runs.
+            // Delivery backs off so the queued resume can take the session claim.
             match session.status {
-                // `Unreachable` belongs here, not with the scanner-owned
-                // states: NO scanner drives `Unreachable` anywhere — the
-                // Resume verb is its only recovery (destroy the dead
-                // sandbox → unbind → Idle → resume from checkpoint, ADR
-                // 0091), and this arm is what mints that Resume. Before
-                // 2026-07-21 it fell to the wildcard below and a prompt to
-                // an unreachable session retried forever without ever
-                // starting recovery (status-set audit finding 1).
                 SessionState::Idle
                 | SessionState::Created
                 | SessionState::Evicting
                 | SessionState::Parked
                 | SessionState::Unreachable => {
-                    // Review finding #12: probe first — a resume op may
-                    // already be queued behind us from a prior deliver
-                    // retry. Without the guard, every backed-off deliver
-                    // retry appends ANOTHER Resume row (resume-row churn on
-                    // a stuck session). `op_pending_exists` is advisory but
-                    // collapses the common case to one resume row.
+                    // During a rolling upgrade a predecessor can have an unkeyed wake.
                     match state
                         .services
                         .meta
                         .op_pending_exists(id, OpKind::Resume)
                         .await
                     {
-                        Ok(true) => {
-                            return OpOutcome::Retry(
-                                "resume already queued; delivery retries after it".into(),
-                            );
-                        }
                         Ok(false) => {}
-                        Err(e) => {
-                            tracing::debug!(session_id = %id, error = %e,
-                                "deliver: resume-pending probe failed; enqueueing anyway");
-                        }
+                        Ok(true) => return OpOutcome::Retry("resume already queued".into()),
+                        Err(e) => return OpOutcome::Retry(format!("check pending resume: {e}")),
                     }
-                    // Raw store enqueue, not `session_ops::enqueue`: we
-                    // HOLD the session's running slot, so an inline claim
-                    // is impossible by construction (the row queues), and
-                    // the executor's completion re-drive picks it up the
-                    // moment this op requeues. (Also breaks the
-                    // enqueue→drive→verb→enqueue async recursion.)
+                    // Delivery owns the claim, so the resume cannot start inline.
                     if let Err(e) = state
                         .services
                         .meta
@@ -261,7 +227,7 @@ pub(super) async fn deliver(ctx: &OpCtx<'_>) -> OpOutcome {
                             id,
                             OpKind::Resume,
                             serde_json::json!({ "flavor": "for_delivery" }),
-                            None,
+                            Some(crate::durability::RESUME_KEY),
                             &crate::session_ops::pod_id(),
                         )
                         .await
