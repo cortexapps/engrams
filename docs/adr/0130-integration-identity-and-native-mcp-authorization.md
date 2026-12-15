@@ -281,3 +281,12 @@ revisions. See [the VM check](0129-mcp-integrations.md#restore-and-provider-chec
   Organization accounts remain available when the consenting member leaves.
 - Complete the live machine, confidential consent and provider checks.
   Exercise rollback and mixed readers before enabling production writes.
+
+Commit `189ec88ff` adds membership checks and retries revocation. The
+Postgres test bans a member, simulates a failed disconnect and deletes
+the member. The retry retires the personal account and retains the
+organization account. Commit `6142e9c92` checks an unattended launch
+against Postgres and tests the machine form with local issuer responses.
+The cases cover Basic, POST, a signed assertion and a consent-only issuer.
+The Datadog CLI tests use a local HTTP server. These results do not
+establish that a particular upstream machine client is provisioned.

@@ -849,3 +849,10 @@ Commit `9f646366a` records the visible powers with the selected account.
 The live check used a plain VM. It does not cover the complete harness
 and provider matrix. Keep the activation switch until the canary and
 rollback checks pass.
+
+The VZ check also passed after a supervised proxy restart with the VM
+active. A separate slow start exposed a race. A daemon that missed the
+readiness deadline could bind the port after the supervisor started its
+replacement. The next VM launch failed closed. Commit `b8d640cdc` reaps
+an unconfirmed child before retry. The regression test uses a zero
+deadline and checks that the child has exited.
