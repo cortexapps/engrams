@@ -14,10 +14,13 @@ interface Candidate {
 export function ManagedDiscovery({
   provider,
   configJson,
+  connectionId,
 }: {
   provider: string;
   configJson: string;
+  connectionId?: string;
 }) {
+  const [personal, setPersonal] = useState(false);
   const discovery = useDiscoverMcpTools();
   const save = useUpsertConnector();
   const [tools, setTools] = useState<Candidate[]>();
@@ -30,7 +33,7 @@ export function ManagedDiscovery({
     setTools(undefined);
     save.reset();
     discovery.mutate(
-      { provider, configJson: "", draftValues: {} },
+      { provider, connectionId, personal, configJson: "", draftValues: {} },
       {
         onSuccess: ({ tools }) => {
           setTools(
@@ -63,10 +66,22 @@ export function ManagedDiscovery({
   }
   return (
     <section className="grid gap-3 rounded-lg border p-4">
+      <label>
+        <input
+          type="checkbox"
+          checked={personal}
+          disabled={discovery.isPending || save.isPending}
+          onChange={(e) => {
+            setPersonal(e.target.checked);
+            setTools(undefined);
+          }}
+        />{" "}
+        Discover with my personal account
+      </label>
       <Button variant="outline" onClick={discover} disabled={discovery.isPending || save.isPending}>
         Discover tools
       </Button>
-      {discovery.isError && <p role="alert">Check the organization account and try again.</p>}
+      {discovery.isError && <p role="alert">Check the selected account and try again.</p>}
       {tools?.length === 0 && <p>No new tools found.</p>}
       {tools?.map((t) => (
         <div key={t.name} className="grid gap-1">

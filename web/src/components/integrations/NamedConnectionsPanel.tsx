@@ -1,3 +1,5 @@
+import { McpAccount } from "./McpAccount";
+import { ManagedDiscovery } from "./ManagedDiscovery";
 /**
  * NamedConnectionsPanel — the connections of one named connector: create,
  * edit, test, enable or disable, and delete. Each connection holds its own
@@ -30,7 +32,13 @@ export function connectionStatusLabel(connection: IntegrationConnection, tested 
   return connection.testedAt || tested ? "Tested" : "Setup required";
 }
 
-export function NamedConnectionsPanel({ view }: { view: ConnectorView }) {
+export function NamedConnectionsPanel({
+  view,
+  configJson,
+}: {
+  view: ConnectorView;
+  configJson?: string;
+}) {
   const { data, isLoading } = useIntegrationConnections();
   const remove = useDeleteConnection();
   const settings = view.settingDescriptors ?? [];
@@ -122,14 +130,16 @@ export function NamedConnectionsPanel({ view }: { view: ConnectorView }) {
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button asChild variant="outline" size="sm">
-                    <Link
-                      to="/settings/integrations/$provider/$connectionId/setup"
-                      params={{ provider: connection.provider, connectionId: connection.id }}
-                    >
-                      Setup
-                    </Link>
-                  </Button>
+                  {!view.mcpOauth && (
+                    <Button asChild variant="outline" size="sm">
+                      <Link
+                        to="/settings/integrations/$provider/$connectionId/setup"
+                        params={{ provider: connection.provider, connectionId: connection.id }}
+                      >
+                        Setup
+                      </Link>
+                    </Button>
+                  )}
                   <ConnectionTestEnableControls
                     // An update makes the connection untested: a passed test no longer counts.
                     key={connection.updatedAt}
@@ -158,12 +168,26 @@ export function NamedConnectionsPanel({ view }: { view: ConnectorView }) {
                   </Button>
                 </div>
               </div>
+              {view.mcpOauth && connection.enabled && (
+                <>
+                  <McpAccount id={connection.id} name={connection.displayName} />
+                  {configJson && (
+                    <ManagedDiscovery
+                      key={configJson}
+                      configJson={configJson}
+                      provider={view.provider}
+                      connectionId={connection.id}
+                    />
+                  )}
+                </>
+              )}
               {confirmingDeleteId === connection.id && (
                 <div className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3">
                   <TriangleAlertIcon className="size-4 shrink-0 text-destructive" />
                   <span className="min-w-0 flex-1 text-sm">
                     Delete "{connection.displayName}"? Sessions can no longer get its credential.
-                    Remove its grants from profiles first.
+                    Remove its grants from profiles first. Deletion also disconnects all personal
+                    and organization MCP accounts for this connection.
                   </span>
                   <Button variant="ghost" size="sm" onClick={() => setConfirmingDeleteId(null)}>
                     Cancel
@@ -193,6 +217,7 @@ export function NamedConnectionsPanel({ view }: { view: ConnectorView }) {
       </div>
 
       <CreateConnectionDialog
+        inline={!!view.mcpOauth}
         provider={view.provider}
         connectorName={view.name}
         settings={settings}

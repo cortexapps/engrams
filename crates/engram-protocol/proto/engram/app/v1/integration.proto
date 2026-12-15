@@ -281,6 +281,7 @@ message ProviderCatalogEntry {
   UserCredentialSupport user_credential = 8;
   repeated string surfaces = 9;
   bool mcp_oauth = 10;
+  map<string,string> mcp_accounts = 11;
 }
 
 // ADR 0115: which personal-credential modes a connector accepts, plus the
@@ -366,6 +367,8 @@ message DiscoverMcpToolsRequest {
   string config_json = 2;
   map<string,string> draft_values = 3;
   map<string,string> draft_settings = 4;
+  string connection_id = 5;
+  bool personal = 6;
 }
 
 message IntegrationServiceDiscoverMcpToolsResponse {

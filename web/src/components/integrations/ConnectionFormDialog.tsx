@@ -182,12 +182,14 @@ function ConnectionForm({
 
 /** Create a connection of a named connector, then open its setup page. */
 export function CreateConnectionDialog({
+  inline = false,
   provider,
   connectorName,
   settings,
   open,
   onOpenChange,
 }: {
+  inline?: boolean;
   provider: string;
   connectorName: string;
   settings: ParsedSetting[];
@@ -206,7 +208,7 @@ export function CreateConnectionDialog({
       open={open}
       onOpenChange={close}
       title={`Connect ${connectorName}`}
-      description="Give the connection a name and its settings. The setup page comes next."
+      description="Give the connection a name and its settings."
       settings={settings}
       submitLabel="Create and continue"
       pending={create.isPending}
@@ -217,7 +219,7 @@ export function CreateConnectionDialog({
           {
             onSuccess: (response) => {
               close(false);
-              if (!response.connection) return;
+              if (inline || !response.connection) return;
               void navigate({
                 to: "/settings/integrations/$provider/$connectionId/setup",
                 params: { provider, connectionId: response.connection.id },
