@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { useIntegrationCatalog } from "@/hooks/useIntegrations";
 
 interface Account {
+  approved: boolean;
   connected: boolean;
   revoking: boolean;
   hasBinding: boolean;
@@ -22,16 +23,7 @@ export function McpAccount({
   name: string;
   personal?: boolean;
 }) {
-  const path = `/api/v1/mcp/accounts/${encodeURIComponent(id)}/${personal ? "user" : "org"}`;
-  const account = useQuery({
-    queryKey: ["mcp-account", path],
-    queryFn: async ({ signal }): Promise<Account> => {
-      const response = await fetch(path, { signal });
-      if (!response.ok) throw new Error("Account unavailable");
-      return response.json();
-    },
-    retry: false,
-  });
+  const { account, path } = useMcpAccount(id, personal);
   const action = useMutation({
     mutationFn: async (kind: "connect" | "disconnect") => {
       const response = await fetch(path + "/" + kind, { method: "POST" });
@@ -67,6 +59,13 @@ export function McpAccount({
               Register this redirect URL with the issuer <code>{account.data.redirectUri}</code>
             </p>
           )}
+          {!account.data.approved && (
+            <p>
+              {personal
+                ? "An administrator must approve the OAuth destinations first."
+                : "Review the OAuth destinations below before connecting accounts."}
+            </p>
+          )}
           <div className="flex items-center gap-2">
             {account.data.connected && (
               <span className="text-sm">
@@ -78,7 +77,7 @@ export function McpAccount({
             )}
             <Button
               type="button"
-              disabled={action.isPending || account.data.revoking}
+              disabled={!account.data.approved || action.isPending || account.data.revoking}
               onClick={() => action.mutate("connect")}
             >
               {account.data.connected ? "Reconnect" : "Connect"} {name} MCP
@@ -128,5 +127,35 @@ export function PersonalMcpAccounts() {
           ));
         })}
     </>
+  );
+}
+
+function useMcpAccount(id: string, personal: boolean) {
+  const path = `/api/v1/mcp/accounts/${encodeURIComponent(id)}/${personal ? "user" : "org"}`;
+  const account = useQuery({
+    queryKey: ["mcp-account", path],
+    queryFn: async ({ signal }): Promise<Account> => {
+      const response = await fetch(path, { signal });
+      if (!response.ok) throw new Error("Account unavailable");
+      return response.json();
+    },
+    retry: false,
+  });
+  return { path, account };
+}
+
+export function McpReadiness({ id, personal }: { id: string; personal: boolean }) {
+  const { account } = useMcpAccount(id, personal);
+  const status = account.isPending
+    ? "Checking…"
+    : account.isError
+      ? "Unavailable"
+      : account.data?.connected
+        ? "Connected"
+        : "Not connected";
+  return (
+    <p className="text-xs">
+      {personal ? "Your personal MCP account" : "Organization MCP account"} · {status}
+    </p>
   );
 }

@@ -302,6 +302,15 @@ message DiscoverMcpAuthorizationResponse {
   repeated string scopes = 11;
 }
 
+message McpDestination {
+  string resource = 1;
+  string issuer = 2;
+  string authorization_endpoint = 3;
+  string token_endpoint = 4;
+  string registration_endpoint = 5;
+  string revocation_endpoint = 6;
+}
+
 message BeginMcpConsentRequest {
   string endpoint = 1;
   string issuer = 2;
@@ -313,6 +322,7 @@ message BeginMcpConsentRequest {
   string provider = 8;
   bool allow_registration = 9;
   McpClientAuthentication authentication = 10;
+  McpDestination approved = 11;
 }
 
 message McpClientAuthentication {
@@ -354,6 +364,7 @@ message GrantMcpClientRequest {
   string token_endpoint = 9;
   string resource = 10;
   string key_id = 11;
+  McpDestination approved = 12;
 }
 
 message GrantMcpClientResponse {

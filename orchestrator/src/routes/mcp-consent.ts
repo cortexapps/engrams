@@ -21,10 +21,12 @@ import { makeConnectorStore } from "../db/connectors.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import { makeBindingStore } from "../db/integration-bindings.ts";
 import {
-  integrationBinding as binding,
-  integrationConsent as consent,
-  integrationRegistration as registration,
-} from "../db/schema.ts";
+  approvedDestination,
+  approveDestination,
+  destinationHash,
+  previewDestination,
+} from "../integrations/mcp-destination.ts";
+import { integrationBinding as binding, integrationConsent as consent } from "../db/schema.ts";
 import { credential, revoke, replaceAccount } from "../integrations/mcp-accounts.ts";
 import { authorizationTarget, bindingKey } from "../integrations/authorization.ts";
 import { requireAdmin } from "./guard.ts";
@@ -136,6 +138,7 @@ app.get("/api/v1/mcp/accounts/:id/:scope", async (c) => {
   const key = bindingKey(id, scope === "user", session.user.id);
   const row = await makeBindingStore().read(key);
   return c.json({
+    approved: !!(await approvedDestination(account.fingerprint)),
     method: row?.method,
     hasBinding: !!row,
     revoking: row?.status === "revoking",
@@ -160,15 +163,21 @@ app.get("/api/v1/mcp/accounts/:id/org/methods", async (c) => {
   await browser(c.req.raw.headers);
   await requireAdmin(c.req.raw.headers);
   if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new HTTPException(404);
-  const { endpoint, auth } = await target(c.req.param("id"));
-  const meta = await oauthCredential.discoverMcpAuthorization({
-    endpoint,
-    approvedIssuer: auth.issuer,
-  });
+  const account = await target(c.req.param("id"));
+  const { metadata: meta, destination, hash } = await previewDestination(account);
+  const prior = await approvedDestination(account.fingerprint);
+  const previous = prior ? destinationHash(account.fingerprint, prior) : "";
   const methods = meta.grants.includes("client_credentials")
     ? meta.clientAuthMethods.filter((method) => machineInput.shape.method.safeParse(method).success)
     : [];
-  return c.json({ methods, resource: meta.resource, tokenEndpoint: meta.tokenEndpoint });
+  return c.json({
+    destination,
+    hash,
+    previous,
+    methods,
+    resource: meta.resource,
+    tokenEndpoint: meta.tokenEndpoint,
+  });
 });
 
 app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
@@ -192,6 +201,24 @@ app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
   }
   if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new HTTPException(404);
   const { provider, endpoint, auth, fingerprint } = await target(id);
+  if (action === "approve") {
+    if (scope !== "org") throw new HTTPException(403);
+    const input = z
+      .object({ hash: z.string(), previous: z.string() })
+      .safeParse(await c.req.json());
+    if (!input.success) throw new HTTPException(400);
+    const { destination, hash } = await previewDestination({ endpoint, auth, fingerprint });
+    if (
+      hash !== input.data.hash ||
+      !(await approveDestination(fingerprint, destination, input.data.previous))
+    )
+      throw new HTTPException(409);
+    log.info({ caller: session.user.id, connectionId: id, hash }, "Approved MCP OAuth destination");
+    return c.json({ ok: true });
+  }
+  const approved = await approvedDestination(fingerprint);
+  if (!approved) throw new HTTPException(409);
+  const approval = destinationHash(fingerprint, approved);
   const revision = crypto.randomUUID();
   if (action === "machine") {
     if (scope !== "org") throw new HTTPException(403);
@@ -210,6 +237,7 @@ app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
       oauthCredential.grantMcpClient(
         {
           ...input.data,
+          approved,
           provider,
           endpoint,
           revision,
@@ -227,49 +255,61 @@ app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
   }
   if (action !== "connect") throw new HTTPException(404);
   const { redirectUri, clientMetadataUrl } = urls(fingerprint);
-  const db = getDb();
-  const registrationKey = createHash("sha256")
-    .update(JSON.stringify([config.deploymentId, auth.issuer, redirectUri]))
-    .digest("hex");
-  const [registered] = await db
-    .select()
-    .from(registration)
-    .where(eq(registration.fingerprint, registrationKey));
-  const flow = await oauthCredential.beginMcpConsent({
-    endpoint,
-    provider,
-    issuer: auth.issuer,
-    revision,
-    scopes: auth.scopes,
-    redirectUri,
-    clientMetadataUrl,
-    registeredClientId: auth.clientId ?? registered?.clientId ?? "",
-    allowRegistration: auth.allowRegistration === true,
-    authentication: auth.authentication,
-  });
-  if (
-    (auth.authentication && flow.clientAuthMethod !== auth.authentication.method) ||
-    !flow.state ||
-    !flow.resource ||
-    !flow.clientId ||
-    !flow.sealedFlow.length ||
-    new URL(flow.authorizeUrl).protocol !== "https:"
-  )
-    throw new HTTPException(502);
-  if (!registered && !auth.clientId)
-    await db
-      .insert(registration)
-      .values({ fingerprint: registrationKey, clientId: flow.clientId })
-      .onConflictDoNothing();
   const slot = await store.reserve({
     ...key,
     issuer: auth.issuer,
     method: "authorization_code",
-    resource: flow.resource,
+    resource: approved.resource,
     scopes: auth.scopes,
     targetHash: fingerprint,
   });
-  await db.insert(consent).values({
+  const registrationKey = createHash("sha256")
+    .update(JSON.stringify([config.deploymentId, approval, redirectUri]))
+    .digest("hex");
+  const registration = auth.clientId
+    ? { clientId: auth.clientId, claimUntil: null }
+    : await store.claimRegistration(registrationKey, new Date());
+  if (!registration)
+    throw new HTTPException(409, { message: "Client registration is in progress. Try again." });
+  let flow;
+  try {
+    flow = await oauthCredential.beginMcpConsent(
+      {
+        endpoint,
+        provider,
+        issuer: auth.issuer,
+        revision,
+        scopes: auth.scopes,
+        redirectUri,
+        clientMetadataUrl,
+        approved,
+        registeredClientId: registration.clientId ?? "",
+        allowRegistration: auth.allowRegistration === true,
+        authentication: auth.authentication,
+      },
+      { timeoutMs: 30000 },
+    );
+    if (
+      (auth.authentication && flow.clientAuthMethod !== auth.authentication.method) ||
+      !flow.state ||
+      flow.resource !== approved.resource ||
+      !flow.clientId ||
+      !flow.sealedFlow.length ||
+      new URL(flow.authorizeUrl).protocol !== "https:"
+    )
+      throw new HTTPException(502);
+  } catch (error) {
+    if (registration.claimUntil)
+      await store.finishRegistration(registrationKey, registration.claimUntil, null);
+    throw error;
+  }
+  if (
+    registration.claimUntil &&
+    !(await store.finishRegistration(registrationKey, registration.claimUntil, flow.clientId))
+  )
+    throw new HTTPException(409);
+  const attached = await store.attachConsent({
+    destinationHash: approval,
     state: flow.state,
     userId: session.user.id,
     sessionId: session.session.id,
@@ -281,6 +321,7 @@ app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
     sealedFlow: Buffer.from(flow.sealedFlow).toString("base64"),
     expiresAt: new Date(Date.now() + 600000),
   });
+  if (!attached) throw new HTTPException(409);
   return c.json({ authorizeUrl: flow.authorizeUrl });
 });
 
@@ -308,7 +349,13 @@ app.get("/api/v1/mcp/callback/:hash", async (c) => {
   if (row.ownerKind === "org") await requireAdmin(c.req.raw.headers);
   else if (row.ownerId !== session.user.id) throw new HTTPException(403);
   const { auth, provider, fingerprint } = await target(row.connectionId);
-  if (fingerprint !== flow.targetHash) throw new HTTPException(409);
+  const approved = await approvedDestination(fingerprint);
+  if (
+    !approved ||
+    destinationHash(fingerprint, approved) !== flow.destinationHash ||
+    fingerprint !== flow.targetHash
+  )
+    throw new HTTPException(409);
   const key = bindingKey(row.connectionId, row.ownerKind === "user", session.user.id);
   await replaceAccount(
     {

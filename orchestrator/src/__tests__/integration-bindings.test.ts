@@ -193,8 +193,6 @@ test.skipIf(!live)(
 test.skipIf(!live)(
   "only the initiating browser can consume an unexpired consent once",
   async () => {
-    const { getDb } = await import("../db/client.ts");
-    const { integrationConsent } = await import("../db/schema.ts");
     const connections = makeIntegrationConnectionStore();
     const store = makeBindingStore();
     const connection = await connections.create({
@@ -226,17 +224,16 @@ test.skipIf(!live)(
     const now = new Date();
     const expiresAt = new Date(now.getTime() + 10000);
     try {
-      await getDb()
-        .insert(integrationConsent)
-        .values({
-          ...browser,
-          resource,
-          bindingId: slot.id,
-          previousRevision: slot.revision,
-          revision: crypto.randomUUID(),
-          sealedFlow: "fixture",
-          expiresAt,
-        });
+      const flow = {
+        ...browser,
+        resource,
+        bindingId: slot.id,
+        previousRevision: slot.revision,
+        revision: crypto.randomUUID(),
+        sealedFlow: "fixture",
+        expiresAt,
+      };
+      expect(await store.attachConsent(flow)).toBe(true);
       for (const field of Object.keys(browser)) {
         expect(await store.consumeConsent({ ...browser, [field]: "different" }, now)).toBeNull();
       }
@@ -247,6 +244,8 @@ test.skipIf(!live)(
       ]);
       expect(attempts.filter(Boolean)).toHaveLength(1);
       expect(await store.consumeConsent(browser, now)).toBeNull();
+      expect(await store.release(key, slot)).toBe(true);
+      expect(await store.attachConsent(flow)).toBe(false);
     } finally {
       await store.release(key, slot);
       await connections.delete(connection.id);
@@ -427,3 +426,38 @@ test.skipIf(!live)("abandoned MCP slots expire after the consent window", async 
   expect(await store.read(account)).toBeNull();
   expect(await connections.delete(c.id)).toBe(true);
 });
+
+test.skipIf(!live)(
+  "destination review rejects stale approval and preserves every endpoint",
+  async () => {
+    const { approveDestination, approvedDestination, destinationHash } =
+      await import("../integrations/mcp-destination.ts");
+    const { mcpDestination } = await import("../db/schema.ts");
+    const { getDb } = await import("../db/client.ts");
+    const { eq } = await import("drizzle-orm");
+    const fingerprint = crypto.randomUUID();
+    const issuer = "https://issuer.example.test";
+    const initial = {
+      issuer,
+      resource: "https://docs.example.test/mcp",
+      authorizationEndpoint: issuer + "/authorize",
+      tokenEndpoint: issuer + "/token",
+      registrationEndpoint: issuer + "/register",
+      revocationEndpoint: issuer + "/revoke",
+    };
+    try {
+      expect(await approveDestination(fingerprint, initial, "")).toBe(true);
+      const previous = destinationHash(fingerprint, initial);
+      expect(destinationHash(fingerprint, (await approvedDestination(fingerprint))!)).toBe(
+        previous,
+      );
+      const changed = { ...initial, resource: initial.resource + "/v2" };
+      expect(await approveDestination(fingerprint, changed, "")).toBe(false);
+      expect(await approveDestination(fingerprint, changed, previous)).toBe(true);
+      expect(await approveDestination(fingerprint, initial, previous)).toBe(false);
+      expect(await approvedDestination(fingerprint)).toEqual(changed);
+    } finally {
+      await getDb().delete(mcpDestination).where(eq(mcpDestination.fingerprint, fingerprint));
+    }
+  },
+);

@@ -5,6 +5,9 @@ import { Input } from "@/components/ui/input";
 import { ClientSecretField } from "./ClientRegistration";
 
 interface Methods {
+  hash: string;
+  previous: string;
+  destination: Record<string, string>;
   methods: string[];
   resource: string;
   tokenEndpoint: string;
@@ -22,6 +25,20 @@ export function MachineAccount({ path, connected }: { path: string; connected: (
       return result.json();
     },
     onSuccess: (data) => setMethod(data.methods[0] ?? ""),
+  });
+  const approve = useMutation({
+    mutationFn: async (preview: Methods) => {
+      const result = await fetch(path + "/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hash: preview.hash, previous: preview.previous }),
+      });
+      if (!result.ok) throw new Error("Review the current destinations again.");
+    },
+    onSuccess: () => {
+      check.reset();
+      connected();
+    },
   });
   const connect = useMutation({
     mutationFn: async () => {
@@ -49,13 +66,35 @@ export function MachineAccount({ path, connected }: { path: string; connected: (
       <Button
         type="button"
         variant="outline"
-        disabled={check.isPending || connect.isPending}
+        disabled={check.isPending || connect.isPending || approve.isPending}
         onClick={() => check.mutate()}
       >
-        Check client credentials support
+        Review OAuth destinations and client credentials support
       </Button>
+      {check.data && (
+        <dl>
+          {Object.entries(check.data.destination).map(
+            ([field, value]) =>
+              value && (
+                <div className="break-all" key={field}>
+                  <dt>{field.replace(/Endpoint$/, " endpoint")}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ),
+          )}
+        </dl>
+      )}
+      {approve.isError && <p role="alert">Check the destinations again before approving.</p>}
       {check.data &&
-        (!check.data.methods.length ? (
+        (check.data.hash !== check.data.previous ? (
+          <Button
+            type="button"
+            disabled={approve.isPending || check.isPending}
+            onClick={() => check.data && approve.mutate(check.data)}
+          >
+            Approve for personal and organization accounts
+          </Button>
+        ) : !check.data.methods.length ? (
           <p>This issuer does not advertise a supported client credentials grant.</p>
         ) : (
           <>

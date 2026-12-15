@@ -185,6 +185,25 @@ export function makeBindingStore(db: Database | Transaction = getDb()) {
       });
     },
 
+    // Disconnect may have removed the slot while the issuer registered the client.
+    async attachConsent(flow: typeof consent.$inferInsert) {
+      return db.transaction(async (tx) => {
+        const [slot] = await tx
+          .select({ id: bindings.id })
+          .from(bindings)
+          .where(
+            and(
+              version({ id: flow.bindingId, revision: flow.previousRevision }),
+              ne(bindings.status, "revoking"),
+            ),
+          )
+          .for("update");
+        if (!slot) return false;
+        await tx.insert(consent).values(flow);
+        return true;
+      });
+    },
+
     async consumeConsent(
       browser: Pick<typeof consent.$inferSelect, "state" | "sessionId" | "userId" | "targetHash">,
       now: Date,

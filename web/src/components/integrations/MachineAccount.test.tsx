@@ -19,10 +19,12 @@ const target = {
   tokenEndpoint: "https://issuer.example.test/token",
 };
 
-async function inspect(methods: string[]) {
+async function inspect(methods: string[], previous = "current") {
   const api = vi
     .fn()
-    .mockResolvedValueOnce(Response.json({ methods, ...target }))
+    .mockResolvedValueOnce(
+      Response.json({ methods, ...target, destination: target, hash: "current", previous }),
+    )
     .mockResolvedValueOnce(Response.json({ ok: true }));
   vi.stubGlobal("fetch", api);
   const connected = vi.fn();
@@ -32,7 +34,7 @@ async function inspect(methods: string[]) {
       <MachineAccount path={path} connected={connected} />
     </QueryClientProvider>,
   );
-  await user.click(screen.getByRole("button", { name: "Check client credentials support" }));
+  await user.click(screen.getByRole("button", { name: /Review OAuth destinations/ }));
   expect(api).toHaveBeenCalledWith(path + "/methods");
   return { user, api, connected };
 }
@@ -65,3 +67,13 @@ test.each(["client_secret_post", "client_secret_basic", "private_key_jwt"])(
     });
   },
 );
+
+test("a changed destination requires review before a client can connect", async () => {
+  const { user, api, connected } = await inspect(["client_secret_basic"], "old");
+  expect(await screen.findByText(target.tokenEndpoint)).toBeTruthy();
+  expect(screen.queryByLabelText("Client ID")).toBeNull();
+  await user.click(screen.getByRole("button", { name: /Approve for personal/ }));
+  await waitFor(() => expect(connected).toHaveBeenCalledOnce());
+  expect(api.mock.calls[1]?.[0]).toBe(path + "/approve");
+  expect(JSON.parse(api.mock.calls[1]?.[1].body)).toEqual({ previous: "old", hash: "current" });
+});

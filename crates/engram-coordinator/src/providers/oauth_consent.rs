@@ -41,6 +41,20 @@ struct Envelope {
     key: String,
 }
 
+fn approved_destination(
+    approved: Option<&app::McpDestination>,
+    metadata: &app::DiscoverMcpAuthorizationResponse,
+) -> bool {
+    approved.is_some_and(|d| {
+        d.resource == metadata.resource
+            && d.issuer == metadata.issuer
+            && d.authorization_endpoint == metadata.authorization_endpoint
+            && d.token_endpoint == metadata.token_endpoint
+            && d.registration_endpoint == metadata.registration_endpoint
+            && d.revocation_endpoint == metadata.revocation_endpoint
+    })
+}
+
 fn scopes_valid(scopes: &[String]) -> bool {
     scopes.len() <= 50
         && scopes.iter().all(|s| {
@@ -180,7 +194,8 @@ impl OAuthManager {
             approved_issuer: req.issuer.clone(),
         })
         .await?;
-        if !metadata.grants.iter().any(|s| s == "authorization_code")
+        if !approved_destination(req.approved.as_ref(), &metadata)
+            || !metadata.grants.iter().any(|s| s == "authorization_code")
             || (!metadata.scopes.is_empty()
                 && req.scopes.iter().any(|s| !metadata.scopes.contains(s)))
         {
@@ -379,7 +394,8 @@ impl OAuthManager {
             approved_issuer: req.issuer,
         })
         .await?;
-        if metadata.resource != req.resource
+        if !approved_destination(req.approved.as_ref(), &metadata)
+            || metadata.resource != req.resource
             || !metadata.grants.iter().any(|v| v == "client_credentials")
             || (!metadata.scopes.is_empty()
                 && req.scopes.iter().any(|s| !metadata.scopes.contains(s)))
@@ -522,9 +538,18 @@ impl OAuthManager {
         form.push(("resource", client.resource.clone()));
         let response = self.client_request(url, client, form).await?;
         let status = response.status();
+        let rejected = || {
+            OAuthServiceError::Driver(super::oauth::OAuthDriverError {
+                code: "token_request_rejected",
+                detail: "The issuer rejected the token request".into(),
+            })
+        };
+        if !status.is_success() && status != reqwest::StatusCode::BAD_REQUEST {
+            return Err(rejected());
+        }
         let value: Value = super::oauth_metadata::bounded_json(response)
             .await
-            .ok_or(OAuthServiceError::Busy)?;
+            .ok_or_else(rejected)?;
         if status == reqwest::StatusCode::BAD_REQUEST && value["error"] == "invalid_grant" {
             return Err(OAuthServiceError::Driver(super::oauth::OAuthDriverError {
                 code: "invalid_grant",
@@ -532,7 +557,7 @@ impl OAuthManager {
             }));
         }
         if !status.is_success() || value.get("error").is_some() {
-            return Err(OAuthServiceError::Busy);
+            return Err(rejected());
         }
         let grant =
             token(value, scope, self.clock.now_utc()).ok_or(OAuthServiceError::InvalidBundle)?;
@@ -658,5 +683,28 @@ mod tests {
             bad[name] = invalid;
             assert!(token(bad, "read", now).is_none());
         }
+    }
+
+    #[test]
+    fn consent_requires_the_reviewed_destinations() {
+        let mut metadata = app::DiscoverMcpAuthorizationResponse {
+            resource: "https://example.org/mcp".into(),
+            issuer: "https://issuer.example.org".into(),
+            token_endpoint: "https://issuer.example.org/token".into(),
+            ..Default::default()
+        };
+        let approved = app::McpDestination {
+            resource: metadata.resource.clone(),
+            issuer: metadata.issuer.clone(),
+            token_endpoint: metadata.token_endpoint.clone(),
+            ..Default::default()
+        };
+        assert!(!approved_destination(None, &metadata));
+        assert!(approved_destination(Some(&approved), &metadata));
+        metadata.token_endpoint.push_str("/new");
+        assert!(!approved_destination(Some(&approved), &metadata));
+        metadata.token_endpoint.clone_from(&approved.token_endpoint);
+        metadata.resource.push_str("/other");
+        assert!(!approved_destination(Some(&approved), &metadata));
     }
 }

@@ -1815,18 +1815,40 @@ export const integrationBinding = pgTable(
   (t) => [uniqueIndex("binding_owner").on(t.connectionId, t.endpoint, t.ownerKind, t.ownerId)],
 );
 
-export const integrationConsent=pgTable("integration_consent",{
-  state:text("state").primaryKey(),
-  sessionId:text("session_id").notNull(),
-  userId:text("user_id").notNull(),
-  bindingId:text("binding_id").notNull().references(()=>integrationBinding.id,{onDelete:"cascade"}),
-  previousRevision:text("previous_revision").notNull(),
-  revision:text("revision").notNull().unique(),
-  targetHash:text("target_hash").notNull(),
-  resource:text("resource").notNull(),
-  sealedFlow:text("sealed_flow").notNull(),
-  expiresAt:timestamp("expires_at",{withTimezone:true}).notNull(),
-},t=>[index("integration_consent_expiry").on(t.expiresAt)]);
+export type McpDestination = Pick<
+  import("../gen/engram/app/v1/oauth_pb.ts").McpDestination,
+  | "resource"
+  | "issuer"
+  | "authorizationEndpoint"
+  | "tokenEndpoint"
+  | "registrationEndpoint"
+  | "revocationEndpoint"
+>;
+
+export const mcpDestination = pgTable("mcp_destination", {
+  fingerprint: text("fingerprint").primaryKey(),
+  destination: jsonb("destination").$type<McpDestination>().notNull(),
+});
+
+export const integrationConsent = pgTable(
+  "integration_consent",
+  {
+    state: text("state").primaryKey(),
+    sessionId: text("session_id").notNull(),
+    userId: text("user_id").notNull(),
+    bindingId: text("binding_id")
+      .notNull()
+      .references(() => integrationBinding.id, { onDelete: "cascade" }),
+    previousRevision: text("previous_revision").notNull(),
+    revision: text("revision").notNull().unique(),
+    targetHash: text("target_hash").notNull(),
+    resource: text("resource").notNull(),
+    destinationHash: text("destination_hash"),
+    sealedFlow: text("sealed_flow").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [index("integration_consent_expiry").on(t.expiresAt)],
+);
 
 export const integrationRegistration=pgTable("integration_registration",{
   fingerprint:text("fingerprint").primaryKey(),

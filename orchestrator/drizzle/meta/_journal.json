@@ -750,6 +750,13 @@
       "when": 1797286100000,
       "tag": "0106_mcp_registration_claim",
       "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "7",
+      "when": 1797286200000,
+      "tag": "0107_mcp_destination",
+      "breakpoints": true
     }
   ]
 }
