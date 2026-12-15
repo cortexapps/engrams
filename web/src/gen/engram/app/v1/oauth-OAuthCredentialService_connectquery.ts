@@ -5,6 +5,11 @@
 import { OAuthCredentialService } from "./oauth_pb";
 
 /**
+ * @generated from rpc engram.app.v1.OAuthCredentialService.GrantMcpClient
+ */
+export const grantMcpClient = OAuthCredentialService.method.grantMcpClient;
+
+/**
  * @generated from rpc engram.app.v1.OAuthCredentialService.BeginMcpConsent
  */
 export const beginMcpConsent = OAuthCredentialService.method.beginMcpConsent;

@@ -1,9 +1,11 @@
+import { MachineAccount } from "./MachineAccount";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { useIntegrationCatalog } from "@/hooks/useIntegrations";
 
 interface Account {
   connected: boolean;
+  method?: string;
   issuer: string;
   scopes: string[];
 }
@@ -55,7 +57,14 @@ export function McpAccount({
             {account.data.issuer} {account.data.scopes.join(", ")}
           </div>
           <div className="flex items-center gap-2">
-            {account.data.connected && <span className="text-sm">Connected</span>}
+            {account.data.connected && (
+              <span className="text-sm">
+                Connected{" "}
+                {account.data.method === "client_credentials"
+                  ? "with client credentials"
+                  : "by consent"}
+              </span>
+            )}
             <Button
               type="button"
               disabled={action.isPending}
@@ -75,6 +84,9 @@ export function McpAccount({
             )}
           </div>
         </>
+      )}
+      {!personal && account.data && (
+        <MachineAccount path={path} connected={() => void account.refetch()} />
       )}
       {account.isPending && <p>Checking account…</p>}
       {(action.isError || account.isError) && (

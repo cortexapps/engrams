@@ -1,4 +1,4 @@
-//! Resource-bound authorization for public OAuth clients.
+//! Resource-bound authorization for delegated and machine clients.
 use super::{
     oauth::{validate_key, OAuthManager, OAuthServiceError, ValidatedOAuthBundle},
     oauth_metadata::{bounded, discover, https, pinned},
@@ -7,8 +7,8 @@ use super::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use engram_core::types::{
     connector_oauth::{
-        ConnectorOAuthBundle, ConnectorOAuthKind, ConnectorOAuthRefreshSpec, ResourceClient,
-        TokenRequestBody,
+        ConnectorOAuthBundle, ConnectorOAuthKind, ConnectorOAuthRefreshSpec,
+        ResourceAuthentication, ResourceClient, TokenRequestBody,
     },
     oauth::{OAuthCredentialKey, OAuthSubjectKind},
 };
@@ -167,6 +167,7 @@ impl OAuthManager {
             token_url: metadata.token_endpoint,
             scope: req.scopes.join(" "),
             client: ResourceClient {
+                authentication: None,
                 endpoint: req.endpoint,
                 client_id: client_id.clone(),
                 resource: metadata.resource.clone(),
@@ -248,9 +249,29 @@ impl OAuthManager {
             )
             .await
             .ok()?;
+        self.store_resource_grant(&key, flow.client, flow.token_url, flow.scope, grant)
+            .await?;
+        Some(app::CompleteMcpConsentResponse {
+            revision: flow.revision,
+        })
+    }
+
+    async fn store_resource_grant(
+        &self,
+        key: &OAuthCredentialKey,
+        client: ResourceClient,
+        token_url: String,
+        scope: String,
+        grant: TokenGrant,
+    ) -> Option<()> {
+        let kind = if client.authentication.is_some() {
+            ConnectorOAuthKind::Oauth2ClientCredentials
+        } else {
+            ConnectorOAuthKind::Oauth2AuthorizationCode
+        };
         let bundle = ConnectorOAuthBundle {
             v: engram_core::types::connector_oauth::RESOURCE_OAUTH_BUNDLE_VERSION,
-            kind: ConnectorOAuthKind::Oauth2AuthorizationCode,
+            kind,
             access_token: grant.access_token,
             token_type: grant.token_type,
             refresh_token: grant.refresh_token,
@@ -258,18 +279,18 @@ impl OAuthManager {
             obtained_at: self.clock.now_utc(),
             expires_at: grant.expires_at,
             refresh: Some(ConnectorOAuthRefreshSpec {
-                native: Some(flow.client),
-                token_url: flow.token_url,
+                native: Some(client),
+                token_url,
                 client_id_ref: String::new(),
                 client_secret_ref: String::new(),
                 assertion_key_ref: None,
                 subject: None,
-                scope: None,
+                scope: (!scope.is_empty()).then_some(scope),
                 body: TokenRequestBody::Form,
             }),
         };
         self.publish_bundle_at(
-            &key,
+            key,
             ValidatedOAuthBundle {
                 payload: bundle.to_json().ok()?,
                 metadata: Default::default(),
@@ -279,8 +300,71 @@ impl OAuthManager {
         )
         .await
         .ok()?;
-        Some(app::CompleteMcpConsentResponse {
-            revision: flow.revision,
+        Some(())
+    }
+
+    pub(crate) async fn grant_mcp_client(
+        &self,
+        req: app::GrantMcpClientRequest,
+    ) -> Option<app::GrantMcpClientResponse> {
+        uuid::Uuid::parse_str(&req.revision).ok()?;
+        let key = OAuthCredentialKey {
+            subject_kind: OAuthSubjectKind::Mcp,
+            subject_id: req.revision.clone(),
+            provider: req.provider,
+        };
+        validate_key(&key).ok()?;
+        if req.issuer.is_empty()
+            || !scopes_valid(&req.scopes)
+            || req.client_id.trim().is_empty()
+            || req.client_id.len() > 4096
+            || !req.secret_ref.starts_with("mcp.")
+        {
+            return None;
+        }
+        let metadata = discover(app::DiscoverMcpAuthorizationRequest {
+            endpoint: req.endpoint.clone(),
+            approved_issuer: req.issuer,
+        })
+        .await?;
+        if metadata.resource != req.resource
+            || metadata.token_endpoint != req.token_endpoint
+            || !metadata.grants.iter().any(|v| v == "client_credentials")
+            || !metadata.client_auth_methods.contains(&req.method)
+            || (!metadata.scopes.is_empty()
+                && req.scopes.iter().any(|s| !metadata.scopes.contains(s)))
+        {
+            return None;
+        }
+        let secret_ref = req.secret_ref;
+        let authentication = Some(match req.method.as_str() {
+            "client_secret_basic" => ResourceAuthentication::Basic { secret_ref },
+            "client_secret_post" => ResourceAuthentication::Post { secret_ref },
+            "private_key_jwt" => ResourceAuthentication::Assertion {
+                secret_ref,
+                key_id: req.key_id,
+            },
+            _ => return None,
+        });
+        let client = ResourceClient {
+            endpoint: req.endpoint,
+            resource: metadata.resource,
+            client_id: req.client_id,
+            authentication,
+        };
+        let scope = req.scopes.join(" ");
+        let mut form = vec![("grant_type", "client_credentials".into())];
+        if !scope.is_empty() {
+            form.push(("scope", scope.clone()));
+        }
+        let grant = self
+            .resource_grant(&metadata.token_endpoint, &client, form, &scope)
+            .await
+            .ok()?;
+        self.store_resource_grant(&key, client, metadata.token_endpoint, scope, grant)
+            .await?;
+        Some(app::GrantMcpClientResponse {
+            revision: req.revision,
         })
     }
 
@@ -293,18 +377,83 @@ impl OAuthManager {
     ) -> Result<TokenGrant, OAuthServiceError> {
         let url = https(url).ok_or(OAuthServiceError::InvalidBundle)?;
         form.push(("resource", client.resource.clone()));
-        form.push(("client_id", client.client_id.clone()));
-        let response = pinned(&url)
+        let mut request = pinned(&url)
             .await
             .ok_or(OAuthServiceError::Busy)?
-            .post(url)
+            .post(url.clone());
+        match &client.authentication {
+            Some(ResourceAuthentication::Basic { secret_ref }) => {
+                let secret = self.resolve_org_secret(secret_ref).await?;
+                request = request.basic_auth(
+                    form_component(&client.client_id),
+                    Some(form_component(&secret)),
+                );
+            }
+            Some(ResourceAuthentication::Post { secret_ref }) => {
+                form.push(("client_id", client.client_id.clone()));
+                form.push(("client_secret", self.resolve_org_secret(secret_ref).await?));
+            }
+            Some(ResourceAuthentication::Assertion { secret_ref, key_id }) => {
+                use jsonwebtoken::{Algorithm, EncodingKey, Header};
+                let key = self.resolve_org_secret(secret_ref).await?;
+                let encoding = EncodingKey::from_rsa_pem(key.as_bytes())
+                    .map_err(|_| OAuthServiceError::InvalidBundle)?;
+                let mut header = Header::new(Algorithm::RS256);
+                header.kid = (!key_id.is_empty()).then(|| key_id.clone());
+                let now = self.clock.now_utc().timestamp();
+                let claims = json!({"iss":client.client_id,"sub":client.client_id,"aud":url.as_str(),"jti":self.entropy.uuid().to_string(),"iat":now,"exp":now+60});
+                let assertion = jsonwebtoken::encode(&header, &claims, &encoding)
+                    .map_err(|_| OAuthServiceError::InvalidBundle)?;
+                form.push(("client_id", client.client_id.clone()));
+                form.push((
+                    "client_assertion_type",
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".into(),
+                ));
+                form.push(("client_assertion", assertion));
+            }
+            None => form.push(("client_id", client.client_id.clone())),
+        }
+        let response = request
             .form(&form)
             .send()
             .await
             .map_err(|_| OAuthServiceError::Busy)?;
-        let value: Value = bounded(response).await.ok_or(OAuthServiceError::Busy)?;
-        token(value, scope, self.clock.now_utc()).ok_or(OAuthServiceError::InvalidBundle)
+        let status = response.status();
+        let value: Value = super::oauth_metadata::bounded_json(response)
+            .await
+            .ok_or(OAuthServiceError::Busy)?;
+        if status == reqwest::StatusCode::BAD_REQUEST && value["error"] == "invalid_grant" {
+            return Err(OAuthServiceError::Driver(super::oauth::OAuthDriverError {
+                code: "invalid_grant",
+                detail: "Reconnect the MCP account".into(),
+            }));
+        }
+        if !status.is_success() || value.get("error").is_some() {
+            return Err(OAuthServiceError::Busy);
+        }
+        let grant =
+            token(value, scope, self.clock.now_utc()).ok_or(OAuthServiceError::InvalidBundle)?;
+        if client.authentication.is_some()
+            && (grant.expires_at.is_none() || grant.refresh_token.is_some())
+        {
+            return Err(OAuthServiceError::InvalidBundle);
+        }
+        Ok(grant)
     }
+}
+
+fn form_component(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b' ' => encoded.push('+'),
+            b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
+                encoded.push(char::from(byte))
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 fn token(json: Value, requested: &str, now: chrono::DateTime<chrono::Utc>) -> Option<TokenGrant> {
@@ -352,6 +501,11 @@ fn token(json: Value, requested: &str, now: chrono::DateTime<chrono::Utc>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn basic_encodes_each_component_before_joining() {
+        assert_eq!(form_component("a:b +%"), "a%3Ab+%2B%25");
+    }
+
     #[test]
     fn token_requires_bearer_valid_expiry_and_requested_scopes() {
         let now = chrono::DateTime::UNIX_EPOCH;

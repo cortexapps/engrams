@@ -78,11 +78,17 @@ async fn document<T: serde::de::DeserializeOwned>(url: Url) -> Option<T> {
 }
 
 pub(super) async fn bounded<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
 ) -> Option<T> {
     if !response.status().is_success() {
         return None;
     }
+    bounded_json(response).await
+}
+
+pub(super) async fn bounded_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Option<T> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if body.len() + chunk.len() > 128 * 1024 {

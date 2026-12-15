@@ -281,6 +281,23 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         }))
     }
 
+    async fn grant_mcp_client(
+        &self,
+        req: Request<app::GrantMcpClientRequest>,
+    ) -> Result<Response<app::GrantMcpClientResponse>, Status> {
+        self.auth.check(&req)?;
+        if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1") {
+            return Err(Status::failed_precondition("MCP is unavailable"));
+        }
+        self.state
+            .providers
+            .oauth
+            .grant_mcp_client(req.into_inner())
+            .await
+            .map(Response::new)
+            .ok_or_else(|| Status::failed_precondition("MCP authorization failed"))
+    }
+
     async fn begin_mcp_consent(
         &self,
         req: Request<app::BeginMcpConsentRequest>,
