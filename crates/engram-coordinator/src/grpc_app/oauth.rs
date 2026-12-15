@@ -281,6 +281,71 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         }))
     }
 
+    async fn grant_mcp_client(
+        &self,
+        req: Request<app::GrantMcpClientRequest>,
+    ) -> Result<Response<app::GrantMcpClientResponse>, Status> {
+        self.auth.check(&req)?;
+        if !crate::admission::mcp_enabled() {
+            return Err(Status::failed_precondition("MCP is unavailable"));
+        }
+        self.state
+            .providers
+            .oauth
+            .grant_mcp_client(req.into_inner())
+            .await
+            .map(Response::new)
+            .ok_or_else(|| Status::failed_precondition("MCP authorization failed"))
+    }
+
+    async fn begin_mcp_consent(
+        &self,
+        req: Request<app::BeginMcpConsentRequest>,
+    ) -> Result<Response<app::BeginMcpConsentResponse>, Status> {
+        self.auth.check(&req)?;
+        if !crate::admission::mcp_enabled() {
+            return Err(Status::failed_precondition("MCP is unavailable"));
+        }
+        self.state
+            .providers
+            .oauth
+            .begin_mcp_consent(req.into_inner())
+            .await
+            .map(Response::new)
+            .ok_or_else(|| Status::failed_precondition("MCP authorization failed"))
+    }
+
+    async fn complete_mcp_consent(
+        &self,
+        req: Request<app::CompleteMcpConsentRequest>,
+    ) -> Result<Response<app::CompleteMcpConsentResponse>, Status> {
+        self.auth.check(&req)?;
+        if !crate::admission::mcp_enabled() {
+            return Err(Status::failed_precondition("MCP is unavailable"));
+        }
+        self.state
+            .providers
+            .oauth
+            .complete_mcp_consent(req.into_inner())
+            .await
+            .map(Response::new)
+            .ok_or_else(|| Status::failed_precondition("MCP authorization failed"))
+    }
+
+    async fn discover_mcp_authorization(
+        &self,
+        req: Request<app::DiscoverMcpAuthorizationRequest>,
+    ) -> Result<Response<app::DiscoverMcpAuthorizationResponse>, Status> {
+        self.auth.check(&req)?;
+        if !crate::admission::mcp_enabled() {
+            return Err(Status::failed_precondition("MCP is unavailable"));
+        }
+        crate::providers::oauth_metadata::discover(req.into_inner())
+            .await
+            .map(Response::new)
+            .ok_or_else(|| Status::failed_precondition("Cannot verify MCP authorization metadata"))
+    }
+
     async fn begin_redirect_flow(
         &self,
         req: Request<app::BeginRedirectFlowRequest>,

@@ -1,8 +1,7 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { makeMeRoute, type OAuthCredentialClient } from "../routes/me.ts";
 import type { UserSecretStore } from "../db/user-secrets.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
-import { invalidateRegistry } from "../connectors/registry.ts";
 import { Code, ConnectError } from "@connectrpc/connect";
 
 const secrets: UserSecretStore = {
@@ -48,8 +47,6 @@ function appWith(oauth: OAuthCredentialClient) {
 }
 
 describe("/me OAuth credentials", () => {
-  beforeEach(() => invalidateRegistry());
-
   test("uses only the authenticated user's subject for list and begin", async () => {
     const subjects: Array<{ kind: OauthSubjectKind; id: string }> = [];
     const oauth: OAuthCredentialClient = {
@@ -127,8 +124,6 @@ describe("/me OAuth credentials", () => {
 });
 
 describe("/me connector credentials (ADR 0115)", () => {
-  beforeEach(() => invalidateRegistry());
-
   function fakeOauth() {
     const calls: {
       put: Array<Parameters<OAuthCredentialClient["putCredential"]>[0]>;

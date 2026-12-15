@@ -1989,6 +1989,8 @@ mod tests {
         let (backend, _dir) = backend();
         let error = backend
             .notify_session_policy(SessionEgressPolicy {
+                mcp_injects: vec![],
+                gates: vec![],
                 session_id: SessionId::new(),
                 sandbox_id: SandboxId::new(),
                 guest_ip: std::net::Ipv4Addr::LOCALHOST,
@@ -2588,8 +2590,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn relative_work_dir_spawns_guest_absolute_agent() {
-        use std::os::unix::fs::PermissionsExt;
-
         let process_cwd = std::env::current_dir().expect("process cwd");
         let dir = tempfile::Builder::new()
             .prefix("engram-process-relative-")
@@ -2610,16 +2610,19 @@ mod tests {
         let harness = backend.cwd_for(id).join("opt/engram/dyn/0/harness");
         fs::create_dir_all(harness.parent().expect("harness parent"))
             .expect("create harness directory");
-        fs::write(&harness, "#!/bin/sh\nprintf started > agent-started\n").expect("write harness");
-        fs::set_permissions(&harness, fs::Permissions::from_mode(0o755))
-            .expect("make harness executable");
+        // Keep the guest path while avoiding first-run scans of generated executables.
+        std::os::unix::fs::symlink("/bin/sh", &harness).expect("link test harness");
 
         backend
             .start_agent(
                 id,
                 AgentSpec {
                     binding_epoch: 1,
-                    argv: vec!["/opt/engram/dyn/0/harness".to_owned()],
+                    argv: vec![
+                        "/opt/engram/dyn/0/harness".into(),
+                        "-c".into(),
+                        "printf started > agent-started".into(),
+                    ],
                     env: HashMap::new(),
                     session_env: HashMap::new(),
                     host_ca_pem: None,

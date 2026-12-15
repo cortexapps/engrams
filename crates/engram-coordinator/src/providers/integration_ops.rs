@@ -11,6 +11,10 @@
 //! `self.auth.check` per `async fn`, so the helper async fns live here and the RPC
 //! methods stay thin (check + delegate).
 
+mod discovery;
+pub(crate) use discovery::discover;
+#[cfg(test)]
+pub(super) use discovery::list_tools;
 use std::collections::HashMap;
 use std::time::Duration;
 

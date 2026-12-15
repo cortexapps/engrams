@@ -15,7 +15,6 @@ import {
   getIntegrationClient,
   invalidateIntegrationClient,
 } from "../integrations/clients.ts";
-import { invalidateRegistry } from "../connectors/registry.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
 import type { GuardedRequest } from "../integrations/guarded-https.ts";
 import type { MintIdentity } from "../integrations/oidc.ts";
@@ -64,8 +63,6 @@ function fakeClient(
 }
 
 describe("runIntegrationOp", () => {
-  beforeEach(() => invalidateRegistry());
-
   test("inject connector → resolved spec carries host + every injected secretRef", async () => {
     const { client, calls } = fakeClient();
     const res = await runIntegrationOp(
@@ -109,8 +106,6 @@ describe("runIntegrationOp", () => {
 });
 
 describe("resolveIntegrationCredential", () => {
-  beforeEach(() => invalidateRegistry());
-
   test("returns the coordinator-resolved credential", async () => {
     const { client, calls } = fakeClient({ case: "bearer", token: "xoxb-abc" });
     const cred = await resolveIntegrationCredential("datadog", { connectors: emptySource, integrationOp: client });
@@ -121,7 +116,6 @@ describe("resolveIntegrationCredential", () => {
 
 describe("the generic SDK seam (clients.ts)", () => {
   beforeEach(() => {
-    invalidateRegistry();
     invalidateIntegrationClient("datadog");
   });
 
@@ -162,8 +156,6 @@ describe("the generic SDK seam (clients.ts)", () => {
 });
 
 describe("runIntegrationOp — the settings facet picks the host", () => {
-  beforeEach(() => invalidateRegistry());
-
   test("a host-parameterized connector reaches its stored host, else its default", async () => {
     const { client, calls } = fakeClient();
     await runIntegrationOp(
@@ -206,8 +198,6 @@ describe("runIntegrationOp — the settings facet picks the host", () => {
 });
 
 describe("a federated connector outside a session", () => {
-  beforeEach(() => invalidateRegistry());
-
   const settings = {
     tenant_id: "11111111-1111-4111-8111-111111111111",
     client_id: "22222222-2222-4222-8222-222222222222",
@@ -290,7 +280,6 @@ describe("a federated connector outside a session", () => {
 
   test("a session or profile subject has no identity outside a session", async () => {
     for (const scope of ["session", "profile"]) {
-      invalidateRegistry();
       const h = deps(`connection-${scope}`, withScope(scope));
       await expect(
         runIntegrationOp("entra_graph", { method: "GET", path: "/v1.0/users" }, h.deps),

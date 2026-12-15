@@ -9,12 +9,13 @@
  * connectors / the user-token resolver / the upstream session client / the DB.
  */
 
-import { expect, test, describe, beforeEach, afterAll } from "bun:test";
+import { expect, test, describe } from "bun:test";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { getTableName } from "drizzle-orm";
 import { z } from "zod";
 import {
   compileSessionCreateInput,
+  buildLaunchPolicy,
   droppedIntegrationsPrompt,
   createSessionForExistingTask,
   createTaskWithSession,
@@ -40,7 +41,6 @@ import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
-import { invalidateRegistry } from "../connectors/registry.ts";
 import type { ModelRouterStore, RouterModelRow } from "../db/model-routers.ts";
 
 function defaultGrant(capability: string) {
@@ -253,10 +253,6 @@ describe("truncatePrompt — default title from the prompt", () => {
 // ADR 0115: user-scoped integration credentials — the launch gate and the
 // oauth_user policy stamp, mirroring the harness-credential principal rule.
 describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", () => {
-  // The merged registry caches globally; every test resets it so the custom
-  // acme connector is (only) visible where intended.
-  beforeEach(() => invalidateRegistry());
-  afterAll(() => invalidateRegistry());
   const acmeConnector = {
     provider: "acme",
     protocol: "http",
@@ -296,6 +292,115 @@ describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", ()
         mint_source: null | Record<string, Record<string, string>>;
       }>;
     };
+
+  test("a personal native account requires an interactive member even on the default surface", async () => {
+    const connector = {
+      ...acmeConnector,
+      mcp: {
+        transport: "http", endpoint: "/mcp",
+        authorization: {issuer:"https://auth.example.test", scopes:["read"]},
+      },
+      operations: [{ grants: ["issues:write"], match: { mcpTool: "create" } }],
+    };
+    const launch = {
+      ...userDeps([]),
+      connectors: { list: async () => [{ provider: "acme", config: connector }] },
+    };
+    for (const options of [
+      { programmatic: true },
+      { execution: { kind: "unattended" as const } },
+    ]) {
+      await expect(compileSessionCreateInput(userScopedProfile(), launch, options)).rejects.toThrow(
+        "organization connection",
+      );
+    }
+  });
+
+  test("the write switch also blocks CLI powers with no published server",async()=>{
+    const prior=process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED="0";
+    const connector={...acmeConnector,cli:{bins:["acme"],doc:"Use acme"},mcp:{transport:"http",endpoint:"/mcp"},
+      operations:[{grants:["issues:write"],surfaces:["cli","mcp"],match:{mcpTool:"create"}}]};
+    try{
+      await expect(compileSessionCreateInput(userScopedProfile(),{
+        ...userDeps([{provider:"acme",status:"connected"}]),
+        connectors:{list:async()=>[{provider:"acme",config:connector}]},
+      })).rejects.toThrow("MCP is unavailable");
+    } finally {
+      if(prior===undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED=prior;
+    }
+  });
+
+  test("child sessions keep both discovery surfaces after a connector edit", async () => {
+    const previous = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    try {
+      const current = userScopedProfile();
+      current.integrationGrants[0]!.surface = "both";
+      const connector = {...acmeConnector,
+        cli: { bins: ["acme"], doc: "CLI usage" },
+        mcp: { transport:"http", endpoint:"/mcp", doc:"Remote usage" },
+        operations:[...acmeConnector.operations,{grants:["issues:write"],match:{mcpTool:"create"}}],
+      };
+      const sources = userDeps([{provider:"acme",status:"connected"}]);
+      const parent = await compileSessionCreateInput(current, {
+        ...sources, connectors:{list:async()=>[{provider:"acme",config:connector}]},
+      });
+      const snapshot = buildLaunchPolicy(current,parent);
+      const child = await compileSessionCreateInput(current, sources, {snapshot});
+      expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toBe(parent.harnessEnv?.ENGRAM_MCP_SERVERS);
+      expect(JSON.parse(child.harnessEnv!.ENGRAM_CLI_INTEGRATIONS)[0]).toMatchObject({
+        mcpServer:"acme", mcpDoc:"Remote usage",
+      });
+    } finally {
+      if(previous === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = previous;
+    }
+  });
+
+  test("freeze the generated MCP descriptor without guest credentials or trigger overrides", async () => {
+    const old = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    try {
+      const current = userScopedProfile();
+      current.envVars.ENGRAM_MCP_SERVERS = "profile override";
+      const connector = {
+        ...acmeConnector,
+        mcp: { transport: "http", endpoint: "/mcp" },
+        operations: [{ grants: ["issues:write"], match: { mcpTool: "create" } }],
+      };
+      const input = await compileSessionCreateInput(current, {
+        ...userDeps([{ provider: "acme", status: "connected" }]),
+        connectors: { list: async () => [{ provider: "acme", config: connector }] },
+      }, { extraHarnessEnv: { ENGRAM_MCP_SERVERS: "trigger override" } });
+      const expected = [{ name:"acme", transport:"http", url:"https://api.acme.test/mcp", allowedTools:["create"], writeTools:["create"] }];
+      const snapshot = buildLaunchPolicy(current, input);
+      expect(JSON.parse(snapshot.mcpServersJson!)).toEqual(expected);
+      const child = await compileSessionCreateInput(
+        current,
+        {
+          ...userDeps([{ provider: "acme", status: "connected" }]),
+          connectors: {
+            list: async () => {
+              throw new Error("No live registry for a child");
+            },
+          },
+        },
+        { snapshot },
+      );
+      expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
+      expect(child.integrationPolicyJson).toEqual(input.integrationPolicyJson);
+      expect(snapshot.integrationConnections[0]?.mcpPowers).toEqual(["issues:write"]);
+      expect(input.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
+      expect(input.harnessEnv?.ENGRAM_CLI_INTEGRATIONS).toBeUndefined();
+      expect(input.selectedSkills ?? []).not.toContain("integrations-cli");
+      expect(JSON.parse(input.integrationPolicyJson!).mcp_injects[0].mint_source.oauth_user.user_id).toBe("user-7");
+    } finally {
+      if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = old;
+    }
+  });
 
   test("a human run with the credential connected stamps oauth_user", async () => {
 const inp = await compileSessionCreateInput(
@@ -430,9 +535,6 @@ const inp = await compileSessionCreateInput(
 });
 
 describe("compileSessionCreateInput: federated connectors", () => {
-  beforeEach(() => invalidateRegistry());
-  afterAll(() => invalidateRegistry());
-
   const TENANT = "11111111-1111-4111-8111-111111111111";
   const CLIENT = "22222222-2222-4222-8222-222222222222";
   const federatedProfile = () =>

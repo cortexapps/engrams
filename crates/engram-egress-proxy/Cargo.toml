@@ -39,6 +39,7 @@ memchr.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+proptest.workspace = true
 rustls-pemfile.workspace = true
 tempfile = "3"
 hex.workspace = true

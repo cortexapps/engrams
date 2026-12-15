@@ -55,8 +55,7 @@ describe("SessionProfiles list", () => {
     expect(await screen.findByText("Backend")).toBeTruthy();
     expect(screen.getByText("Node API")).toBeTruthy();
     expect(screen.getByText("Programmatic only")).toBeTruthy();
-    // Capability-less profile reads as fully sandboxed in the meta strip.
-    expect(screen.getAllByText(/fully sandboxed/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/restricted network/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole("link", { name: /new profile/i })).toBeTruthy();
   });
 

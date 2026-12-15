@@ -2,7 +2,7 @@
  * ConnectorJsonImport — add a connector from its JSON definition. This is the
  * path for any connector the form cannot build, such as a federated one. The
  * text is parsed here only to catch a syntax error early; the orchestrator
- * validates the connector and its message is shown as it is.
+ * validates the integration and its message is shown as it is.
  */
 
 import { useState } from "react";
@@ -27,30 +27,50 @@ export function parseConnectorJson(text: string): Parsed {
     return { ok: false, error: `The JSON is not valid: ${errorMessage(e)}` };
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { ok: false, error: "The JSON must be one connector object." };
+    return { ok: false, error: "The JSON must be one integration object." };
   }
   const provider = (value as Record<string, unknown>).provider;
   if (typeof provider !== "string" || provider === "") {
-    return { ok: false, error: 'The connector must have a "provider" string.' };
+    return { ok: false, error: 'The integration must have a "provider" string.' };
   }
   return { ok: true, provider, json: JSON.stringify(value) };
 }
 
-export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
+export function ConnectorJsonImport({
+  onClose,
+  initialJson,
+}: {
+  initialJson?: string;
+  onClose: () => void;
+}) {
   const navigate = useNavigate();
   const upsert = useUpsertConnector();
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() =>
+    initialJson ? JSON.stringify(JSON.parse(initialJson), null, 2) : "",
+  );
   const [error, setError] = useState<string | null>(null);
 
+  const [approved, setApproved] = useState(false);
+  const parsed = parseConnectorJson(text);
+  const operations = parsed.ok ? JSON.parse(parsed.json).operations : undefined;
+  const wildcard =
+    Array.isArray(operations) &&
+    operations.some(
+      (op) => typeof op?.match?.mcpTool === "string" && op.match.mcpTool.includes("*"),
+    );
   const submit = async () => {
-    const parsed = parseConnectorJson(text);
+    if (wildcard && !approved) return;
     if (!parsed.ok) {
       setError(parsed.error);
       return;
     }
+    if (initialJson && parsed.provider !== JSON.parse(initialJson).provider) {
+      setError("Keep the original provider ID.");
+      return;
+    }
     setError(null);
     try {
-      await upsert.mutateAsync({ configJson: parsed.json });
+      await upsert.mutateAsync({ expectedConfigJson: initialJson, configJson: parsed.json });
     } catch (e) {
       setError(errorMessage(e));
       return;
@@ -66,21 +86,32 @@ export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
   return (
     <div className="flex flex-col gap-3">
       <p className="text-xs leading-relaxed text-muted-foreground">
-        Paste the connector definition. Use this for a connector the form cannot build, such as a
-        federated connector. A connector with the same provider is replaced.
+        Paste the integration definition. Use JSON for advanced settings such as federation. Saving
+        replaces any custom integration with the same provider.
       </p>
       <Textarea
-        aria-label="Connector JSON"
+        aria-label="Integration JSON"
         aria-invalid={error !== null}
         className="min-h-64 font-mono text-xs"
         spellCheck={false}
         placeholder='{ "provider": "…", "credential": { … }, "hosts": [ … ], "operations": [ … ] }'
         value={text}
         onChange={(e) => {
+          setApproved(false);
           setText(e.target.value);
           setError(null);
         }}
       />
+      {wildcard && (
+        <label>
+          <input
+            type="checkbox"
+            checked={approved}
+            onChange={(e) => setApproved(e.target.checked)}
+          />{" "}
+          Allow wildcard MCP tools, including future matches
+        </label>
+      )}
       {error && (
         <EmptyState tone="error" inline>
           <span className="font-mono text-xs whitespace-pre-wrap">{error}</span>
@@ -93,9 +124,9 @@ export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
         <Button
           type="button"
           onClick={() => void submit()}
-          disabled={text.trim() === "" || upsert.isPending}
+          disabled={text.trim() === "" || upsert.isPending || (wildcard && !approved)}
         >
-          {upsert.isPending ? "Importing…" : "Import connector"}
+          {upsert.isPending ? "Importing…" : initialJson ? "Save changes" : "Import integration"}
         </Button>
       </DialogFooter>
     </div>

@@ -2,7 +2,7 @@
 // the last-launched profile, renders the collapsible "this session can" receipt,
 // and launching calls CreateTask with the selected profile + prompt.
 
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { cleanup, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRouterTransport } from "@connectrpc/connect";
@@ -55,8 +55,7 @@ const NETONLY = {
   network: { default: "deny", allowHosts: ["internal.acme.test"], allowHostPatterns: [] },
   secrets: [],
 };
-// ADR 0115: grants opted into the launching user's personal credential — the
-// launch gate requires it for exactly this profile.
+// The legacy API connection is optional when a personal credential is missing.
 const USERSCOPED = {
   id: "pf4",
   name: "Personal-creds agent",
@@ -76,6 +75,17 @@ const USERSCOPED = {
   ],
   secrets: [],
 };
+const personalAccounts = [
+  {
+    id: "connection-github",
+    name: "GitHub",
+    provider: "github",
+    legacy: true,
+    native: false,
+    personal: true,
+    connected: true,
+  },
+] satisfies import("@/components/composer/accounts").ProfileAccount[];
 const CATALOG = [
   {
     provider: "github",
@@ -179,11 +189,17 @@ function installTransport(opts: { harnessUserEnv?: boolean; harnessOAuth?: boole
 describe("StartScreen", () => {
   beforeEach(() => localStorage.clear());
   afterEach(() => {
+    vi.unstubAllGlobals();
     cleanup();
     localStorage.clear();
   });
 
   test("preselects the first profile and launches with the prompt", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json([
+        { ...personalAccounts[0], personal: false, hosts: ["selected.example.test"] },
+      ]),
+    );
     const { transport, created } = installTransport();
     renderWithProviders(<StartScreen />, { transport });
     const user = userEvent.setup();
@@ -194,7 +210,8 @@ describe("StartScreen", () => {
     // The receipt summary is visible; expanding reveals the derived power + host.
     await user.click(screen.getByText(/this session can/i));
     expect(await screen.findByText(/write pulls/i)).toBeTruthy();
-    expect(screen.getByText("api.github.com")).toBeTruthy();
+    expect(await screen.findByText("selected.example.test")).toBeTruthy();
+    expect(screen.queryByText("api.github.com")).toBeNull();
 
     await user.type(screen.getByLabelText("Task"), "Fix the flaky test and open a PR.");
     await user.click(screen.getByTestId("launch-task"));
@@ -366,12 +383,84 @@ describe("StartScreen", () => {
     }
   });
 
+  test("a disabled public connection blocks launch without prompting for a credential", async () => {
+    localStorage.setItem("engrams:lastProfileId", "pf4");
+    const original = global.fetch;
+    global.fetch = async (url) => {
+      if (String(url).endsWith("/mcp/preflight/pf4"))
+        return Response.json([
+          {
+            ...personalAccounts[0],
+            personal: false,
+            legacy: false,
+            native: false,
+            connected: false,
+            blocker: "disabled",
+          },
+        ]);
+      if (String(url).endsWith("/me/credentials")) return Response.json({ credentials: [] });
+      if (String(url).endsWith("/me/harness-env")) return Response.json({ vars: [] });
+      throw new Error("Unexpected fetch " + String(url));
+    };
+    try {
+      const { transport } = installTransport();
+      renderWithProviders(<StartScreen />, { transport });
+      await screen.findByRole("alert", { name: "" });
+      expect(
+        await screen.findByText(/Ask an administrator to enable this connection/),
+      ).toBeTruthy();
+      await userEvent.setup().type(screen.getByLabelText("Task"), "Check the project.");
+      expect(screen.getByTestId("launch-task")).toHaveProperty("disabled", true);
+      expect(screen.queryByRole("link", { name: /Set up .* MCP/ })).toBeNull();
+    } finally {
+      global.fetch = original;
+    }
+  });
+
+  test("shows separate setup links for a missing harness token and personal MCP account", async () => {
+    localStorage.setItem("engrams:lastProfileId", "pf4");
+    const original = global.fetch;
+    global.fetch = async (url) => {
+      if (String(url).endsWith("/mcp/preflight/pf4"))
+        return Response.json([
+          { ...personalAccounts[0], legacy: false, native: true, connected: false },
+        ]);
+      if (String(url).endsWith("/me/credentials")) return Response.json({ credentials: [] });
+      if (String(url).endsWith("/me/harness-env"))
+        return Response.json({
+          vars: [
+            {
+              envVar: "CLAUDE_CODE_OAUTH_TOKEN",
+              present: false,
+              harnesses: [{ name: "claude", label: "Claude Code" }],
+            },
+          ],
+        });
+      throw new Error("Unexpected fetch " + String(url));
+    };
+    try {
+      const { transport } = installTransport({ harnessUserEnv: true });
+      renderWithProviders(<StartScreen />, { transport });
+      expect(
+        (await screen.findByRole("link", { name: "Set up GitHub MCP in a new tab" })).getAttribute(
+          "href",
+        ),
+      ).toBe("/settings/credentials#account-connection-github");
+      expect(
+        (await screen.findByRole("link", { name: "Add credential" })).getAttribute("href"),
+      ).toBe("/settings/credentials");
+    } finally {
+      global.fetch = original;
+    }
+  });
+
   // ADR 0115 amendment: a missing personal credential WARNS (the integration
   // is disabled server-side for the session) but never blocks the launch.
   test("warns without blocking when a user-scoped integration credential is missing", async () => {
     localStorage.setItem("engrams:lastProfileId", "pf4");
     const origFetch = global.fetch;
     global.fetch = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/mcp/preflight/pf4")) return Response.json(personalAccounts);
       if (String(url).endsWith("/me/credentials")) {
         return new Response(JSON.stringify({ credentials: [] }), {
           status: 200,
@@ -414,6 +503,7 @@ describe("StartScreen", () => {
     localStorage.setItem("engrams:lastProfileId", "pf4");
     const origFetch = global.fetch;
     global.fetch = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/mcp/preflight/pf4")) return Response.json(personalAccounts);
       if (String(url).endsWith("/me/credentials")) {
         return new Response(
           JSON.stringify({

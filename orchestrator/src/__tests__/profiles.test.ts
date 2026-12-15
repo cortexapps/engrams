@@ -1,4 +1,4 @@
-import { expect, test, describe, beforeAll, beforeEach, afterAll } from "bun:test";
+import { expect, test, describe, beforeAll } from "bun:test";
 import { ConnectError, Code, createClient, createRouterTransport } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 
@@ -10,7 +10,6 @@ import type { MountCatalogClient } from "../skills/catalog.ts";
 import { PR_REVIEW_CAPABILITY } from "../tools/review.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
-import { invalidateRegistry } from "../connectors/registry.ts";
 import { googleCloudExtension } from "../connectors/gcp-extension.ts";
 
 const protoGrant = (capability: string) =>
@@ -131,6 +130,7 @@ async function spawn(deps: ProfileDeps) {
     ensureDefault: async (provider) => (await connections.get(`default-${provider}`))!,
   };
   const withCatalog: ProfileDeps = {
+    connectors: { list: async () => [] },
     harnessCatalog: fakeHarnessCatalog(),
     connections,
     ...deps,
@@ -670,9 +670,6 @@ describe("ProfileService — auth + field filtering", () => {
 });
 
 describe("user-scoped grants (ADR 0115)", () => {
-  beforeEach(() => invalidateRegistry());
-  afterAll(() => invalidateRegistry());
-
   const acmeConnector = {
     provider: "acme",
     protocol: "http",
@@ -702,6 +699,62 @@ describe("user-scoped grants (ADR 0115)", () => {
       resourceConstraints: [],
       credentialScope: scope,
     });
+
+  test("an older client can rename a profile without dropping its MCP selection", async () => {
+    const old = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    const connector = {
+      ...acmeConnector, mcp: {transport:"http", endpoint:"/mcp"},
+      cli: {bins:["acme"],doc:"Use acme"},
+      operations: [...acmeConnector.operations, {grants:["issues:write"], match:{mcpTool:"create"}}],
+    };
+    const s = await spawn({...acmeDeps(), connectors:{list:async()=>[{provider:"acme",config:connector}]}});
+    try {
+      const original = grant("default-acme", "user");
+      const saved = await s.client.createProfile({...base,integrationGrants:[{...original,surface:"mcp"}]});
+      expect(saved.profile?.integrationGrants[0]?.surface).toBe("mcp");
+      const updated = await s.client.updateProfile({...base, id:saved.profile!.id, name:"renamed",integrationGrants:[original]});
+      expect(updated.profile?.integrationGrants[0]?.surface).toBe("mcp");
+    } finally {
+      await s.close();
+      if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = old;
+    }
+  });
+
+  test("ordinary CLI selection works without MCP and an empty scope switches back to org", async () => {
+    const previous = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "0";
+    const s = await spawn(acmeDeps());
+    try {
+      const saved = await s.client.createProfile({...base, integrationGrants:[{...grant("default-acme","user"),surface:"cli"}]});
+      const updated = await s.client.updateProfile({...base,id:saved.profile!.id,integrationGrants:[grant("default-acme","")]});
+      expect(updated.profile!.integrationGrants[0]?.credentialScope).toBe("");
+      expect(updated.profile!.integrationGrants[0]?.surface).toBe("cli");
+    } finally {
+      await s.close();
+      if(previous === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = previous;
+    }
+  });
+
+  test("programmatic profiles reject personal native MCP even without a browser", async () => {
+    const previous = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    const connector = {...acmeConnector, credential: { source: "none" }, userCredential:undefined,
+      mcp:{transport:"http",endpoint:"/mcp",authorization:{issuer:"https://auth.example.test",scopes:["read"]}},
+      operations:[{grants:["issues:write"],match:{mcpTool:"create"}}]};
+    const s = await spawn({...acmeDeps(), connectors:{list:async()=>[{provider:"acme",config:connector}]}});
+    try {
+      const request = {...base,programmaticOnly:true,integrationGrants:[grant("default-acme","user")]};
+      await expect(s.client.createProfile(request)).rejects.toThrow("organization MCP account");
+      await s.client.createProfile({...request, integrationGrants:[grant("default-acme","org")]});
+    } finally {
+      await s.close();
+      if(previous === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = previous;
+    }
+  });
 
   test("a user-scoped grant on a supporting connector round-trips", async () => {
     const s = await spawn(acmeDeps());

@@ -41,7 +41,7 @@ describe("ProfileStore", () => {
       skills: ["skills"],
       integrationGrants: [
         { connectionId: "connection-github", operation: "issues:write", resourceConstraints: [] },
-        { connectionId: "connection-datadog", operation: "metrics:read", resourceConstraints: [] },
+        { connectionId: "connection-datadog", operation: "metrics:read", surface: "both" as const, resourceConstraints: [] },
       ],
       network: { default: "deny" as const, allowHosts: [], allowHostPatterns: [] },
       secrets: [],
@@ -72,6 +72,7 @@ describe("ProfileStore", () => {
 
       const updated = await store.update(created.id, { ...input, includeUserTokens: true, programmaticOnly: true });
       expect(updated?.programmaticOnly).toBe(true);
+      expect(updated?.integrationGrants).toEqual(input.integrationGrants);
       expect((await store.getActive(created.id))?.programmaticOnly).toBe(true);
       expect((await store.list({ includeArchived: false })).find((p) => p.id === created.id)?.programmaticOnly).toBe(true);
       expect((await store.update(created.id, input))?.programmaticOnly).toBe(true);
@@ -95,4 +96,16 @@ describe("ProfileStore", () => {
     }
   });
 
+});
+
+test.skipIf(!dbReachable)("a legacy operation reader refuses versioned profile authority",async()=>{
+  const store=makeProfileStore();
+  const grant={connectionId:"test",operation:"docs:read",resourceConstraints:[],credentialScope:"user" as const,surface:"mcp" as const,authority:"mcp:http:-:native"};
+  const row=await store.create({...baseInput,name:"version-"+crypto.randomUUID(),integrationGrants:[grant]});
+  try{
+    const [raw]=await getDb().select().from(profileTable).where(eq(profileTable.id,row.id));
+    const stored=raw!.integrationGrants[0]!;
+    expect(stored.operation).not.toMatch(/^[a-z][a-z0-9_.-]*(?::[a-z][a-z0-9_.-]*)*$/);
+    expect(row.integrationGrants).toEqual([grant]);
+  }finally{await getDb().delete(profileTable).where(eq(profileTable.id,row.id))}
 });

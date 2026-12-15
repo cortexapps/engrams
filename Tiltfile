@@ -408,6 +408,7 @@ if not bin_dir:
 otel_endpoint = env_or('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://localhost:4317')
 
 coord_env = {
+    'ENGRAM_MCP_ENABLED': env_or('ENGRAM_MCP_ENABLED', '0'),
     # Local hosts can call internal routes without a deployment token.
     'ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH': '1',
     'ENGRAM_AUTH_TOKENS': env_or('ENGRAM_AUTH_TOKENS', ''),
@@ -1024,6 +1025,7 @@ orchestrator_public_url = env_or('ORCHESTRATOR_PUBLIC_URL', 'http://localhost:51
 # token (ENGRAM_APP_GRPC_TOKENS in coord_env above), else the coord
 # fails the orchestrator's RPCs closed.
 orchestrator_env = {
+    'ENGRAM_MCP_ENABLED': coord_env['ENGRAM_MCP_ENABLED'],
     'ORCHESTRATOR_DATABASE_URL': orchestrator_db_url,
     'CONTROL_PLANE_BEARER': env_or('ENGRAM_APP_GRPC_TOKENS', 'dev-app-grpc-token'),
     'CONTROL_PLANE_GRPC_URL': 'http://127.0.0.1:50061',

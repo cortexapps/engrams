@@ -21,6 +21,8 @@ import { useNavigate, useParams, Link } from "@tanstack/react-router";
 import { Controller, useController, useForm, type Control } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
+import { DraftAccess, useDraftAccess } from "../../components/composer/AccessSummary";
+import { McpReadiness } from "../../components/integrations/McpAccount";
 import { toast } from "sonner";
 import {
   CheckIcon,
@@ -148,6 +150,7 @@ const schema = z.object({
       // ADR 0115: "" | "org" = the shared org credential; "user" = each
       // member's personal credential (human launches then require it).
       credentialScope: z.string().optional(),
+      surface: z.string().optional(),
     }),
   ),
   repos: z.array(z.custom<RepoRow>()),
@@ -206,6 +209,7 @@ function namedConnectionView(
 
 /** One line on how a granted integration's credential reaches the session. */
 function credentialPosture(view: ConnectorView): string {
+  if (view.credentialSource === "none") return "No authentication";
   switch (view.credentialSource) {
     case "mint":
       return `${view.name} token minted per session`;
@@ -266,6 +270,8 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   // Live draft — the policy rail and derived network recompute as these change.
   // The collections below have no registered input, so they ride useController
   // (see useFieldValue): a bare watch/setValue pair drops in-place row edits.
+  const [selectedSurfaces, setSelectedSurfaces] = useState<Record<string, string>>({});
+  const [programmaticOnly] = useFieldValue(control, "programmaticOnly");
   const [integrationGrants, setGrants] = useFieldValue(control, "integrationGrants");
   const [skills, setSkills] = useFieldValue(control, "skills");
   const [envRows, setEnvRows] = useFieldValue(control, "envRows");
@@ -315,7 +321,8 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
         connectionId: grant.connectionId,
         operation: grant.operation,
         resourceConstraints: [...grant.resourceConstraints],
-        ...(grant.credentialScope === "user" ? { credentialScope: "user" } : {}),
+        ...(grant.surface ? { surface: grant.surface } : {}),
+        credentialScope: grant.credentialScope === "user" ? "user" : "org",
       })),
       repos: (p.repos ?? []).map((r) => ({ path: r.path, remoteUrl: r.remoteUrl })),
       envRows: mapToEnvRows(p.envVars),
@@ -369,11 +376,17 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
     }),
     [networkDefault, allowHostsText, allowPatternsText],
   );
+  const preview = useDraftAccess(integrationGrants);
   const policy = useMemo(
     () =>
       derivePolicy(
         {
           capabilities,
+          destinations: integrationGrants.length
+            ? preview.isError
+              ? undefined
+              : preview.data
+            : [],
           network,
           secrets: secretRows.map((r) => ({ ref: r.ref, envVar: r.envVar, mode: r.mode })),
         },
@@ -391,10 +404,20 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
           ],
         },
       ),
-    [capabilities, network, secretRows, views, harnessDescriptor, routerDescriptor],
+    [
+      capabilities,
+      integrationGrants.length,
+      preview.isError,
+      preview.data,
+      network,
+      secretRows,
+      views,
+      harnessDescriptor,
+      routerDescriptor,
+    ],
   );
   const connected = views.filter(
-    (view) => view.status === "connected" && view.connectionModel !== "named",
+    (view) => (view.status === "connected" || view.mcpOauth) && view.connectionModel !== "named",
   );
   // The editor renders a block per connection of each named connector.
   // Disabled connections stay visible: editing a connection's settings
@@ -410,6 +433,14 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   const imageUri = images?.find((i) => i.id === imageId)?.image_uri;
 
   // --- capability helpers (enable→select) -----------------------------------
+  const selectedSurface = (id: string) => {
+    const saved = integrationGrants.find((g) => g.connectionId === id);
+    if (saved || selectedSurfaces[id]) return saved?.surface || selectedSurfaces[id];
+    const view = connected.find((v) => v.defaultConnectionId === id);
+    return view?.mcpOauth && view.status !== "connected" ? "mcp" : undefined;
+  };
+  const available = (view: ConnectorView, surface: string) =>
+    view.capabilities.filter((c) => !c.surfaces?.length || c.surfaces.includes(surface));
   const capOn = (connectionId: string, action: string) => {
     return integrationGrants.some(
       (grant) => grant.connectionId === connectionId && grant.operation === action,
@@ -421,10 +452,20 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
     );
     // A new grant inherits the connection's current credential scope so the
     // save-side one-scope-per-connection invariant holds.
-    const scope = userScopedOn(connectionId) ? { credentialScope: "user" as const } : {};
+    const surface = selectedSurface(connectionId);
+    const scope = { credentialScope: userScopedOn(connectionId) ? "user" : "org" };
     setGrants(
       on
-        ? [...without, { connectionId, operation: action, resourceConstraints: [], ...scope }]
+        ? [
+            ...without,
+            {
+              connectionId,
+              operation: action,
+              resourceConstraints: [],
+              ...(surface ? { surface } : {}),
+              ...scope,
+            },
+          ]
         : without,
     );
   };
@@ -441,22 +482,32 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
           ? on
             ? { ...grant, credentialScope: "user" }
             : {
-                connectionId: grant.connectionId,
+                ...grant,
+                credentialScope: "org",
                 operation: grant.operation,
                 resourceConstraints: grant.resourceConstraints,
               }
           : grant,
       ),
     );
+  const supportsPersonal = (view: ConnectorView, surface: string, action: string) => {
+    const cap = view.capabilities.find((c) => c.action === action);
+    return cap?.personalSurfaces?.includes(surface) ?? !!view.userCredential;
+  };
   const enableProvider = (v: ConnectorView) => {
-    const reads = v.capabilities.filter((c) => c.access === "read");
-    const pick = reads.length ? reads : v.capabilities.slice(0, 1);
+    const surface = selectedSurface(v.defaultConnectionId);
+    const compatible = available(v, surface ?? v.surfaces?.[0] ?? "cli");
+    const reads = compatible.filter((c) => c.access === "read");
+    const pick =
+      reads.length || v.mcpOauth || v.surfaces?.includes("mcp") ? reads : compatible.slice(0, 1);
     const next = [...integrationGrants];
     for (const cap of pick) {
       if (!capOn(v.defaultConnectionId, cap.action)) {
         next.push({
           connectionId: v.defaultConnectionId,
           operation: cap.action,
+          credentialScope: "org",
+          ...(surface ? { surface } : {}),
           resourceConstraints: [],
         });
       }
@@ -466,7 +517,30 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   const disableProvider = (v: ConnectorView) =>
     setGrants(integrationGrants.filter((grant) => grant.connectionId !== v.defaultConnectionId));
 
+  const missingTool = connected.find(
+    (v) =>
+      v.requiresMcpTool &&
+      selectedSurface(v.defaultConnectionId) === "both" &&
+      integrationGrants.some((g) => g.connectionId === v.defaultConnectionId) &&
+      !available(v, "mcp").some((c) => capOn(v.defaultConnectionId, c.action)),
+  );
+  const needsOrg =
+    programmaticOnly &&
+    integrationGrants.some(
+      (g) =>
+        g.credentialScope === "user" &&
+        (connected.some(
+          (v) =>
+            v.defaultConnectionId === g.connectionId &&
+            v.mcpOauth &&
+            (selectedSurface(g.connectionId) ?? v.surfaces?.[0]) !== "cli",
+        ) ||
+          namedConnections.some(
+            ({ connection, connector }) => connection.id === g.connectionId && connector.mcpOauth,
+          )),
+    );
   const onSubmit = async (vals: ProfileFormValues) => {
+    if (missingTool || needsOrg) return;
     const payload = {
       name: vals.name.trim(),
       description: vals.description,
@@ -812,6 +886,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
             title="Integrations"
             sub="Enable an integration to bind its credential and open its egress — then choose exactly which powers sessions get."
           >
+            {integrationGrants.length > 0 && <DraftAccess preview={preview} />}
             {connected.length === 0 && namedConnections.length === 0 ? (
               <EmptyIntegrations />
             ) : (
@@ -821,6 +896,31 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                     capOn(v.defaultConnectionId, c.action),
                   ).length;
                   const on = grantedCount > 0;
+                  const id = v.defaultConnectionId;
+                  const surface = selectedSurface(id) ?? v.surfaces?.[0] ?? "cli";
+                  const compatible = available(v, surface);
+                  if (v.requiresMcpTool && !v.capabilities.length)
+                    return (
+                      <div key={v.provider} className="rounded-md border p-4">
+                        <strong>{v.name} · Setup incomplete</strong>
+                        <p>
+                          Connect an account and{" "}
+                          <Link
+                            className="underline"
+                            to="/settings/integrations/$provider"
+                            params={{ provider: v.provider }}
+                          >
+                            review tools
+                          </Link>{" "}
+                          before granting powers.
+                        </p>
+                      </div>
+                    );
+                  const personalAllowed = compatible
+                    .filter((c) => capOn(id, c.action))
+                    .every((c) => supportsPersonal(v, surface, c.action));
+                  const manualSelection =
+                    v.surfaces?.includes("mcp") && !compatible.some((c) => c.access === "read");
                   return (
                     <div
                       key={v.provider}
@@ -842,10 +942,15 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                                 )}
                                 {credentialPosture(v)}
                               </span>
-                              <span className="inline-flex items-center gap-1">
-                                <GlobeIcon className="size-3" />
-                                {v.hosts.join(", ")}
-                              </span>
+                              {!preview.isError &&
+                                preview.data
+                                  ?.find((a) => a.id === v.defaultConnectionId)
+                                  ?.hosts?.map((host) => (
+                                    <span key={host} className="inline-flex items-center gap-1">
+                                      <GlobeIcon className="size-3" />
+                                      {host}
+                                    </span>
+                                  ))}
                             </div>
                           ) : (
                             <div className="truncate text-xs text-muted-foreground">{v.blurb}</div>
@@ -859,41 +964,144 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           >
                             {on ? "Enabled" : "Off"}
                           </Text>
-                          <Switch
-                            checked={on}
-                            aria-label={`Enable ${v.name}`}
-                            onCheckedChange={(c) => (c ? enableProvider(v) : disableProvider(v))}
-                          />
+                          {manualSelection && !on ? (
+                            <span>Choose powers below</span>
+                          ) : (
+                            <Switch
+                              checked={on}
+                              aria-label={`Enable ${v.name}`}
+                              onCheckedChange={(c) => (c ? enableProvider(v) : disableProvider(v))}
+                            />
+                          )}
                         </div>
                       </div>
-                      {on && (
+                      {v.surfaces?.includes("both") && (
+                        <label className="flex items-center justify-between gap-3 border-t px-4 py-2 text-sm">
+                          Surface
+                          <select
+                            aria-label={v.name + " surface"}
+                            className="rounded-md border bg-background px-2 py-1"
+                            value={surface}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              const choices = available(v, next);
+                              const incompatible = integrationGrants.filter(
+                                (g) =>
+                                  g.connectionId === id &&
+                                  !choices.some((c) => c.action === g.operation),
+                              );
+                              if (
+                                userScopedOn(id) &&
+                                choices.some(
+                                  (c) =>
+                                    capOn(id, c.action) && !supportsPersonal(v, next, c.action),
+                                )
+                              ) {
+                                toast.error(
+                                  "Choose an organization account before switching surfaces.",
+                                );
+                                return;
+                              }
+                              if (
+                                incompatible.length &&
+                                !window.confirm(
+                                  "Switch to " +
+                                    next.toUpperCase() +
+                                    " and remove " +
+                                    incompatible.map((g) => g.operation).join(", ") +
+                                    "? Cancel to keep the current powers or choose Both.",
+                                )
+                              )
+                                return;
+                              setSelectedSurfaces((prev) => ({ ...prev, [id]: next }));
+                              setGrants(
+                                integrationGrants
+                                  .filter((g) => !incompatible.includes(g))
+                                  .map((g) =>
+                                    g.connectionId === id ? { ...g, surface: next } : g,
+                                  ),
+                              );
+                            }}
+                          >
+                            <option value="cli">CLI</option>
+                            <option value="mcp">MCP</option>
+                            <option value="both">Both</option>
+                          </select>
+                        </label>
+                      )}
+                      {v.mcpOauth && (
+                        <div className="grid gap-1 px-4 pb-2">
+                          {v.surfaces?.includes("cli") && (
+                            <p className="text-xs">
+                              Organization CLI account ·{" "}
+                              {v.status === "connected" ? "Connected" : "Not connected"}
+                            </p>
+                          )}
+                          {surface !== "cli" && (
+                            <McpReadiness
+                              provider={v.provider}
+                              id={id}
+                              personal={userScopedOn(id)}
+                            />
+                          )}
+                          {surface !== "mcp" && v.status !== "connected" && !userScopedOn(id) && (
+                            <p role="alert">Connect the CLI account or select MCP before launch.</p>
+                          )}
+                        </div>
+                      )}
+                      {missingTool === v && (
+                        <p role="alert" className="px-4 pb-2">
+                          Select at least one MCP power for Both or switch to CLI.
+                        </p>
+                      )}
+                      {(on || manualSelection) && (
                         <div className="border-t">
                           <PowerSelector
-                            view={v}
+                            view={{ ...v, capabilities: compatible }}
                             isOn={(action) => capOn(v.defaultConnectionId, action)}
-                            onToggle={(action, value) =>
-                              toggleCap(v.defaultConnectionId, action, value)
-                            }
+                            onToggle={(action, value) => {
+                              if (
+                                value &&
+                                userScopedOn(id) &&
+                                !supportsPersonal(v, surface, action)
+                              ) {
+                                toast.error(
+                                  "Choose an organization account before adding this power.",
+                                );
+                                return;
+                              }
+                              toggleCap(id, action, value);
+                            }}
                           />
                         </div>
                       )}
-                      {on && v.userCredential && (
+                      {on && (personalAllowed || userScopedOn(id)) && (
                         <div className="flex items-center justify-between gap-3 border-t px-3 py-2">
                           <div className="min-w-0">
                             <Text variant="label" className="text-xs">
-                              Use each member&apos;s personal credential
+                              {v.mcpOauth && surface !== "cli"
+                                ? "MCP account"
+                                : "Use each member’s personal credential"}
                             </Text>
                             <div className="text-xs text-muted-foreground">
-                              Sessions act as the person who starts them; a launch is blocked until
-                              they connect {v.name} under Settings → Credentials. Automations keep
-                              the org credential.
+                              {v.mcpOauth && surface !== "cli"
+                                ? "Members connect under Settings → Credentials. Automations require an organization account."
+                                : "Sessions use the member’s account when connected. Otherwise this integration is omitted. Automations use the organization account."}
                             </div>
                           </div>
-                          <Switch
-                            checked={userScopedOn(v.defaultConnectionId)}
-                            aria-label={`Use personal ${v.name} credentials`}
-                            onCheckedChange={(c) => setUserScoped(v.defaultConnectionId, c)}
-                          />
+                          {v.mcpOauth && surface !== "cli" ? (
+                            <AccountChoice
+                              name={v.name}
+                              personal={userScopedOn(id)}
+                              change={(value) => setUserScoped(id, value)}
+                            />
+                          ) : (
+                            <Switch
+                              checked={userScopedOn(v.defaultConnectionId)}
+                              aria-label={`Use personal ${v.name} credentials`}
+                              onCheckedChange={(c) => setUserScoped(v.defaultConnectionId, c)}
+                            />
+                          )}
                         </div>
                       )}
                     </div>
@@ -943,13 +1151,37 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           {grantedActions.size} granted
                         </Text>
                       </div>
+                      {connector.mcpOauth && grantedActions.size > 0 && (
+                        <div className="grid gap-2 p-3">
+                          <AccountChoice
+                            name={connection.displayName}
+                            personal={userScopedOn(connection.id)}
+                            change={(value) => setUserScoped(connection.id, value)}
+                          />
+                          <McpReadiness
+                            provider={connector.provider}
+                            id={connection.id}
+                            personal={userScopedOn(connection.id)}
+                          />
+                        </div>
+                      )}
                       {!connection.enabled && (
                         <p className="border-t px-3.5 py-2 text-xs text-muted-foreground">
                           This connection is disabled — sessions cannot use these powers. Test and
                           enable it again from{" "}
                           <Link
-                            to="/settings/integrations/$provider/$connectionId/setup"
-                            params={{ provider: connection.provider, connectionId: connection.id }}
+                            {...(connector.mcpOauth
+                              ? {
+                                  to: "/settings/integrations/$provider" as const,
+                                  params: { provider: connection.provider },
+                                }
+                              : {
+                                  to: "/settings/integrations/$provider/$connectionId/setup" as const,
+                                  params: {
+                                    provider: connection.provider,
+                                    connectionId: connection.id,
+                                  },
+                                })}
                             className="underline underline-offset-2"
                           >
                             its setup page
@@ -1000,9 +1232,13 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                 <span className="text-muted-foreground">
                   {networkDefault === "allow"
                     ? "Hosts not matched below remain reachable."
-                    : policy.derivedHosts.length === 0
-                      ? "No powers granted — sessions are fully sandboxed."
-                      : `${policy.derivedHosts.length} host${policy.derivedHosts.length === 1 ? "" : "s"} opened by granted powers.`}
+                    : !policy.hostsKnown
+                      ? preview.isError
+                        ? "Integration hosts unavailable."
+                        : "Checking integration hosts…"
+                      : policy.derivedHosts.length === 0
+                        ? "No hosts added by integration powers."
+                        : `${policy.derivedHosts.length} host${policy.derivedHosts.length === 1 ? "" : "s"} opened by granted powers.`}
                 </span>
               </div>
             </div>
@@ -1136,7 +1372,13 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
         >
           Cancel
         </Button>
-        <Button type="submit" disabled={busy}>
+        {needsOrg && (
+          <p role="alert" className="text-sm">
+            Programmatic profiles require organization MCP accounts. Change the account in
+            Integrations.
+          </p>
+        )}
+        <Button type="submit" disabled={busy || !!missingTool || needsOrg}>
           <CheckIcon className="size-4" />
           {mode === "edit" ? "Save changes" : "Create profile"}
         </Button>
@@ -1631,5 +1873,27 @@ function Advanced({
         </div>
       </div>
     </div>
+  );
+}
+
+function AccountChoice({
+  name,
+  personal,
+  change,
+}: {
+  name: string;
+  personal: boolean;
+  change: (value: boolean) => void;
+}) {
+  return (
+    <select
+      aria-label={name + " MCP account"}
+      className="rounded border p-2 text-sm"
+      value={personal ? "user" : "org"}
+      onChange={(e) => change(e.target.value === "user")}
+    >
+      <option value="org">Organization · sessions and automations</option>
+      <option value="user">Personal · sessions only</option>
+    </select>
   );
 }

@@ -167,12 +167,12 @@ export interface ParsedCapability {
  * sealed fields), `inject` (an org secret or a brokered OAuth token is put into
  * a header), or `federated` (the deployment signs an identity token and the
  * provider exchanges it for an access token; no secret is stored). */
-export type CredentialSource = "mint" | "inject" | "federated";
+export type CredentialSource = "none" | "mint" | "inject" | "federated";
 
 /** Narrow the wire's free-form credential source. An unknown value reads as
  * `inject`, the source of every connector that predates the field. */
 export function asCredentialSource(value: string | undefined): CredentialSource {
-  return value === "mint" || value === "federated" ? value : "inject";
+  return value === "none" || value === "mint" || value === "federated" ? value : "inject";
 }
 
 /** One injected header (ADR 0058: a connector may inject several, e.g.
@@ -474,7 +474,14 @@ interface RawOp {
   grants?: string[];
   /** Either an HTTP match (`method`/`path`) or a GraphQL match (`operation`/`field`),
    * ADR 0059. Access derives from the method for REST, the operation for GraphQL. */
-  match?: { method?: string; path?: string; operation?: string; field?: string };
+  match?: {
+    mcpTool?: string;
+    access?: Access;
+    method?: string;
+    path?: string;
+    operation?: string;
+    field?: string;
+  };
   asset?: { kind?: string };
 }
 
@@ -553,7 +560,9 @@ export function parseConnectorConfig(configJson: string, provider: string): Pars
       ? op.match.operation === "query"
         ? "read"
         : "write"
-      : accessOf(op.match?.method);
+      : op.match?.mcpTool
+        ? (op.match.access ?? "write")
+        : accessOf(op.match?.method);
     for (const action of op.grants ?? []) {
       if (seen.has(action)) {
         if (op.asset?.kind) {
@@ -652,6 +661,7 @@ export function credentialActions(input: {
   status: "connected" | "available" | "needs_reconnect";
 }): { reconnect: boolean; replace: boolean } {
   switch (input.credentialSource) {
+    case "none":
     case "federated":
       return { reconnect: false, replace: false };
     case "mint":

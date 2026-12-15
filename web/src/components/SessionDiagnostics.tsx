@@ -22,6 +22,24 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { CheckpointSummary, IndexedEvent, Session, SessionState } from "../lib/types";
 
+type McpIntegration = import("../gen/engram/app/v1/task_pb").McpIntegration;
+
+export function mcpSummary({
+  credentialScope,
+  method,
+  powers,
+}: Pick<McpIntegration, "credentialScope" | "method" | "powers">) {
+  const owner =
+    credentialScope === "user" ? "Personal" : credentialScope === "org" ? "Organization" : "";
+  const auth =
+    method === "client_credentials"
+      ? "Client credentials"
+      : method === "authorization_code"
+        ? "OAuth"
+        : "";
+  return [owner, auth, powers.join(", ")].filter(Boolean).join(" · ");
+}
+
 // The session's operator/forensic surface, kept OUT of the developer's way.
 // A standing right rail spent the work surface's width, all session, on data
 // the 90%-case developer never reads (the recovery ladder, admin live-ops). It
@@ -135,10 +153,12 @@ function SectionLabel({ children }: { children: ReactNode }) {
 }
 
 export function DiagnosticsPanel({
+  mcpIntegrations,
   session,
   sessionId,
   events,
 }: {
+  mcpIntegrations?: McpIntegration[];
   session: Session | undefined;
   sessionId: string;
   events: IndexedEvent[];
@@ -159,6 +179,18 @@ export function DiagnosticsPanel({
       </div>
 
       <TabsContent value="overview" className="min-h-0 space-y-6 overflow-y-auto px-4 py-5">
+        {!!mcpIntegrations?.length && (
+          <section>
+            <SectionLabel>MCP integrations</SectionLabel>
+            {mcpIntegrations.map((server) => (
+              <MetricRow
+                key={server.name}
+                label={server.connectionName || server.name}
+                value={mcpSummary(server)}
+              />
+            ))}
+          </section>
+        )}
         {/* "Show the receipts": the durability detail, in-context beside the
             session it describes. Durability is keyed by id, so it renders even
             before the session row resolves. */}

@@ -1,3 +1,5 @@
+import { EditConnector } from "./CustomConnectorModal";
+import { ManagedDiscovery } from "./ManagedDiscovery";
 /**
  * IntegrationDetail — per-provider manage page (/settings/integrations/$provider).
  * Credential posture + Replace + Test, the identity provider values of a
@@ -6,6 +8,7 @@
  * (custom only) a remove control.
  */
 
+import { McpAccount } from "./McpAccount";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { toast } from "sonner";
@@ -48,12 +51,14 @@ import { ConnectorSettingsFields, settingValue, settingsValid } from "./Connecto
 import { OidcFederationSetupCard } from "./OidcFederationSetupCard";
 import { ProviderTile } from "./ProviderTile";
 import { AccessTag, HostChip, StatusDot } from "./chips";
+import { ConnectSheet } from "./ConnectSheet";
 import { ReplaceCredentialSheet } from "./ReplaceCredentialSheet";
 import { NamedConnectionsPanel } from "./NamedConnectionsPanel";
 import { useConnectorViews, type ConnectorView } from "./useConnectorViews";
 
 export function IntegrationDetail() {
   const { provider } = useParams({ strict: false }) as { provider?: string };
+  const connectors = useConnectors();
   const { views, isLoading } = useConnectorViews();
   const view = views.find((v) => v.provider === provider);
 
@@ -76,7 +81,7 @@ export function IntegrationDetail() {
     return (
       <div className="mx-auto max-w-3xl">
         <BackLink />
-        <EmptyState className="mt-4">No connector "{provider}".</EmptyState>
+        <EmptyState className="mt-4">No integration "{provider}".</EmptyState>
       </div>
     );
   }
@@ -86,7 +91,20 @@ export function IntegrationDetail() {
     return (
       <div className="mx-auto flex max-w-3xl flex-col gap-4">
         <BackLink />
-        <NamedConnectionsPanel view={view} />
+        {!view.builtin && (
+          <EditConnector
+            usedBy={view.usedBy}
+            configJson={
+              connectors.data?.connectors.find((row) => row.provider === provider)?.configJson
+            }
+          />
+        )}
+        <NamedConnectionsPanel
+          view={view}
+          configJson={
+            connectors.data?.connectors.find((row) => row.provider === provider)?.configJson
+          }
+        />
       </div>
     );
   }
@@ -111,6 +129,7 @@ function DetailBody({ view }: { view: ConnectorView }) {
   const del = useDeleteConnector();
   const test = useTestConnector();
   const grant = useGrantClientCredentials();
+  const [connecting, setConnecting] = useState(false);
   const [replacing, setReplacing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [testState, setTestState] = useState<"idle" | "ok" | "fail">("idle");
@@ -205,7 +224,12 @@ function DetailBody({ view }: { view: ConnectorView }) {
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2.5">
               <h1 className="text-2xl font-semibold">{view.name}</h1>
-              {view.status === "connected" && <StatusDot tone="nominal" label="connected" />}
+              {!view.mcpOauth && view.status === "connected" && (
+                <StatusDot
+                  tone="nominal"
+                  label={view.credentialSource === "none" ? "configured" : "connected"}
+                />
+              )}
               {view.status === "needs_reconnect" && (
                 <StatusDot tone="caution" label="reconnect required" />
               )}
@@ -232,7 +256,13 @@ function DetailBody({ view }: { view: ConnectorView }) {
             ) : (
               <>
                 <ZapIcon className="size-3.5" />
-                Test
+                {view.mcpOauth
+                  ? view.surfaces?.includes("cli")
+                    ? "Test CLI"
+                    : "Test metadata"
+                  : view.credentialSource === "none"
+                    ? "Check settings"
+                    : "Test"}
               </>
             )}
           </Button>
@@ -255,7 +285,26 @@ function DetailBody({ view }: { view: ConnectorView }) {
         )}
       </div>
 
+      {!view.builtin && <EditConnector usedBy={view.usedBy} configJson={row?.configJson} />}
       {/* credential */}
+      {view.mcpOauth && (
+        <McpAccount
+          profiles={view.usedByProfiles.map((p) => p.name)}
+          id={view.defaultConnectionId}
+          name={view.name}
+        />
+      )}
+      {!view.builtin && row && JSON.parse(row.configJson).mcp?.transport === "http" && (
+        <ManagedDiscovery
+          missingCredential={
+            !view.mcpOauth && view.credentialSource === "inject" && view.status !== "connected"
+          }
+          defaultId={view.defaultConnectionId}
+          key={row.configJson}
+          provider={view.provider}
+          configJson={row.configJson}
+        />
+      )}
       <div className="rounded-lg border bg-card p-4">
         <div className="flex items-start gap-3">
           {view.credentialSource === "inject" ? (
@@ -269,7 +318,13 @@ function DetailBody({ view }: { view: ConnectorView }) {
                 ? "Minted per session"
                 : view.credentialSource === "federated"
                   ? "Federated identity"
-                  : "Brokered credential"}
+                  : view.credentialSource === "none"
+                    ? view.mcpOauth
+                      ? "MCP OAuth"
+                      : "No credentials required"
+                    : view.mcpOauth
+                      ? "CLI authentication"
+                      : "Organization credential"}
             </div>
             {view.credentialSource === "federated" ? (
               <div className="mt-1.5 flex flex-col gap-0.5 text-xs text-muted-foreground">
@@ -307,31 +362,37 @@ function DetailBody({ view }: { view: ConnectorView }) {
                   <div key={inj.header}>
                     {inj.secretRef
                       ? `org secret · ${inj.secretRef} · `
-                      : "server-brokered OAuth token · "}
+                      : "OAuth token managed by the host · "}
                     header {inj.header}: {inj.template}
                   </div>
                 ))}
                 {brokeredOauth && (
                   <div className="mt-1.5 font-sans text-xs text-muted-foreground">
-                    Held server-side after consent, so it can't be pasted. Reconnect runs a fresh
-                    authorization — which also re-provisions whatever the provider creates at
-                    install time, such as webhooks.
+                    {view.status === "available"
+                      ? "Connect to authorize access. The host stores the token after consent."
+                      : "The host stores the token. Reconnect to authorize access again."}
                   </div>
                 )}
               </div>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {actions.reconnect && (
-              <Button variant="ghost" size="sm" onClick={reconnect}>
-                <RotateCcwIcon className="size-3.5" />
-                Reconnect
+            {actions.reconnect && view.status === "available" ? (
+              <Button variant="outline" size="sm" onClick={() => setConnecting(true)}>
+                {view.mcpOauth ? "Set up CLI" : "Connect"}
               </Button>
+            ) : (
+              actions.reconnect && (
+                <Button variant="ghost" size="sm" onClick={reconnect}>
+                  <RotateCcwIcon className="size-3.5" />
+                  Reconnect
+                </Button>
+              )
             )}
             {actions.replace && (
               <Button variant="ghost" size="sm" onClick={() => setReplacing(true)}>
                 <RotateCcwIcon className="size-3.5" />
-                Replace
+                {view.status === "connected" ? "Replace" : "Add credential"}
               </Button>
             )}
           </div>
@@ -457,8 +518,8 @@ function DetailBody({ view }: { view: ConnectorView }) {
                 {view.usedBy > 0
                   ? `${view.usedBy} profile(s) grant ${view.provider} powers — they'll stop unlocking on the next session.`
                   : federated
-                    ? "Remove this connector?"
-                    : "Remove this connector? The stored credential is kept."}
+                    ? "Remove this integration?"
+                    : "Remove this integration? The stored credential is kept."}
               </span>
               <Button variant="ghost" size="sm" onClick={() => setConfirmRemove(false)}>
                 Cancel
@@ -481,6 +542,13 @@ function DetailBody({ view }: { view: ConnectorView }) {
         </div>
       )}
 
+      {connecting && (
+        <ConnectSheet
+          view={view}
+          onClose={() => setConnecting(false)}
+          onConnected={() => setConnecting(false)}
+        />
+      )}
       {replacing && (
         <ReplaceCredentialSheet
           view={view}
@@ -571,7 +639,7 @@ function ConnectorSettingsCard({
   );
 }
 
-/** Representative in-session events derived from the connector's powers. */
+/** Representative in-session events derived from the integration's powers. */
 function sampleEvents(view: ConnectorView): SampleEvent[] {
   const out: SampleEvent[] = [];
   const writeAssets = view.capabilities.filter((c) => c.access === "write" && c.asset).slice(0, 2);

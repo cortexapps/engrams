@@ -1,5 +1,6 @@
 /** The internal credential broker: a host asks it for the token of a session's connection. */
 
+import { makeBindingStore } from "../db/integration-bindings.ts";
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
@@ -154,6 +155,16 @@ export function makeConnectionCredentialBrokerRoute(deps: {
       if (key.startsWith(`${sessionId}:`)) cache.delete(key);
     }
   }
+
+  app.post("/internal/v1/integrations/credentials/authorize", async (c) => {
+    if (!bearerMatches(c.req.header("authorization"), bearer)) return c.body(null, 401);
+    const body = await c.req.json().catch(() => null);
+    if (typeof body?.provider !== "string" || typeof body.revision !== "string")
+      return c.body(null, 400);
+    if (!(await makeBindingStore(db).eligibleRevision(body.provider, body.revision)))
+      return c.body(null, 403);
+    return c.body(null, 204);
+  });
 
   app.post("/internal/v1/integrations/credentials/mint", async (c) => {
     if (!bearerMatches(c.req.header("authorization"), bearer)) {

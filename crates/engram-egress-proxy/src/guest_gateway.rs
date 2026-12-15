@@ -665,6 +665,7 @@ mod tests {
         let registry = Registry::new();
         let guest_ip = "10.200.0.2".parse().unwrap();
         let state = |guest_services| SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip,
@@ -692,6 +693,7 @@ mod tests {
     async fn socket_endpoint_returns_only_the_placeholder_to_an_enabled_session() {
         let registry = Arc::new(Registry::new());
         registry.register(SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: std::net::Ipv4Addr::LOCALHOST,
@@ -736,6 +738,7 @@ mod tests {
 
         let registry = Arc::new(Registry::new());
         registry.register(SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: std::net::Ipv4Addr::LOCALHOST,
@@ -799,6 +802,7 @@ mod tests {
     async fn connect_preserves_bytes_coalesced_after_the_request_header() {
         let registry = Arc::new(Registry::new());
         registry.register(SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: std::net::Ipv4Addr::LOCALHOST,
@@ -854,6 +858,7 @@ mod tests {
     async fn tunnel_connect_failure_returns_an_actionable_bad_gateway() {
         let registry = Arc::new(Registry::new());
         registry.register(SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: std::net::Ipv4Addr::LOCALHOST,
@@ -941,6 +946,7 @@ mod tests {
         use engram_core::types::integration::CredentialMintSource;
 
         let session = SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: std::net::Ipv4Addr::LOCALHOST,
@@ -984,6 +990,7 @@ mod tests {
 
         let registry = Arc::new(Registry::new());
         registry.register(SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: std::net::Ipv4Addr::LOCALHOST,

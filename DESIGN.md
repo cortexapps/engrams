@@ -697,6 +697,38 @@ Versioning: TODO. Two consumers exist now (the agentd vsock proto + the Phase 3 
 
 ---
 
+### MCP integrations
+
+The orchestrator resolves each connection once. Its selected surface, powers,
+settings and owner determine the egress rules and harness configuration. It freezes
+the server descriptors, bundles and egress policy in the task launch policy.
+The harness receives only public settings and placeholder credentials.
+Claude and Codex start stdio programs directly. Native tool visibility for
+a local program is a model guardrail. The proxy controls its outbound HTTPS.
+
+For remote servers the host authorizes the endpoint and JSON-RPC tool before
+it injects headers. Public servers use credential-free gates. A list response
+can only advertise tools that the policy permits. A direct call has the same
+access check. The coordinator resolves credentials for session egress and
+for bounded administrator discovery. The guest never runs that discovery
+with integration credentials.
+
+A native HTTP MCP account belongs to one connection and one owner.
+Interactive members can select their own account. Unattended runs require
+an organization account. An administrator can authorize a dedicated user
+for shared use or provision a machine client if the issuer permits it.
+Both grant types can use a confidential client. The grant type determines
+whether renewal uses a refresh token or repeats the client credentials grant.
+
+The orchestrator stores account revisions and short-lived consent state.
+The coordinator seals the verifier and tokens. The launch snapshot pins
+the account revision and the published powers. A child checks the original
+account before using that snapshot. Hosts renew access through the coordinator.
+The coordinator checks the active revision, connection and account owner
+with the orchestrator before it issues or renews access.
+A host lease lasts at most five minutes and cannot exceed the token lifetime.
+A restored VM registers the policy again even when it has no harness.
+
 ## Database schema (Postgres)
 
 The authoritative schema lives in `deploy/migrations/*.sql` — currently 17 sequential migrations applied by `sqlx::migrate!()` at coordinator startup. The original founding-design sketch reproduced here drifted heavily as the system grew (`messages` was replaced by `session_events`; `enabled_images`, `harness_packs`, `registry_credentials`, and `session_secrets` were added in Phase 5; the snapshot row gained the sealed-blob-ref quartet `(wrapped_dek, nonce, ciphertext, key_id)` in ADR 0005); rather than restate it in two places, treat the migrations directory as the source of truth.

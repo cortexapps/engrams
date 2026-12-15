@@ -363,7 +363,7 @@ fn derive_pkce_verifier(client_secret: &str, flow_id: uuid::Uuid) -> String {
     base64url(&mac.finalize().into_bytes())
 }
 
-fn pkce_challenge(verifier: &str) -> String {
+pub(super) fn pkce_challenge(verifier: &str) -> String {
     base64url(&Sha256::digest(verifier.as_bytes()))
 }
 
@@ -580,6 +580,7 @@ impl OAuthManager {
             .refresh_token
             .as_ref()
             .map(|_| ConnectorOAuthRefreshSpec {
+                native: None,
                 token_url: spec.token_url.clone(),
                 client_id_ref: spec.client_id_ref.clone(),
                 client_secret_ref: spec.client_secret_ref.clone(),

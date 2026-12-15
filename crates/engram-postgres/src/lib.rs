@@ -1969,6 +1969,7 @@ impl MetadataStore for PostgresStore {
                 version=version+1
             WHERE subject_kind=$1 AND subject_id=$2 AND provider=$3
               AND version=$5 AND revoked_at IS NULL
+              AND (subject_kind <> 'mcp' OR refresh_claim_until IS NULL OR refresh_claim_until < $4)
             RETURNING *
             "#,
         )
@@ -2221,6 +2222,7 @@ impl MetadataStore for PostgresStore {
         now: chrono::DateTime<chrono::Utc>,
         due_before: chrono::DateTime<chrono::Utc>,
         limit: i64,
+        after: Option<&engram_core::types::oauth::OAuthRefreshCursor>,
     ) -> Result<Vec<engram_core::types::oauth::SealedOAuthCredential>, MetaError> {
         sqlx::query(
             r#"
@@ -2229,6 +2231,7 @@ impl MetadataStore for PostgresStore {
               AND expires_at IS NOT NULL AND expires_at <= $2
               AND revoked_at IS NULL AND broken_at IS NULL
               AND (refresh_claim_until IS NULL OR refresh_claim_until < $3)
+            AND ($5::timestamptz IS NULL OR (expires_at, subject_id, provider) > ($5, $6, $7))
             ORDER BY expires_at ASC, subject_id, provider
             LIMIT $4
             "#,
@@ -2237,6 +2240,9 @@ impl MetadataStore for PostgresStore {
         .bind(due_before)
         .bind(now)
         .bind(limit)
+        .bind(after.map(|c| c.expires_at))
+        .bind(after.map(|c| &c.subject_id))
+        .bind(after.map(|c| &c.provider))
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?
@@ -2248,6 +2254,7 @@ impl MetadataStore for PostgresStore {
     async fn claim_oauth_refresh(
         &self,
         key: &engram_core::types::oauth::OAuthCredentialKey,
+        expected_version: i64,
         now: chrono::DateTime<chrono::Utc>,
         until: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, MetaError> {
@@ -2255,7 +2262,7 @@ impl MetadataStore for PostgresStore {
             r#"
             UPDATE oauth_credentials SET refresh_claim_until = $5
             WHERE subject_kind=$1 AND subject_id=$2 AND provider=$3
-              AND revoked_at IS NULL AND broken_at IS NULL
+              AND version=$6 AND revoked_at IS NULL AND broken_at IS NULL
               AND (refresh_claim_until IS NULL OR refresh_claim_until < $4)
             "#,
         )
@@ -2264,10 +2271,34 @@ impl MetadataStore for PostgresStore {
         .bind(&key.provider)
         .bind(now)
         .bind(until)
+        .bind(expected_version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
         Ok(updated.rows_affected() == 1)
+    }
+
+    /// Only the holder of this version and claim deadline may release it.
+    async fn release_oauth_refresh(
+        &self,
+        key: &engram_core::types::oauth::OAuthCredentialKey,
+        version: i64,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, MetaError> {
+        let result = sqlx::query(
+            "UPDATE oauth_credentials SET refresh_claim_until = NULL
+             WHERE subject_kind=$1 AND subject_id=$2 AND provider=$3
+             AND version=$4 AND refresh_claim_until=$5",
+        )
+        .bind(key.subject_kind.as_str())
+        .bind(&key.subject_id)
+        .bind(&key.provider)
+        .bind(version)
+        .bind(until)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn mark_oauth_credential_broken(

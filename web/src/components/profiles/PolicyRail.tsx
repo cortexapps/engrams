@@ -65,8 +65,10 @@ export function PolicyRail({
           )}
         </Row>
 
-        <Row label={`Can reach · ${policy.reachable.length}`}>
-          {policy.reachable.length === 0 ? (
+        <Row label={policy.hostsKnown ? `Can reach · ${policy.reachable.length}` : "Can reach"}>
+          {!policy.hostsKnown ? (
+            <Muted>Integration hosts not confirmed.</Muted>
+          ) : policy.reachable.length === 0 ? (
             <span className="inline-flex items-center gap-1.5 text-xs text-instrument-nominal">
               <LockIcon className="size-3.5" />
               Fully sandboxed

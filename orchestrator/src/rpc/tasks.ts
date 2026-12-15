@@ -54,7 +54,7 @@ import type { ConnectRouter } from "@connectrpc/connect";
 import { subject } from "@casl/ability";
 import { and, eq, exists, ilike, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 
-import { TaskSchema, TaskService } from "../gen/engram/app/v1/task_pb.ts";
+import { TaskSchema, TaskSessionRefSchema, TaskService } from "../gen/engram/app/v1/task_pb.ts";
 import type { Task, TaskSessionRef } from "../gen/engram/app/v1/task_pb.ts";
 import type { Session } from "../gen/engram/app/v1/session_pb.ts";
 
@@ -255,6 +255,7 @@ export function effectiveTitle(
 /** One `task_session` row, as the read paths carry it. `createdAt` is the
  *  tiebreak that makes the primary choice stable across requests. */
 interface SessionRef {
+  integrationConnections?: typeof taskSessionTable.$inferSelect.integrationConnections;
   sessionId: string;
   role: string | null;
   profileId: string | null;
@@ -385,12 +386,25 @@ function buildTask(
   const sessions: TaskSessionRef[] = ordered.map((ref) => {
     const liveSession = sessionMap.get(ref.sessionId);
     const snap = ref.profileId != null ? profileMap.get(ref.profileId) : undefined;
-    return {
+    return create(TaskSessionRefSchema, {
       sessionId: ref.sessionId,
+      mcpIntegrations: (ref.integrationConnections ?? []).flatMap((c) =>
+        c.mcpPowers?.length
+          ? [
+              {
+                name: c.provider,
+                powers: c.mcpPowers,
+                connectionName: c.displayName,
+                credentialScope: c.mcpBinding?.ownerKind ?? "",
+                method: c.mcpBinding?.method ?? "",
+              },
+            ]
+          : [],
+      ),
       ...(ref.role != null ? { role: ref.role } : {}),
       ...(liveSession != null ? { session: liveSession } : {}),
       ...(snap != null ? { profile: snap } : {}),
-    } as TaskSessionRef;
+    });
   });
 
   return create(TaskSchema, {
@@ -480,7 +494,7 @@ function buildUnattributedTask(sess: Session): Task {
     type: "chat",
     status,
     sourceJson: "{}",
-    sessions: [{ sessionId: sess.id, role: "primary", session: sess } as TaskSessionRef],
+    sessions: [create(TaskSessionRefSchema, { sessionId: sess.id, role: "primary", session: sess })],
     createdAt: sess.createdAt,
   } as Task;
 }
@@ -844,6 +858,7 @@ export function registerTasks(router: ConnectRouter, deps?: TaskDeps): void {
           // harness token — compile the org-credential path (ADR 0063 B4)
           // even though the task type is "chat".
           ownerIsServiceAccount: user.serviceAccount,
+          execution: user.execution,
           ownerIsAdmin: user.role === "admin",
           profileId: req.profileId,
           title: req.title ?? null,
@@ -965,6 +980,7 @@ export function registerTasks(router: ConnectRouter, deps?: TaskDeps): void {
       for (const ref of sessionRefRows) {
         const existing = refsByTaskId.get(ref.taskId) ?? [];
         existing.push({
+          integrationConnections: ref.integrationConnections,
           sessionId: ref.sessionId,
           role: ref.role,
           profileId: ref.profileId,

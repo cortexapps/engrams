@@ -22,7 +22,7 @@ echo "(auth is brokered by the platform — no tokens to paste or set):"
 echo
 
 if command -v jq >/dev/null 2>&1; then
-    printf '%s' "$val" | jq -r '.[] | "• \(.displayName) — commands: \(.bins | join(", "))\n\(.doc)\n"'
+    printf '%s' "$val" | jq -r '.[] | "• \(.displayName) — commands: \(.bins | join(", "))\n\(.doc)\n" + (if .mcpServer then "MCP server: \(.mcpServer). \(.mcpDoc // "")\n" else "" end)'
 elif command -v python3 >/dev/null 2>&1; then
     printf '%s' "$val" | python3 -c '
 import sys, json
@@ -31,6 +31,8 @@ for e in json.load(sys.stdin):
     doc = e.get("doc")
     if doc:
         print(doc)
+    if e.get("mcpServer"):
+        print("MCP server: %s. %s" % (e["mcpServer"], e.get("mcpDoc", "")))
     print()
 '
 else

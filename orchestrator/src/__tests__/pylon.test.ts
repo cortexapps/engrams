@@ -1,8 +1,8 @@
+import { policyFor } from "./projections.ts";
 import { expect, test } from "bun:test";
 import {
   buildProviderCatalog,
   compileCliIntegrations,
-  compileIntegrationPolicy,
   connectorRegistry,
   INTEGRATIONS_CLI_BUNDLE,
   validateSettingValue,
@@ -32,7 +32,7 @@ test("Pylon exposes only the selected region to the CLI and proxy", () => {
     expect(cli.dummyEnv.PYLON_API_TOKEN).toBe("x-engrams-managed");
     expect(cli.enabled[0]?.bins).toEqual(["pylon"]);
     expect(cli.bundles).toContain(INTEGRATIONS_CLI_BUNDLE);
-    const policy = compileIntegrationPolicy([{
+    const policy = policyFor([{
       provider: "pylon", connectionId: "default-pylon", operation: "issues:read",
       resourceConstraints: [], settings,
     }], registry);
@@ -59,7 +59,7 @@ test("Pylon keeps searches read-only and separates internal notes from customer 
   // A combined grant must not apply one route's method to another path.
   for (let mask = 0; mask < 2 ** grants.length; mask++) {
     const selected = grants.filter((_, bit) => mask & (1 << bit));
-    const policy = compileIntegrationPolicy(selected.map(([operation]) => ({
+    const policy = policyFor(selected.map(([operation]) => ({
       provider: "pylon", connectionId: "default-pylon", operation, resourceConstraints: [],
     })), registry);
     const actual = policy.injects.flatMap((inject) =>

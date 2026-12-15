@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { durabilitySummary } from "./SessionDiagnostics";
+import { durabilitySummary, mcpSummary } from "./SessionDiagnostics";
 import type { CheckpointSummary } from "../lib/types";
 
 // The durability telltale's honest-state contract: it reassures when there's
@@ -51,4 +51,15 @@ describe("durabilitySummary", () => {
     expect(durabilitySummary("pending", [])).toBeNull();
     expect(durabilitySummary("created", [])).toBeNull();
   });
+});
+
+it("keeps account ownership separate from the authentication method", () => {
+  const summary = (credentialScope: string, method: string) =>
+    mcpSummary({ credentialScope, method, powers: ["issues:read"] });
+  expect(summary("user", "authorization_code")).toBe("Personal · OAuth · issues:read");
+  expect(summary("org", "authorization_code")).toBe("Organization · OAuth · issues:read");
+  expect(summary("org", "client_credentials")).toBe(
+    "Organization · Client credentials · issues:read",
+  );
+  expect(summary("", "")).toBe("issues:read");
 });

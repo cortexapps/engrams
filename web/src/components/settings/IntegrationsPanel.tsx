@@ -57,8 +57,10 @@ export function IntegrationsPanel() {
     Number(b.featured === true) - Number(a.featured === true);
   // needs_reconnect is a CONFIGURED connector whose refresh was terminally
   // rejected — it belongs with the connected group, flagged for action.
-  const connected = shown.filter((v) => v.status !== "available").sort(featuredFirst);
-  const available = shown.filter((v) => v.status === "available").sort(featuredFirst);
+  const accounts = shown.filter((v) => v.mcpOauth).sort(featuredFirst);
+  const other = shown.filter((v) => !v.mcpOauth);
+  const connected = other.filter((v) => v.status !== "available").sort(featuredFirst);
+  const available = other.filter((v) => v.status === "available").sort(featuredFirst);
   const connectView = connect ? views.find((v) => v.provider === connect) : undefined;
 
   return (
@@ -68,7 +70,7 @@ export function IntegrationsPanel() {
         actions={
           <Button variant="outline" size="sm" onClick={() => setCustom(true)}>
             <PlusIcon className="size-3.5" />
-            Custom connector
+            Custom integration
           </Button>
         }
       />
@@ -94,8 +96,15 @@ export function IntegrationsPanel() {
         <SkeletonRows rows={3} />
       ) : (
         <>
+          {accounts.length > 0 && (
+            <Section label="MCP accounts" count={accounts.length}>
+              {accounts.map((v) => (
+                <ProviderCard key={v.provider} view={v} onConnect={setConnect} />
+              ))}
+            </Section>
+          )}
           {connected.length > 0 && (
-            <Section label="Connected" count={connected.length}>
+            <Section label="Configured" count={connected.length}>
               {connected.map((v) => (
                 <ProviderCard key={v.provider} view={v} onConnect={setConnect} />
               ))}

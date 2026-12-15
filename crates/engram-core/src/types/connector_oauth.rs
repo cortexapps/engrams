@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 /// Current bundle schema version. Parsing rejects bundles from the future;
 /// unknown fields inside a known version are tolerated.
 pub const CONNECTOR_OAUTH_BUNDLE_VERSION: u32 = 1;
+/// Only resource-bound credentials require a reader that sends resource indicators.
+pub const RESOURCE_OAUTH_BUNDLE_VERSION: u32 = 2;
 
 /// How the token request is encoded. RFC 6749 says a form; some providers
 /// (Vanta) take a JSON object instead.
@@ -42,6 +44,8 @@ impl TokenRequestBody {
 /// whose access tokens do not expire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorOAuthRefreshSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<ResourceClient>,
     pub token_url: String,
     /// Org-secret refs for the BYO app's client credentials. Empty for JWT-bearer grants.
     pub client_id_ref: String,
@@ -106,10 +110,10 @@ impl ConnectorOAuthBundle {
         }
         let probe: VersionProbe =
             serde_json::from_slice(bytes).map_err(|e| format!("bundle version probe: {e}"))?;
-        if probe.v > CONNECTOR_OAUTH_BUNDLE_VERSION {
+        if probe.v > RESOURCE_OAUTH_BUNDLE_VERSION {
             return Err(format!(
                 "connector OAuth bundle version {} is newer than supported {}",
-                probe.v, CONNECTOR_OAUTH_BUNDLE_VERSION
+                probe.v, RESOURCE_OAUTH_BUNDLE_VERSION
             ));
         }
         serde_json::from_slice(bytes).map_err(|e| format!("connector OAuth bundle: {e}"))
@@ -168,6 +172,7 @@ mod tests {
                     .with_timezone(&Utc),
             ),
             refresh: Some(ConnectorOAuthRefreshSpec {
+                native: None,
                 token_url: "https://api.linear.app/oauth/token".into(),
                 client_id_ref: "linear.client_id".into(),
                 client_secret_ref: "linear.client_secret".into(),
@@ -225,6 +230,7 @@ mod tests {
             kind: ConnectorOAuthKind::Oauth2ClientCredentials,
             refresh_token: None,
             refresh: Some(ConnectorOAuthRefreshSpec {
+                native: None,
                 token_url: "https://api.vanta.com/oauth/token".into(),
                 client_id_ref: "vanta.client_id".into(),
                 client_secret_ref: "vanta.client_secret".into(),
@@ -274,7 +280,7 @@ mod tests {
     #[test]
     fn rejects_future_version() {
         let mut value = serde_json::to_value(bundle()).unwrap();
-        value["v"] = serde_json::json!(CONNECTOR_OAUTH_BUNDLE_VERSION + 1);
+        value["v"] = serde_json::json!(RESOURCE_OAUTH_BUNDLE_VERSION + 1);
         let err =
             ConnectorOAuthBundle::from_json(&serde_json::to_vec(&value).unwrap()).unwrap_err();
         assert!(err.contains("newer than supported"), "{err}");
@@ -309,4 +315,24 @@ mod tests {
         assert_eq!(normalize_scope(Some(&serde_json::json!(42)), ","), None);
         assert_eq!(normalize_scope(None, ","), None);
     }
+}
+
+/// An OAuth client bound to one protected resource.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceClient {
+    pub endpoint: String,
+    pub client_id: String,
+    pub resource: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revocation_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ResourceAuthentication>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceAuthentication {
+    Basic { secret_ref: String },
+    Post { secret_ref: String },
+    Assertion { secret_ref: String, key_id: String },
 }

@@ -1,11 +1,3 @@
-/**
- * Client-side mirror of the orchestrator's `compileIntegrationPolicy`: given a
- * profile draft's capabilities + network + secrets and the connector catalog,
- * derive what a session actually gets — providers used, reachable hosts,
- * credentials, and read/write counts. Powers the Session-policy rail (profile
- * editor) and the Launch "this session will be able to" receipt.
- */
-
 import type {
   ConnectorCapabilityView,
   ConnectorView,
@@ -25,7 +17,8 @@ export interface DerivedCredential {
 
 export interface DerivedPolicy {
   providers: DerivedProvider[];
-  /** Hosts opened by the granted powers (their connectors' hosts). */
+  /** A missing preview must never imply that the network is closed. */
+  hostsKnown: boolean;
   derivedHosts: string[];
   extraHosts: string[];
   extraPatterns: string[];
@@ -40,6 +33,7 @@ export interface DerivedPolicy {
 }
 
 export interface ProfileDraftPolicy {
+  destinations?: readonly { hosts?: string[] }[];
   capabilities: string[];
   network: { default: "deny" | "allow"; allowHosts: string[]; allowHostPatterns: string[] };
   secrets: { ref: string; envVar: string; mode: "broker" | "literal" }[];
@@ -59,6 +53,7 @@ export interface HarnessEgressView {
   allowHostPatterns: string[];
 }
 
+/** Combine selected integration destinations with profile and harness networking. */
 export function derivePolicy(
   draft: ProfileDraftPolicy,
   views: ConnectorView[],
@@ -80,7 +75,8 @@ export function derivePolicy(
   }
 
   const providers = [...used.values()];
-  const derivedHosts = [...new Set(providers.flatMap((p) => p.view.hosts))];
+  const hostsKnown = draft.destinations?.every((a) => a.hosts !== undefined) ?? false;
+  const derivedHosts = [...new Set(draft.destinations?.flatMap((a) => a.hosts ?? []) ?? [])];
   const extraHosts = draft.network.allowHosts;
   const extraPatterns = draft.network.allowHostPatterns;
   // Mirror of the coordinator's merge_harness_egress: on a deny-default
@@ -91,8 +87,10 @@ export function derivePolicy(
       ? [...harnessEgress.allowHosts, ...harnessEgress.allowHostPatterns]
       : [];
 
-  const credentials: DerivedCredential[] = providers.map((p): DerivedCredential => {
+  const credentials: DerivedCredential[] = providers.flatMap((p): DerivedCredential | [] => {
     switch (p.view.credentialSource) {
+      case "none":
+        return [];
       case "mint":
         return {
           provider: p.view.provider,
@@ -128,6 +126,7 @@ export function derivePolicy(
 
   return {
     providers,
+    hostsKnown,
     derivedHosts,
     extraHosts,
     extraPatterns,

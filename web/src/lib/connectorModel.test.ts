@@ -685,3 +685,18 @@ describe("named connection config", () => {
     expect(connectionAlias("")).toBe("connection");
   });
 });
+
+test("public MCP tools default to write access", () => {
+  const c = parseConnectorConfig(
+    JSON.stringify({
+      credential: { source: "none" },
+      operations: [
+        { grants: ["lookup"], match: { mcpTool: "find", access: "read" } },
+        { grants: ["edit"], match: { mcpTool: "save" } },
+      ],
+    }),
+    "docs",
+  );
+  expect(c.credentialSource).toBe("none");
+  expect(c.capabilities.map((c) => c.access)).toEqual(["read", "write"]);
+});

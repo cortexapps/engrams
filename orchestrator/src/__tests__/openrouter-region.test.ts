@@ -1,3 +1,4 @@
+import { policyFor } from "./projections.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { create } from "@bufbuild/protobuf";
 import type { OpenRouterProvider } from "@openrouter/ai-sdk-provider";
@@ -5,7 +6,7 @@ import type { DecisionsClient } from "../integrations/openrouter-decisions.ts";
 import "../integrations/openrouter.ts";
 import { getIntegrationClient, invalidateIntegrationClient } from "../integrations/clients.ts";
 import { runIntegrationOp, type RunOpDeps } from "../integrations/run-op.ts";
-import { compileIntegrationPolicy, connectorRegistry } from "../connectors/registry.ts";
+import { connectorRegistry } from "../connectors/registry.ts";
 import {
   ResolveIntegrationCredentialResponseSchema,
   RunIntegrationOpResponseSchema,
@@ -17,7 +18,7 @@ test("the default and regional settings control connector injection and catalog 
   for (const configured of [undefined, "us.openrouter.ai", "eu.openrouter.ai"]) {
     const host = configured ?? "openrouter.ai";
     const settings: Record<string, string> = configured ? { api_host: configured } : {};
-    const policy = compileIntegrationPolicy(
+    const policy = policyFor(
       [{ connectionId: "default-openrouter", provider: "openrouter", operation: "chat:write", resourceConstraints: [], settings }],
       connectorRegistry(),
     );

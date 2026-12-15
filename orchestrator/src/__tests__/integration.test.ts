@@ -28,7 +28,6 @@ import type { GuardedRequest } from "../integrations/guarded-https.ts";
 import { connectionIssuer, type MintIdentity } from "../integrations/oidc.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
 import { CURATED_GOOGLE_OPERATIONS, googleCloudExtension } from "../connectors/gcp-extension.ts";
-import { invalidateRegistry } from "../connectors/registry.ts";
 import { IntegrationService } from "../gen/engram/app/v1/integration_pb.ts";
 import type { MintKind } from "../gen/engram/app/v1/mint_pb.ts";
 
@@ -131,7 +130,8 @@ function fakeStore(seed: ConnectorRow[] = []): { store: ConnectorStore; rec: Rec
     async get(provider) {
       return rows.get(provider) ?? null;
     },
-    async upsert(provider, config) {
+    async upsert(provider, config, expected) {
+      if (expected === undefined && rows.has(provider)) return null;
       rec.upserts.push({ provider, config });
       const row: ConnectorRow = {
         provider,
@@ -798,7 +798,6 @@ describe("IntegrationService (native)", () => {
   });
 
   test("the catalog serves Google Cloud as a named federated provider with the extension's operations", async () => {
-    invalidateRegistry();
     const s = await spawn({ getSession: makeGetSession("m"), connectors: fakeStore().store });
     try {
       const gcp = (await s.client.getIntegrationCatalog({})).providers.find((p) => p.provider === "gcp");
@@ -887,6 +886,7 @@ describe("IntegrationService (native)", () => {
       const r = await s.client.upsertConnector({ configJson: CUSTOM });
       expect(rec.upserts).toHaveLength(1);
       expect(rec.upserts[0]!.provider).toBe("customco");
+      await expectErr(s.client.upsertConnector({configJson:CUSTOM}),Code.AlreadyExists);
       expect(r.connector?.provider).toBe("customco");
       expect(r.connector?.builtin).toBe(false);
       expect((await connections.getDefault("customco"))?.id).toBe("default-customco");
@@ -1031,7 +1031,6 @@ describe("IntegrationService — connector status (redesign)", () => {
 
 describe("GetIntegrationCatalog (member-readable)", () => {
   test("anon → Unauthenticated; a member gets the derived catalog", async () => {
-    invalidateRegistry();
     const anon = await spawn({ getSession: makeGetSession(null), connectors: fakeStore().store });
     try {
       await expectErr(anon.client.getIntegrationCatalog({}), Code.Unauthenticated);
@@ -1056,7 +1055,6 @@ describe("GetIntegrationCatalog (member-readable)", () => {
   });
 
   test("carries no secret material", async () => {
-    invalidateRegistry();
     const mem = await spawn({ getSession: makeGetSession("m"), connectors: fakeStore().store });
     try {
       const r = await mem.client.getIntegrationCatalog({});
@@ -1145,7 +1143,6 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("stores a sniffed PNG / SVG for an existing connector + returns the serve URL", async () => {
-    invalidateRegistry();
     const fl = fakeLogoStore();
     const s = await spawn({ getSession: makeGetSession("a", "admin"), connectors: fakeStore().store, connectorLogos: fl.store });
     try {
@@ -1160,7 +1157,6 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("rejects unknown provider / non-image / oversized; empty data clears", async () => {
-    invalidateRegistry();
     const fl = fakeLogoStore({ github: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) } });
     const s = await spawn({ getSession: makeGetSession("a", "admin"), connectors: fakeStore().store, connectorLogos: fl.store });
     try {
@@ -1176,7 +1172,6 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("getIntegrationCatalog overlays icon.logo only for providers that have one", async () => {
-    invalidateRegistry();
     const fl = fakeLogoStore({ github: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) } });
     const s = await spawn({ getSession: makeGetSession("m"), connectors: fakeStore().store, connectorLogos: fl.store });
     try {
@@ -1189,10 +1184,20 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("deleteConnector also clears the connector's logo", async () => {
-    invalidateRegistry();
-    const custom: ConnectorRow = { provider: "customco", config: JSON.parse(CUSTOM), createdAt: new Date(), updatedAt: new Date() };
-    const fl = fakeLogoStore({ customco: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) } });
-    const s = await spawn({ getSession: makeGetSession("a", "admin"), connectors: fakeStore([custom]).store, connectorLogos: fl.store });
+    const custom: ConnectorRow = {
+      provider: "customco",
+      config: JSON.parse(CUSTOM),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const fl = fakeLogoStore({
+      customco: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) },
+    });
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore([custom]).store,
+      connectorLogos: fl.store,
+    });
     try {
       await s.client.deleteConnector({ provider: "customco" });
       expect(fl.rows.has("customco")).toBe(false);
@@ -1474,8 +1479,6 @@ describe("federated connectors: Test and the trust setup", () => {
   }) as unknown as ProfileStore;
 
   async function harness(over: Partial<IntegrationDeps> = {}, config: unknown = entraGraph) {
-    // The merged registry is cached for the process; each harness has its own connector rows.
-    invalidateRegistry();
     const minted: Array<{ connection: FederatedConnection; identity: MintIdentity }> = [];
     const probes: GuardedRequest[] = [];
     const connections = fakeConnectionStore();
@@ -1648,7 +1651,6 @@ describe("federated connectors: Test and the trust setup", () => {
   });
 
   test("a custom named connector has no default connection, and its connections carry their own settings", async () => {
-    invalidateRegistry();
     const minted: FederatedConnection[] = [];
     const connections = fakeConnectionStore();
     const s = await spawn({
@@ -1704,7 +1706,6 @@ describe("federated connectors: Test and the trust setup", () => {
       });
     } finally {
       await s.close();
-      invalidateRegistry();
     }
   });
 
@@ -1730,4 +1731,72 @@ describe("federated connectors: Test and the trust setup", () => {
       await s.close();
     }
   });
+});
+
+import { create } from "@bufbuild/protobuf";
+import { DiscoverMcpToolsResponseSchema } from "../gen/engram/app/v1/integration_op_pb.ts";
+
+test("MCP discovery requires an admin and never sends stored secrets to a draft", async () => {
+  const old = process.env.ENGRAM_MCP_ENABLED;
+  const configJson = JSON.stringify({
+    provider: "docs",
+    protocol: "http",
+    hosts: ["docs.example.test"],
+    mcp: { transport: "http", endpoint: "/mcp" },
+    credential: { source: "inject", injects: [{ header: "X-Key", secretRef: "KEY" }] },
+    operations: [{ grants: ["docs:read"], match: { mcpTool: "find" } }],
+  });
+  let calls = 0;
+  try {
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    for (const admin of [false, true]) {
+      const s = await spawn({
+        getSession: makeGetSession("a", admin ? "admin" : "user"),
+        connectors: fakeStore().store,
+        connections: fakeConnectionStore(),
+        discovery: {
+          async discoverMcpTools(req) {
+            calls++;
+            expect(req.host).toBe("docs.example.test");
+            expect(req.credential?.injects?.[0]).toMatchObject({ secretRef: "", draftSecret: "sample" });
+            if (calls === 2) throw new ConnectError("sensitive upstream message", Code.PermissionDenied);
+            if (calls === 3) throw new ConnectError("private upstream message", Code.Internal);
+            return create(DiscoverMcpToolsResponseSchema, {
+              tools: [{ name: "find", readOnlyHint: true, inputSchemaJson: '{"type":"object"}' }],
+            });
+          },
+        },
+      });
+      try {
+        const req = { provider: "docs", configJson };
+        await expectErr(s.client.discoverMcpTools(req), admin ? Code.InvalidArgument : Code.PermissionDenied);
+        if (admin) {
+          for (const headers of [
+            new Headers({ "x-api-key": "engk_example" }),
+            new Headers({ authorization: "Bearer engk_example" }),
+          ]) {
+            await expectErr(
+              s.client.discoverMcpTools({ provider: "linear", personal: true }, { headers }),
+              Code.PermissionDenied,
+            );
+          }
+          const result = await s.client.discoverMcpTools({
+            ...req,
+            draftValues: { KEY: "sample" },
+          });
+          expect(result.tools[0]?.name).toBe("find");
+          expect(result.tools[0]?.inputSchemaJson).toBe('{"type":"object"}');
+          const retry = () => s.client.discoverMcpTools({ ...req, draftValues: { KEY: "sample" } });
+          await expect(retry()).rejects.toThrow("The server denied access");
+          await expect(retry()).rejects.toThrow("MCP discovery failed. Check the endpoint and credentials.");
+        }
+      } finally {
+        await s.close();
+      }
+    }
+    expect(calls).toBe(3);
+  } finally {
+    if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+    else process.env.ENGRAM_MCP_ENABLED = old;
+  }
 });

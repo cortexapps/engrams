@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file engram/app/v1/integration_op.proto.
  */
 export const file_engram_app_v1_integration_op: GenFile = /*@__PURE__*/
-  fileDesc("CiJlbmdyYW0vYXBwL3YxL2ludGVncmF0aW9uX29wLnByb3RvEg1lbmdyYW0uYXBwLnYxIlYKCE9wSW5qZWN0Eg4KBmhlYWRlchgBIAEoCRIQCgh0ZW1wbGF0ZRgCIAEoCRISCgpzZWNyZXRfcmVmGAMgASgJEhQKDGRyYWZ0X3NlY3JldBgEIAEoCSKnAgoOQ3JlZGVudGlhbFNwZWMSDgoGc291cmNlGAEgASgJEigKB2luamVjdHMYAiADKAsyFy5lbmdyYW0uYXBwLnYxLk9wSW5qZWN0EhUKDW1pbnRfcHJvdmlkZXIYAyABKAkSGwoTb2F1dGhfY29ubmVjdGlvbl9pZBgEIAEoCRIRCgltaW50X2tpbmQYBSABKAkSTQoRbWludF9kcmFmdF9maWVsZHMYBiADKAsyMi5lbmdyYW0uYXBwLnYxLkNyZWRlbnRpYWxTcGVjLk1pbnREcmFmdEZpZWxkc0VudHJ5Eg0KBXByb2JlGAcgASgIGjYKFE1pbnREcmFmdEZpZWxkc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEirgEKF1J1bkludGVncmF0aW9uT3BSZXF1ZXN0EhAKCHByb3ZpZGVyGAEgASgJEgwKBGhvc3QYAiABKAkSDgoGbWV0aG9kGAMgASgJEgwKBHBhdGgYBCABKAkSDAoEYm9keRgFIAEoDBIUCgxjb250ZW50X3R5cGUYBiABKAkSMQoKY3JlZGVudGlhbBgHIAEoCzIdLmVuZ3JhbS5hcHAudjEuQ3JlZGVudGlhbFNwZWMiYQoYUnVuSW50ZWdyYXRpb25PcFJlc3BvbnNlEg4KBnN0YXR1cxgBIAEoDRIMCgRib2R5GAIgASgMEhQKDGNvbnRlbnRfdHlwZRgDIAEoCRIRCgl0cnVuY2F0ZWQYBCABKAgiagojUmVzb2x2ZUludGVncmF0aW9uQ3JlZGVudGlhbFJlcXVlc3QSEAoIcHJvdmlkZXIYASABKAkSMQoKY3JlZGVudGlhbBgCIAEoCzIdLmVuZ3JhbS5hcHAudjEuQ3JlZGVudGlhbFNwZWMi5QEKElJlc29sdmVkQ3JlZGVudGlhbBIrCgZiZWFyZXIYASABKAsyGS5lbmdyYW0uYXBwLnYxLkJlYXJlckNyZWRIABIpCgViYXNpYxgCIAEoCzIYLmVuZ3JhbS5hcHAudjEuQmFzaWNDcmVkSAASLQoHaGVhZGVycxgDIAEoCzIaLmVuZ3JhbS5hcHAudjEuSGVhZGVyc0NyZWRIABIsCgdhd3Nfc3RzGAQgASgLMhkuZW5ncmFtLmFwcC52MS5Bd3NTdHNDcmVkSAASEgoKZXhwaXJlc19hdBgKIAEoCUIGCgRjcmVkIhsKCkJlYXJlckNyZWQSDQoFdG9rZW4YASABKAkiLwoJQmFzaWNDcmVkEhAKCHVzZXJuYW1lGAEgASgJEhAKCHBhc3N3b3JkGAIgASgJInQKC0hlYWRlcnNDcmVkEjYKBnZhbHVlcxgBIAMoCzImLmVuZ3JhbS5hcHAudjEuSGVhZGVyc0NyZWQuVmFsdWVzRW50cnkaLQoLVmFsdWVzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASJVCgpBd3NTdHNDcmVkEhUKDWFjY2Vzc19rZXlfaWQYASABKAkSGQoRc2VjcmV0X2FjY2Vzc19rZXkYAiABKAkSFQoNc2Vzc2lvbl90b2tlbhgDIAEoCSJdCiRSZXNvbHZlSW50ZWdyYXRpb25DcmVkZW50aWFsUmVzcG9uc2USNQoKY3JlZGVudGlhbBgBIAEoCzIhLmVuZ3JhbS5hcHAudjEuUmVzb2x2ZWRDcmVkZW50aWFsMoUCChRJbnRlZ3JhdGlvbk9wU2VydmljZRJjChBSdW5JbnRlZ3JhdGlvbk9wEiYuZW5ncmFtLmFwcC52MS5SdW5JbnRlZ3JhdGlvbk9wUmVxdWVzdBonLmVuZ3JhbS5hcHAudjEuUnVuSW50ZWdyYXRpb25PcFJlc3BvbnNlEocBChxSZXNvbHZlSW50ZWdyYXRpb25DcmVkZW50aWFsEjIuZW5ncmFtLmFwcC52MS5SZXNvbHZlSW50ZWdyYXRpb25DcmVkZW50aWFsUmVxdWVzdBozLmVuZ3JhbS5hcHAudjEuUmVzb2x2ZUludGVncmF0aW9uQ3JlZGVudGlhbFJlc3BvbnNlYgZwcm90bzM");
+  fileDesc("CiJlbmdyYW0vYXBwL3YxL2ludGVncmF0aW9uX29wLnByb3RvEg1lbmdyYW0uYXBwLnYxIlYKCE9wSW5qZWN0Eg4KBmhlYWRlchgBIAEoCRIQCgh0ZW1wbGF0ZRgCIAEoCRISCgpzZWNyZXRfcmVmGAMgASgJEhQKDGRyYWZ0X3NlY3JldBgEIAEoCSKnAgoOQ3JlZGVudGlhbFNwZWMSDgoGc291cmNlGAEgASgJEigKB2luamVjdHMYAiADKAsyFy5lbmdyYW0uYXBwLnYxLk9wSW5qZWN0EhUKDW1pbnRfcHJvdmlkZXIYAyABKAkSGwoTb2F1dGhfY29ubmVjdGlvbl9pZBgEIAEoCRIRCgltaW50X2tpbmQYBSABKAkSTQoRbWludF9kcmFmdF9maWVsZHMYBiADKAsyMi5lbmdyYW0uYXBwLnYxLkNyZWRlbnRpYWxTcGVjLk1pbnREcmFmdEZpZWxkc0VudHJ5Eg0KBXByb2JlGAcgASgIGjYKFE1pbnREcmFmdEZpZWxkc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEirgEKF1J1bkludGVncmF0aW9uT3BSZXF1ZXN0EhAKCHByb3ZpZGVyGAEgASgJEgwKBGhvc3QYAiABKAkSDgoGbWV0aG9kGAMgASgJEgwKBHBhdGgYBCABKAkSDAoEYm9keRgFIAEoDBIUCgxjb250ZW50X3R5cGUYBiABKAkSMQoKY3JlZGVudGlhbBgHIAEoCzIdLmVuZ3JhbS5hcHAudjEuQ3JlZGVudGlhbFNwZWMiYQoYUnVuSW50ZWdyYXRpb25PcFJlc3BvbnNlEg4KBnN0YXR1cxgBIAEoDRIMCgRib2R5GAIgASgMEhQKDGNvbnRlbnRfdHlwZRgDIAEoCRIRCgl0cnVuY2F0ZWQYBCABKAgiagojUmVzb2x2ZUludGVncmF0aW9uQ3JlZGVudGlhbFJlcXVlc3QSEAoIcHJvdmlkZXIYASABKAkSMQoKY3JlZGVudGlhbBgCIAEoCzIdLmVuZ3JhbS5hcHAudjEuQ3JlZGVudGlhbFNwZWMi5QEKElJlc29sdmVkQ3JlZGVudGlhbBIrCgZiZWFyZXIYASABKAsyGS5lbmdyYW0uYXBwLnYxLkJlYXJlckNyZWRIABIpCgViYXNpYxgCIAEoCzIYLmVuZ3JhbS5hcHAudjEuQmFzaWNDcmVkSAASLQoHaGVhZGVycxgDIAEoCzIaLmVuZ3JhbS5hcHAudjEuSGVhZGVyc0NyZWRIABIsCgdhd3Nfc3RzGAQgASgLMhkuZW5ncmFtLmFwcC52MS5Bd3NTdHNDcmVkSAASEgoKZXhwaXJlc19hdBgKIAEoCUIGCgRjcmVkIhsKCkJlYXJlckNyZWQSDQoFdG9rZW4YASABKAkiLwoJQmFzaWNDcmVkEhAKCHVzZXJuYW1lGAEgASgJEhAKCHBhc3N3b3JkGAIgASgJInQKC0hlYWRlcnNDcmVkEjYKBnZhbHVlcxgBIAMoCzImLmVuZ3JhbS5hcHAudjEuSGVhZGVyc0NyZWQuVmFsdWVzRW50cnkaLQoLVmFsdWVzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASJVCgpBd3NTdHNDcmVkEhUKDWFjY2Vzc19rZXlfaWQYASABKAkSGQoRc2VjcmV0X2FjY2Vzc19rZXkYAiABKAkSFQoNc2Vzc2lvbl90b2tlbhgDIAEoCSJdCiRSZXNvbHZlSW50ZWdyYXRpb25DcmVkZW50aWFsUmVzcG9uc2USNQoKY3JlZGVudGlhbBgBIAEoCzIhLmVuZ3JhbS5hcHAudjEuUmVzb2x2ZWRDcmVkZW50aWFsIqwBCitJbnRlZ3JhdGlvbk9wU2VydmljZURpc2NvdmVyTWNwVG9vbHNSZXF1ZXN0EhAKCHByb3ZpZGVyGAEgASgJEgwKBGhvc3QYAiABKAkSEAoIZW5kcG9pbnQYAyABKAkSMQoKY3JlZGVudGlhbBgEIAEoCzIdLmVuZ3JhbS5hcHAudjEuQ3JlZGVudGlhbFNwZWMSGAoQYmluZGluZ19yZXZpc2lvbhgFIAEoCSJpChFEaXNjb3ZlcmVkTWNwVG9vbBIMCgRuYW1lGAEgASgJEhMKC2Rlc2NyaXB0aW9uGAIgASgJEhYKDnJlYWRfb25seV9oaW50GAMgASgIEhkKEWlucHV0X3NjaGVtYV9qc29uGAQgASgJIksKGERpc2NvdmVyTWNwVG9vbHNSZXNwb25zZRIvCgV0b29scxgBIAMoCzIgLmVuZ3JhbS5hcHAudjEuRGlzY292ZXJlZE1jcFRvb2wy/gIKFEludGVncmF0aW9uT3BTZXJ2aWNlEncKEERpc2NvdmVyTWNwVG9vbHMSOi5lbmdyYW0uYXBwLnYxLkludGVncmF0aW9uT3BTZXJ2aWNlRGlzY292ZXJNY3BUb29sc1JlcXVlc3QaJy5lbmdyYW0uYXBwLnYxLkRpc2NvdmVyTWNwVG9vbHNSZXNwb25zZRJjChBSdW5JbnRlZ3JhdGlvbk9wEiYuZW5ncmFtLmFwcC52MS5SdW5JbnRlZ3JhdGlvbk9wUmVxdWVzdBonLmVuZ3JhbS5hcHAudjEuUnVuSW50ZWdyYXRpb25PcFJlc3BvbnNlEocBChxSZXNvbHZlSW50ZWdyYXRpb25DcmVkZW50aWFsEjIuZW5ncmFtLmFwcC52MS5SZXNvbHZlSW50ZWdyYXRpb25DcmVkZW50aWFsUmVxdWVzdBozLmVuZ3JhbS5hcHAudjEuUmVzb2x2ZUludGVncmF0aW9uQ3JlZGVudGlhbFJlc3BvbnNlYgZwcm90bzM");
 
 /**
  * One header a connector injects, resolved from an org secret coordinator-side.
@@ -416,6 +416,92 @@ export const ResolveIntegrationCredentialResponseSchema: GenMessage<ResolveInteg
   messageDesc(file_engram_app_v1_integration_op, 10);
 
 /**
+ * @generated from message engram.app.v1.IntegrationOpServiceDiscoverMcpToolsRequest
+ */
+export type IntegrationOpServiceDiscoverMcpToolsRequest = Message<"engram.app.v1.IntegrationOpServiceDiscoverMcpToolsRequest"> & {
+  /**
+   * @generated from field: string provider = 1;
+   */
+  provider: string;
+
+  /**
+   * @generated from field: string host = 2;
+   */
+  host: string;
+
+  /**
+   * @generated from field: string endpoint = 3;
+   */
+  endpoint: string;
+
+  /**
+   * @generated from field: engram.app.v1.CredentialSpec credential = 4;
+   */
+  credential?: CredentialSpec;
+
+  /**
+   * @generated from field: string binding_revision = 5;
+   */
+  bindingRevision: string;
+};
+
+/**
+ * Describes the message engram.app.v1.IntegrationOpServiceDiscoverMcpToolsRequest.
+ * Use `create(IntegrationOpServiceDiscoverMcpToolsRequestSchema)` to create a new message.
+ */
+export const IntegrationOpServiceDiscoverMcpToolsRequestSchema: GenMessage<IntegrationOpServiceDiscoverMcpToolsRequest> = /*@__PURE__*/
+  messageDesc(file_engram_app_v1_integration_op, 11);
+
+/**
+ * @generated from message engram.app.v1.DiscoveredMcpTool
+ */
+export type DiscoveredMcpTool = Message<"engram.app.v1.DiscoveredMcpTool"> & {
+  /**
+   * @generated from field: string name = 1;
+   */
+  name: string;
+
+  /**
+   * @generated from field: string description = 2;
+   */
+  description: string;
+
+  /**
+   * @generated from field: bool read_only_hint = 3;
+   */
+  readOnlyHint: boolean;
+
+  /**
+   * @generated from field: string input_schema_json = 4;
+   */
+  inputSchemaJson: string;
+};
+
+/**
+ * Describes the message engram.app.v1.DiscoveredMcpTool.
+ * Use `create(DiscoveredMcpToolSchema)` to create a new message.
+ */
+export const DiscoveredMcpToolSchema: GenMessage<DiscoveredMcpTool> = /*@__PURE__*/
+  messageDesc(file_engram_app_v1_integration_op, 12);
+
+/**
+ * @generated from message engram.app.v1.DiscoverMcpToolsResponse
+ */
+export type DiscoverMcpToolsResponse = Message<"engram.app.v1.DiscoverMcpToolsResponse"> & {
+  /**
+   * @generated from field: repeated engram.app.v1.DiscoveredMcpTool tools = 1;
+   */
+  tools: DiscoveredMcpTool[];
+};
+
+/**
+ * Describes the message engram.app.v1.DiscoverMcpToolsResponse.
+ * Use `create(DiscoverMcpToolsResponseSchema)` to create a new message.
+ */
+export const DiscoverMcpToolsResponseSchema: GenMessage<DiscoverMcpToolsResponse> = /*@__PURE__*/
+  messageDesc(file_engram_app_v1_integration_op, 13);
+
+/**
  * Server-side integration invocation, sessionless (the "IntegrationOp" seam).
  * The coordinator is the only tier that can unseal org secrets + run the mint
  * engine, so — exactly like MintService.RunConnectorTest — the orchestrator (which
@@ -436,6 +522,14 @@ export const ResolveIntegrationCredentialResponseSchema: GenMessage<ResolveInteg
  * @generated from service engram.app.v1.IntegrationOpService
  */
 export const IntegrationOpService: GenService<{
+  /**
+   * @generated from rpc engram.app.v1.IntegrationOpService.DiscoverMcpTools
+   */
+  discoverMcpTools: {
+    methodKind: "unary";
+    input: typeof IntegrationOpServiceDiscoverMcpToolsRequestSchema;
+    output: typeof DiscoverMcpToolsResponseSchema;
+  },
   /**
    * Make one authenticated HTTPS request against the connector's host with the
    * resolved credential. Redirects are NOT followed (a cross-host 30x would leak

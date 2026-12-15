@@ -1,3 +1,4 @@
+import { policyFor as compileConnectionPolicy } from "./projections.ts";
 /**
  * ADR 0056 (B′): connector parsing + the capability→IntegrationPolicy compile.
  *
@@ -6,7 +7,7 @@
  * a smoke check that the real on-disk connectors (datadog, github) load.
  */
 
-import { expect, test, describe, beforeEach } from "bun:test";
+import { expect, test, describe } from "bun:test";
 
 import { loadEventSample } from "../connectors/samples.ts";
 import {
@@ -15,13 +16,11 @@ import {
   parseCapability,
   grantsCapability,
   isGraphqlMatch,
-  compileIntegrationPolicy as compileConnectionPolicy,
   compileCliIntegrations,
   INTEGRATIONS_CLI_BUNDLE,
   policyHasContent,
   connectorRegistry,
   loadRegistry,
-  invalidateRegistry,
   connectorStatus,
   buildProviderCatalog,
   powerAccess,
@@ -904,7 +903,7 @@ describe("on-disk registry", () => {
     // emits one inject per header (DD-API-KEY + DD-APPLICATION-KEY) gated to that
     // op's path — so assert on the unique header/secret SET, not the entry count.
     const headers = [...new Set(policy.injects.map((i) => i.header_name))].sort();
-    expect(headers).toEqual(["DD-API-KEY", "DD-APPLICATION-KEY", "DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(headers).toEqual(["DD-API-KEY", "DD-APPLICATION-KEY"]);
     const refs = [...new Set(policy.injects.map((i) => i.secret_ref))].sort();
     expect(refs).toEqual(["datadog-api-key", "datadog-app-key"]);
     const apiHeaders = new Set(
@@ -918,7 +917,7 @@ describe("on-disk registry", () => {
         .filter((i) => i.hosts.includes("mcp.datadoghq.com"))
         .map((i) => i.header_name),
     );
-    expect([...mcpHeaders].sort()).toEqual(["DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(mcpHeaders.size).toBe(0);
   });
 
   test("the shipped datadog powers authorize span aggregation and only the profiling MCP toolset", () => {
@@ -930,8 +929,17 @@ describe("on-disk registry", () => {
     ).toBe(true);
 
     const profiling = compileIntegrationPolicy(["datadog:profiling:read"]);
-    const mcp = profiling.injects.filter((i) => i.hosts.includes("mcp.datadoghq.com"));
-    expect([...new Set(mcp.map((i) => i.header_name))].sort()).toEqual(["DD_API_KEY", "DD_APPLICATION_KEY"]);
+    expect(profiling.injects).toEqual([]);
+    const mcp = (profiling.mcp_injects ?? []).filter((i) => i.hosts.includes("mcp.datadoghq.com"));
+    const tools = [
+      "get_profiling_profile_types", "get_profiling_services", "get_profiling_runtime_ids",
+      "get_profiling_service_insights", "explore_profiling_flame_graph", "explore_profiling_call_graph",
+      "explore_profiling_timeline", "get_profiling_timeseries", "get_profiling_tag_names",
+      "get_profiling_tag_values", "get_profiling_fields", "get_profiling_field_values",
+    ];
+    expect(mcp.map(i => `${i.mcp_tool}/${i.header_name}`).sort()).toEqual(
+      tools.flatMap(tool => [`${tool}/DD_API_KEY`, `${tool}/DD_APPLICATION_KEY`]).sort(),
+    );
     expect(mcp.every((i) => i.methods.includes("POST"))).toBe(true);
     expect(mcp.every((i) => i.path_globs[0] === "/api/unstable/mcp-server/mcp?toolsets=profiling")).toBe(true);
   });
@@ -1091,8 +1099,6 @@ describe("loadRegistry", () => {
   };
   const source = (rows: Array<{ provider: string; config: unknown }>) => ({ list: async () => rows });
 
-  beforeEach(() => invalidateRegistry());
-
   test("merges custom connectors with the built-in seeds", async () => {
     const reg = await loadRegistry(source([{ provider: "customco", config: customRaw }]));
     expect(reg.has("datadog")).toBe(true); // built-in seed
@@ -1125,20 +1131,22 @@ describe("loadRegistry", () => {
     expect(reg.has("other")).toBe(false);
   });
 
-  test("degrades to built-in seeds only when the DB fetch fails", async () => {
-    const reg = await loadRegistry({
-      list: async () => {
-        throw new Error("db down");
-      },
-    });
-    expect(reg.has("datadog")).toBe(true);
-    expect(reg.has("github")).toBe(true);
+  test("a failed read does not install a partial registry", async () => {
+    await expect(
+      loadRegistry({
+        list: async () => {
+          throw new Error("db down");
+        },
+      }),
+    ).rejects.toThrow("db down");
+    expect(
+      (await loadRegistry(source([{ provider: "customco", config: customRaw }]))).has("customco"),
+    ).toBe(true);
   });
 
-  test("invalidateRegistry forces a re-read", async () => {
+  test("each operation reads current definitions", async () => {
     const first = await loadRegistry(source([]));
     expect(first.has("customco")).toBe(false);
-    invalidateRegistry();
     const second = await loadRegistry(source([{ provider: "customco", config: customRaw }]));
     expect(second.has("customco")).toBe(true);
   });
@@ -1359,11 +1367,9 @@ describe("cli facet (ADR 0058)", () => {
     expect(linear.oauth?.metadata?.probe?.map.accountId).toBe("data.viewer.id");
     // The authorize host is acquisition-plane only: session egress never
     // opens linear.app.
-    expect(linear.hosts).toEqual(["api.linear.app"]);
+    expect(linear.hosts).toEqual(["api.linear.app", "mcp.linear.app"]);
 
-    // GitHub-style product-area powers over body-parsed GraphQL matches
-    // (ADR 0059): every op is a (operation, field) gate, reads are queries,
-    // writes are mutations, and the areas partition the curated field set.
+    // GraphQL fields and MCP tools share the same five powers.
     const powers = new Set(linear.operations.flatMap((op) => op.grants));
     expect([...powers].sort()).toEqual([
       "issues:read",
@@ -1373,6 +1379,11 @@ describe("cli facet (ADR 0058)", () => {
       "projects:write",
     ]);
     for (const op of linear.operations) {
+      if (op.match && "mcpTool" in op.match) {
+        expect(op.match.access).toBe(op.grants[0]!.endsWith(":write") ? "write" : "read");
+        expect(op.match.mcpTool).not.toContain("*");
+        continue;
+      }
       expect(op.match && isGraphqlMatch(op.match)).toBe(true);
       if (op.match && isGraphqlMatch(op.match)) {
         const write = op.grants[0]!.endsWith(":write");
@@ -1436,7 +1447,7 @@ describe("cli facet (ADR 0058)", () => {
     expect(slack.cli?.binSource).toBe("bundled");
     expect(slack.cli?.dummyEnv).toEqual({ SLACK_TOKEN: "x-engrams-managed" });
     // `slack whoami` hits /api/auth.test — gated so the token is injected there too.
-    expect(slack.operations.some((o) => o.match && !isGraphqlMatch(o.match) && o.match.path === "/api/auth.test")).toBe(true);
+    expect(slack.operations.some((o) => o.match && "path" in o.match && o.match.path === "/api/auth.test")).toBe(true);
   });
 
   test("the slack seed requests the ADR-0060 trigger scopes", () => {
@@ -1465,7 +1476,7 @@ describe("cli facet (ADR 0058)", () => {
       expect(slack.oauth!.scopes).toContain(s);
     }
     const open = slack.operations.find(
-      (o) => o.match && !isGraphqlMatch(o.match) && o.match.path === "/api/conversations.open",
+      (o) => o.match && "path" in o.match && o.match.path === "/api/conversations.open",
     );
     expect(open?.grants).toEqual(["im:write"]);
   });
@@ -1729,7 +1740,7 @@ describe("user-scoped credentials (ADR 0115)", () => {
       provider: "acme",
       operation: "issues:write",
       resourceConstraints: [],
-      userScoped,
+      credentialScope:userScoped?"user":"org",
     });
 
     test("a user-scoped grant with a user subject emits oauth_user and drops the secretRef", () => {

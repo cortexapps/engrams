@@ -33,6 +33,7 @@
 //! image small (one codec).
 
 pub mod attach_token;
+pub mod mcp;
 
 pub use engram_transport::relay::{
     read_msg, write_msg, RelayAck, RelayConnect, MAX_MSG_BYTES, PROXY_PORT_VSOCK_PORT,

@@ -104,6 +104,7 @@ fn is_dns_name(name: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub enum ParseError {
+    InvalidGate(&'static str),
     Empty,
     UnsupportedWildcard(String),
     NotAHostName(String),
@@ -112,6 +113,7 @@ pub enum ParseError {
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidGate(reason) => write!(f, "invalid request gate: {reason}"),
             Self::Empty => write!(f, "empty allow_hosts entry"),
             Self::UnsupportedWildcard(s) => write!(
                 f,

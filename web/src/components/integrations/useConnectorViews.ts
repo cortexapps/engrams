@@ -30,6 +30,8 @@ function asEndpointRule(value: string): "google-api" | "non-google-api" | undefi
 }
 
 export interface ConnectorCapabilityView {
+  surfaces?: string[];
+  personalSurfaces?: string[];
   action: string;
   access: Access;
   asset?: string;
@@ -44,6 +46,9 @@ export interface ConnectorCapabilityView {
 }
 
 export interface ConnectorView {
+  requiresMcpTool?: boolean;
+  mcpOauth?: boolean;
+  surfaces?: string[];
   provider: string;
   defaultConnectionId: string;
   name: string;
@@ -130,6 +135,9 @@ export function useConnectorViews(): ConnectorViewsResult {
     const logo = builtinLogo(e.provider) ?? (e.display?.icon?.logo || undefined);
     return {
       provider: e.provider,
+      surfaces: e.surfaces,
+      requiresMcpTool: e.requiresMcpTool,
+      mcpOauth: e.mcpOauth,
       defaultConnectionId: e.defaultConnectionId,
       name: e.display?.name || fb.name,
       category: e.display?.category || fb.category,
@@ -148,6 +156,8 @@ export function useConnectorViews(): ConnectorViewsResult {
           : e.hosts,
       capabilities: e.capabilities.map((c) => ({
         action: c.action,
+        surfaces: c.surfaces,
+        personalSurfaces: c.personalSurfaces,
         access: c.access === "write" ? "write" : "read",
         ...(c.asset ? { asset: c.asset } : {}),
         ...(c.label ? { label: c.label } : {}),
@@ -212,6 +222,8 @@ export function catalogToViews(providers: ProviderCatalogEntry[]): ConnectorView
     const logo = builtinLogo(e.provider) ?? (e.display?.icon?.logo || undefined);
     return {
       provider: e.provider,
+      requiresMcpTool: e.requiresMcpTool,
+      mcpOauth: e.mcpOauth,
       defaultConnectionId: e.defaultConnectionId,
       name: e.display?.name || fb.name,
       category: e.display?.category || fb.category,

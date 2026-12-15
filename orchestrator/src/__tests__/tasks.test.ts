@@ -2188,9 +2188,8 @@ describe("TaskService — principal-authoritative harness credentials (ADR 0053/
       const json = fakeSessions.createReqs[0]?.integrationPolicyJson;
       expect(json).toBeDefined();
       const policy = JSON.parse(json!);
-      // ADR 0058: the Datadog connector renders the same two stored keys under
-      // REST header names on the API host and MCP header names on the MCP host.
-      // `slos:read` gates every alias to the SLO path; no asset → no observe.
+      // An SLO grant covers only the REST host.
+      expect(policy.mcp_injects).toBeUndefined();
       expect(policy.injects).toEqual([
         {
           hosts: ["api.datadoghq.com"],
@@ -2206,28 +2205,6 @@ describe("TaskService — principal-authoritative harness credentials (ADR 0053/
         {
           hosts: ["api.datadoghq.com"],
           header_name: "DD-APPLICATION-KEY",
-          header_template: "{}",
-          secret_ref: "datadog-app-key",
-          mint_source: null,
-          methods: ["GET"],
-          path_globs: ["/api/v1/slo*"],
-          graphql_operation: "",
-          graphql_field: "",
-        },
-        {
-          hosts: ["mcp.datadoghq.com"],
-          header_name: "DD_API_KEY",
-          header_template: "{}",
-          secret_ref: "datadog-api-key",
-          mint_source: null,
-          methods: ["GET"],
-          path_globs: ["/api/v1/slo*"],
-          graphql_operation: "",
-          graphql_field: "",
-        },
-        {
-          hosts: ["mcp.datadoghq.com"],
-          header_name: "DD_APPLICATION_KEY",
           header_template: "{}",
           secret_ref: "datadog-app-key",
           mint_source: null,

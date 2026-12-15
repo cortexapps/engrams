@@ -4153,6 +4153,7 @@ async fn user_connector_subject_kind(ctx: &Ctx) {
             now,
             now + chrono::Duration::hours(6),
             32,
+            None
         )
         .await
         .unwrap()
@@ -4264,7 +4265,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
     let horizon = now + chrono::Duration::hours(6);
     let due = ctx
         .meta
-        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 10)
+        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 10, None)
         .await
         .unwrap();
     assert_eq!(
@@ -4277,11 +4278,25 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
     );
     let limited = ctx
         .meta
-        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 1)
+        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 1, None)
         .await
         .unwrap();
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].key.provider, "linear");
+
+    let cursor = engram_core::types::oauth::OAuthRefreshCursor::from_row(&limited[0]).unwrap();
+    let following = ctx
+        .meta
+        .list_oauth_credentials_due_for_refresh(
+            OAuthSubjectKind::Connector,
+            now,
+            horizon,
+            1,
+            Some(&cursor),
+        )
+        .await
+        .unwrap();
+    assert_eq!(following[0].key.provider, "later");
 
     // Kind-wide listing (subject_id = None): every connector credential in one
     // call — the status surface's read — and never another kind's rows.
@@ -4316,7 +4331,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
         .unwrap();
     let tie_limited = ctx
         .meta
-        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 2)
+        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 2, None)
         .await
         .unwrap();
     assert_eq!(
@@ -4336,17 +4351,17 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
     let until = now + chrono::Duration::minutes(5);
     assert!(ctx
         .meta
-        .claim_oauth_refresh(&linear, now, until)
+        .claim_oauth_refresh(&linear, row.version, now, until)
         .await
         .unwrap());
     assert!(!ctx
         .meta
-        .claim_oauth_refresh(&linear, now, until)
+        .claim_oauth_refresh(&linear, row.version, now, until)
         .await
         .unwrap());
     let due = ctx
         .meta
-        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 10)
+        .list_oauth_credentials_due_for_refresh(OAuthSubjectKind::Connector, now, horizon, 10, None)
         .await
         .unwrap();
     assert_eq!(
@@ -4361,6 +4376,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
         .meta
         .claim_oauth_refresh(
             &linear,
+            row.version,
             after_lapse,
             after_lapse + chrono::Duration::minutes(5)
         )
@@ -4368,7 +4384,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
         .unwrap());
     assert!(matches!(
         ctx.meta
-            .claim_oauth_refresh(&key_for("absent"), after_lapse, until)
+            .claim_oauth_refresh(&key_for("absent"), row.version, after_lapse, until)
             .await,
         Ok(false)
     ));
@@ -4428,6 +4444,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
             broken_now,
             broken_now + chrono::Duration::hours(48),
             10,
+            None,
         )
         .await
         .unwrap();
@@ -4436,6 +4453,7 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
         .meta
         .claim_oauth_refresh(
             &linear,
+            broken.version,
             broken_now,
             broken_now + chrono::Duration::minutes(5)
         )
@@ -4449,6 +4467,16 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
         )
         .await
         .unwrap();
+    assert!(!ctx
+        .meta
+        .claim_oauth_refresh(
+            &linear,
+            broken.version,
+            broken_now,
+            broken_now + chrono::Duration::minutes(5)
+        )
+        .await
+        .unwrap());
     assert!(repaired.broken_at.is_none());
     assert!(repaired.broken_reason.is_none());
     assert_eq!(
@@ -4459,11 +4487,62 @@ async fn oauth_refresh_scheduling(ctx: &Ctx) {
         .meta
         .claim_oauth_refresh(
             &linear,
+            repaired.version,
             broken_now,
             broken_now + chrono::Duration::minutes(5)
         )
         .await
         .unwrap());
+    let deadline = broken_now + chrono::Duration::minutes(5);
+    assert!(!ctx
+        .meta
+        .release_oauth_refresh(&linear, repaired.version - 1, deadline)
+        .await
+        .unwrap());
+    assert!(!ctx
+        .meta
+        .release_oauth_refresh(&linear, repaired.version, broken_now)
+        .await
+        .unwrap());
+    assert!(ctx
+        .meta
+        .release_oauth_refresh(&linear, repaired.version, deadline)
+        .await
+        .unwrap());
+
+    // Revocation must use the rotated token once the exchange completes.
+    let mcp = OAuthCredentialKey {
+        subject_kind: OAuthSubjectKind::Mcp,
+        ..key_for("docs")
+    };
+    let old = ctx
+        .meta
+        .put_oauth_credential(candidate(&mcp, None), None)
+        .await
+        .unwrap();
+    assert!(ctx
+        .meta
+        .claim_oauth_refresh(
+            &mcp,
+            old.version,
+            broken_now,
+            broken_now + chrono::Duration::minutes(1)
+        )
+        .await
+        .unwrap());
+    assert!(matches!(
+        ctx.meta.revoke_oauth_credential(&mcp, old.version).await,
+        Err(engram_core::MetaError::Conflict(_))
+    ));
+    let latest = ctx
+        .meta
+        .put_oauth_credential(candidate(&mcp, None), Some(old.version))
+        .await
+        .unwrap();
+    ctx.meta
+        .revoke_oauth_credential(&mcp, latest.version)
+        .await
+        .unwrap();
 
     // Unowned finish: any replica may complete a pending, unexpired redirect
     // flow; the pending→terminal transition is the fence.
