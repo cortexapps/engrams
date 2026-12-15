@@ -15,17 +15,18 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) async fn discover(
     state: &SharedState,
     req: app::IntegrationOpServiceDiscoverMcpToolsRequest,
-) -> Result<app::DiscoverMcpToolsResponse, String> {
-    if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1") {
-        return Err("MCP is unavailable".into());
+) -> Result<app::DiscoverMcpToolsResponse, tonic::Code> {
+    if !crate::admission::mcp_enabled() {
+        return Err(tonic::Code::Unimplemented);
     }
     tokio::time::timeout(Duration::from_secs(20), async {
-        let (http, base, needles) = prepare(state, req).await.ok_or("MCP setup failed")?;
+        let (http, base, needles) = prepare(state, req)
+            .await
+            .ok_or(tonic::Code::InvalidArgument)?;
         list_tools(http, base, needles).await
     })
     .await
-    .unwrap_or(Err("MCP discovery timed out"))
-    .map_err(str::to_owned)
+    .unwrap_or(Err(tonic::Code::DeadlineExceeded))
 }
 
 struct Discovery {
@@ -37,8 +38,8 @@ struct Discovery {
 }
 
 impl Discovery {
-    async fn send(&mut self, body: Value) -> Result<Value, &'static str> {
-        let mut request = self.base.try_clone().ok_or("MCP setup failed")?;
+    async fn send(&mut self, body: Value) -> Result<Value, tonic::Code> {
+        let mut request = self.base.try_clone().ok_or(tonic::Code::InvalidArgument)?;
         *request.body_mut() = Some(body.to_string().into());
         let headers = request.headers_mut();
         if let Some(session) = &self.session {
@@ -47,23 +48,23 @@ impl Discovery {
         if let Some(version) = &self.version {
             headers.insert(
                 "mcp-protocol-version",
-                version.parse().map_err(|_| "Invalid MCP response")?,
+                version.parse().map_err(|_| tonic::Code::DataLoss)?,
             );
         }
         let response = self
             .http
             .execute(request)
             .await
-            .map_err(|_| "MCP server unreachable")?;
+            .map_err(|_| tonic::Code::Unavailable)?;
         if matches!(response.status().as_u16(), 401 | 403) {
-            return Err("MCP access denied");
+            return Err(tonic::Code::PermissionDenied);
         }
         if !response.status().is_success() {
-            return Err("MCP request failed");
+            return Err(tonic::Code::FailedPrecondition);
         }
         self.decode_response(response, &body)
             .await
-            .ok_or("Invalid MCP response")
+            .ok_or(tonic::Code::DataLoss)
     }
 
     async fn decode_response(
@@ -227,7 +228,7 @@ pub(in crate::providers) async fn list_tools(
     http: Client,
     base: reqwest::Request,
     needles: Vec<String>,
-) -> Result<app::DiscoverMcpToolsResponse, &'static str> {
+) -> Result<app::DiscoverMcpToolsResponse, tonic::Code> {
     let mut client = Discovery {
         http,
         base,
@@ -238,9 +239,9 @@ pub(in crate::providers) async fn list_tools(
     let init=client.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"engrams","version":"1"}}})).await?;
     let version = init["protocolVersion"]
         .as_str()
-        .ok_or("Invalid MCP response")?;
+        .ok_or(tonic::Code::DataLoss)?;
     if !matches!(version, "2025-11-25" | "2025-06-18" | "2025-03-26") {
-        return Err("Invalid MCP response");
+        return Err(tonic::Code::DataLoss);
     }
     client.version = Some(version.to_owned());
     client
@@ -253,8 +254,8 @@ pub(in crate::providers) async fn list_tools(
         let page = client
             .send(json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":params}))
             .await?;
-        for tool in page["tools"].as_array().ok_or("Invalid MCP response")? {
-            let name = tool["name"].as_str().ok_or("Invalid MCP response")?;
+        for tool in page["tools"].as_array().ok_or(tonic::Code::DataLoss)? {
+            let name = tool["name"].as_str().ok_or(tonic::Code::DataLoss)?;
             let description = tool["description"].as_str().unwrap_or("");
             if !engram_egress_proxy::mcp::valid_pattern(name)
                 || name.contains('*')
@@ -265,7 +266,7 @@ pub(in crate::providers) async fn list_tools(
                     .iter()
                     .any(|n| !n.is_empty() && (name.contains(n) || description.contains(n)))
             {
-                return Err("Invalid MCP response");
+                return Err(tonic::Code::DataLoss);
             }
             tools.push(app::DiscoveredMcpTool {
                 input_schema_json: inspect_schema(&tool["inputSchema"], &needles)?,
@@ -277,15 +278,15 @@ pub(in crate::providers) async fn list_tools(
         match page.get("nextCursor") {
             None => return Ok(app::DiscoverMcpToolsResponse { tools }),
             Some(cursor) => {
-                params = json!({"cursor":cursor.as_str().ok_or("Invalid MCP response")?})
+                params = json!({"cursor":cursor.as_str().ok_or(tonic::Code::DataLoss)?})
             }
         }
     }
-    Err("MCP pagination limit")
+    Err(tonic::Code::ResourceExhausted)
 }
 
 // Inspect decoded keys and strings before JSON escaping can obscure credential matches.
-fn inspect_schema(schema: &Value, needles: &[String]) -> Result<String, &'static str> {
+fn inspect_schema(schema: &Value, needles: &[String]) -> Result<String, tonic::Code> {
     fn reflects(value: &Value, secret: &str) -> bool {
         match value {
             Value::String(s) => s.contains(secret),
@@ -307,7 +308,7 @@ fn inspect_schema(schema: &Value, needles: &[String]) -> Result<String, &'static
         .iter()
         .any(|n| !n.is_empty() && (json.contains(n) || reflects(schema, n)))
     {
-        return Err("Invalid MCP response");
+        return Err(tonic::Code::DataLoss);
     }
     Ok(json)
 }

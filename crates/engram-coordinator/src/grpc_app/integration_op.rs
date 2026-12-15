@@ -32,7 +32,7 @@ impl app::integration_op_service_server::IntegrationOpService for AppIntegration
         crate::integration_ops::discover(&self.state, req.into_inner())
             .await
             .map(Response::new)
-            .map_err(Status::failed_precondition)
+            .map_err(|code| Status::new(code, "MCP discovery failed"))
     }
 
     async fn run_integration_op(
