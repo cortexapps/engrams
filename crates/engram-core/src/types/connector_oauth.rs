@@ -317,10 +317,20 @@ mod tests {
     }
 }
 
-/// A public OAuth client bound to one protected resource.
+/// An OAuth client bound to one protected resource.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceClient {
     pub endpoint: String,
     pub client_id: String,
     pub resource: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ResourceAuthentication>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceAuthentication {
+    Basic { secret_ref: String },
+    Post { secret_ref: String },
+    Assertion { secret_ref: String, key_id: String },
 }

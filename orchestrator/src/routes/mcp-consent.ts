@@ -96,6 +96,30 @@ app.get("/api/v1/mcp/accounts/:id/:scope", async (c) => {
   });
 });
 
+const machineInput = z.strictObject({
+  clientId: z.string().trim().min(1).max(4096),
+  keyId: z.string().max(256),
+  secretRef: z.string().regex(/^mcp\.[a-zA-Z0-9_.-]{1,120}$/),
+  tokenEndpoint: z.string().url(),
+  resource: z.string().url(),
+  method: z.enum(["client_secret_post", "client_secret_basic", "private_key_jwt"]),
+});
+
+app.get("/api/v1/mcp/accounts/:id/org/methods", async (c) => {
+  await browser(c.req.raw.headers);
+  await requireAdmin(c.req.raw.headers);
+  if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new HTTPException(404);
+  const { endpoint, auth } = await target(c.req.param("id"));
+  const meta = await oauthCredential.discoverMcpAuthorization({
+    endpoint,
+    approvedIssuer: auth.issuer,
+  });
+  const methods = meta.grants.includes("client_credentials")
+    ? meta.clientAuthMethods.filter((method) => machineInput.shape.method.safeParse(method).success)
+    : [];
+  return c.json({ methods, resource: meta.resource, tokenEndpoint: meta.tokenEndpoint });
+});
+
 app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
   if (c.req.header("Origin") !== base) throw new HTTPException(403);
   const session = await browser(c.req.raw.headers);
@@ -118,6 +142,38 @@ app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
   if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new HTTPException(404);
   const { provider, endpoint, auth, fingerprint } = await target(id);
   const revision = crypto.randomUUID();
+  if (action === "machine") {
+    if (scope !== "org") throw new HTTPException(403);
+    const input = machineInput.safeParse(await c.req.json());
+    if (!input.success) throw new HTTPException(400);
+    const authority = {
+      ...key,
+      method: "client_credentials" as const,
+      issuer: auth.issuer,
+      resource: input.data.resource,
+      scopes: auth.scopes,
+      targetHash: fingerprint,
+    };
+    const slot = await store.reserve(authority);
+    await replaceAccount(authority, provider, revision, slot, () =>
+      oauthCredential.grantMcpClient(
+        {
+          ...input.data,
+          provider,
+          endpoint,
+          revision,
+          issuer: auth.issuer,
+          scopes: auth.scopes,
+        },
+        { timeoutMs: 60000 },
+      ),
+    );
+    log.info(
+      { caller: session.user.id, connectionId: id, scope, method: authority.method },
+      "MCP account connected",
+    );
+    return c.json({ ok: true });
+  }
   if (action !== "connect") throw new HTTPException(404);
   const { redirectUri, clientMetadataUrl } = urls(fingerprint);
   const db = getDb();

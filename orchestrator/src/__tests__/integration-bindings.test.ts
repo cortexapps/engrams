@@ -68,6 +68,77 @@ test.skipIf(!live)("binding ownership and revision fence replacement and disconn
 });
 
 test.skipIf(!live)(
+  "machine access requires an organization and never crosses a connection",
+  async () => {
+    const { authorizationTarget, resolveBinding, bindingKey } =
+      await import("../integrations/authorization.ts");
+    const { parseConnector } = await import("../connectors/registry.ts");
+    const connector = parseConnector(
+      {
+        protocol: "http",
+        provider: "example",
+        hosts: ["example.test"],
+        credential: { source: "none" },
+        mcp: {
+          transport: "http",
+          endpoint: "/mcp",
+          authorization: { issuer: "https://auth.example.test", scopes: ["read"] },
+        },
+        operations: [{ grants: ["docs:read"], match: { mcpTool: "find" } }],
+      },
+      "example",
+    );
+    const connections = makeIntegrationConnectionStore();
+    const create = () =>
+      connections.create({
+        provider: connector.provider,
+        alias: "test-" + crypto.randomUUID(),
+        displayName: "Test",
+        config: {},
+      });
+    const first = await create();
+    const second = await create();
+    const target = authorizationTarget(connector);
+    const store = makeBindingStore();
+    const authority = {
+      ...bindingKey(first.id, false),
+      issuer: target.auth.issuer,
+      method: "client_credentials" as const,
+      resource: target.endpoint,
+      scopes: target.auth.scopes,
+      targetHash: target.fingerprint,
+    };
+    const plan = { connector, grant: { connectionId: first.id } };
+    try {
+      await expect(
+        store.reserve({ ...authority, ...bindingKey(first.id, true, "member") }),
+      ).rejects.toThrow();
+      const slot = await store.reserve(authority);
+      await expect(resolveBinding(plan)).rejects.toThrow("Connect");
+      const revision = crypto.randomUUID();
+      const row = await store.publish(authority, revision, slot);
+      expect(await resolveBinding(plan)).toBe(revision);
+      await expect(resolveBinding({ ...plan, grant: { connectionId: second.id } })).rejects.toThrow(
+        "Connect",
+      );
+      await expect(
+        resolveBinding({ ...plan, grant: { ...plan.grant, userScoped: true } }, "member"),
+      ).rejects.toThrow("Connect");
+      await store.revoke(authority, row!);
+      await expect(resolveBinding(plan)).rejects.toThrow("Connect");
+    } finally {
+      const row = await store.read(authority);
+      if (row) {
+        if (row.status === "active") await store.revoke(authority, row);
+        await store.release(authority, row);
+      }
+      await connections.delete(first.id);
+      await connections.delete(second.id);
+    }
+  },
+);
+
+test.skipIf(!live)(
   "lost grant responses, replacement and deletion retire only unpublished or superseded revisions",
   async () => {
     const { replaceAccount, retireMcpAccounts } = await import("../integrations/mcp-accounts.ts");

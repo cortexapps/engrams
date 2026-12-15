@@ -6,6 +6,7 @@ package engram.app.v1;
 // The orchestrator authenticates users and supplies their opaque subject id;
 // the coordinator owns provider drivers, encrypted storage, and lifecycle.
 service OAuthCredentialService {
+  rpc GrantMcpClient(GrantMcpClientRequest) returns (GrantMcpClientResponse);
   rpc BeginMcpConsent(BeginMcpConsentRequest) returns (BeginMcpConsentResponse);
   rpc CompleteMcpConsent(CompleteMcpConsentRequest) returns (CompleteMcpConsentResponse);
 
@@ -329,5 +330,23 @@ message CompleteMcpConsentRequest {
 }
 
 message CompleteMcpConsentResponse {
+  string revision = 1;
+}
+
+message GrantMcpClientRequest {
+  string endpoint = 1;
+  string issuer = 2;
+  string provider = 3;
+  string revision = 4;
+  repeated string scopes = 5;
+  string client_id = 6;
+  string secret_ref = 7;
+  string method = 8;
+  string token_endpoint = 9;
+  string resource = 10;
+  string key_id = 11;
+}
+
+message GrantMcpClientResponse {
   string revision = 1;
 }
