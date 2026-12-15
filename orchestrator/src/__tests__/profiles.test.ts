@@ -703,6 +703,28 @@ describe("user-scoped grants (ADR 0115)", () => {
       credentialScope: scope,
     });
 
+  test("an older client can rename a profile without dropping its MCP selection", async () => {
+    const old = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    const connector = {
+      ...acmeConnector, mcp: {transport:"http", endpoint:"/mcp"},
+      cli: {bins:["acme"],doc:"Use acme"},
+      operations: [...acmeConnector.operations, {grants:["issues:write"], match:{mcpTool:"create"}}],
+    };
+    const s = await spawn({...acmeDeps(), connectors:{list:async()=>[{provider:"acme",config:connector}]}});
+    try {
+      const original = grant("default-acme", "user");
+      const saved = await s.client.createProfile({...base,integrationGrants:[{...original,surface:"mcp"}]});
+      expect(saved.profile?.integrationGrants[0]?.surface).toBe("mcp");
+      const updated = await s.client.updateProfile({...base, id:saved.profile!.id, name:"renamed",integrationGrants:[original]});
+      expect(updated.profile?.integrationGrants[0]?.surface).toBe("mcp");
+    } finally {
+      await s.close();
+      if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = old;
+    }
+  });
+
   test("a user-scoped grant on a supporting connector round-trips", async () => {
     const s = await spawn(acmeDeps());
     try {
