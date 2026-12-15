@@ -322,7 +322,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
         operation: grant.operation,
         resourceConstraints: [...grant.resourceConstraints],
         ...(grant.surface ? { surface: grant.surface } : {}),
-        ...(grant.credentialScope === "user" ? { credentialScope: "user" } : {}),
+        credentialScope: grant.credentialScope === "user" ? "user" : "org",
       })),
       repos: (p.repos ?? []).map((r) => ({ path: r.path, remoteUrl: r.remoteUrl })),
       envRows: mapToEnvRows(p.envVars),
@@ -437,7 +437,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
     // A new grant inherits the connection's current credential scope so the
     // save-side one-scope-per-connection invariant holds.
     const surface = selectedSurface(connectionId);
-    const scope = userScopedOn(connectionId) ? { credentialScope: "user" as const } : {};
+    const scope = { credentialScope: userScopedOn(connectionId) ? "user" : "org" };
     setGrants(
       on
         ? [
@@ -490,6 +490,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
         next.push({
           connectionId: v.defaultConnectionId,
           operation: cap.action,
+          credentialScope: "org",
           ...(surface ? { surface } : {}),
           resourceConstraints: [],
         });

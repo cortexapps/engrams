@@ -199,6 +199,28 @@ describe("SessionProfileEditor (create)", () => {
     expect(screen.getByLabelText<HTMLSelectElement>("Linear surface").value).toBe("mcp");
     expect(screen.getByText(/Organization CLI account/).textContent).toContain("Not connected");
   });
+  it.each([{ personalSurfaces: [] }, { personalSurfaces: ["mcp"] }])(
+    "respects personal account eligibility for the selected power (%j)",
+    ({ personalSurfaces }) => {
+      additional.push({
+        ...GOOGLE_CATALOG_VIEW,
+        connectionModel: "singleton",
+        defaultConnectionId: "docs",
+        provider: "docs",
+        name: "Docs",
+        mcpOauth: true,
+        status: "available",
+        surfaces: ["mcp"],
+        userCredential: { oauth: true, token: false },
+        capabilities: [
+          { action: "issues:read", access: "read", surfaces: ["mcp"], personalSurfaces },
+        ],
+      });
+      render(<SessionProfileEditor mode="create" />);
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Docs" }));
+      expect(!!screen.queryByText("MCP account")).toBe(personalSurfaces.length > 0);
+    },
+  );
   it("requires an MCP power for Both", () => {
     additional.push({
       ...GOOGLE_CATALOG_VIEW,
@@ -498,7 +520,12 @@ describe("SessionProfileEditor (named connections)", () => {
     fireEvent.click(screen.getByRole("button", { name: /create profile/i }));
     await waitFor(() => expect(create).toHaveBeenCalled());
     expect(create.mock.calls[0][0].integrationGrants).toEqual([
-      { connectionId: "gcp-1", operation: "logging.entries.list", resourceConstraints: [] },
+      {
+        connectionId: "gcp-1",
+        operation: "logging.entries.list",
+        credentialScope: "org",
+        resourceConstraints: [],
+      },
     ]);
   });
 

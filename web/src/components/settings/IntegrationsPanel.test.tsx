@@ -501,6 +501,10 @@ test("remote MCP derives the host and saves only explicitly selected tools", asy
   const read = await screen.findByRole("checkbox", { name: /list_items/ });
   expect(read).toHaveProperty("checked", false);
   await user.click(read);
+  await user.click(screen.getByRole("button", { name: "Discover tools" }));
+  const refreshed = await screen.findByRole("checkbox", { name: /list_items/ });
+  expect(refreshed).toHaveProperty("checked", false);
+  await user.click(refreshed);
   await user.type(screen.getByLabelText("Search tools"), "remove");
   expect(screen.queryByRole("checkbox", { name: /list_items/ })).toBeNull();
   await user.click(screen.getByRole("button", { name: "Add reviewed tools (1)" }));

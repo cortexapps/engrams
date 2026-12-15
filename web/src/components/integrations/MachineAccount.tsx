@@ -169,7 +169,12 @@ export function MachineAccount({
       {check.isError && (
         <p role="alert">Could not read server metadata. Verify the server and issuer URLs.</p>
       )}
-      {connect.isError && <p role="alert">Check the issuer and the client credentials.</p>}
+      {connect.isError && (
+        <p role="alert">
+          Check the issuer, client credentials and requested scopes. The server must issue a bearer
+          token with an expiry.
+        </p>
+      )}
     </div>
   );
 }

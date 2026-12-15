@@ -376,6 +376,40 @@ describe("StartScreen", () => {
     }
   });
 
+  test("a disabled public connection blocks launch without prompting for a credential", async () => {
+    localStorage.setItem("engrams:lastProfileId", "pf4");
+    const original = global.fetch;
+    global.fetch = async (url) => {
+      if (String(url).endsWith("/mcp/preflight/pf4"))
+        return Response.json([
+          {
+            ...personalAccounts[0],
+            personal: false,
+            legacy: false,
+            native: false,
+            connected: false,
+            blocker: "disabled",
+          },
+        ]);
+      if (String(url).endsWith("/me/credentials")) return Response.json({ credentials: [] });
+      if (String(url).endsWith("/me/harness-env")) return Response.json({ vars: [] });
+      throw new Error("Unexpected fetch " + String(url));
+    };
+    try {
+      const { transport } = installTransport();
+      renderWithProviders(<StartScreen />, { transport });
+      await screen.findByRole("alert", { name: "" });
+      expect(
+        await screen.findByText(/Ask an administrator to enable this connection/),
+      ).toBeTruthy();
+      await userEvent.setup().type(screen.getByLabelText("Task"), "Check the project.");
+      expect(screen.getByTestId("launch-task")).toHaveProperty("disabled", true);
+      expect(screen.queryByRole("link", { name: /Set up .* MCP/ })).toBeNull();
+    } finally {
+      global.fetch = original;
+    }
+  });
+
   test("shows separate setup links for a missing harness token and personal MCP account", async () => {
     localStorage.setItem("engrams:lastProfileId", "pf4");
     const original = global.fetch;

@@ -47,7 +47,13 @@ export function AccessSummary({
             {a.name} · {a.surface?.toUpperCase()}
           </strong>{" "}
           · {identity(a, automation)}
-          {a.native && !a.connected && " · Account required"}
+          {a.blocker === "disabled" && " · Connection disabled"}
+          {a.blocker === "feature" && " · MCP disabled"}
+          {a.blocker === "cli" && " · CLI account required"}
+          {a.native &&
+            !a.connected &&
+            (!a.blocker || a.blocker === "account") &&
+            " · Account required"}
           <p>{a.powers?.join(", ")}</p>
           {!!a.tools?.length && (
             <p>

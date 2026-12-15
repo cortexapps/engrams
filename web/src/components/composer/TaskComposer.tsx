@@ -248,7 +248,7 @@ export function TaskComposer({
         credential.connected,
     );
   const preflight = useAccessPreview(selected?.id, selected?.integrationGrants);
-  const { userScopedProviders, connectorsMissing, missingMcp } = accountWarnings(
+  const { userScopedProviders, connectorsMissing, missingMcp, blocked } = accountWarnings(
     preflight.data ?? [],
     credentials?.flatMap((c) =>
       c.kind === "connector" && c.connected && c.status === "connected" ? [c.provider] : [],
@@ -257,6 +257,7 @@ export function TaskComposer({
   const credentialMissing =
     userEnvMissing ||
     oauthMissing ||
+    blocked.length > 0 ||
     missingMcp.length > 0 ||
     connectorsMissing.some((a) => a.native);
   const showCredentialBox = credentialMissing || connectorsMissing.length > 0 || preflight.isError;
@@ -351,6 +352,15 @@ export function TaskComposer({
           {preflight.isError && (
             <p>Could not verify integration accounts. Launch will check them again.</p>
           )}
+          {blocked.map((a) => (
+            <p key={a.id} role="alert">
+              {a.name} ·{" "}
+              {a.blocker === "disabled" && "Ask an administrator to enable this connection."}
+              {a.blocker === "feature" && "MCP is disabled on this deployment."}
+              {a.blocker === "cli" && "Connect your CLI account to use both surfaces."}
+              {a.blocker === "unattended" && "Select an organization MCP account."}
+            </p>
+          ))}
           {missingMcp.map((a) => (
             <div key={a.id} className="flex flex-wrap items-center justify-between gap-2">
               <span>
