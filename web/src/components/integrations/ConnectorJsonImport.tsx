@@ -36,10 +36,18 @@ export function parseConnectorJson(text: string): Parsed {
   return { ok: true, provider, json: JSON.stringify(value) };
 }
 
-export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
+export function ConnectorJsonImport({
+  onClose,
+  initialJson,
+}: {
+  initialJson?: string;
+  onClose: () => void;
+}) {
   const navigate = useNavigate();
   const upsert = useUpsertConnector();
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() =>
+    initialJson ? JSON.stringify(JSON.parse(initialJson), null, 2) : "",
+  );
   const [error, setError] = useState<string | null>(null);
 
   const [approved, setApproved] = useState(false);
@@ -56,9 +64,13 @@ export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
       setError(parsed.error);
       return;
     }
+    if (initialJson && parsed.provider !== JSON.parse(initialJson).provider) {
+      setError("Keep the original provider ID.");
+      return;
+    }
     setError(null);
     try {
-      await upsert.mutateAsync({ configJson: parsed.json });
+      await upsert.mutateAsync({ expectedConfigJson: initialJson, configJson: parsed.json });
     } catch (e) {
       setError(errorMessage(e));
       return;
@@ -114,7 +126,7 @@ export function ConnectorJsonImport({ onClose }: { onClose: () => void }) {
           onClick={() => void submit()}
           disabled={text.trim() === "" || upsert.isPending || (wildcard && !approved)}
         >
-          {upsert.isPending ? "Importing…" : "Import connector"}
+          {upsert.isPending ? "Importing…" : initialJson ? "Save changes" : "Import connector"}
         </Button>
       </DialogFooter>
     </div>

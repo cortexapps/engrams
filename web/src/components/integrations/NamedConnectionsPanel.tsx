@@ -170,7 +170,11 @@ export function NamedConnectionsPanel({
               </div>
               {view.mcpOauth && connection.enabled && (
                 <>
-                  <McpAccount id={connection.id} name={connection.displayName} />
+                  <McpAccount
+                    profiles={view.usedByProfiles.map((p) => p.name)}
+                    id={connection.id}
+                    name={connection.displayName}
+                  />
                   {configJson && (
                     <ManagedDiscovery
                       key={configJson}

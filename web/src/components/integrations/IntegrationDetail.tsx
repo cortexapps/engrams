@@ -1,3 +1,4 @@
+import { EditConnector } from "./CustomConnectorModal";
 import { ManagedDiscovery } from "./ManagedDiscovery";
 /**
  * IntegrationDetail — per-provider manage page (/settings/integrations/$provider).
@@ -89,6 +90,14 @@ export function IntegrationDetail() {
     return (
       <div className="mx-auto flex max-w-3xl flex-col gap-4">
         <BackLink />
+        {!view.builtin && (
+          <EditConnector
+            usedBy={view.usedBy}
+            configJson={
+              connectors.data?.connectors.find((row) => row.provider === provider)?.configJson
+            }
+          />
+        )}
         <NamedConnectionsPanel
           view={view}
           configJson={
@@ -213,7 +222,12 @@ function DetailBody({ view }: { view: ConnectorView }) {
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2.5">
               <h1 className="text-2xl font-semibold">{view.name}</h1>
-              {view.status === "connected" && <StatusDot tone="nominal" label="connected" />}
+              {!view.mcpOauth && view.status === "connected" && (
+                <StatusDot
+                  tone="nominal"
+                  label={view.credentialSource === "none" ? "configured" : "connected"}
+                />
+              )}
               {view.status === "needs_reconnect" && (
                 <StatusDot tone="caution" label="reconnect required" />
               )}
@@ -240,7 +254,13 @@ function DetailBody({ view }: { view: ConnectorView }) {
             ) : (
               <>
                 <ZapIcon className="size-3.5" />
-                Test
+                {view.mcpOauth
+                  ? view.surfaces?.includes("cli")
+                    ? "Test CLI"
+                    : "Test metadata"
+                  : view.credentialSource === "none"
+                    ? "Check settings"
+                    : "Test"}
               </>
             )}
           </Button>
@@ -263,10 +283,21 @@ function DetailBody({ view }: { view: ConnectorView }) {
         )}
       </div>
 
+      {!view.builtin && <EditConnector usedBy={view.usedBy} configJson={row?.configJson} />}
       {/* credential */}
-      {view.mcpOauth && <McpAccount id={view.defaultConnectionId} name={view.name} />}
-      {view.mcpOauth && !view.builtin && row && (
+      {view.mcpOauth && (
+        <McpAccount
+          profiles={view.usedByProfiles.map((p) => p.name)}
+          id={view.defaultConnectionId}
+          name={view.name}
+        />
+      )}
+      {!view.builtin && row && JSON.parse(row.configJson).mcp?.transport === "http" && (
         <ManagedDiscovery
+          missingCredential={
+            !view.mcpOauth && view.credentialSource === "inject" && view.status !== "connected"
+          }
+          defaultId={view.defaultConnectionId}
           key={row.configJson}
           provider={view.provider}
           configJson={row.configJson}
@@ -285,7 +316,11 @@ function DetailBody({ view }: { view: ConnectorView }) {
                 ? "Minted per session"
                 : view.credentialSource === "federated"
                   ? "Federated identity"
-                  : "Brokered credential"}
+                  : view.credentialSource === "none"
+                    ? view.mcpOauth
+                      ? "MCP OAuth"
+                      : "No credentials required"
+                    : "Brokered credential"}
             </div>
             {view.credentialSource === "federated" ? (
               <div className="mt-1.5 flex flex-col gap-0.5 text-xs text-muted-foreground">
@@ -347,7 +382,7 @@ function DetailBody({ view }: { view: ConnectorView }) {
             {actions.replace && (
               <Button variant="ghost" size="sm" onClick={() => setReplacing(true)}>
                 <RotateCcwIcon className="size-3.5" />
-                Replace
+                {view.status === "connected" ? "Replace" : "Add credential"}
               </Button>
             )}
           </div>

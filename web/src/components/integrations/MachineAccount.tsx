@@ -7,13 +7,24 @@ import { ClientSecretField } from "./ClientRegistration";
 interface Methods {
   hash: string;
   previous: string;
+  prior?: Record<string, string>;
   destination: Record<string, string>;
   methods: string[];
   resource: string;
   tokenEndpoint: string;
 }
 
-export function MachineAccount({ path, connected }: { path: string; connected: () => void }) {
+export function MachineAccount({
+  path,
+  connected,
+  approvalOnly = false,
+  replace,
+}: {
+  approvalOnly?: boolean;
+  replace?: () => boolean;
+  path: string;
+  connected: () => void;
+}) {
   const [method, setMethod] = useState("");
   const [clientId, setClientId] = useState("");
   const [keyId, setKeyId] = useState("");
@@ -63,22 +74,37 @@ export function MachineAccount({ path, connected }: { path: string; connected: (
   });
   return (
     <div className="grid gap-2 text-sm">
+      {!approvalOnly && (
+        <p>
+          <strong>Machine access</strong> uses a registered client for the organization. No member
+          signs in. This requires client credentials support.
+        </p>
+      )}
       <Button
         type="button"
         variant="outline"
         disabled={check.isPending || connect.isPending || approve.isPending}
         onClick={() => check.mutate()}
       >
-        Review OAuth destinations and client credentials support
+        {check.isPending
+          ? "Checking issuer…"
+          : approvalOnly
+            ? "Review OAuth destinations"
+            : "Review OAuth destinations and client credentials support"}
       </Button>
       {check.data && (
         <dl>
           {Object.entries(check.data.destination).map(
             ([field, value]) =>
-              value && (
+              (value || check.data?.prior?.[field]) && (
                 <div className="break-all" key={field}>
                   <dt>{field.replace(/Endpoint$/, " endpoint")}</dt>
-                  <dd>{value}</dd>
+                  <dd>
+                    {check.data?.prior && check.data.prior[field] !== value && (
+                      <del className="block">{check.data.prior[field] || "Previously absent"}</del>
+                    )}
+                    {value || "Removed"}
+                  </dd>
                 </div>
               ),
           )}
@@ -94,6 +120,8 @@ export function MachineAccount({ path, connected }: { path: string; connected: (
           >
             Approve for personal and organization accounts
           </Button>
+        ) : approvalOnly ? (
+          <p>Already approved. Refresh the account status.</p>
         ) : !check.data.methods.length ? (
           <p>This issuer does not advertise a supported client credentials grant.</p>
         ) : (
@@ -130,15 +158,18 @@ export function MachineAccount({ path, connected }: { path: string; connected: (
             <Button
               type="button"
               disabled={!secretRef || !clientId.trim() || !method || connect.isPending}
-              onClick={() => connect.mutate()}
+              onClick={() => {
+                if (!replace || replace()) connect.mutate();
+              }}
             >
               Connect client credentials
             </Button>
           </>
         ))}
-      {(connect.isError || check.isError) && (
-        <p role="alert">Check the issuer and the client credentials.</p>
+      {check.isError && (
+        <p role="alert">Could not read server metadata. Verify the server and issuer URLs.</p>
       )}
+      {connect.isError && <p role="alert">Check the issuer and the client credentials.</p>}
     </div>
   );
 }

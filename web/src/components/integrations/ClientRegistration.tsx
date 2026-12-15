@@ -1,5 +1,7 @@
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useOrgSecretNames } from "@/hooks/useOrgSecrets";
+import { useOrgSecretNames, usePutOrgSecret } from "@/hooks/useOrgSecrets";
 
 export const emptyClient = {
   registeredId: "",
@@ -38,11 +40,13 @@ export function ClientSecretField({
   onChange: (ref: string) => void;
 }) {
   const secrets = useOrgSecretNames();
+  const [adding, setAdding] = useState(false);
   return (
     <>
       <p>
-        Save the {method === "private_key_jwt" ? "RSA private key in PEM format" : "client secret"}{" "}
-        in Settings → Secrets with a name that starts with mcp.
+        Select the{" "}
+        {method === "private_key_jwt" ? "RSA private key in PEM format" : "client secret"} from
+        Settings → Secrets or create one here. Names must start with <code>mcp.</code>
       </p>
       <label>
         Organization secret{" "}
@@ -55,6 +59,19 @@ export function ClientSecretField({
             ))}
         </select>
       </label>
+      <Button type="button" variant="outline" onClick={() => setAdding(!adding)}>
+        {adding ? "Cancel new secret" : "Create organization secret"}
+      </Button>
+      {adding && (
+        <NewSecret
+          key={method}
+          signing={method === "private_key_jwt"}
+          saved={(name) => {
+            onChange(name);
+            setAdding(false);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -136,5 +153,45 @@ export function ClientRegistration({
         </label>
       )}
     </>
+  );
+}
+
+function NewSecret({ signing, saved }: { signing: boolean; saved: (name: string) => void }) {
+  const put = usePutOrgSecret();
+  const [value, setValue] = useState("");
+  const [name] = useState(() => "mcp." + crypto.randomUUID());
+  return (
+    <div className="grid gap-2">
+      <p>
+        Save as <code>{name}</code>. This secret stays in Settings → Secrets even if you cancel
+        setup.
+      </p>
+      {signing ? (
+        <textarea
+          aria-label="RSA private key"
+          className="border rounded"
+          spellCheck={false}
+          autoComplete="off"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+      ) : (
+        <Input
+          type="password"
+          autoComplete="new-password"
+          aria-label="Client secret"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+      )}
+      <Button
+        type="button"
+        disabled={!value.trim() || put.isPending}
+        onClick={() => put.mutate({ name, value }, { onSuccess: () => saved(name) })}
+      >
+        Save secret
+      </Button>
+      {put.isError && <p role="alert">Could not save the organization secret. Try again.</p>}
+    </div>
   );
 }

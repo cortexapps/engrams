@@ -1,3 +1,6 @@
+import { editableConnector } from "./editableConnector";
+import { RemoteSetup, parseEndpoint } from "./RemoteSetup";
+import { ToolReview, type Tool } from "./ToolReview";
 import { ClientRegistration, emptyClient, registrationConfig } from "./ClientRegistration";
 /** Administrators can define HTTP and stdio servers or import a connector.
  * The orchestrator validates both inputs. Draft secrets stay outside the definition.
@@ -6,14 +9,7 @@ import { ClientRegistration, emptyClient, registrationConfig } from "./ClientReg
 import { memo, useCallback, useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
-import {
-  CornerDownRightIcon,
-  ExternalLinkIcon,
-  LockIcon,
-  PlusIcon,
-  UploadIcon,
-  XIcon,
-} from "lucide-react";
+import { ExternalLinkIcon, PlusIcon, UploadIcon, XIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/empty-state";
@@ -42,9 +38,16 @@ import {
 } from "@/hooks/useIntegrations";
 import { useUploadSkill } from "@/hooks/useSkills";
 import { usePutOrgSecret } from "@/hooks/useOrgSecrets";
-import { accessOf, defaultIconMono, humanizeAction, powerAccess } from "@/lib/connectorModel";
+import { defaultIconMono } from "@/lib/connectorModel";
 import { ProviderTile } from "./ProviderTile";
-import { AccessTag } from "./chips";
+import {
+  OperationsEditor,
+  PowerPreview,
+  newOp,
+  fromOperation,
+  serialize,
+  type OpRow,
+} from "./OperationsEditor";
 import { ConnectorJsonImport } from "./ConnectorJsonImport";
 import { SecretField } from "./SecretField";
 
@@ -66,27 +69,6 @@ const PALETTE = [
   "#c4622d",
   "#2a6f6f",
 ];
-
-let nextOpId = 1;
-interface OpRow {
-  id: number;
-  grant: string;
-  /** REST (`method`/`path`) or GraphQL (`operation`/`field`) — ADR 0059. */
-  kind: "rest" | "graphql";
-  method: string;
-  path: string;
-  operation: string;
-  field: string;
-}
-const newOp = (): OpRow => ({
-  id: nextOpId++,
-  grant: "",
-  kind: "rest",
-  method: "GET",
-  path: "",
-  operation: "mutation",
-  field: "",
-});
 
 // ADR 0058: a connector may inject several headers, each backed by its own org
 // secret (most APIs need one; some, e.g. Datadog, need DD-API-KEY + DD-APPLICATION-KEY).
@@ -208,159 +190,90 @@ const CredentialRow = memo(function CredentialRow({
   );
 });
 
-/** One operation row. Memoized for the same reason as [`CredentialRow`]. */
-const OperationRow = memo(function OperationRow({
-  op: o,
-  provider,
-  onPatch,
-  onRemove,
+export function CustomConnectorModal({
+  onClose,
+  initialJson,
 }: {
-  op: OpRow;
-  provider: string;
-  onPatch: (id: number, patch: Partial<OpRow>) => void;
-  onRemove: (id: number) => void;
+  onClose: () => void;
+  initialJson?: string;
 }) {
-  const g = o.grant.trim();
-  const access = powerAccess(
-    g,
-    o.kind === "graphql" ? (o.operation === "query" ? "read" : "write") : accessOf(o.method),
+  const initial = useMemo(
+    () => (initialJson ? editableConnector(initialJson) : undefined),
+    [initialJson],
   );
-  return (
-    <div className="flex flex-col gap-1.5">
-      <div className="grid grid-cols-[1.4fr_5.5rem_1fr_2rem] items-center gap-2">
-        <Input
-          className="font-mono text-xs"
-          placeholder="issues:read"
-          aria-label="action slug"
-          spellCheck={false}
-          value={o.grant}
-          onChange={(e) => onPatch(o.id, { grant: e.target.value.replace(/\s/g, "") })}
-        />
-        <Select value={o.kind} onValueChange={(v) => onPatch(o.id, { kind: v as OpRow["kind"] })}>
-          <SelectTrigger className="text-xs" aria-label="operation kind">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="rest">REST</SelectItem>
-            <SelectItem value="graphql">GraphQL</SelectItem>
-          </SelectContent>
-        </Select>
-        {o.kind === "graphql" ? (
-          <div className="grid grid-cols-[7rem_1fr] gap-2">
-            <Select value={o.operation} onValueChange={(v) => onPatch(o.id, { operation: v })}>
-              <SelectTrigger className="font-mono text-xs" aria-label="graphql operation">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="query">query</SelectItem>
-                <SelectItem value="mutation">mutation</SelectItem>
-                <SelectItem value="subscription">subscription</SelectItem>
-              </SelectContent>
-            </Select>
-            <Input
-              className="font-mono text-xs"
-              placeholder="mergePullRequest"
-              aria-label="graphql field"
-              spellCheck={false}
-              value={o.field}
-              onChange={(e) => onPatch(o.id, { field: e.target.value.replace(/\s/g, "") })}
-            />
-          </div>
-        ) : (
-          <div className="grid grid-cols-[4.5rem_1fr] gap-2">
-            <Input
-              className="font-mono text-xs"
-              placeholder="GET"
-              aria-label="method"
-              value={o.method}
-              onChange={(e) => onPatch(o.id, { method: e.target.value.toUpperCase() })}
-            />
-            <Input
-              className="font-mono text-xs"
-              placeholder="/api/0/issues/*"
-              aria-label="path"
-              spellCheck={false}
-              value={o.path}
-              onChange={(e) => onPatch(o.id, { path: e.target.value })}
-            />
-          </div>
-        )}
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-label="remove operation"
-          onClick={() => onRemove(o.id)}
-        >
-          <XIcon className="size-3.5" />
-        </Button>
-      </div>
-      {g && (
-        <div className="flex flex-wrap items-center gap-2 pl-1 text-muted-foreground">
-          <CornerDownRightIcon className="size-3 opacity-60" />
-          <code className="rounded-sm border bg-secondary px-2 py-px font-mono text-xs">
-            {provider}:{g}
-          </code>
-          <span className="text-xs">"{humanizeAction(g)}"</span>
-          <AccessTag access={access} />
-          {o.kind === "graphql"
-            ? o.field && (
-                <span className="text-xs">
-                  · gate{" "}
-                  <code className="font-mono">
-                    {o.operation} {o.field}
-                  </code>
-                </span>
-              )
-            : o.path && (
-                <span className="text-xs">
-                  · gate{" "}
-                  <code className="font-mono">
-                    {(o.method || "GET").toUpperCase()} {o.path}
-                  </code>
-                </span>
-              )}
-        </div>
-      )}
-    </div>
-  );
-});
-
-export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
+  const mcp = initial?.mcp;
+  const authorization = mcp?.authorization;
+  const existingHost = mcp?.transport === "http" ? (mcp.host ?? initial?.hosts[0]) : undefined;
+  const advanced = !!initialJson && !initial;
+  const existingCli = initial?.cli;
   const navigate = useNavigate();
   const upsert = useUpsertConnector();
   const putSecret = usePutOrgSecret();
   const uploadLogo = useUploadConnectorLogo();
 
   const discovery = useDiscoverMcpTools();
-  const [transport, setTransport] = useState("");
-  const [noAuth, setNoAuth] = useState(false);
-  const [named, setNamed] = useState(false);
-  const [issuer, setIssuer] = useState("");
-  const [scopes, setScopes] = useState("");
-  const [client, setClient] = useState(emptyClient);
-  const [endpoint, setEndpoint] = useState("/mcp");
-  const [serverHost, setServerHost] = useState("");
-  const [command, setCommand] = useState("");
-  const [args, setArgs] = useState("");
-  const [source, setSource] = useState("image");
+
+  const [transport, setTransport] = useState<string>(mcp?.transport ?? "");
+  const [auth, setAuth] = useState<string>(
+    authorization ? "oauth" : initial?.credential.source === "none" ? "none" : "headers",
+  );
+  const noAuth = auth !== "headers";
+  const oauth = auth === "oauth";
+  const [named, setNamed] = useState(initial?.connectionModel === "named");
+  const [issuer, setIssuer] = useState<string>(authorization?.issuer ?? "");
+  const [scopes, setScopes] = useState<string[]>(authorization?.scopes ?? []);
+  const [client, setClient] = useState({
+    ...emptyClient,
+    registeredId: authorization?.clientId ?? "",
+    registration: authorization?.allowRegistration ?? false,
+    clientMethod: authorization?.authentication?.method ?? "",
+    clientSecretRef: authorization?.authentication?.secretRef ?? "",
+    tokenEndpoint: authorization?.authentication?.tokenEndpoint ?? "",
+    signingKeyId: authorization?.authentication?.keyId ?? "",
+  });
+  const [url, setUrl] = useState(existingHost ? "https://" + existingHost + mcp?.endpoint : "");
+  const parsed = transport === "http" ? parseEndpoint(url) : undefined;
+  const [candidates, setCandidates] = useState<Tool[]>();
+  const [command, setCommand] = useState<string>(mcp?.command ?? "");
+  const [args, setArgs] = useState<string>(mcp?.args?.join("\n") ?? "");
+  const [source, setSource] = useState<string>(mcp?.binSource ?? "image");
   const [binary, setBinary] = useState<File | null>(null);
-  const [dummy, setDummy] = useState("");
-  const [serverEnv, setServerEnv] = useState("");
+  const envLines = (env?: Record<string, string>) =>
+    Object.entries(env ?? {})
+      .map(([k, v]) => k + "=" + v)
+      .join("\n");
+  const [dummy, setDummy] = useState(envLines(mcp?.dummyEnv));
+  const [serverEnv, setServerEnv] = useState(envLines(mcp?.env));
   const [wild, setWild] = useState(false);
   const [reviewed, setReviewed] = useState(false);
-  const [tools, setTools] = useState<
-    Array<{ name: string; grant: string; read: boolean; description: string }>
-  >([]);
-  const [name, setName] = useState("");
-  const [category, setCategory] = useState(CATEGORIES[1]!);
-  const [hosts, setHosts] = useState("");
-  const [creds, setCreds] = useState<CredRow[]>([newCred()]);
-  const [ops, setOps] = useState<OpRow[]>([newOp()]);
-  // ADR 0059: the single path GraphQL ops POST to. Shown only when ≥1 GraphQL op.
-  const [graphqlEndpoint, setGraphqlEndpoint] = useState("/graphql");
-  const [mono, setMono] = useState("");
-  const [color, setColor] = useState(PALETTE[0]!);
+  const [name, setName] = useState<string>(initial?.display?.name ?? initial?.provider ?? "");
+  const [category, setCategory] = useState<string>(initial?.display?.category ?? CATEGORIES[1]!);
+  const [hosts, setHosts] = useState<string>(
+    initial?.hosts.filter((h: string) => h !== existingHost).join(", ") ?? "",
+  );
+  const allHosts = [...new Set([...(parsed ? [parsed.host] : []), ...splitList(hosts)])];
+  const [creds, setCreds] = useState<CredRow[]>(
+    () =>
+      initial?.credential.injects?.map((c) => ({
+        ...newCred(),
+        ...c,
+        template: c.template ?? "{}",
+      })) ?? [newCred()],
+  );
+  const [ops, updateOps] = useState<OpRow[]>(
+    () => initial?.operations.map(fromOperation) ?? [newOp()],
+  );
+  const setOps = useCallback((next: Parameters<typeof updateOps>[0]) => {
+    setReviewed(false);
+    setWild(false);
+    updateOps(next);
+  }, []);
+  const tools = ops.filter((o) => o.kind === "tool");
+  const [graphqlEndpoint, setGraphqlEndpoint] = useState<string>(
+    initial?.graphqlEndpoint ?? "/graphql",
+  );
+  const [mono, setMono] = useState<string>(initial?.display?.icon?.mono ?? "");
+  const [color, setColor] = useState<string>(initial?.display?.icon?.color ?? PALETTE[0]!);
   const [logo, setLogo] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -368,19 +281,23 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
   // (an admin-prepared archive + a declared bin) and references it; `bundled`
   // reuses a tool already in the shared integrations bundle.
   const uploadSkill = useUploadSkill();
-  const [cliOn, setCliOn] = useState(false);
-  const [cliSource, setCliSource] = useState<"uploaded" | "bundled">("uploaded");
-  const [cliBins, setCliBins] = useState(""); // uploaded: archive paths (bin/tool); bundled: command names
-  const [cliDoc, setCliDoc] = useState("");
-  const [cliEnv, setCliEnv] = useState(""); // KEY=value lines
+  const [cliOn, setCliOn] = useState(!!existingCli);
+  const [cliSource, setCliSource] = useState<"uploaded" | "bundled">(
+    existingCli?.binSource ?? "uploaded",
+  );
+  const [cliBins, setCliBins] = useState(existingCli?.bins.join(", ") ?? ""); // uploaded: archive paths (bin/tool); bundled: command names
+  const [cliDoc, setCliDoc] = useState(existingCli?.doc ?? "");
+  const [cliEnv, setCliEnv] = useState(envLines(existingCli?.dummyEnv)); // KEY=value lines
   const [cliFile, setCliFile] = useState<File | null>(null);
-  const [cliBundle, setCliBundle] = useState("");
+  const [cliBundle, setCliBundle] = useState(existingCli?.bundle ?? "");
 
   const provider =
+    initial?.provider ||
     name
       .trim()
       .toLowerCase()
-      .replace(/[^a-z0-9_-]/g, "") || "provider";
+      .replace(/[^a-z0-9_-]/g, "") ||
+    "provider";
   const autoMono = defaultIconMono(name.trim() || "?");
   const monogram = (mono.trim() || autoMono).slice(0, 2).toUpperCase();
   const logoUrl = useMemo(() => (logo ? URL.createObjectURL(logo) : undefined), [logo]);
@@ -388,27 +305,71 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
     !cliOn ||
     (splitList(cliBins).length > 0 &&
       cliDoc.trim().length > 0 &&
-      (cliSource === "bundled" || cliFile !== null));
+      (cliSource === "bundled" ||
+        cliFile !== null ||
+        (!!existingCli?.bundle &&
+          cliBundle === existingCli.bundle &&
+          cliBins === existingCli.bins.join(", "))));
   // ADR 0059: any GraphQL op opens the `graphqlEndpoint` field + the GraphQL gate.
   const hasGraphql = ops.some((o) => o.grant.trim() && o.kind === "graphql");
-  const oauth = transport === "http" && issuer.trim() !== "";
-  const valid = Boolean(
-    name.trim() &&
-    (hosts.trim() || (noAuth && transport === "stdio")) &&
-    (ops.some((o) => o.grant.trim()) ||
-      (transport && tools.length) ||
-      (transport === "http" && oauth)) &&
-    (transport !== "http" || ((tools.length || oauth) && endpoint.startsWith("/"))) &&
-    (transport !== "stdio" || (command.trim() && (source !== "uploaded" || binary))) &&
-    (!transport ||
-      !tools.length ||
-      (reviewed &&
-        tools.every((t) => t.grant.trim() && t.name.trim() && (wild || !t.name.includes("*"))))) &&
-    // A GraphQL op needs a field; the server rejects an empty one anyway.
-    ops.every((o) => !o.grant.trim() || o.kind !== "graphql" || o.field.trim()) &&
-    (noAuth || creds.some((c) => c.header.trim())) &&
-    cliValid,
-  );
+
+  const wildcard = tools.some((o) => o.tool.includes("*"));
+  function validationIssue() {
+    if (initial && (initial.connectionModel === "named") !== (oauth && named && !cliOn))
+      return "Keep the original connection model when editing this provider.";
+    if (!name.trim()) return "Enter a provider name.";
+    if (transport === "http" && !parsed)
+      return "Enter the full HTTPS server URL without credentials, wildcards or fragments.";
+    if (
+      oauth &&
+      (!issuer.startsWith("https://") ||
+        scopes.length > 50 ||
+        scopes.some((s) => !/^[\x21\x23-\x5b\x5d-\x7e]{1,200}$/.test(s)))
+    )
+      return "Check the HTTPS issuer and requested scopes.";
+    if (
+      oauth &&
+      client.registeredId &&
+      client.clientMethod &&
+      (!client.clientSecretRef || !client.tokenEndpoint)
+    )
+      return "Choose a client secret and enter the token endpoint.";
+    if (!allHosts.length && !(noAuth && transport === "stdio")) return "Add an API host.";
+    if (!noAuth && !creds.some((c) => c.header.trim())) return "Add a credential header.";
+    if (
+      transport === "stdio" &&
+      (!command.trim() || (source === "uploaded" && !binary && !mcp?.bundle))
+    )
+      return "Enter a command and provide the server binary.";
+    if (transport === "stdio" && !noAuth && !ops.some((o) => o.kind !== "tool"))
+      return "Add an outbound API operation for the local server.";
+    if (!ops.length && !oauth) return "Add an operation or discover tools.";
+    if (transport === "http" && ops.length && !tools.length)
+      return "Add an MCP tool for this HTTP server.";
+    if (!transport && tools.length) return "Remove MCP tools or choose an MCP server.";
+    if (
+      ops.some(
+        (o) =>
+          !o.grant.trim() ||
+          (o.kind === "graphql" && !o.field.trim()) ||
+          (o.kind === "rest" && (!o.method.trim() || !o.path.trim())),
+      )
+    )
+      return "Complete each power and its operation or remove the row.";
+    if (
+      tools.some(
+        (o) =>
+          !o.tool || /[\s\p{Cc}]/u.test(o.tool) || new TextEncoder().encode(o.tool).length > 128,
+      )
+    )
+      return "Use tool names up to 128 bytes without spaces or control characters.";
+    if (wildcard && !wild) return "Confirm wildcard access.";
+    if (tools.length && !reviewed) return "Review the selected tools and powers.";
+    if (!cliValid) return "Complete the CLI binary and instructions.";
+    return "";
+  }
+  const issue = validationIssue();
+  const valid = !issue;
   const pending =
     discovery.isPending ||
     upsert.isPending ||
@@ -417,23 +378,11 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
     uploadSkill.isPending;
   // Stable identities so the memoized rows above can actually bail out. They
   // use functional setState, so they never need to close over the current list.
-  const patchCred = useCallback(
-    (id: number, patch: Partial<CredRow>) =>
-      setCreds((r) => r.map((c) => (c.id === id ? { ...c, ...patch } : c))),
-    [],
-  );
+  const patchCred = useCallback((id: number, patch: Partial<CredRow>) => {
+    setCandidates(undefined);
+    setCreds((r) => r.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  }, []);
   const removeCred = useCallback((id: number) => setCreds((r) => r.filter((x) => x.id !== id)), []);
-  const patchOp = useCallback(
-    (id: number, patch: Partial<OpRow>) =>
-      setOps((r) => r.map((x) => (x.id === id ? { ...x, ...patch } : x))),
-    [],
-  );
-  // The last operation is not removable — the connector needs at least one.
-  const removeOp = useCallback(
-    (id: number) => setOps((r) => (r.length > 1 ? r.filter((x) => x.id !== id) : r)),
-    [],
-  );
-
   const single = creds.filter((c) => c.header.trim()).length === 1;
   const resolved = (noAuth ? [] : creds)
     .filter((c) => c.header.trim())
@@ -455,25 +404,32 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
       };
   const remote = {
     transport: "http",
-    endpoint,
-    host: serverHost || splitList(hosts)[0],
+    ...parsed,
     ...(oauth
       ? {
           authorization: {
             issuer: issuer.trim(),
-            scopes: scopes.split(/[ ,]+/).filter(Boolean),
+            scopes,
             ...registrationConfig(client),
           },
         }
       : {}),
   };
+  const discoveryIssue = !parsed
+    ? "Enter a valid HTTPS server URL."
+    : !name.trim()
+      ? "Enter a provider name."
+      : !noAuth && (!resolved.length || resolved.some((c) => !c.credVal.trim()))
+        ? "Enter a draft value for each header. To use saved credentials, discover from the saved connector."
+        : "";
   const discover = async () => {
+    setCandidates(undefined);
     setError(null);
     try {
       const config = {
         provider,
         protocol: "http",
-        hosts: splitList(hosts),
+        hosts: allHosts,
         credential,
         mcp: remote,
         operations: [{ grants: ["tools:read"], match: { mcpTool: "discovery" } }],
@@ -483,18 +439,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
         configJson: JSON.stringify(config),
         draftValues: Object.fromEntries(resolved.map((c) => [c.ref, c.credVal])),
       });
-      setTools((previous) => [
-        ...previous,
-        ...response.tools
-          .filter((t) => !previous.some((p) => p.name === t.name))
-          .map((t) => ({
-            name: t.name,
-            description: t.description,
-            grant: t.readOnlyHint ? "tools:read" : "tools:write",
-            read: t.readOnlyHint,
-          })),
-      ]);
-      setReviewed(false);
+      setCandidates(response.tools);
     } catch {
       setError(
         "Discovery failed. Check the endpoint and enter draft credentials for every header.",
@@ -506,22 +451,8 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
 
   const save = async () => {
     setError(null);
-    // Each header gets its own org secret. A blank name defaults to
-    // `${provider}-token` for a single header, else `${provider}-<header>`.
-    const operations = ops
-      .filter((o) => o.grant.trim())
-      .map((o) => {
-        const match: Record<string, string> = {};
-        if (o.kind === "graphql") {
-          // ADR 0059: a GraphQL match is { operation, field }.
-          if (o.operation.trim()) match.operation = o.operation.trim();
-          if (o.field.trim()) match.field = o.field.trim();
-        } else {
-          if (o.method.trim()) match.method = o.method.trim();
-          if (o.path.trim()) match.path = o.path.trim();
-        }
-        return { grants: [o.grant.trim()], ...(Object.keys(match).length ? { match } : {}) };
-      });
+    if (!valid || pending) return;
+    const operations = serialize(ops);
     try {
       // ADR 0058 UB3: register the uploaded binary bundle first (content-addressed,
       // fleet-staged), then reference it from the connector's cli facet.
@@ -532,13 +463,15 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
         const envPart = Object.keys(env).length ? { dummyEnv: env } : {};
         if (cliSource === "uploaded") {
           const bundleName = cliBundle.trim() || `${provider}-cli`;
-          const bytes = new Uint8Array(await cliFile!.arrayBuffer());
-          await uploadSkill.mutateAsync({
-            name: bundleName,
-            description: `${name.trim()} CLI`,
-            payloadTar: bytes,
-            bins: binEntries,
-          });
+          if (cliFile) {
+            const bytes = new Uint8Array(await cliFile.arrayBuffer());
+            await uploadSkill.mutateAsync({
+              name: bundleName,
+              description: `${name.trim()} CLI`,
+              payloadTar: bytes,
+              bins: binEntries,
+            });
+          }
           cli = {
             bins: binEntries.map(basename),
             binSource: "uploaded",
@@ -550,7 +483,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
           cli = { bins: binEntries, binSource: "bundled", ...envPart, doc: cliDoc.trim() };
         }
       }
-      const bundle = provider + "-mcp";
+      const bundle = mcp?.bundle ?? provider + "-mcp";
       const basenameIfUploaded = source === "uploaded" ? basename(command) : command;
       if (transport === "stdio" && source === "uploaded" && binary) {
         await uploadSkill.mutateAsync({
@@ -560,11 +493,17 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
           bins: [command],
         });
       }
+
       const connector = {
         provider,
         protocol: "http",
         ...(oauth && named && !cliOn ? { connectionModel: "named" } : {}),
-        display: { name: name.trim(), category, icon: { mono: monogram, color } },
+        display: {
+          ...initial?.display,
+          name: name.trim(),
+          category,
+          icon: { mono: monogram, color },
+        },
         credential,
         ...(transport === "http"
           ? { mcp: remote }
@@ -581,20 +520,15 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                 },
               }
             : {}),
-        hosts: splitList(hosts),
+        hosts: allHosts,
         ...(hasGraphql ? { graphqlEndpoint: graphqlEndpoint.trim() || "/graphql" } : {}),
-        operations: [
-          ...operations,
-          ...(transport
-            ? tools.map((tool) => ({
-                grants: [tool.grant.trim()],
-                match: { mcpTool: tool.name, access: tool.read ? "read" : "write" },
-              }))
-            : []),
-        ],
+        operations,
         ...(cli ? { cli } : {}),
       };
-      await upsert.mutateAsync({ configJson: JSON.stringify(connector) });
+      await upsert.mutateAsync({
+        expectedConfigJson: initialJson,
+        configJson: JSON.stringify(connector),
+      });
       for (const c of resolved) {
         if (c.credVal.trim()) await putSecret.mutateAsync({ name: c.ref, value: c.credVal });
       }
@@ -602,7 +536,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
         const data = new Uint8Array(await logo.arrayBuffer());
         await uploadLogo.mutateAsync({ provider, data, mediaType: logo.type });
       }
-      toast.success(`${name.trim()} added`);
+      toast.success(name.trim() + (initial ? " updated" : " added"));
       onClose();
       void navigate({ to: "/settings/integrations/$provider", params: { provider } });
     } catch (e) {
@@ -614,23 +548,80 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Custom connector</DialogTitle>
-          <DialogDescription>Map each power to API calls or MCP tools.</DialogDescription>
+          <DialogTitle>{initialJson ? "Edit connector" : "Custom connector"}</DialogTitle>
+          <DialogDescription>
+            {advanced
+              ? "This connector uses advanced fields. Edit the full JSON definition to preserve them."
+              : "Map each power to API calls or MCP tools."}
+          </DialogDescription>
         </DialogHeader>
 
-        <Tabs defaultValue="form" className="gap-4">
+        <Tabs defaultValue={advanced ? "json" : "form"} className="gap-4">
           <TabsList>
-            <TabsTrigger value="form">Form</TabsTrigger>
-            <TabsTrigger value="json">Import JSON</TabsTrigger>
+            <TabsTrigger disabled={!!advanced} value="form">
+              Form
+            </TabsTrigger>
+            <TabsTrigger value="json">JSON</TabsTrigger>
           </TabsList>
           <TabsContent value="json">
-            <ConnectorJsonImport onClose={onClose} />
+            <ConnectorJsonImport initialJson={initialJson} onClose={onClose} />
           </TabsContent>
           <TabsContent value="form">
             <div className="flex flex-col gap-4">
+              <label>
+                Integration type{" "}
+                <select
+                  className="rounded border p-2"
+                  value={transport}
+                  disabled={pending}
+                  onChange={(e) => {
+                    if (
+                      e.target.value &&
+                      ops.length === 1 &&
+                      ops[0]?.kind === "rest" &&
+                      !ops[0].grant &&
+                      !ops[0].path
+                    )
+                      setOps([]);
+                    setTransport(e.target.value);
+                    setWild(false);
+                    setCandidates(undefined);
+                    setReviewed(false);
+                    if (oauth) setAuth("headers");
+                  }}
+                >
+                  <option value="">REST or GraphQL</option>
+                  <option value="http">Remote MCP (Streamable HTTP)</option>
+                  <option value="stdio">Local MCP (stdio)</option>
+                </select>
+              </label>
+              {transport === "http" && (
+                <label>
+                  Server URL
+                  <Input
+                    placeholder="https://mcp.example.com/mcp"
+                    disabled={pending}
+                    value={url}
+                    onChange={(e) => {
+                      setUrl(e.target.value);
+                      setCandidates(undefined);
+                      setIssuer("");
+                      setClient(emptyClient);
+                      setScopes([]);
+                      setReviewed(false);
+                    }}
+                  />
+                  {parsed && (
+                    <small>
+                      Allow HTTPS to {parsed.host} at {parsed.endpoint}
+                    </small>
+                  )}
+                </label>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1.5">
-                  <Text variant="label">Provider</Text>
+                  <Text variant="label">{initial ? "Display name" : "Provider"}</Text>
+                  {initial && <code>{initial.provider}</code>}
                   <Input
                     className="font-mono"
                     placeholder="sentry"
@@ -719,19 +710,10 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
               </div>
-
-              <div className="flex items-center gap-2.5 rounded-md border bg-secondary p-3">
-                <LockIcon className="size-4 shrink-0 text-instrument-nominal" />
-                <span className="text-xs leading-relaxed text-muted-foreground">
-                  <strong className="text-foreground">Brokered credential.</strong> The token is
-                  sealed as an org secret and substituted into the request at the egress proxy — it
-                  never enters the sandbox. Platform-minted providers (like GitHub) are built-in and
-                  can't be added here.
-                </span>
-              </div>
-
               <label className="flex flex-col gap-1.5">
-                <Text variant="label">Hosts (egress)</Text>
+                <Text variant="label">
+                  {transport === "http" ? "Additional API hosts (optional)" : "API hosts"}
+                </Text>
                 <Input
                   className="font-mono"
                   placeholder="sentry.io, *.sentry.io"
@@ -744,20 +726,29 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                 />
               </label>
 
-              <label className="flex gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={noAuth}
-                  onChange={(e) => setNoAuth(e.target.checked)}
-                />{" "}
-                No static headers
+              <label>
+                Authentication{" "}
+                <select
+                  disabled={pending}
+                  value={auth}
+                  onChange={(e) => {
+                    setAuth(e.target.value);
+                    setReviewed(false);
+                    setCandidates(undefined);
+                  }}
+                >
+                  <option value="headers">API key or token headers</option>
+                  <option value="none">No credentials</option>
+                  {transport === "http" && <option value="oauth">MCP OAuth</option>}
+                </select>
               </label>
               {!noAuth && (
                 <div className="flex flex-col gap-2">
-                  <h3 className="text-sm font-semibold">Credential header(s)</h3>
+                  <h3 className="text-sm font-semibold">Credential headers</h3>
                   <p className="text-xs leading-relaxed text-muted-foreground">
-                    Each header is injected at the egress proxy from its own org secret. Most APIs
-                    need one; some (e.g. Datadog) need several.
+                    The host inserts each header from an organization secret. Use{" "}
+                    <code>{"{}"}</code> as the placeholder. Leave a value empty to keep the saved
+                    secret.
                   </p>
                   {creds.map((c) => (
                     <CredentialRow
@@ -781,93 +772,65 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                   </Button>
                 </div>
               )}
-              <section className="flex flex-col gap-3 rounded-lg border p-3 text-sm">
-                <label className="flex items-center justify-between">
-                  MCP server
-                  <select
-                    className="rounded border bg-background p-1"
-                    value={transport}
-                    onChange={(e) => {
-                      setTransport(e.target.value);
-                      setReviewed(false);
-                    }}
-                  >
-                    <option value="">Off</option>
-                    <option value="http">Streamable HTTP</option>
-                    <option value="stdio">Local stdio</option>
-                  </select>
-                </label>
-                {transport === "http" && (
-                  <>
-                    <label>
-                      Server host
-                      <Input
-                        placeholder={splitList(hosts)[0] || "mcp.example.com"}
-                        value={serverHost}
-                        onChange={(e) => {
-                          setServerHost(e.target.value);
-                          setReviewed(false);
+              <section className="flex flex-col gap-3 rounded-lg border p-3 text-sm empty:hidden">
+                {transport === "http" &&
+                  (oauth ? (
+                    <>
+                      <RemoteSetup
+                        key={url}
+                        endpoint={url}
+                        issuer={issuer}
+                        setIssuer={(value) => {
+                          if (issuer !== value) {
+                            setClient(emptyClient);
+                            setReviewed(false);
+                          }
+                          setIssuer(value);
                         }}
+                        scopes={scopes}
+                        setScopes={setScopes}
                       />
-                    </label>
-                    <label>
-                      Endpoint
-                      <Input
-                        value={endpoint}
-                        onChange={(e) => {
-                          setEndpoint(e.target.value);
-                          setReviewed(false);
-                        }}
-                      />
-                    </label>
-                    <label className="grid gap-1 text-sm">
-                      MCP OAuth issuer (optional)
-                      <Input
-                        value={issuer}
-                        placeholder="https://auth.example.com"
-                        onChange={(e) => {
-                          setIssuer(e.target.value);
-                          setReviewed(false);
-                          if (e.target.value) setNoAuth(true);
-                        }}
-                      />
-                    </label>
-                    {oauth && (
-                      <>
-                        <label className="grid gap-1 text-sm">
-                          Scopes
-                          <Input
-                            value={scopes}
-                            onChange={(e) => setScopes(e.target.value)}
-                            placeholder="read write"
-                          />
+                      <ClientRegistration value={client} onChange={setClient} />
+                      {!cliOn && (
+                        <label className="flex gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={named}
+                            onChange={(e) => setNamed(e.target.checked)}
+                          />{" "}
+                          Use named connections for separate accounts
                         </label>
-                        <ClientRegistration value={client} onChange={setClient} />
-                        {!cliOn && (
-                          <label className="flex gap-2 text-sm">
-                            <input
-                              type="checkbox"
-                              checked={named}
-                              onChange={(e) => setNamed(e.target.checked)}
-                            />{" "}
-                            Use named connections for separate accounts
-                          </label>
-                        )}
-                        <p className="text-sm text-muted-foreground">
-                          Save the server and connect an account before discovery.
-                        </p>
-                      </>
-                    )}
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={pending || !hosts.trim() || !name.trim() || oauth}
-                      onClick={discover}
-                    >
-                      {discovery.isPending ? "Discovering…" : "Discover tools"}
-                    </Button>
-                  </>
-                )}
+                      )}
+                      <p className="text-sm text-muted-foreground">
+                        Save the server, approve the OAuth destinations, then connect a personal or
+                        organization account to discover tools.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      {discoveryIssue && <p>{discoveryIssue}</p>}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={pending || !!discoveryIssue}
+                        onClick={discover}
+                      >
+                        {discovery.isPending ? "Listing tools…" : "Discover tools"}
+                      </Button>
+                      {candidates && (
+                        <ToolReview
+                          key={JSON.stringify(serialize(ops))}
+                          tools={candidates}
+                          operations={serialize(ops)}
+                          busy={pending}
+                          onAdd={(added) => {
+                            setOps((rows) => [...rows, ...added.map(fromOperation)]);
+                            setCandidates(undefined);
+                          }}
+                        />
+                      )}
+                    </>
+                  ))}
                 {transport === "stdio" && (
                   <>
                     <label>
@@ -921,102 +884,12 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                     </label>
                   </>
                 )}
-                {transport && (
-                  <>
-                    {tools.map((tool, index) => {
-                      const patch = (change: Partial<typeof tool>) => {
-                        setTools((all) =>
-                          all.map((t, i) => (i === index ? { ...t, ...change } : t)),
-                        );
-                        setReviewed(false);
-                      };
-                      return (
-                        <div key={index} className="space-y-1">
-                          <div className="flex gap-2">
-                            <Input
-                              aria-label="Tool name"
-                              placeholder="Tool name"
-                              value={tool.name}
-                              onChange={(e) => patch({ name: e.target.value })}
-                            />
-                            <Input
-                              aria-label="Power"
-                              placeholder="Power"
-                              value={tool.grant}
-                              onChange={(e) => patch({ grant: e.target.value })}
-                            />
-                            <select
-                              className="rounded border bg-background"
-                              aria-label="Access"
-                              value={tool.read ? "read" : "write"}
-                              onChange={(e) => patch({ read: e.target.value === "read" })}
-                            >
-                              <option value="read">Read</option>
-                              <option value="write">Write</option>
-                            </select>
-                            <Button
-                              type="button"
-                              size="icon"
-                              variant="ghost"
-                              aria-label="Remove tool"
-                              onClick={() => {
-                                setTools((all) => all.filter((_, i) => index !== i));
-                                setReviewed(false);
-                              }}
-                            >
-                              <XIcon />
-                            </Button>
-                          </div>
-                          <p className="text-xs text-muted-foreground">{tool.description}</p>
-                        </div>
-                      );
-                    })}
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={() => {
-                        setTools((all) => [
-                          ...all,
-                          { name: "", grant: "tools:write", read: false, description: "" },
-                        ]);
-                        setReviewed(false);
-                      }}
-                    >
-                      Add MCP tool
-                    </Button>
-                    {tools.some((t) => t.name.includes("*")) && (
-                      <label>
-                        <input
-                          type="checkbox"
-                          checked={wild}
-                          onChange={(e) => setWild(e.target.checked)}
-                        />{" "}
-                        Allow wildcards, including future matching tools
-                      </label>
-                    )}
-                    {!!tools.length && (
-                      <label>
-                        <input
-                          type="checkbox"
-                          checked={reviewed}
-                          onChange={(e) => setReviewed(e.target.checked)}
-                        />{" "}
-                        I reviewed the tool names, powers and access levels
-                      </label>
-                    )}
-                  </>
-                )}
               </section>
-              {/* operations */}
-              <div className="flex flex-col gap-2">
-                <h3 className="text-sm font-semibold">Operations</h3>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  The <strong>action slug</strong> is the capability a profile grants. For{" "}
-                  <strong>REST</strong> the <strong>method + path</strong> are the proxy's gate (the
-                  path is a glob — <code className="font-mono">*</code> matches any characters); for{" "}
-                  <strong>GraphQL</strong> the <strong>operation + field</strong> are matched
-                  against the request body, so the same power can cover both surfaces. Read/write
-                  and the label are derived for display — not stored.
+              <div className="grid gap-2">
+                <h3 className="font-semibold">Operations</h3>
+                <p className="text-sm">
+                  Give related operations the same power to grant them together. An asterisk matches
+                  any sequence of characters.
                 </p>
                 {hasGraphql && (
                   <div className="grid grid-cols-[1.4fr_1fr] items-center gap-2">
@@ -1027,31 +900,45 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                       aria-label="graphql endpoint"
                       spellCheck={false}
                       value={graphqlEndpoint}
-                      onChange={(e) => setGraphqlEndpoint(e.target.value)}
+                      onChange={(e) => {
+                        setReviewed(false);
+                        setGraphqlEndpoint(e.target.value);
+                      }}
                     />
                   </div>
                 )}
-                {ops.map((o) => (
-                  <OperationRow
-                    key={o.id}
-                    op={o}
-                    provider={provider}
-                    onPatch={patchOp}
-                    onRemove={removeOp}
-                  />
-                ))}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="self-start"
-                  onClick={() => setOps((r) => [...r, newOp()])}
-                >
-                  <PlusIcon className="size-3.5" />
-                  Operation
-                </Button>
+                <OperationsEditor
+                  ops={ops}
+                  setOps={setOps}
+                  provider={provider}
+                  transport={transport}
+                />
               </div>
-
+              {ops.length > 0 && (
+                <section className="grid gap-2 rounded border p-3 text-sm">
+                  <PowerPreview ops={ops} />
+                  {wildcard && (
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={wild}
+                        onChange={(e) => setWild(e.target.checked)}
+                      />{" "}
+                      Allow matching tools, including future tools
+                    </label>
+                  )}
+                  {!!tools.length && (
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={reviewed}
+                        onChange={(e) => setReviewed(e.target.checked)}
+                      />{" "}
+                      I reviewed these tools and powers
+                    </label>
+                  )}
+                </section>
+              )}
               {/* CLI tool (ADR 0058 uploaded-binary arm) */}
               <div className="flex flex-col gap-2">
                 <label className="flex items-center gap-2">
@@ -1193,17 +1080,50 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
               )}
             </div>
 
+            {issue && (
+              <p role="status" className="text-sm">
+                {issue}
+              </p>
+            )}
             <DialogFooter className="mt-2">
               <Button type="button" variant="ghost" onClick={onClose} disabled={pending}>
                 Cancel
               </Button>
               <Button type="button" onClick={save} disabled={!valid || pending}>
-                {pending ? "Adding…" : "Add connector"}
+                {pending
+                  ? "Saving…"
+                  : initialJson
+                    ? "Save changes"
+                    : oauth && !ops.length
+                      ? "Save and continue"
+                      : "Add connector"}
               </Button>
             </DialogFooter>
           </TabsContent>
         </Tabs>
       </DialogContent>
     </Dialog>
+  );
+}
+
+export function EditConnector({ configJson, usedBy }: { configJson?: string; usedBy: number }) {
+  const [open, setOpen] = useState(false);
+  if (!configJson) return null;
+  return (
+    <div>
+      <Button variant="outline" onClick={() => setOpen(true)}>
+        Edit connector
+      </Button>
+      <p className="text-sm">
+        Changes can affect {usedBy} profiles. Changes to OAuth settings can require new consent.
+      </p>
+      {open && (
+        <CustomConnectorModal
+          key={configJson}
+          initialJson={configJson}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </div>
   );
 }

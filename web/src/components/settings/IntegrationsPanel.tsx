@@ -95,7 +95,7 @@ export function IntegrationsPanel() {
       ) : (
         <>
           {connected.length > 0 && (
-            <Section label="Connected" count={connected.length}>
+            <Section label="Configured" count={connected.length}>
               {connected.map((v) => (
                 <ProviderCard key={v.provider} view={v} onConnect={setConnect} />
               ))}

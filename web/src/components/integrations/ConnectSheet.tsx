@@ -131,9 +131,6 @@ export function ConnectSheet({
       >
         <SheetContent side="right" className="w-full overflow-auto p-6 pt-14 sm:max-w-[580px]">
           <McpAccount name={view.name} id={view.defaultConnectionId} />
-          <p className="text-sm text-muted-foreground">
-            For personal access, open Settings → Credentials.
-          </p>
           {view.surfaces?.includes("cli") && (
             <Button type="button" variant="outline" onClick={() => setConfigureApi(true)}>
               Configure CLI access

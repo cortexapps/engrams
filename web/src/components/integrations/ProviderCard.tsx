@@ -52,8 +52,15 @@ export function ProviderCard({
             {view.category}
           </Text>
         </div>
-        {connected ? (
-          <StatusDot tone="nominal" label="connected" />
+        {view.mcpOauth ? (
+          <span className="text-xs">
+            {view.capabilities.length ? "MCP accounts" : "Setup incomplete"}
+          </span>
+        ) : connected ? (
+          <StatusDot
+            tone="nominal"
+            label={view.credentialSource === "none" ? "configured" : "connected"}
+          />
         ) : view.status === "needs_reconnect" ? (
           <StatusDot tone="caution" label="reconnect" />
         ) : (
@@ -85,11 +92,11 @@ export function ProviderCard({
       </div>
 
       <div className="flex items-center gap-2">
-        {connected ? (
+        {connected || (view.mcpOauth && !view.surfaces?.includes("cli")) ? (
           <>
             <Button asChild variant="outline" size="sm" className="flex-1">
               <Link to="/settings/integrations/$provider" params={{ provider: view.provider }}>
-                Manage
+                {view.mcpOauth ? "Manage accounts" : "Manage"}
               </Link>
             </Button>
             {usage && (
