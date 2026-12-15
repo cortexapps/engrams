@@ -740,32 +740,44 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     // an oauth-facet connector tests its sealed-store token. A failed test is
     // `{ ok: false, message }`, not an RPC error.
     async discoverMcpTools(req, ctx) {
-      await requireAdmin(ctx,getSession);
-      if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new ConnectError("MCP is unavailable",Code.FailedPrecondition);
+      await requireAdmin(ctx, getSession);
+      if (process.env.ENGRAM_MCP_ENABLED !== "1")
+        throw new ConnectError("MCP is unavailable", Code.FailedPrecondition);
       const registry = await loadRegistry(connectors);
       const saved = registry.get(req.provider);
       const draft = !!req.configJson;
       let c = saved;
       if (draft) {
         try {
-          c = parseConnector(JSON.parse(req.configJson),"discovery");
+          c = parseConnector(JSON.parse(req.configJson), "discovery");
         } catch {
-          throw new ConnectError("Check the MCP server configuration",Code.InvalidArgument);
+          throw new ConnectError("Check the MCP server configuration", Code.InvalidArgument);
         }
       }
       if (!c || c.provider !== req.provider || c.mcp?.transport !== "http") {
-        throw new ConnectError("Select an HTTP MCP connector",Code.InvalidArgument);
+        throw new ConnectError("Select an HTTP MCP connector", Code.InvalidArgument);
       }
       const connection = await connections.getDefault(c.provider);
       const settings = draft ? req.draftSettings : storedSettingsOf(connection?.config);
-      const host = remoteHost(c.mcp,effectiveHosts(c,resolveSettings(c,settings)));
+      const host = remoteHost(c.mcp, effectiveHosts(c, resolveSettings(c, settings)));
       const credential: Parameters<IntegrationOpAccess["runIntegrationOp"]>[0]["credential"] = {
-        source:c.credential.source, injects:[], mintProvider:"", oauthConnectionId:"",
-        mintKind:"", mintDraftFields:{}, probe:true,
+        source: c.credential.source,
+        injects: [],
+        mintProvider: "",
+        oauthConnectionId: "",
+        mintKind: "",
+        mintDraftFields: {},
+        probe: true,
       };
       // An unsaved destination must never receive a saved credential.
-      if (draft && (c.oauth || (c.credential.source !== "none" && c.credential.source !== "inject"))) {
-        throw new ConnectError("Save the connector before using managed credentials", Code.InvalidArgument);
+      if (
+        draft &&
+        (c.oauth || (c.credential.source !== "none" && c.credential.source !== "inject"))
+      ) {
+        throw new ConnectError(
+          "Save the connector before using managed credentials",
+          Code.InvalidArgument,
+        );
       }
       if (c.credential.source === "mint") {
         credential.mintProvider = c.provider;
@@ -774,35 +786,68 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       } else if ("injects" in c.credential) {
         let token = "";
         if (c.credential.source === "federated") {
-          if (!connection || c.connectionModel === "named") throw new ConnectError("Select a configured provider",Code.InvalidArgument);
-          const federated = resolveConnectorFederated({...c,credential:c.credential},settings ?? {});
-          if (federated.subjectScope === "profile") throw new ConnectError("This server needs a profile identity",Code.FailedPrecondition);
+          if (!connection || c.connectionModel === "named")
+            throw new ConnectError("Select a configured provider", Code.InvalidArgument);
+          const federated = resolveConnectorFederated(
+            { ...c, credential: c.credential },
+            settings ?? {},
+          );
+          if (federated.subjectScope === "profile")
+            throw new ConnectError("This server needs a profile identity", Code.FailedPrecondition);
           try {
-            ({token} = await federatedMinter.mint({provider:c.provider,genericOidcIssuer:connection.genericOidcIssuer,federated},{
-              sessionId:crypto.randomUUID(),organizationId:deploymentId,connectionId:connection.id,provider:c.provider,userId:"administrator",profileId:null,profileSnapshotId:null,
-            }));
+            ({ token } = await federatedMinter.mint(
+              { provider: c.provider, genericOidcIssuer: connection.genericOidcIssuer, federated },
+              {
+                sessionId: crypto.randomUUID(),
+                organizationId: deploymentId,
+                connectionId: connection.id,
+                provider: c.provider,
+                userId: "administrator",
+                profileId: null,
+                profileSnapshotId: null,
+              },
+            ));
           } catch {
-            throw new ConnectError("Could not acquire the server credential",Code.FailedPrecondition);
+            throw new ConnectError(
+              "Could not acquire the server credential",
+              Code.FailedPrecondition,
+            );
           }
           credential.source = "inject";
         }
         if (c.oauth) {
-          if (!connection) throw new ConnectError("Connect this integration first",Code.FailedPrecondition);
-          credential.oauthConnectionId=connection.id;
+          if (!connection)
+            throw new ConnectError("Connect this integration first", Code.FailedPrecondition);
+          credential.oauthConnectionId = connection.id;
         }
         for (const entry of c.credential.injects) {
           if (entry.hosts && !entry.hosts.includes(host)) continue;
-          const draftSecret = token || (entry.secretRef ? req.draftValues[entry.secretRef] : "") || "";
-          if (draft && !draftSecret) throw new ConnectError("Enter a draft value for each header", Code.InvalidArgument);
-          credential.injects.push({header:entry.header,template:entry.template ?? "{}",secretRef:draft ? "" : entry.secretRef ?? "",draftSecret});
+          const draftSecret =
+            token || (entry.secretRef ? req.draftValues[entry.secretRef] : "") || "";
+          if (draft && !draftSecret)
+            throw new ConnectError("Enter a draft value for each header", Code.InvalidArgument);
+          credential.injects.push({
+            header: entry.header,
+            template: entry.template ?? "{}",
+            secretRef: draft ? "" : (entry.secretRef ?? ""),
+            draftSecret,
+          });
         }
-        if (!credential.injects.length) throw new ConnectError("No credentials for this host",Code.InvalidArgument);
+        if (!credential.injects.length)
+          throw new ConnectError("No credentials for this host", Code.InvalidArgument);
       }
       try {
-        const discovery=deps?.discovery ?? defaultIntegrationOp;
-        return await discovery.discoverMcpTools({provider:c.provider,host,endpoint:c.mcp.endpoint,credential},{timeoutMs:22000});
+        const discovery = deps?.discovery ?? defaultIntegrationOp;
+        const { tools } = await discovery.discoverMcpTools(
+          { provider: c.provider, host, endpoint: c.mcp.endpoint, credential },
+          { timeoutMs: 22000 },
+        );
+        return { tools };
       } catch {
-        throw new ConnectError("MCP discovery failed. Check the endpoint and credentials.",Code.FailedPrecondition);
+        throw new ConnectError(
+          "MCP discovery failed. Check the endpoint and credentials.",
+          Code.FailedPrecondition,
+        );
       }
     },
 

@@ -14,7 +14,7 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) async fn discover(
     state: &SharedState,
-    req: app::DiscoverRemoteToolsRequest,
+    req: app::IntegrationOpServiceDiscoverMcpToolsRequest,
 ) -> Result<app::DiscoverMcpToolsResponse, String> {
     if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1") {
         return Err("MCP is unavailable".into());
@@ -98,7 +98,7 @@ fn decode(bytes: &[u8], mime: &str, id: &Value) -> Option<Value> {
 
 async fn run(
     state: &SharedState,
-    req: app::DiscoverRemoteToolsRequest,
+    req: app::IntegrationOpServiceDiscoverMcpToolsRequest,
 ) -> Option<app::DiscoverMcpToolsResponse> {
     let host = &req.host;
     let path = &req.endpoint;

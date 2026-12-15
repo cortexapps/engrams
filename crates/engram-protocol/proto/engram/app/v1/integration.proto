@@ -11,7 +11,7 @@ import "engram/app/v1/integration_op.proto";
 // TaskService). Admin-gated; `config_json` is the raw connector JSON, validated
 // by `parseConnector` (the admin-trust boundary) on write.
 service IntegrationService {
-  rpc DiscoverMcpTools(DiscoverMcpToolsRequest) returns (DiscoverMcpToolsResponse);
+  rpc DiscoverMcpTools(DiscoverMcpToolsRequest) returns (IntegrationServiceDiscoverMcpToolsResponse);
   // Built-in seeds (read-only) ∪ admin-authored connectors. Admin-only; each row
   // carries the derived connected/available `status`.
   rpc ListConnectors(ListConnectorsRequest) returns (ListConnectorsResponse);
@@ -365,4 +365,8 @@ message DiscoverMcpToolsRequest {
   string config_json = 2;
   map<string,string> draft_values = 3;
   map<string,string> draft_settings = 4;
+}
+
+message IntegrationServiceDiscoverMcpToolsResponse {
+  repeated DiscoveredMcpTool tools = 1;
 }
