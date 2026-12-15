@@ -189,16 +189,9 @@ pub(crate) fn create_request_from_proto(
                 Ok(app::OauthSubjectKind::User) => {
                     engram_core::types::oauth::OAuthSubjectKind::User
                 }
-                Ok(app::OauthSubjectKind::Connector) => {
-                    engram_core::types::oauth::OAuthSubjectKind::Connector
-                }
-                Ok(app::OauthSubjectKind::Mcp) => engram_core::types::oauth::OAuthSubjectKind::Mcp,
-                Ok(app::OauthSubjectKind::UserConnector) => {
-                    engram_core::types::oauth::OAuthSubjectKind::UserConnector
-                }
                 _ => {
                     return Err(ApiError::BadRequest(
-                        "oauth credential subject kind is required".into(),
+                        "a user harness credential is required".into(),
                     ))
                 }
             };

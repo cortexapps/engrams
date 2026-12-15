@@ -43,6 +43,15 @@ pub(crate) fn validate_create(
     req: &CreateSessionRequest,
     has_agent_env: bool,
 ) -> Result<(), ApiError> {
+    if req
+        .oauth_credential
+        .as_ref()
+        .is_some_and(|key| !key.subject_kind.for_harness())
+    {
+        return Err(ApiError::BadRequest(
+            "Only a user harness credential can enter a session".into(),
+        ));
+    }
     if !FLEET.harness
         && (!req.mode.is_dev_vm()
             || req.selected_harness.is_some()
@@ -129,6 +138,25 @@ pub(crate) async fn check_stored(state: &SharedState) -> Result<(), ApiError> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn guest_credentials_exclude_integration_accounts() {
+    use engram_core::types::oauth::{OAuthCredentialKey, OAuthSubjectKind::*};
+    for subject_kind in [Mcp, Connector, UserConnector] {
+        let mut req: CreateSessionRequest =
+            serde_json::from_value(serde_json::json!({"image":"example:v1","mode":"dev_vm"}))
+                .unwrap();
+        req.oauth_credential = Some(OAuthCredentialKey {
+            subject_kind,
+            subject_id: "subject".into(),
+            provider: "docs".into(),
+        });
+        assert!(matches!(
+            validate_create(&req, false),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
 }
 
 #[cfg(all(test, not(feature = "integrations")))]

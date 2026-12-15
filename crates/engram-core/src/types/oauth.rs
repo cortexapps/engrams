@@ -26,6 +26,11 @@ pub enum OAuthSubjectKind {
 }
 
 impl OAuthSubjectKind {
+    /// Only harness credentials can cross the guest boundary.
+    pub fn for_harness(self) -> bool {
+        matches!(self, Self::User)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",

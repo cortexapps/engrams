@@ -281,6 +281,20 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         }))
     }
 
+    async fn discover_mcp_authorization(
+        &self,
+        req: Request<app::DiscoverMcpAuthorizationRequest>,
+    ) -> Result<Response<app::DiscoverMcpAuthorizationResponse>, Status> {
+        self.auth.check(&req)?;
+        if std::env::var("ENGRAM_MCP_ENABLED").as_deref() != Ok("1") {
+            return Err(Status::failed_precondition("MCP is unavailable"));
+        }
+        crate::providers::oauth_metadata::discover(req.into_inner())
+            .await
+            .map(Response::new)
+            .ok_or_else(|| Status::failed_precondition("Cannot verify MCP authorization metadata"))
+    }
+
     async fn begin_redirect_flow(
         &self,
         req: Request<app::BeginRedirectFlowRequest>,
