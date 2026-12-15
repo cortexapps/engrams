@@ -26,7 +26,7 @@ pub struct AppIntegrationOpService {
 impl app::integration_op_service_server::IntegrationOpService for AppIntegrationOpService {
     async fn discover_mcp_tools(
         &self,
-        req: Request<app::DiscoverRemoteToolsRequest>,
+        req: Request<app::IntegrationOpServiceDiscoverMcpToolsRequest>,
     ) -> Result<Response<app::DiscoverMcpToolsResponse>, Status> {
         self.auth.check(&req)?;
         crate::integration_ops::discover(&self.state, req.into_inner())
