@@ -51,6 +51,7 @@ import { ConnectorSettingsFields, settingValue, settingsValid } from "./Connecto
 import { OidcFederationSetupCard } from "./OidcFederationSetupCard";
 import { ProviderTile } from "./ProviderTile";
 import { AccessTag, HostChip, StatusDot } from "./chips";
+import { ConnectSheet } from "./ConnectSheet";
 import { ReplaceCredentialSheet } from "./ReplaceCredentialSheet";
 import { NamedConnectionsPanel } from "./NamedConnectionsPanel";
 import { useConnectorViews, type ConnectorView } from "./useConnectorViews";
@@ -128,6 +129,7 @@ function DetailBody({ view }: { view: ConnectorView }) {
   const del = useDeleteConnector();
   const test = useTestConnector();
   const grant = useGrantClientCredentials();
+  const [connecting, setConnecting] = useState(false);
   const [replacing, setReplacing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [testState, setTestState] = useState<"idle" | "ok" | "fail">("idle");
@@ -320,7 +322,9 @@ function DetailBody({ view }: { view: ConnectorView }) {
                     ? view.mcpOauth
                       ? "MCP OAuth"
                       : "No credentials required"
-                    : "Organization credential"}
+                    : view.mcpOauth
+                      ? "CLI authentication"
+                      : "Organization credential"}
             </div>
             {view.credentialSource === "federated" ? (
               <div className="mt-1.5 flex flex-col gap-0.5 text-xs text-muted-foreground">
@@ -364,20 +368,26 @@ function DetailBody({ view }: { view: ConnectorView }) {
                 ))}
                 {brokeredOauth && (
                   <div className="mt-1.5 font-sans text-xs text-muted-foreground">
-                    Held server-side after consent, so it can't be pasted. Reconnect runs a fresh
-                    authorization — which also re-provisions whatever the provider creates at
-                    install time, such as webhooks.
+                    {view.status === "available"
+                      ? "Connect to authorize access. The host stores the token after consent."
+                      : "The host stores the token. Reconnect to authorize access again."}
                   </div>
                 )}
               </div>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {actions.reconnect && (
-              <Button variant="ghost" size="sm" onClick={reconnect}>
-                <RotateCcwIcon className="size-3.5" />
-                Reconnect
+            {actions.reconnect && view.status === "available" ? (
+              <Button variant="outline" size="sm" onClick={() => setConnecting(true)}>
+                {view.mcpOauth ? "Set up CLI" : "Connect"}
               </Button>
+            ) : (
+              actions.reconnect && (
+                <Button variant="ghost" size="sm" onClick={reconnect}>
+                  <RotateCcwIcon className="size-3.5" />
+                  Reconnect
+                </Button>
+              )
             )}
             {actions.replace && (
               <Button variant="ghost" size="sm" onClick={() => setReplacing(true)}>
@@ -532,6 +542,13 @@ function DetailBody({ view }: { view: ConnectorView }) {
         </div>
       )}
 
+      {connecting && (
+        <ConnectSheet
+          view={view}
+          onClose={() => setConnecting(false)}
+          onConnected={() => setConnecting(false)}
+        />
+      )}
       {replacing && (
         <ReplaceCredentialSheet
           view={view}

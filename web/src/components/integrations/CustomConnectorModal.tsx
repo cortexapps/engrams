@@ -1,3 +1,4 @@
+import { errorMessage } from "@/lib/errors";
 import { Arguments, Variables, variableIssue, type Variable } from "./StdioFields";
 import { editableConnector } from "./editableConnector";
 import { EndpointMatch, RemoteSetup, parseEndpoint } from "./RemoteSetup";
@@ -59,6 +60,7 @@ const CATEGORIES = [
   "Communication",
   "Project tracking",
   "Security",
+  "Other",
 ];
 const PALETTE = [
   "#4c4a73",
@@ -248,7 +250,7 @@ export function CustomConnectorModal({
   const [wild, setWild] = useState(false);
   const [reviewed, setReviewed] = useState(false);
   const [name, setName] = useState<string>(initial?.display?.name ?? initial?.provider ?? "");
-  const [category, setCategory] = useState<string>(initial?.display?.category ?? CATEGORIES[1]!);
+  const [category, setCategory] = useState<string>(initial?.display?.category ?? "Other");
   const [hosts, setHosts] = useState<string>(
     initial?.hosts.filter((h: string) => h !== existingHost).join(", ") ?? "",
   );
@@ -350,6 +352,10 @@ export function CustomConnectorModal({
       return "Add an outbound API operation for the local server.";
     if (!ops.length && !oauth) {
       if (transport === "stdio") return "Add an MCP tool and enter its exact name.";
+      if (transport === "http" && candidates)
+        return candidates.length
+          ? "Select tools and add them to the integration, or add a tool manually."
+          : "No tools found. Add a tool manually or check the server URL.";
       return transport === "http" ? "Add an MCP tool or discover tools." : "Add an operation.";
     }
     if (transport === "http" && ops.length && !tools.length)
@@ -546,7 +552,7 @@ export function CustomConnectorModal({
       onClose();
       void navigate({ to: "/settings/integrations/$provider", params: { provider } });
     } catch (e) {
-      setError(String(e));
+      setError(errorMessage(e));
     }
   };
 
@@ -635,7 +641,10 @@ export function CustomConnectorModal({
                     placeholder="sentry"
                     spellCheck={false}
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => {
+                      setError(null);
+                      setName(e.target.value);
+                    }}
                   />
                 </label>
                 <label className="flex flex-col gap-1.5">

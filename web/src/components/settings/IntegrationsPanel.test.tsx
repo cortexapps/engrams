@@ -499,6 +499,8 @@ test("remote MCP derives the host and saves only explicitly selected tools", asy
   await user.selectOptions(screen.getByLabelText(/Authentication/), "none");
   await user.click(screen.getByRole("button", { name: "Discover tools" }));
   const read = await screen.findByRole("checkbox", { name: /list_items/ });
+  expect(screen.getByText(/Select tools and add them/)).toBeTruthy();
+  expect(screen.queryByText(/Add an MCP tool or discover tools/)).toBeNull();
   expect(read).toHaveProperty("checked", false);
   await user.click(read);
   await user.click(screen.getByRole("button", { name: "Discover tools" }));
@@ -517,6 +519,7 @@ test("remote MCP derives the host and saves only explicitly selected tools", asy
     host: "tools.example.test",
     endpoint: "/mcp?tenant=one",
   });
+  expect(cfg.display.category).toBe("Other");
   expect(cfg.hosts).toEqual(["tools.example.test"]);
   expect(cfg.operations).toEqual([
     { grants: ["tools:read"], match: { mcpTool: "list_items", access: "read" } },

@@ -106,7 +106,7 @@ export function ProviderCard({
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1.5">
           <ZapIcon className="size-3 opacity-70" />
-          {view.capabilities.length} powers
+          {view.capabilities.length} {view.capabilities.length === 1 ? "power" : "powers"}
         </span>
         {writes > 0 && (
           <span className="inline-flex items-center gap-1.5">
