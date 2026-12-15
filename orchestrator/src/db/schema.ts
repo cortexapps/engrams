@@ -57,6 +57,8 @@ const bytea = customType<{ data: Buffer }>({
 /** ADR 0113: immutable, non-secret inputs used to launch descendants. */
 export interface TaskLaunchPolicy {
   mcpServersJson?: string;
+  integrationEnv?: Record<string,string>;
+  surfacedCapabilities?: string[];
   version: 1;
   profileId: string;
   imageUri: string;
@@ -1148,6 +1150,8 @@ export interface ProfileSecret {
 /** ADR 0109: one named-connection grant. The connection fixes the provider
  * identity; the operation and resource constraints stay associated with it. */
 export interface ProfileIntegrationGrant {
+  /** Endpoint credential types selected when the grant was reviewed. */
+  authority?: string;
   connectionId: string;
   operation: string;
   resourceConstraints: string[];
@@ -1177,7 +1181,13 @@ export interface ProfileRepo {
 }
 
 /** Immutable non-secret connection configuration stamped onto a session. */
+export type McpBindingSnapshot = Pick<
+  typeof integrationBinding.$inferSelect, "id" | "revision" | "ownerKind" | "method"
+>;
+
 export interface IntegrationConnectionSnapshot {
+  mcpBinding?: McpBindingSnapshot;
+  mcpPowers?: string[];
   id: string;
   alias: string;
   provider: string;

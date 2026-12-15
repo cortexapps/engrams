@@ -399,9 +399,18 @@ function buildTask(
   if (policy?.mcpServersJson) {
     const servers: {name:string}[] = JSON.parse(policy.mcpServersJson);
     for (const {name} of servers) {
-      const ids = new Set(policy.integrationConnections.filter(c => c.provider === name).map(c => c.id));
-      const powers = policy.integrationGrants.filter(g => ids.has(g.connectionId) && g.surface !== "cli").map(g => g.operation);
-      mcpIntegrations.push({name, powers});
+      for (const connection of policy.integrationConnections) {
+        if (connection.provider !== name) continue;
+        const powers = connection.mcpPowers ?? policy.integrationGrants
+          .filter(g => g.connectionId === connection.id && g.surface !== "cli")
+          .map(g => g.operation);
+        if (!powers.length) continue;
+        mcpIntegrations.push({
+          name, powers, connectionName: connection.displayName,
+          credentialScope: connection.mcpBinding?.ownerKind ?? "",
+          method: connection.mcpBinding?.method ?? "",
+        });
+      }
     }
   }
   return create(TaskSchema, {

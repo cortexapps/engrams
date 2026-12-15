@@ -1,3 +1,4 @@
+import { type McpBindingSnapshot } from "../db/schema.ts";
 import { type PlannedOperationGrant, resolveOperations } from "./mcp.ts";
 import {
   type Connector,
@@ -6,20 +7,25 @@ import {
 } from "./schema.ts";
 import { projectPolicy } from "./policy.ts";
 import { projectCli, projectMcp } from "./harness.ts";
-import { isTool } from "./mcp.ts";
 
 /** Extra capabilities can authorize egress without publishing a model tool. */
 export async function compileSessionIntegrations(
   grants: readonly (IntegrationGrantSelection & { visible: boolean })[],
   registry: Map<string, Connector>,
   inputs: SessionPolicyInputs,
-  replaced: boolean,
-  bindingFor?: (item: PlannedOperationGrant) => Promise<string>,
+  bindingFor?: (item: PlannedOperationGrant) => Promise<McpBindingSnapshot>,
 ) {
-  const visible = new Set<IntegrationGrantSelection>(grants.filter((g) => g.visible));
-  const plan = resolveOperations(grants, registry);
-  const published = plan.filter(({ grant }) => visible.has(grant));
-  const mcp = projectMcp(replaced ? [] : published);
+  return projectSession(resolveOperations(grants, registry), registry, inputs, bindingFor);
+}
+
+export async function projectSession(
+  plan: PlannedOperationGrant[],
+  registry: Map<string, Connector>,
+  inputs: SessionPolicyInputs,
+  bindingFor?: (item: PlannedOperationGrant) => Promise<McpBindingSnapshot>,
+) {
+  const published = plan.filter(({ grant }) => grant.visible);
+  const mcp = projectMcp(published);
   const settings: Record<string, Readonly<Record<string, string>>> = Object.create(null);
   const owners = new Map<string, string>();
   for (const { grant, connector, surface, operations } of published) {
@@ -37,20 +43,28 @@ export async function compileSessionIntegrations(
       entry.mcpDoc = registry.get(entry.provider)?.mcp?.doc ?? "";
     }
   }
-  const bindings = new Map<string, string>();
-  if (!replaced) {
-    for (const item of plan) {
-      const { grant, connector, operations } = item;
-      if (
-        connector.mcp?.transport !== "http" ||
-        !connector.mcp.authorization ||
-        !operations.some((op) => isTool(op.match)) ||
-        bindings.has(grant.connectionId)
-      )
-        continue;
-      if (!bindingFor) throw new Error("Missing authorization resolver");
-      bindings.set(grant.connectionId, await bindingFor(item));
-    }
+  const bindings = new Map<string, McpBindingSnapshot>();
+  for (const item of plan) {
+    const { grant, credentials } = item;
+    if (credentials.mcp !== "native" || bindings.has(grant.connectionId)) continue;
+    if (!bindingFor) throw new Error("Missing authorization resolver");
+    bindings.set(grant.connectionId, await bindingFor(item));
   }
-  return { cli, mcp, policy: projectPolicy(replaced ? [] : plan, { ...inputs, bindings }) };
+  return { cli, mcp, bindings, policy: projectPolicy(plan, { ...inputs, bindings }) };
+}
+
+/** A connection can need both a legacy API credential and a native account. */
+export function accountRequirements(plan: PlannedOperationGrant[]) {
+  const accounts = new Map<
+    string,
+    { item: PlannedOperationGrant; legacy: boolean; native: boolean }
+  >();
+  for (const item of plan) {
+    const id = item.grant.connectionId;
+    const account = accounts.get(id) ?? { item, legacy: false, native: false };
+    account.legacy ||= item.credentials.needsLegacy;
+    account.native ||= item.credentials.mcp === "native";
+    accounts.set(id, account);
+  }
+  return accounts;
 }

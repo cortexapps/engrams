@@ -134,7 +134,6 @@ test("extra authority stays out of native descriptors", async () => {
     ],
     r,
     {},
-    false,
   );
   expect(policy.gates?.map((rule) => rule.mcp_tool)).toEqual(["find", "extra"]);
   expect(mcp.servers[0]?.allowedTools).toEqual(["find"]);
@@ -148,9 +147,13 @@ test("two named connections cannot silently share CLI settings", async () => {
   });
   const first = { ...grant, visible: true };
   await expect(
-    compileSessionIntegrations([first, { ...first, connectionId: "secondary" }], r, {}, false),
+    compileSessionIntegrations([first, { ...first, connectionId: "secondary" }], r, {}),
   ).rejects.toThrow("same CLI");
 });
+
+function binding(revision: string, ownerKind: "org" | "user" = "org") {
+  return { id: "slot", revision, ownerKind, method: "authorization_code" as const };
+}
 
 test("native authorization never emits a public gate or a provider token", async () => {
   const r = registry({
@@ -161,11 +164,12 @@ test("native authorization never emits a public gate or a provider token", async
     },
   });
   expect(() => compileIntegrationPolicy([grant], r)).toThrow("Connect");
-  const inputs = [{ ...grant, visible: true, userScoped: true }];
-  const result = await compileSessionIntegrations(inputs, r, {}, false, async (item) => {
-    expect(item.grant.userScoped).toBe(true);
-    return "version-1";
+  const inputs = [{ ...grant, visible: true, credentialScope: "user" as const }];
+  const result = await compileSessionIntegrations(inputs, r, {}, async (item) => {
+    expect(item.grant.credentialScope).toBe("user");
+    return binding("version-1", "user");
   });
+  expect(result.bindings.get(grant.connectionId)).toEqual(binding("version-1", "user"));
   expect(result.policy.gates).toBeUndefined();
   expect(result.policy.mcp_injects?.[0]?.mint_source).toEqual({
     oauth_binding: {
@@ -195,13 +199,12 @@ test("one connection cannot mix owners across MCP powers", async () => {
   await expect(
     compileSessionIntegrations(
       [
-        { ...grant, visible: true, userScoped: true },
-        { ...grant, visible: false, userScoped: false },
+        { ...grant, visible: true, credentialScope: "user" as const },
+        { ...grant, visible: false, credentialScope: "org" as const },
       ],
       r,
       {},
-      false,
-      async () => "wrong",
+      async () => binding("wrong"),
     ),
   ).rejects.toThrow("credential owner");
 });
@@ -227,7 +230,7 @@ test("built-in tools stay on their endpoint and respect the connection surface",
       expect(() => compileIntegrationPolicy(linear, registry)).toThrow("Connect");
     }
     const policy = compileIntegrationPolicy(linear, registry, {
-      bindings: new Map([[grant.connectionId, "revision"]]),
+      bindings: new Map([[grant.connectionId, binding("revision")]]),
     });
     expect(policy.injects.length > 0).toBe(surface !== "mcp");
     for (const inject of policy.injects) expect(inject.hosts).toEqual(["api.linear.app"]);
@@ -262,18 +265,46 @@ test("only connection-scoped MCP authentication supports named HTTP accounts", a
   const first = { ...grant, visible: true };
   const second = { ...first, connectionId: "second" };
   for (const item of [first, second]) {
-    const { policy } = await compileSessionIntegrations(
-      [item],
-      r,
-      {},
-      false,
-      async ({ grant }) => grant.connectionId,
+    const { policy } = await compileSessionIntegrations([item], r, {}, async ({ grant }) =>
+      binding(grant.connectionId),
     );
     expect(policy.mcp_injects?.[0]?.mint_source).toMatchObject({
       oauth_binding: { revision: item.connectionId },
     });
   }
-  await expect(compileSessionIntegrations([first, second], r, {}, false)).rejects.toThrow(
+  await expect(compileSessionIntegrations([first, second], r, {})).rejects.toThrow(
     "Duplicate MCP server",
   );
+});
+
+test("persisted native grants reject incompatible credentials and unsupported readers", async () => {
+  const { resolveOperations } = await import("../connectors/mcp.ts");
+  const { storeGrant, readGrant } = await import("../db/profiles.ts");
+  const native = registry({
+    ...base,
+    mcp: {
+      ...base.mcp,
+      authorization: { issuer: "https://issuer.example.test", scopes: ["read"] },
+    },
+  });
+  const personal = {
+    ...grant,
+    resourceConstraints: [],
+    credentialScope: "user" as const,
+    surface: "mcp" as const,
+  };
+  const authority = resolveOperations([personal], native)[0]!.credentials.authority;
+  const stored = storeGrant({ ...personal, authority });
+  expect(stored.operation).toBe("v1/docs:read");
+  expect(() => readGrant({ ...stored, operation: "v2/docs:read" })).toThrow("Unsupported");
+  expect(readGrant(storeGrant(personal))).toEqual(personal);
+  const saved = { ...readGrant(stored), provider: "docs" };
+  for (const changed of [
+    base,
+    { ...base, credential: { source: "inject", injects: [{ header: "X-Key", secretRef: "KEY" }] } },
+  ]) {
+    expect(() => compileIntegrationPolicy([saved], registry(changed))).toThrow(
+      "authentication changed",
+    );
+  }
 });

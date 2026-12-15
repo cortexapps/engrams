@@ -1,3 +1,9 @@
+import { abilityFor } from "../authz/ability.ts";
+import { makeProfileStore } from "../db/profiles.ts";
+import { resolveIntegrationGrants } from "../integrations/grants.ts";
+import { resolveOperations } from "../connectors/mcp.ts";
+import { accountRequirements } from "../connectors/plan.ts";
+import { resolveBinding } from "../integrations/authorization.ts";
 import { log } from "../log.ts";
 import { z } from "zod";
 import { createHash } from "node:crypto";
@@ -55,6 +61,54 @@ app.onError((error, c) => {
   if (error instanceof HTTPException)
     return c.json({ error: "MCP account unavailable" }, error.status);
   return c.json({ error: "Cannot authorize this MCP account" }, 502);
+});
+
+app.get("/api/v1/mcp/preflight/:profile", async (c) => {
+  const { user } = await browser(c.req.raw.headers);
+  if (!abilityFor({ id: user.id, role: user.role ?? "user" }).can("read", "Profile"))
+    throw new HTTPException(403);
+  const profile = await makeProfileStore().getActive(c.req.param("profile"));
+  if (!profile || (profile.programmaticOnly && user.role !== "admin")) throw new HTTPException(404);
+  const grants = await resolveIntegrationGrants(
+    profile.integrationGrants,
+    makeIntegrationConnectionStore(),
+  );
+  const registry = await loadRegistry(makeConnectorStore(getDb()));
+  const plan = resolveOperations(
+    grants.map(({ grant, connection }) => ({
+      ...grant,
+      provider: connection.provider,
+      settings: connectionSettings(connection),
+    })),
+    registry,
+  );
+  const accounts = accountRequirements(plan);
+  const results = await Promise.all(
+    [...accounts.values()].map(async ({ item, native, legacy }) => {
+      const { grant, connector } = item;
+      const personal = grant.credentialScope === "user";
+      let connected = true;
+      if (native) {
+        try {
+          const account = await resolveBinding(item, user.id);
+          connected =
+            (await credential(connector.provider, account.revision))?.status === "connected";
+        } catch {
+          connected = false;
+        }
+      }
+      return {
+        id: grant.connectionId,
+        provider: connector.provider,
+        name: connector.display.name,
+        personal,
+        native,
+        legacy,
+        connected,
+      };
+    }),
+  );
+  return c.json(results);
 });
 
 app.get("/api/v1/mcp/client/:hash", (c) => {

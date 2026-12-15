@@ -2,6 +2,7 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { createHash } from "node:crypto";
 import { nativeAuthorization, remoteHost, type PlannedOperationGrant } from "../connectors/mcp.ts";
 import { effectiveHosts, resolveSettings, type Connector } from "../connectors/registry.ts";
+import type { IntegrationConnectionSnapshot } from "../db/schema.ts";
 import { makeBindingStore } from "../db/integration-bindings.ts";
 
 export function authorizationTarget(
@@ -35,19 +36,21 @@ export function bindingKey(connectionId: string, personal: boolean, userId?: str
 }
 
 export async function resolveBinding(
-  { grant, connector }: {
+  {
+    grant,
+    connector,
+  }: {
     connector: Connector;
-    grant: Pick<PlannedOperationGrant["grant"], "connectionId" | "settings" | "userScoped">;
+    grant: Pick<PlannedOperationGrant["grant"], "connectionId" | "settings" | "credentialScope">;
   },
   member?: string,
-  store = makeBindingStore(),
+  store?: ReturnType<typeof makeBindingStore>,
 ) {
-  const key = bindingKey(grant.connectionId, grant.userScoped === true, member);
+  const key = bindingKey(grant.connectionId, grant.credentialScope === "user", member);
   const target = authorizationTarget(connector, grant.settings);
-  const row = await store.read(key);
+  const row = await (store ?? makeBindingStore()).read(key);
   if (
-    !row ||
-    row.status !== "active" ||
+    !row || row.status!=="active" ||
     row.issuer !== target.auth.issuer ||
     row.targetHash !== target.fingerprint ||
     target.auth.scopes.some((s) => !row.scopes.includes(s))
@@ -57,5 +60,25 @@ export async function resolveBinding(
       Code.FailedPrecondition,
     );
   }
-  return row.revision;
+  const { id, revision, ownerKind, method } = row;
+  return { id, revision, ownerKind, method };
+}
+
+export async function validateBindingSnapshot(
+  { id, mcpBinding }: Pick<IntegrationConnectionSnapshot, "id" | "mcpBinding">,
+  member?: string,
+) {
+  if (!mcpBinding) return;
+  const key = bindingKey(id, mcpBinding.ownerKind === "user", member);
+  const row = await makeBindingStore().read(key);
+  if (
+    !row || row.status!=="active" ||
+    row.id !== mcpBinding.id ||
+    row.revision !== mcpBinding.revision ||
+    row.method !== mcpBinding.method
+  )
+    throw new ConnectError(
+      "The original MCP account is no longer available",
+      Code.FailedPrecondition,
+    );
 }

@@ -201,4 +201,7 @@ message UpdateTaskResponse {
 message McpIntegration {
   string name = 1;
   repeated string powers = 2;
+  string connection_name = 3;
+  string credential_scope = 4;
+  string method = 5;
 }

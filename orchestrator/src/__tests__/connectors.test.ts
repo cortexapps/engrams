@@ -1732,7 +1732,7 @@ describe("user-scoped credentials (ADR 0115)", () => {
       provider: "acme",
       operation: "issues:write",
       resourceConstraints: [],
-      userScoped,
+      credentialScope:userScoped?"user":"org",
     });
 
     test("a user-scoped grant with a user subject emits oauth_user and drops the secretRef", () => {

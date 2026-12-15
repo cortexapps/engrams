@@ -22,6 +22,24 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { CheckpointSummary, IndexedEvent, Session, SessionState } from "../lib/types";
 
+type McpIntegration = import("../gen/engram/app/v1/task_pb").McpIntegration;
+
+export function mcpSummary({
+  credentialScope,
+  method,
+  powers,
+}: Pick<McpIntegration, "credentialScope" | "method" | "powers">) {
+  const owner =
+    credentialScope === "user" ? "Personal" : credentialScope === "org" ? "Organization" : "";
+  const auth =
+    method === "client_credentials"
+      ? "Client credentials"
+      : method === "authorization_code"
+        ? "OAuth"
+        : "";
+  return [owner, auth, powers.join(", ")].filter(Boolean).join(" · ");
+}
+
 // The session's operator/forensic surface, kept OUT of the developer's way.
 // A standing right rail spent the work surface's width, all session, on data
 // the 90%-case developer never reads (the recovery ladder, admin live-ops). It
@@ -140,7 +158,7 @@ export function DiagnosticsPanel({
   sessionId,
   events,
 }: {
-  mcpIntegrations?: import("../gen/engram/app/v1/task_pb").McpIntegration[];
+  mcpIntegrations?: McpIntegration[];
   session: Session | undefined;
   sessionId: string;
   events: IndexedEvent[];
@@ -164,8 +182,12 @@ export function DiagnosticsPanel({
         {!!mcpIntegrations?.length && (
           <section>
             <SectionLabel>MCP integrations</SectionLabel>
-            {mcpIntegrations.map(({ name, powers }) => (
-              <MetricRow key={name} label={name} value={powers.join(", ")} />
+            {mcpIntegrations.map((server) => (
+              <MetricRow
+                key={server.name}
+                label={server.connectionName || server.name}
+                value={mcpSummary(server)}
+              />
             ))}
           </section>
         )}
