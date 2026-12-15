@@ -387,19 +387,19 @@ describe("IntegrationsPanel (marketplace)", () => {
     });
   });
 
-  test("Custom connector sends UpsertConnector + PutSecret for the credential", async () => {
+  test("Custom integration sends UpsertConnector + PutSecret for the credential", async () => {
     const { transport, puts, upserts } = installTransport();
     renderWithProviders(<IntegrationsPanel />, { transport });
     const user = userEvent.setup();
 
-    await user.click(await screen.findByRole("button", { name: /custom connector/i }));
+    await user.click(await screen.findByRole("button", { name: /custom integration/i }));
     await user.type(await screen.findByLabelText(/^provider$/i), "sentry");
     await user.type(screen.getByLabelText(/hosts/i), "sentry.io");
     await user.type(screen.getByLabelText(/org-secret name/i), "sentry-token");
     await user.type(screen.getByLabelText(/credential value/i), "sk-live-abc");
-    await user.type(screen.getByLabelText("action slug"), "issues:read");
+    await user.type(screen.getByLabelText("Power name"), "issues:read");
     await user.type(screen.getByLabelText("path"), "/api/0/projects/*/issues/");
-    await user.click(screen.getByRole("button", { name: /add connector/i }));
+    await user.click(screen.getByRole("button", { name: /add integration/i }));
 
     await waitFor(() => expect(upserts.length).toBe(1));
     const cfg = JSON.parse(upserts[0]!);
@@ -411,7 +411,7 @@ describe("IntegrationsPanel (marketplace)", () => {
     expect(puts).toContainEqual({ name: "sentry-token", value: "sk-live-abc" });
   });
 
-  test("creates a named connection from the connector's settings", async () => {
+  test("creates a named connection from the integration's settings", async () => {
     const { transport, connectionCreates } = installTransport();
     renderWithProviders(<IntegrationsPanel />, { transport });
     const user = userEvent.setup();
@@ -492,7 +492,7 @@ test("remote MCP derives the host and saves only explicitly selected tools", asy
   const { transport, upserts, puts } = installTransport();
   renderWithProviders(<IntegrationsPanel />, { transport });
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: /custom connector/i }));
+  await user.click(await screen.findByRole("button", { name: /custom integration/i }));
   await user.selectOptions(screen.getByLabelText(/Integration type/), "http");
   await user.type(screen.getByLabelText(/Server URL/), "https://tools.example.test/mcp?tenant=one");
   await user.type(screen.getByLabelText(/^provider$/i), "example");
@@ -505,7 +505,7 @@ test("remote MCP derives the host and saves only explicitly selected tools", asy
   expect(screen.queryByRole("checkbox", { name: /list_items/ })).toBeNull();
   await user.click(screen.getByRole("button", { name: "Add reviewed tools (1)" }));
   await user.click(screen.getByLabelText(/I reviewed/));
-  await user.click(screen.getByRole("button", { name: "Add connector" }));
+  await user.click(screen.getByRole("button", { name: "Add integration" }));
   await waitFor(() => expect(upserts).toHaveLength(1));
   const cfg = JSON.parse(upserts[0]!);
   expect(cfg.mcp).toEqual({

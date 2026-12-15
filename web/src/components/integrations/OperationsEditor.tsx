@@ -1,4 +1,4 @@
-import { memo, useCallback, type Dispatch, type SetStateAction } from "react";
+import { useId, memo, useCallback, type Dispatch, type SetStateAction } from "react";
 import { CornerDownRightIcon, PlusIcon, XIcon } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -37,12 +37,14 @@ export const newOp = (): OpRow => ({
 });
 
 const OperationRow = memo(function OperationRow({
+  powerList,
   op: o,
   enabled,
   provider,
   onPatch,
   onRemove,
 }: {
+  powerList: string;
   op: OpRow;
   enabled: boolean;
   provider: string;
@@ -64,8 +66,9 @@ const OperationRow = memo(function OperationRow({
       <div className="grid grid-cols-[1fr_2rem] sm:grid-cols-[1fr_7rem_1.6fr_2rem] items-center gap-2">
         <Input
           className="font-mono text-xs"
+          list={powerList}
           placeholder="issues:read"
-          aria-label="action slug"
+          aria-label="Power name"
           spellCheck={false}
           value={o.grant}
           onChange={(e) => onPatch(o.id, { grant: e.target.value.replace(/\s/g, "") })}
@@ -226,6 +229,7 @@ export function OperationsEditor({
   provider: string;
   transport: string;
 }) {
+  const list = useId();
   const patchOp = useCallback(
     (id: number, patch: Partial<OpRow>) => {
       setOps((r) => r.map((x) => (x.id === id ? { ...x, ...patch } : x)));
@@ -240,8 +244,14 @@ export function OperationsEditor({
   );
   return (
     <>
+      <datalist id={list}>
+        {[...new Set(ops.map((o) => o.grant).filter(Boolean))].map((g) => (
+          <option key={g} value={g} />
+        ))}
+      </datalist>
       {ops.map((o) => (
         <OperationRow
+          powerList={list}
           key={o.id}
           op={o}
           enabled={!!transport}
@@ -260,7 +270,7 @@ export function OperationsEditor({
         }}
       >
         <PlusIcon className="size-3.5" />
-        Operation
+        {transport ? "Add MCP tool" : "Add operation"}
       </Button>
     </>
   );

@@ -43,7 +43,7 @@ const definition = z.strictObject({
       authorization: auth.optional(),
       command: optional,
       args: z.array(z.string()).optional(),
-      binSource: optional,
+      binSource: z.enum(["image", "uploaded"]).optional(),
       bundle: optional,
       env,
       dummyEnv: env,

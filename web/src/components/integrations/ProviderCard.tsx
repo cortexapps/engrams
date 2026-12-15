@@ -3,6 +3,7 @@
  * the detail/manage page; available cards open the Connect sheet.
  */
 
+import { accountReadiness, useMcpAccount } from "./McpAccount";
 import { Link } from "@tanstack/react-router";
 import { GlobeIcon, PencilIcon, PlusIcon, SparklesIcon, ZapIcon } from "lucide-react";
 
@@ -20,6 +21,15 @@ export function ProviderCard({
   onConnect: (provider: string) => void;
 }) {
   const connected = view.status === "connected";
+  const singleton = view.mcpOauth && view.connectionModel !== "named";
+  const { account } = useMcpAccount(singleton ? view.defaultConnectionId : "", false);
+  const org = account.data;
+  const needsTools = view.requiresMcpTool && !view.capabilities.length;
+  const readiness = org && accountReadiness(org);
+  const action =
+    needsTools && org?.approved && org.connected && !org.revoking
+      ? "Discover tools"
+      : (readiness?.action ?? "Manage accounts");
   const writes = writeCount(view.capabilities);
   const usage =
     view.connectionModel === "named"
@@ -54,7 +64,13 @@ export function ProviderCard({
         </div>
         {view.mcpOauth ? (
           <span className="text-xs">
-            {view.capabilities.length ? "MCP accounts" : "Setup incomplete"}
+            {singleton
+              ? readiness
+                ? readiness.status
+                : account.isError
+                  ? "Status unavailable"
+                  : "Checking account…"
+              : (usage ?? "No accounts")}
           </span>
         ) : connected ? (
           <StatusDot
@@ -65,13 +81,28 @@ export function ProviderCard({
           <StatusDot tone="caution" label="reconnect" />
         ) : (
           <span className="text-2xs font-medium capitalize text-muted-foreground">
-            {view.builtin ? "built-in" : view.credentialSource}
+            {view.builtin ? "built-in" : "Setup required"}
           </span>
         )}
       </div>
 
       <p className="flex-1 text-sm leading-relaxed text-muted-foreground">{view.blurb}</p>
 
+      {singleton && org && (
+        <div className="text-sm">
+          <p>
+            {org.approved && !org.machineOnly
+              ? "Available to members"
+              : org.machineOnly
+                ? "Machine access only"
+                : "Member access pending approval"}
+          </p>
+          <p>Organization · {org.connected && !org.revoking ? "Connected" : "Not connected"}</p>
+        </div>
+      )}
+      {needsTools && (
+        <p className="text-sm">No tools configured. Review tools before granting access.</p>
+      )}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1.5">
           <ZapIcon className="size-3 opacity-70" />
@@ -91,22 +122,31 @@ export function ProviderCard({
         )}
       </div>
 
-      <div className="flex items-center gap-2">
-        {connected || (view.mcpOauth && !view.surfaces?.includes("cli")) ? (
+      <div className="flex flex-wrap items-center gap-2">
+        {connected || singleton ? (
           <>
             <Button asChild variant="outline" size="sm" className="flex-1">
-              <Link to="/settings/integrations/$provider" params={{ provider: view.provider }}>
-                {view.mcpOauth ? "Manage accounts" : "Manage"}
+              <Link
+                to="/settings/integrations/$provider"
+                params={{ provider: view.provider }}
+                hash={singleton && !needsTools ? "account-" + view.defaultConnectionId : undefined}
+              >
+                {view.mcpOauth ? action : "Manage"}
               </Link>
             </Button>
-            {usage && (
+            {singleton && view.surfaces?.includes("cli") && !connected && (
+              <Button size="sm" variant="outline" onClick={() => onConnect(view.provider)}>
+                Set up CLI
+              </Button>
+            )}
+            {usage && !view.mcpOauth && (
               <span className="text-xs whitespace-nowrap text-muted-foreground">{usage}</span>
             )}
           </>
         ) : (
           <Button size="sm" className="flex-1" onClick={() => onConnect(view.provider)}>
             <PlusIcon className="size-3.5" />
-            Connect
+            {view.mcpOauth ? "Add account" : "Connect"}
           </Button>
         )}
       </div>

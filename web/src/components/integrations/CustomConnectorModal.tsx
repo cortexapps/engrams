@@ -1,6 +1,7 @@
+import { Arguments, Variables, variableIssue, type Variable } from "./StdioFields";
 import { editableConnector } from "./editableConnector";
-import { RemoteSetup, parseEndpoint } from "./RemoteSetup";
-import { ToolReview, type Tool } from "./ToolReview";
+import { EndpointMatch, RemoteSetup, parseEndpoint } from "./RemoteSetup";
+import { discoveryError, ToolReview, type Tool } from "./ToolReview";
 import { ClientRegistration, emptyClient, registrationConfig } from "./ClientRegistration";
 /** Administrators can define HTTP and stdio servers or import a connector.
  * The orchestrator validates both inputs. Draft secrets stay outside the definition.
@@ -235,15 +236,15 @@ export function CustomConnectorModal({
   const parsed = transport === "http" ? parseEndpoint(url) : undefined;
   const [candidates, setCandidates] = useState<Tool[]>();
   const [command, setCommand] = useState<string>(mcp?.command ?? "");
-  const [args, setArgs] = useState<string>(mcp?.args?.join("\n") ?? "");
+  const [args, setArgs] = useState<string[]>(mcp?.args ?? []);
   const [source, setSource] = useState<string>(mcp?.binSource ?? "image");
   const [binary, setBinary] = useState<File | null>(null);
   const envLines = (env?: Record<string, string>) =>
     Object.entries(env ?? {})
       .map(([k, v]) => k + "=" + v)
       .join("\n");
-  const [dummy, setDummy] = useState(envLines(mcp?.dummyEnv));
-  const [serverEnv, setServerEnv] = useState(envLines(mcp?.env));
+  const [dummy, setDummy] = useState<Variable[]>(Object.entries(mcp?.dummyEnv ?? {}));
+  const [serverEnv, setServerEnv] = useState<Variable[]>(Object.entries(mcp?.env ?? {}));
   const [wild, setWild] = useState(false);
   const [reviewed, setReviewed] = useState(false);
   const [name, setName] = useState<string>(initial?.display?.name ?? initial?.provider ?? "");
@@ -315,6 +316,10 @@ export function CustomConnectorModal({
 
   const wildcard = tools.some((o) => o.tool.includes("*"));
   function validationIssue() {
+    if (transport === "stdio") {
+      const issue = variableIssue([...serverEnv, ...dummy]);
+      if (issue) return issue;
+    }
     if (initial && (initial.connectionModel === "named") !== (oauth && named && !cliOn))
       return "Keep the original connection model when editing this provider.";
     if (!name.trim()) return "Enter a provider name.";
@@ -343,7 +348,10 @@ export function CustomConnectorModal({
       return "Enter a command and provide the server binary.";
     if (transport === "stdio" && !noAuth && !ops.some((o) => o.kind !== "tool"))
       return "Add an outbound API operation for the local server.";
-    if (!ops.length && !oauth) return "Add an operation or discover tools.";
+    if (!ops.length && !oauth) {
+      if (transport === "stdio") return "Add an MCP tool and enter its exact name.";
+      return transport === "http" ? "Add an MCP tool or discover tools." : "Add an operation.";
+    }
     if (transport === "http" && ops.length && !tools.length)
       return "Add an MCP tool for this HTTP server.";
     if (!transport && tools.length) return "Remove MCP tools or choose an MCP server.";
@@ -420,7 +428,7 @@ export function CustomConnectorModal({
     : !name.trim()
       ? "Enter a provider name."
       : !noAuth && (!resolved.length || resolved.some((c) => !c.credVal.trim()))
-        ? "Enter a draft value for each header. To use saved credentials, discover from the saved connector."
+        ? "Enter a draft value for each header. To use saved credentials, discover from the saved integration."
         : "";
   const discover = async () => {
     setCandidates(undefined);
@@ -440,10 +448,8 @@ export function CustomConnectorModal({
         draftValues: Object.fromEntries(resolved.map((c) => [c.ref, c.credVal])),
       });
       setCandidates(response.tools);
-    } catch {
-      setError(
-        "Discovery failed. Check the endpoint and enter draft credentials for every header.",
-      );
+    } catch (e) {
+      setError(discoveryError(e));
     } finally {
       discovery.reset();
     }
@@ -455,7 +461,7 @@ export function CustomConnectorModal({
     const operations = serialize(ops);
     try {
       // ADR 0058 UB3: register the uploaded binary bundle first (content-addressed,
-      // fleet-staged), then reference it from the connector's cli facet.
+      // fleet-staged), then reference it from the integration's cli facet.
       let cli: Record<string, unknown> | undefined;
       if (cliOn) {
         const binEntries = splitList(cliBins);
@@ -512,11 +518,11 @@ export function CustomConnectorModal({
                 mcp: {
                   transport,
                   command: basenameIfUploaded,
-                  args: args ? args.split("\n") : [],
+                  args,
                   binSource: source,
                   ...(source === "uploaded" ? { bundle } : {}),
-                  env: parseEnvLines(serverEnv),
-                  dummyEnv: parseEnvLines(dummy),
+                  env: Object.fromEntries(serverEnv),
+                  dummyEnv: Object.fromEntries(dummy),
                 },
               }
             : {}),
@@ -548,10 +554,10 @@ export function CustomConnectorModal({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>{initialJson ? "Edit connector" : "Custom connector"}</DialogTitle>
+          <DialogTitle>{initialJson ? "Edit integration" : "Custom integration"}</DialogTitle>
           <DialogDescription>
             {advanced
-              ? "This connector uses advanced fields. Edit the full JSON definition to preserve them."
+              ? "This integration uses advanced fields. Edit the full JSON definition to preserve them."
               : "Map each power to API calls or MCP tools."}
           </DialogDescription>
         </DialogHeader>
@@ -599,6 +605,7 @@ export function CustomConnectorModal({
                 <label>
                   Server URL
                   <Input
+                    aria-label="Server URL"
                     placeholder="https://mcp.example.com/mcp"
                     disabled={pending}
                     value={url}
@@ -618,6 +625,7 @@ export function CustomConnectorModal({
                   )}
                 </label>
               )}
+              {parsed && <EndpointMatch url={url} exclude={initial?.provider} />}
               <div className="grid grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1.5">
                   <Text variant="label">{initial ? "Display name" : "Provider"}</Text>
@@ -817,7 +825,10 @@ export function CustomConnectorModal({
                       >
                         {discovery.isPending ? "Listing tools…" : "Discover tools"}
                       </Button>
-                      {candidates && (
+                      {candidates?.length === 0 && (
+                        <p role="status">The server returned no tools for this account.</p>
+                      )}
+                      {candidates && candidates.length > 0 && (
                         <ToolReview
                           key={JSON.stringify(serialize(ops))}
                           tools={candidates}
@@ -834,17 +845,23 @@ export function CustomConnectorModal({
                 {transport === "stdio" && (
                   <>
                     <label>
-                      Binary source{" "}
+                      Executable source{" "}
                       <select
                         className="rounded border bg-background p-1"
                         value={source}
                         onChange={(e) => setSource(e.target.value)}
                       >
-                        <option value="image">Image</option>
-                        <option value="bundled">Integrations bundle</option>
-                        <option value="uploaded">Upload</option>
+                        <option value="image">Preinstalled in sandbox image</option>
+
+                        <option value="uploaded">Upload executable archive</option>
                       </select>
                     </label>
+                    <p className="text-sm">
+                      The server runs inside each session’s sandbox.{" "}
+                      {source === "image"
+                        ? "Choose a command on the image’s PATH or enter its absolute path."
+                        : "Upload a Linux executable for the sandbox architecture and enter its path inside the archive."}
+                    </p>
                     {source === "uploaded" && (
                       <label>
                         Binary archive
@@ -858,30 +875,9 @@ export function CustomConnectorModal({
                       {source === "uploaded" ? "Archive path" : "Command"}
                       <Input value={command} onChange={(e) => setCommand(e.target.value)} />
                     </label>
-                    <label>
-                      Arguments, one per line
-                      <textarea
-                        className="block w-full rounded border p-2"
-                        value={args}
-                        onChange={(e) => setArgs(e.target.value)}
-                      />
-                    </label>
-                    <label>
-                      Non-secret settings, one KEY=value per line
-                      <textarea
-                        className="block w-full rounded border p-2"
-                        value={serverEnv}
-                        onChange={(e) => setServerEnv(e.target.value)}
-                      />
-                    </label>
-                    <label>
-                      Placeholder environment, one KEY=value per line
-                      <textarea
-                        className="block w-full rounded border p-2"
-                        value={dummy}
-                        onChange={(e) => setDummy(e.target.value)}
-                      />
-                    </label>
+                    <Arguments args={args} change={setArgs} />
+                    <Variables rows={serverEnv} change={setServerEnv} />
+                    <Variables placeholder rows={dummy} change={setDummy} />
                   </>
                 )}
               </section>
@@ -951,9 +947,9 @@ export function CustomConnectorModal({
                   <Text variant="label">Drive a CLI (optional)</Text>
                 </label>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Give the agent a command-line tool for this integration. Auth is brokered — the
-                  CLI runs with a harmless placeholder; the proxy injects the real credential on the
-                  hosts above. The binary is staged read-only into sessions that grant a power.
+                  Give the agent a command-line tool for this integration. The host adds credentials
+                  to authorized requests. Sessions with access receive a read-only copy of the
+                  executable.
                 </p>
                 {cliOn && (
                   <div className="flex flex-col gap-3 rounded-md border p-3">
@@ -968,7 +964,7 @@ export function CustomConnectorModal({
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value="uploaded">Upload a binary bundle</SelectItem>
+                            <SelectItem value="uploaded">Upload executable archive</SelectItem>
                             <SelectItem value="bundled">Reuse a built-in tool</SelectItem>
                           </SelectContent>
                         </Select>
@@ -992,7 +988,7 @@ export function CustomConnectorModal({
                       <>
                         <div className="grid grid-cols-2 gap-3">
                           <label className="flex flex-col gap-1.5">
-                            <Text variant="label">Bundle name</Text>
+                            <Text variant="label">Archive name</Text>
                             <Input
                               className="font-mono text-xs"
                               spellCheck={false}
@@ -1096,7 +1092,7 @@ export function CustomConnectorModal({
                     ? "Save changes"
                     : oauth && !ops.length
                       ? "Save and continue"
-                      : "Add connector"}
+                      : "Add integration"}
               </Button>
             </DialogFooter>
           </TabsContent>
@@ -1112,7 +1108,7 @@ export function EditConnector({ configJson, usedBy }: { configJson?: string; use
   return (
     <div>
       <Button variant="outline" onClick={() => setOpen(true)}>
-        Edit connector
+        Edit integration
       </Button>
       <p className="text-sm">
         Changes can affect {usedBy} profiles. Changes to OAuth settings can require new consent.

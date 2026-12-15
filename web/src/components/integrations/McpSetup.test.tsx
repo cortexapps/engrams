@@ -4,8 +4,10 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";
 import { RemoteSetup, parseEndpoint } from "./RemoteSetup";
-import { compareTools } from "./ToolReview";
-import { McpAccount, McpReadiness, accountStatus } from "./McpAccount";
+import { DraftAccess } from "../composer/AccessSummary";
+import { variableIssue } from "./StdioFields";
+import { ToolReview, compareTools } from "./ToolReview";
+import { McpAccount, McpReadiness, accountReadiness } from "./McpAccount";
 import { editableConnector } from "./editableConnector";
 
 afterEach(() => {
@@ -145,9 +147,9 @@ test("non-admin users cannot approve destinations", async () => {
 
 test("a stored grant alone does not imply readiness", () => {
   const machine = { ...account, hasBinding: true, method: "client_credentials", connected: true };
-  expect(accountStatus(machine)).toBe("Approval required");
-  expect(accountStatus({ ...machine, approved: true })).toBe("Connected as a machine");
-  expect(accountStatus({ ...machine, approved: true, revoking: true })).toBe(
+  expect(accountReadiness(machine).status).toBe("Approval required");
+  expect(accountReadiness({ ...machine, approved: true }).status).toBe("Connected as a machine");
+  expect(accountReadiness({ ...machine, approved: true, revoking: true }).status).toBe(
     "Disconnect in progress",
   );
 });
@@ -164,3 +166,83 @@ test.each([
     expect((await screen.findByText("Set up account")).getAttribute("href")).toBe(href);
   },
 );
+
+test("bulk review skips configured tools and only grants the selected names", async () => {
+  const add = vi.fn();
+  const user = renderPanel(
+    <ToolReview
+      saved
+      busy={false}
+      tools={["one", "two", "three", "four"].map((name, i) => ({
+        name,
+        description: "",
+        readOnlyHint: i < 3,
+        inputSchemaJson: JSON.stringify({ properties: { query: {} }, required: ["query"] }),
+      }))}
+      operations={[{ grants: ["docs:read"], match: { mcpTool: "one", access: "read" } }]}
+      onAdd={add}
+    />,
+  );
+  await user.click(screen.getByText("Inspect two"));
+  expect((await screen.findAllByText("query")).length).toBeGreaterThan(0);
+  await user.selectOptions(screen.getByLabelText("Filter by server access hint"), "read");
+  await user.click(screen.getByText("Select visible (2)"));
+  const input = screen.getByLabelText("Power for selected tools");
+  await user.type(input, "docs:read");
+  await user.click(screen.getByText("Assign to all 2 selected"));
+  expect(screen.getByText("Add reviewed tools (2)")).toHaveProperty("disabled", true);
+  await user.clear(input);
+  await user.type(input, "more:read");
+  await user.click(screen.getByText("Assign to all 2 selected"));
+  await user.click(screen.getByText("Add reviewed tools (2)"));
+  expect(add).toHaveBeenCalledWith(
+    ["two", "three"].map((mcpTool) => ({
+      grants: ["more:read"],
+      match: { mcpTool, access: "read" },
+    })),
+  );
+});
+test("draft access follows unsaved selections and clears on change", async () => {
+  const api = vi.fn().mockResolvedValueOnce(
+    Response.json([
+      {
+        id: "a",
+        name: "Docs",
+        provider: "docs",
+        tools: ["find"],
+        powers: ["docs:read"],
+        surface: "mcp",
+      },
+    ]),
+  );
+  vi.stubGlobal("fetch", api);
+  function Picker() {
+    const [power, update] = useState("docs:read");
+    return (
+      <>
+        <DraftAccess grants={[{ connectionId: "a", operation: power, resourceConstraints: [] }]} />
+        <button onClick={() => update("docs:write")}>Change power</button>
+      </>
+    );
+  }
+  const user = renderPanel(<Picker />);
+  await user.click(screen.getByText("Preview selected access"));
+  expect(await screen.findByText(/MCP tools · find/)).toBeTruthy();
+  expect(JSON.parse(api.mock.calls[0]?.[1].body)[0].operation).toBe("docs:read");
+  await user.click(screen.getByText("Change power"));
+  expect(screen.queryByText(/MCP tools · find/)).toBeNull();
+});
+test("local settings and placeholders cannot overwrite one another", () => {
+  expect(
+    variableIssue([
+      ["MODE", "quiet"],
+      ["MODE", "dummy"],
+    ]),
+  ).toMatch(/only once/);
+  expect(
+    variableIssue([
+      ["LOG_LEVEL", "info"],
+      ["TOKEN", "dummy"],
+    ]),
+  ).toBeUndefined();
+});

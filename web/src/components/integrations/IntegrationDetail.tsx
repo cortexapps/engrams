@@ -80,7 +80,7 @@ export function IntegrationDetail() {
     return (
       <div className="mx-auto max-w-3xl">
         <BackLink />
-        <EmptyState className="mt-4">No connector "{provider}".</EmptyState>
+        <EmptyState className="mt-4">No integration "{provider}".</EmptyState>
       </div>
     );
   }
@@ -320,7 +320,7 @@ function DetailBody({ view }: { view: ConnectorView }) {
                     ? view.mcpOauth
                       ? "MCP OAuth"
                       : "No credentials required"
-                    : "Brokered credential"}
+                    : "Organization credential"}
             </div>
             {view.credentialSource === "federated" ? (
               <div className="mt-1.5 flex flex-col gap-0.5 text-xs text-muted-foreground">
@@ -358,7 +358,7 @@ function DetailBody({ view }: { view: ConnectorView }) {
                   <div key={inj.header}>
                     {inj.secretRef
                       ? `org secret · ${inj.secretRef} · `
-                      : "server-brokered OAuth token · "}
+                      : "OAuth token managed by the host · "}
                     header {inj.header}: {inj.template}
                   </div>
                 ))}
@@ -508,8 +508,8 @@ function DetailBody({ view }: { view: ConnectorView }) {
                 {view.usedBy > 0
                   ? `${view.usedBy} profile(s) grant ${view.provider} powers — they'll stop unlocking on the next session.`
                   : federated
-                    ? "Remove this connector?"
-                    : "Remove this connector? The stored credential is kept."}
+                    ? "Remove this integration?"
+                    : "Remove this integration? The stored credential is kept."}
               </span>
               <Button variant="ghost" size="sm" onClick={() => setConfirmRemove(false)}>
                 Cancel
@@ -622,7 +622,7 @@ function ConnectorSettingsCard({
   );
 }
 
-/** Representative in-session events derived from the connector's powers. */
+/** Representative in-session events derived from the integration's powers. */
 function sampleEvents(view: ConnectorView): SampleEvent[] {
   const out: SampleEvent[] = [];
   const writeAssets = view.capabilities.filter((c) => c.access === "write" && c.asset).slice(0, 2);

@@ -1,7 +1,7 @@
 import { McpReadiness, useMcpAccount } from "./McpAccount";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { ToolReview, type Tool, type Operation } from "./ToolReview";
+import { discoveryError, ToolReview, type Tool, type Operation } from "./ToolReview";
 import { useDiscoverMcpTools, useUpsertConnector } from "@/hooks/useIntegrations";
 
 export function ManagedDiscovery({
@@ -81,10 +81,11 @@ export function ManagedDiscovery({
       >
         {discovery.isPending ? "Checking account and listing tools…" : "Discover tools"}
       </Button>
-      {discovery.isError && (
-        <p role="alert">Check the endpoint and selected credentials, then try again.</p>
+      {discovery.isError && <p role="alert">{discoveryError(discovery.error)}</p>}
+      {ready && tools?.length === 0 && (
+        <p role="status">The server returned no tools for this account.</p>
       )}
-      {ready && tools && (
+      {ready && tools && tools.length > 0 && (
         <ToolReview
           saved
           tools={tools}
@@ -94,7 +95,9 @@ export function ManagedDiscovery({
         />
       )}
       {save.isError && (
-        <p role="alert">Reload the connector and check the selected powers before trying again.</p>
+        <p role="alert">
+          Reload the integration and check the selected powers before trying again.
+        </p>
       )}
     </section>
   );

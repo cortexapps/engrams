@@ -1,3 +1,4 @@
+import { useConnectors } from "@/hooks/useIntegrations";
 import { useId, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -143,5 +144,36 @@ export function RemoteSetup({
         Only request scopes the selected tools need. Profiles separately limit tool access.
       </p>
     </>
+  );
+}
+
+export function EndpointMatch({ url, exclude }: { url: string; exclude?: string }) {
+  const { data } = useConnectors();
+  const match = data?.connectors.find((row) => {
+    if (row.provider === exclude) return false;
+    try {
+      const { mcp, hosts } = JSON.parse(row.configJson);
+      return (
+        mcp?.transport === "http" &&
+        new URL("https://" + (mcp.host ?? hosts[0]) + mcp.endpoint).href === new URL(url).href
+      );
+    } catch {
+      return false;
+    }
+  });
+  if (!match) return null;
+  return (
+    <p role="status" className="text-sm">
+      This server already has an integration.{" "}
+      <a
+        className="underline"
+        target="_blank"
+        rel="noopener noreferrer"
+        href={"/settings/integrations/" + encodeURIComponent(match.provider)}
+      >
+        Open {match.provider}
+      </a>{" "}
+      or continue to configure another account.
+    </p>
   );
 }

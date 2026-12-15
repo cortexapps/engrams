@@ -19,10 +19,10 @@ beforeEach(() => {
 });
 
 function typeJson(text: string) {
-  fireEvent.change(screen.getByRole("textbox", { name: "Connector JSON" }), {
+  fireEvent.change(screen.getByRole("textbox", { name: "Integration JSON" }), {
     target: { value: text },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Import connector" }));
+  fireEvent.click(screen.getByRole("button", { name: "Import integration" }));
 }
 
 describe("parseConnectorJson", () => {
@@ -30,7 +30,7 @@ describe("parseConnectorJson", () => {
     expect(parseConnectorJson("{ nope").ok).toBe(false);
     expect(parseConnectorJson("[]")).toEqual({
       ok: false,
-      error: "The JSON must be one connector object.",
+      error: "The JSON must be one integration object.",
     });
     expect(parseConnectorJson('{"hosts": []}').ok).toBe(false);
   });

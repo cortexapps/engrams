@@ -18,15 +18,20 @@ interface Account {
   scopes: string[];
 }
 
-export function accountStatus(account: Account) {
-  if (account.revoking) return "Disconnect in progress";
-  if (!account.approved) return "Approval required";
-  if (account.machineOnly && !account.connected) return "Machine access only";
+export function accountReadiness(account: Account) {
+  if (account.revoking) return { status: "Disconnect in progress", action: "Manage accounts" };
+  if (!account.approved) return { status: "Approval required", action: "Review destinations" };
   if (account.connected)
-    return account.method === "client_credentials"
-      ? "Connected as a machine"
-      : "Connected by consent";
-  return account.hasBinding ? "Reconnect required" : "Ready to connect";
+    return {
+      status:
+        account.method === "client_credentials" ? "Connected as a machine" : "Connected by consent",
+      action: "Manage accounts",
+    };
+  if (account.hasBinding) return { status: "Reconnect required", action: "Reconnect account" };
+  return {
+    status: account.machineOnly ? "Machine access only" : "Ready to connect",
+    action: "Set up accounts",
+  };
 }
 
 export function McpAccount({
@@ -50,7 +55,7 @@ export function McpAccount({
     ? "This affects your sessions only."
     : "This affects new sessions and automations that use this organization account." +
       (profiles?.length
-        ? " Profiles using this connector include " + profiles.join(", ") + "."
+        ? " Profiles using this integration include " + profiles.join(", ") + "."
         : "");
   function confirmChange(kind: string) {
     return (
@@ -95,7 +100,7 @@ export function McpAccount({
       </p>
       {account.data && (
         <>
-          <p role="status">{accountStatus(account.data)}</p>
+          <p role="status">{accountReadiness(account.data).status}</p>
           <div className="break-all text-sm">
             {account.data.issuer} {account.data.scopes.join(", ")}
           </div>
@@ -229,7 +234,7 @@ export function McpReadiness({
   const status = account.isPending
     ? "Checking…"
     : account.data
-      ? accountStatus(account.data)
+      ? accountReadiness(account.data).status
       : "Unavailable";
   return (
     <p className="text-xs">
