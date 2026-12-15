@@ -45,6 +45,7 @@ export interface ConnectorCapabilityView {
 }
 
 export interface ConnectorView {
+  mcpOauth?: boolean;
   surfaces?: string[];
   provider: string;
   defaultConnectionId: string;
@@ -133,6 +134,7 @@ export function useConnectorViews(): ConnectorViewsResult {
     return {
       provider: e.provider,
       surfaces: e.surfaces,
+      mcpOauth: e.mcpOauth,
       defaultConnectionId: e.defaultConnectionId,
       name: e.display?.name || fb.name,
       category: e.display?.category || fb.category,
@@ -216,6 +218,7 @@ export function catalogToViews(providers: ProviderCatalogEntry[]): ConnectorView
     const logo = builtinLogo(e.provider) ?? (e.display?.icon?.logo || undefined);
     return {
       provider: e.provider,
+      mcpOauth: e.mcpOauth,
       defaultConnectionId: e.defaultConnectionId,
       name: e.display?.name || fb.name,
       category: e.display?.category || fb.category,

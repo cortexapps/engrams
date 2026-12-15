@@ -334,6 +334,9 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
   const discovery = useDiscoverMcpTools();
   const [transport, setTransport] = useState("");
   const [noAuth, setNoAuth] = useState(false);
+  const [issuer, setIssuer] = useState("");
+  const [scopes, setScopes] = useState("");
+  const [registration, setRegistration] = useState(false);
   const [endpoint, setEndpoint] = useState("/mcp");
   const [serverHost, setServerHost] = useState("");
   const [command, setCommand] = useState("");
@@ -386,11 +389,14 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
       (cliSource === "bundled" || cliFile !== null));
   // ADR 0059: any GraphQL op opens the `graphqlEndpoint` field + the GraphQL gate.
   const hasGraphql = ops.some((o) => o.grant.trim() && o.kind === "graphql");
+  const oauth = transport === "http" && issuer.trim() !== "";
   const valid = Boolean(
     name.trim() &&
     (hosts.trim() || (noAuth && transport === "stdio")) &&
-    (ops.some((o) => o.grant.trim()) || (transport && tools.length)) &&
-    (transport !== "http" || (tools.length && endpoint.startsWith("/"))) &&
+    (ops.some((o) => o.grant.trim()) ||
+      (transport && tools.length) ||
+      (transport === "http" && oauth)) &&
+    (transport !== "http" || ((tools.length || oauth) && endpoint.startsWith("/"))) &&
     (transport !== "stdio" || (command.trim() && (source !== "uploaded" || binary))) &&
     (!transport ||
       !tools.length ||
@@ -445,7 +451,20 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
           template: c.template,
         })),
       };
-  const remote = { transport: "http", endpoint, host: serverHost || splitList(hosts)[0] };
+  const remote = {
+    transport: "http",
+    endpoint,
+    host: serverHost || splitList(hosts)[0],
+    ...(oauth
+      ? {
+          authorization: {
+            issuer: issuer.trim(),
+            scopes: scopes.split(/[ ,]+/).filter(Boolean),
+            allowRegistration: registration,
+          },
+        }
+      : {}),
+  };
   const discover = async () => {
     setError(null);
     try {
@@ -728,7 +747,7 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                   checked={noAuth}
                   onChange={(e) => setNoAuth(e.target.checked)}
                 />{" "}
-                No authentication
+                No static headers
               </label>
               {!noAuth && (
                 <div className="flex flex-col gap-2">
@@ -798,10 +817,45 @@ export function CustomConnectorModal({ onClose }: { onClose: () => void }) {
                         }}
                       />
                     </label>
+                    <label className="grid gap-1 text-sm">
+                      MCP OAuth issuer (optional)
+                      <Input
+                        value={issuer}
+                        placeholder="https://auth.example.com"
+                        onChange={(e) => {
+                          setIssuer(e.target.value);
+                          setReviewed(false);
+                          if (e.target.value) setNoAuth(true);
+                        }}
+                      />
+                    </label>
+                    {oauth && (
+                      <>
+                        <label className="grid gap-1 text-sm">
+                          Scopes
+                          <Input
+                            value={scopes}
+                            onChange={(e) => setScopes(e.target.value)}
+                            placeholder="read write"
+                          />
+                        </label>
+                        <label className="flex gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={registration}
+                            onChange={(e) => setRegistration(e.target.checked)}
+                          />
+                          Allow public client registration at this issuer
+                        </label>
+                        <p className="text-sm text-muted-foreground">
+                          Save the server and connect an organization account before discovery.
+                        </p>
+                      </>
+                    )}
                     <Button
                       type="button"
                       variant="outline"
-                      disabled={pending || !hosts.trim() || !name.trim()}
+                      disabled={pending || !hosts.trim() || !name.trim() || oauth}
                       onClick={discover}
                     >
                       {discovery.isPending ? "Discovering…" : "Discover tools"}

@@ -1,3 +1,4 @@
+import { ManagedDiscovery } from "./ManagedDiscovery";
 /**
  * IntegrationDetail — per-provider manage page (/settings/integrations/$provider).
  * Credential posture + Replace + Test, the identity provider values of a
@@ -6,6 +7,7 @@
  * (custom only) a remove control.
  */
 
+import { McpAccount } from "./McpAccount";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { toast } from "sonner";
@@ -256,6 +258,14 @@ function DetailBody({ view }: { view: ConnectorView }) {
       </div>
 
       {/* credential */}
+      {view.mcpOauth && <McpAccount id={view.defaultConnectionId} name={view.name} />}
+      {view.mcpOauth && !view.builtin && row && (
+        <ManagedDiscovery
+          key={row.configJson}
+          provider={view.provider}
+          configJson={row.configJson}
+        />
+      )}
       <div className="rounded-lg border bg-card p-4">
         <div className="flex items-start gap-3">
           {view.credentialSource === "inject" ? (

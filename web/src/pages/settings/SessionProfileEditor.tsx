@@ -398,7 +398,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
     [capabilities, network, secretRows, views, harnessDescriptor, routerDescriptor],
   );
   const connected = views.filter(
-    (view) => view.status === "connected" && view.connectionModel !== "named",
+    (view) => (view.status === "connected" || view.mcpOauth) && view.connectionModel !== "named",
   );
   // The editor renders a block per connection of each named connector.
   // Disabled connections stay visible: editing a connection's settings
@@ -460,7 +460,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
             ? { ...grant, credentialScope: "user" }
             : {
                 ...grant,
-                credentialScope: undefined,
+                credentialScope: "org",
                 operation: grant.operation,
                 resourceConstraints: grant.resourceConstraints,
               }
@@ -936,16 +936,16 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           />
                         </div>
                       )}
-                      {on && v.userCredential && (
+                      {on && (v.userCredential || (v.mcpOauth && surface === "mcp")) && (
                         <div className="flex items-center justify-between gap-3 border-t px-3 py-2">
                           <div className="min-w-0">
                             <Text variant="label" className="text-xs">
                               Use each member&apos;s personal credential
                             </Text>
                             <div className="text-xs text-muted-foreground">
-                              Sessions act as the person who starts them; a launch is blocked until
-                              they connect {v.name} under Settings → Credentials. Automations keep
-                              the org credential.
+                              {v.mcpOauth && surface !== "cli"
+                                ? "Members connect under Settings → Credentials. For automations, turn this off and connect an organization account."
+                                : "Sessions use the member’s account when connected. Otherwise this integration is omitted. Automations use the organization account."}
                             </div>
                           </div>
                           <Switch

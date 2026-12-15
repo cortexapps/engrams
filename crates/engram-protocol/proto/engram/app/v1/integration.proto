@@ -280,6 +280,7 @@ message ProviderCatalogEntry {
   // Absent = org-only. Member-safe (no refs/headers).
   UserCredentialSupport user_credential = 8;
   repeated string surfaces = 9;
+  bool mcp_oauth = 10;
 }
 
 // ADR 0115: which personal-credential modes a connector accepts, plus the

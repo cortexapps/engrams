@@ -1,3 +1,4 @@
+import { PersonalMcpAccounts } from "@/components/integrations/McpAccount";
 import { useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Controller, useForm } from "react-hook-form";
@@ -61,6 +62,7 @@ export function TokensPanel() {
       ) : (
         (vars ?? []).map((v) => <EnvVarCard key={v.envVar} entry={v} />)
       )}
+      <PersonalMcpAccounts />
       {connectors && connectors.length > 0 && (
         <>
           <div>
