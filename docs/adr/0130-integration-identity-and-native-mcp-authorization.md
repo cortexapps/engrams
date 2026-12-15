@@ -290,3 +290,31 @@ against Postgres and tests the machine form with local issuer responses.
 The cases cover Basic, POST, a signed assertion and a consent-only issuer.
 The Datadog CLI tests use a local HTTP server. These results do not
 establish that a particular upstream machine client is provisioned.
+
+### Credential boundaries and recovery
+
+Only the user harness subject can enter the guest credential channel.
+Admission and persisted session access enforce the same rule. A native
+account requires an exact endpoint and an expiring API lease. The daemon
+refuses a missing expiry during registration and replay. A restored expired
+lease must renew before use.
+
+The profile store prefixes a reviewed operation with `v1/` and records
+its surface and endpoint credential types. The old operation grammar
+rejects the slash. A new reader checks the version and the saved authority
+before it projects a policy. A change from native consent to a public
+endpoint or an API credential requires removal and review of the grant.
+Ordinary legacy grants keep their original encoding.
+
+Before either grant RPC, schedule the new revision for retirement. Publication
+cancels that retirement and schedules the previous revision in one database
+transaction. A lost response or a failed publication leaves the new revision
+scheduled. A worker fences expired publications before it contacts the
+coordinator. Deleting a named connection transfers its revisions to the same
+queue. Unused pending slots expire after 30 minutes without a live consent.
+
+Roll out the additive schema and readers everywhere before enabling account
+writes. Keep a rollback build with the profile decoder, cleanup worker, lease
+checks and snapshot reader. A rollback to an older build can deny launches.
+It cannot safely maintain the retirement queue. Leave both decisions proposed
+until the mixed-fleet and provider checks pass.

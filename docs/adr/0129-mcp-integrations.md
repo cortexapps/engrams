@@ -856,3 +856,20 @@ readiness deadline could bind the port after the supervisor started its
 replacement. The next VM launch failed closed. Commit `b8d640cdc` reaps
 an unconfirmed child before retry. The regression test uses a zero
 deadline and checks that the child has exited.
+
+### Activation boundary and child sessions
+
+The Datadog profiling seed is a separate release after reader deployment.
+Enable coordinator admission, then the orchestrator writer, before deploying
+that release. The writer checks the generated rules even when no server is
+visible to the model. Keep the seed release out of deployments with writes
+disabled. Restore the compatible seed release before disabling new writes.
+Do not downgrade a running host or its policy reader.
+
+The launch snapshot stores the generated CLI environment, native descriptors,
+selected bundles, published capabilities and original egress authority.
+A child checks the original credential owners and uses these saved values.
+Only historical CLI snapshots without the generated environment use the
+legacy CLI projection. Retire this read path when those snapshots expire.
+
+The separate Datadog activation commit is `2a733e052`.
