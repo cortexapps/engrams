@@ -44,6 +44,7 @@ fn parse(raw: &str) -> Result<Vec<Server>, String> {
         let name = &server.name;
         if name == "engrams"
             || name.contains("__")
+            || name.ends_with('_')
             || name.is_empty()
             || !name
                 .bytes()
@@ -140,6 +141,14 @@ pub fn permits(servers: &[Server], qualified: &str, plan: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_ambiguous_server_name() {
+        assert!(parse(
+            r#"[{"name":"docs_","transport":"stdio","command":"docs","writeTools":[]}]"#
+        )
+        .is_err());
+    }
+
     #[test]
     fn server_scope_and_plan_mode() {
         let servers=parse(r#"[{"name":"remote","transport":"http","url":"https://example.test/mcp","allowedTools":["get_*","put_*"],"writeTools":["put_*"]},{"name":"local","transport":"stdio","command":"docs","writeTools":["*"]}]"#).unwrap();

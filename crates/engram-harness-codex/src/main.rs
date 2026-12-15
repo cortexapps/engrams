@@ -2433,6 +2433,21 @@ fn external_servers(servers: &[engram_harness_proto::mcp::Server]) -> Result<Str
             }
             Transport::Stdio { command, args, env } => {
                 entry.insert("command".into(), toml::Value::String(command.clone()));
+                // agentd installs the proxy CA and supplies these paths to the harness.
+                entry.insert(
+                    "env_vars".into(),
+                    toml::Value::Array(
+                        [
+                            "SSL_CERT_FILE",
+                            "CURL_CA_BUNDLE",
+                            "REQUESTS_CA_BUNDLE",
+                            "NODE_EXTRA_CA_CERTS",
+                        ]
+                        .into_iter()
+                        .map(|key| toml::Value::String(key.into()))
+                        .collect(),
+                    ),
+                );
                 entry.insert(
                     "args".into(),
                     toml::Value::Array(args.iter().cloned().map(toml::Value::String).collect()),
@@ -2570,6 +2585,13 @@ mod tests {
             parsed["mcp_servers"]["local"]["command"].as_str(),
             Some("docs")
         );
+        let vars = parsed["mcp_servers"]["local"]["env_vars"]
+            .as_array()
+            .unwrap();
+        assert_eq!(vars.len(), 4);
+        assert!(vars
+            .iter()
+            .any(|v| v.as_str() == Some("NODE_EXTRA_CA_CERTS")));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# user");
         write_config(dir.path(), false, &[]).await.unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "# user");
