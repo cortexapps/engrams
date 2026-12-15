@@ -733,6 +733,104 @@ describe("on-disk registry", () => {
     expect(reg.get("slack")!.webhook?.verificationScheme).toBe("slack_v0");
   });
 
+  test("incident_io ships with scoped REST grants", () => {
+    const reg = connectorRegistry();
+    const connector = reg.get("incident_io");
+    expect(connector).toBeDefined();
+    expect(connector).toMatchObject({
+      protocol: "http",
+      hosts: ["api.incident.io"],
+      test: { method: "GET", path: "/v1/identity" },
+    });
+    expect(connector?.cli?.doc).toContain("--field 'status_category[one_of]=live'");
+
+    const expectedRoutes = {
+      "incidents:read": [
+        "GET /v2/incidents",
+        "GET /v2/incidents/*",
+      ],
+      "severities_and_statuses:read": [
+        "GET /v1/severities",
+        "GET /v1/severities/*",
+        "GET /v1/incident_statuses",
+        "GET /v1/incident_statuses/*",
+      ],
+      "incidents:create": ["POST /v2/incidents"],
+      "incidents:write": [
+        "POST /v2/incidents/*/actions/edit",
+        "POST /v2/incident_updates",
+      ],
+      "escalations:respond": ["POST /v3/escalations/*/actions/respond"],
+      "oncall:read": [
+        "GET /v2/schedules",
+        "GET /v2/schedules/*",
+        "GET /v2/schedule_entries",
+        "GET /v3/escalations",
+        "GET /v3/escalations/*",
+        "GET /v3/escalation_paths",
+        "GET /v3/escalation_paths/*",
+        "GET /v2/users",
+        "GET /v2/users/*",
+      ],
+      "catalog:read": [
+        "GET /v3/catalog_types",
+        "GET /v3/catalog_types/*",
+        "GET /v3/catalog_entries",
+        "GET /v3/catalog_entries/*",
+      ],
+      "incident_history:read": [
+        "GET /v2/incident_alerts",
+        "GET /v2/incident_timeline_items",
+        "GET /v2/incident_updates",
+        "GET /v3/follow_ups",
+        "GET /v3/follow_ups/*",
+        "GET /v1/postmortem_documents",
+        "GET /v1/postmortem_documents/*",
+        "GET /v1/postmortem_documents/*/content",
+      ],
+    };
+    const catalog = buildProviderCatalog(reg).find((entry) => entry.provider === "incident_io");
+    expect(catalog?.display).toMatchObject({ name: "incident.io", category: "Incident management" });
+    const grants = Object.entries(expectedRoutes);
+    expect(catalog?.capabilities).toHaveLength(grants.length);
+    for (const [action, routes] of grants) {
+      const access = routes.every((route) => route.startsWith("GET ")) ? "read" : "write";
+      expect(catalog?.capabilities).toContainEqual({ action, access });
+      expect(connector?.cli?.doc).toContain(`\`${action}\``);
+    }
+
+    // Check every combination, including grants that share a path but use different methods.
+    for (let mask = 1; mask < 2 ** grants.length; mask++) {
+      const selected = grants.filter((_, bit) => mask & (1 << bit));
+      const selection = selected.map(([grant]) => `incident_io:${grant}`);
+      const routes = selected.flatMap(([, paths]) => paths);
+      const policy = compileIntegrationPolicy(selection, reg);
+      const compiledRoutes = policy.injects.flatMap((inject) =>
+        inject.methods.flatMap((method) => inject.path_globs.map((path) => `${method} ${path}`)),
+      );
+      expect(compiledRoutes.sort())
+        .toEqual(routes.map((route) => route.replace(" /", " segment-path:/")).sort());
+      for (const inject of policy.injects) {
+        expect(inject).toMatchObject({
+          hosts: ["api.incident.io"],
+          header_name: "Authorization",
+          header_template: "Bearer {}",
+          secret_ref: "incident_io.api_key",
+        });
+      }
+
+      const cli = compileCliIntegrations(selection, reg);
+      expect(cli.enabled.find((entry) => entry.provider === "incident_io")?.bins).toEqual(["inc"]);
+      expect(cli.dummyEnv.INCIDENT_API_KEY).toBe("x-engrams-managed");
+      expect(cli.bundles).toContain(INTEGRATIONS_CLI_BUNDLE);
+    }
+
+    const empty = compileIntegrationPolicy([], reg);
+    expect(empty.injects).toEqual([]);
+    expect(empty.network.allow_hosts).not.toContain("api.incident.io");
+    expect(compileCliIntegrations([], reg).dummyEnv.INCIDENT_API_KEY).toBeUndefined();
+  });
+
   // ADR 0115: the shipped user-scoped facets survive the parse invariants —
   // linear (oauth + token), slack (oauth), sentry (token), github (mint →
   // token-only, with its own user header spec).
