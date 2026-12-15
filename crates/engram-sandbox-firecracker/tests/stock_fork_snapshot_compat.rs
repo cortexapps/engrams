@@ -19,10 +19,10 @@
 //! eval "$(bash crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh)"
 //! export ENGRAM_FC_STOCK_BIN=/path/to/stock/firecracker
 //! export ENGRAM_FC_FORK_BIN=/path/to/forked/firecracker
-//! cargo test -p engram-sandbox-firecracker --test stock_fork_snapshot_compat -- --ignored --nocapture
+//! cargo test -p engram-sandbox-firecracker --features agentless-tests --test stock_fork_snapshot_compat -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 

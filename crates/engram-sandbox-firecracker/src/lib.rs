@@ -875,6 +875,8 @@ enum RestoreMode {
     /// Map the image memory file and patch the selected slots while paused.
     Fresh(Vec<AuxRoDrive>),
     Session,
+    PostCopy(PathBuf),
+    #[cfg(feature = "agentless-tests")]
     /// The guest has no agent. Only the VMM can report readiness.
     Agentless,
 }
@@ -1115,6 +1117,7 @@ impl FirecrackerBackend {
 
     /// Load a VM that runs without the guest agent. Session callers use
     /// [`SandboxBackend::restore`] so they wait for the agent to answer.
+    #[cfg(feature = "agentless-tests")]
     pub async fn restore_agentless(
         &self,
         id: SandboxId,
@@ -2802,7 +2805,7 @@ impl FirecrackerBackend {
         manifest: &FcSnapshotManifest,
         inputs: RestoreInputs,
     ) -> Result<(), SandboxError> {
-        let post_copy = snapshot_dir.join(MIGRATION_PEER_FILE).exists();
+        let post_copy = matches!(inputs.mode, RestoreMode::PostCopy(_));
         let mut load_started = false;
         let result = self
             .restore_in_jail_inner(
@@ -2845,9 +2848,18 @@ impl FirecrackerBackend {
             mode,
             base_memory_manifest,
         } = inputs;
-        let (fresh, selected_mounts) = match &mode {
-            RestoreMode::Fresh(mounts) => (true, mounts.as_slice()),
-            RestoreMode::Session | RestoreMode::Agentless => (false, &[][..]),
+        let (fresh, selected_mounts, peer) = match &mode {
+            RestoreMode::Fresh(mounts) => (true, mounts.as_slice(), None),
+            RestoreMode::PostCopy(path) => {
+                let bytes = tokio::fs::read(path).await?;
+                let peer: MigrationPeerSpec = serde_json::from_slice(&bytes).map_err(|e| {
+                    SandboxError::Snapshot(format!("parse {MIGRATION_PEER_FILE}: {e}"))
+                })?;
+                (false, &[][..], Some(peer))
+            }
+            RestoreMode::Session => (false, &[][..], None),
+            #[cfg(feature = "agentless-tests")]
+            RestoreMode::Agentless => (false, &[][..], None),
         };
         let state_path = snapshot_dir.join("state.bin");
         let mem_path = snapshot_dir.join("memory.bin");
@@ -2957,8 +2969,7 @@ impl FirecrackerBackend {
         }
         // A post-copy destination starts restoring before the source
         // pauses; state.bin lands later and the pre-load gate waits for it.
-        let post_copy = snapshot_dir.join(MIGRATION_PEER_FILE).exists();
-        if !post_copy && !state_path.exists() {
+        if peer.is_none() && !state_path.exists() {
             return Err(SandboxError::Snapshot(format!(
                 "snapshot state.bin missing at {}",
                 state_path.display()
@@ -3036,17 +3047,6 @@ impl FirecrackerBackend {
             };
             let session_json = migration_manifest.clone().or_else(|| staged(session_ref));
             let canonical_json = staged(canonical_ref);
-            // A post-copy destination also stages the peer spec: the
-            // handler dials the source's page server.
-            let peer_spec: Option<MigrationPeerSpec> = {
-                let p = snapshot_dir.join(MIGRATION_PEER_FILE);
-                match tokio::fs::read(&p).await {
-                    Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| {
-                        SandboxError::Snapshot(format!("parse {MIGRATION_PEER_FILE}: {e}"))
-                    })?),
-                    Err(_) => None,
-                }
-            };
             let trace_key = manifest.trace_lineage_id.map(|sid| sid.as_uuid());
             let (handler, uffd_guard) = self
                 .spawn_uffd_handler(
@@ -3057,7 +3057,7 @@ impl FirecrackerBackend {
                     session_json.as_deref(),
                     trace_key,
                     jail_dir,
-                    peer_spec.as_ref(),
+                    peer.as_ref(),
                 )
                 .await?;
             Ok(Some((handler, uffd_uds, uffd_guard)))
@@ -3181,7 +3181,7 @@ impl FirecrackerBackend {
                     // Post-copy: the handler binds its UDS once sealed and
                     // state.bin lands once fetched from the source. Wait for
                     // both.
-                    if post_copy {
+                    if peer.is_some() {
                         let budget = Duration::from_secs(240);
                         let started = std::time::Instant::now();
                         loop {
@@ -3292,7 +3292,7 @@ impl FirecrackerBackend {
         // A loaded VM can exit on the first guest page fault. Check it
         // while the spawn guards still own rollback. Post-copy has a
         // separate handoff protocol once the destination starts running.
-        if matches!(mode, RestoreMode::Session) && !post_copy {
+        if matches!(mode, RestoreMode::Session) {
             Self::verify_resume(&vsock_uds_path, &mut child, &mut fc_guard).await?;
         }
 
@@ -3353,7 +3353,8 @@ impl FirecrackerBackend {
                         vm_cidr_network: ns.vm_cidr.network(),
                         snat_cidr_network: ns.snat_cidr.network(),
                     }),
-                post_copy.then_some(sandbox_manifest::ROLE_POST_COPY_DEST),
+                peer.is_some()
+                    .then_some(sandbox_manifest::ROLE_POST_COPY_DEST),
             )
         });
         self.commit_sandbox(sandbox_id, record, || {
@@ -4743,8 +4744,13 @@ impl SandboxBackend for FirecrackerBackend {
         disks: Option<SessionDisks>,
         _: BootPurpose,
     ) -> Result<(), SandboxError> {
-        self.restore_with(id, metadata, disks, RestoreMode::Session)
-            .await
+        let path = self.snapshot_dir_for(metadata.id).join(MIGRATION_PEER_FILE);
+        let mode = if tokio::fs::try_exists(&path).await? {
+            RestoreMode::PostCopy(path)
+        } else {
+            RestoreMode::Session
+        };
+        self.restore_with(id, metadata, disks, mode).await
     }
 
     async fn restore_fresh(
@@ -7035,11 +7041,15 @@ mod tests {
             source_vsock_canonical: None,
         };
         // Setup fails before any load request: a resume has no state.bin, a
-        // post-copy destination (which waits for state.bin) cannot spawn FC.
+        // post-copy destination has an invalid peer file.
         for post_copy in [false, true] {
-            if post_copy {
-                std::fs::write(work.path().join(MIGRATION_PEER_FILE), b"{}").unwrap();
-            }
+            let mode = if post_copy {
+                let path = work.path().join(MIGRATION_PEER_FILE);
+                std::fs::write(&path, b"{}").unwrap();
+                RestoreMode::PostCopy(path)
+            } else {
+                RestoreMode::Session
+            };
             let error = backend
                 .restore_in_jail(
                     manifest.sandbox_id,
@@ -7048,7 +7058,7 @@ mod tests {
                     &manifest,
                     RestoreInputs {
                         disks: test_disks().unwrap(),
-                        mode: RestoreMode::Session,
+                        mode,
                         base_memory_manifest: None,
                     },
                 )

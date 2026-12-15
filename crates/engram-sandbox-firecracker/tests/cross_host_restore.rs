@@ -23,11 +23,11 @@
 //!
 //! ```sh
 //! eval "$(bash crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh)"
-//! cargo test -p engram-sandbox-firecracker --test cross_host_restore \
+//! cargo test -p engram-sandbox-firecracker --features agentless-tests --test cross_host_restore \
 //!     -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 

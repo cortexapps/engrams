@@ -12,10 +12,10 @@
 //! ```sh
 //! eval "$(bash crates/engram-sandbox-firecracker/scripts/fetch-fc-test-artifacts.sh)"
 //! cargo build -p engram-uffd-handler
-//! cargo test -p engram-sandbox-firecracker --test snapshot -- --ignored --nocapture
+//! cargo test -p engram-sandbox-firecracker --features agentless-tests --test snapshot -- --ignored --nocapture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 

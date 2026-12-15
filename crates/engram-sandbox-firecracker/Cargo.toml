@@ -20,6 +20,9 @@ unsafe_code = "allow"
 # dependency that one platform uses reads as unused on the other.
 unused_dependencies = "allow"
 
+[features]
+agentless-tests = []
+
 [dependencies]
 engram-host-core.workspace = true
 engram-chunk-store.workspace = true

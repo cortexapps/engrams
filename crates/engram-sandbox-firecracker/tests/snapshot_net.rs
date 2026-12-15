@@ -18,13 +18,13 @@
 //! Same sudo+KVM gating as `host_startup` and `proxy_e2e`. Run via:
 //!
 //!   sudo -E env "PATH=$PATH" cargo test \
-//!       -p engram-sandbox-firecracker --test snapshot_net -- --ignored
+//!       -p engram-sandbox-firecracker --features agentless-tests --test snapshot_net -- --ignored
 //!
 //! …or via the canonical script (which handles sudo wrapping):
 //!
 //!   bash crates/engram-sandbox-firecracker/scripts/run-boot-test.sh snapshot_net
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "agentless-tests"))]
 
 mod common;
 
