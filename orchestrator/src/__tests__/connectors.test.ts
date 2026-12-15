@@ -1359,11 +1359,9 @@ describe("cli facet (ADR 0058)", () => {
     expect(linear.oauth?.metadata?.probe?.map.accountId).toBe("data.viewer.id");
     // The authorize host is acquisition-plane only: session egress never
     // opens linear.app.
-    expect(linear.hosts).toEqual(["api.linear.app"]);
+    expect(linear.hosts).toEqual(["api.linear.app", "mcp.linear.app"]);
 
-    // GitHub-style product-area powers over body-parsed GraphQL matches
-    // (ADR 0059): every op is a (operation, field) gate, reads are queries,
-    // writes are mutations, and the areas partition the curated field set.
+    // GraphQL fields and MCP tools share the same five powers.
     const powers = new Set(linear.operations.flatMap((op) => op.grants));
     expect([...powers].sort()).toEqual([
       "issues:read",
@@ -1373,6 +1371,11 @@ describe("cli facet (ADR 0058)", () => {
       "projects:write",
     ]);
     for (const op of linear.operations) {
+      if (op.match && "mcpTool" in op.match) {
+        expect(op.match.access).toBe(op.grants[0]!.endsWith(":write") ? "write" : "read");
+        expect(op.match.mcpTool).not.toContain("*");
+        continue;
+      }
       expect(op.match && isGraphqlMatch(op.match)).toBe(true);
       if (op.match && isGraphqlMatch(op.match)) {
         const write = op.grants[0]!.endsWith(":write");
