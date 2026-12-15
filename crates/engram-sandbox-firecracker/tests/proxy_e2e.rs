@@ -42,27 +42,14 @@ use engram_core::types::sandbox::{
 use engram_rootfs_materializer::{InitInjection, Transport};
 use engram_sandbox_firecracker::{FirecrackerBackend, FirecrackerConfig, ENGRAM_AGENTD_PORT};
 use parking_lot::Mutex;
-use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType,
-};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::ServerConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+#[path = "../../engram-egress-proxy/tests/common/mcp_vm.rs"]
+mod mcp_vm;
+use mcp_vm::{fake_upstream, INJECTED_VALUE, TEST_HOST};
 
 #[allow(unused_imports)]
 use common::{drain, fc_preflight, require_bin};
-
-/// SNI / Host the test uses for the fake upstream. `.invalid` is
-/// reserved by RFC 2606 for test/dummy use; real DNS will never
-/// resolve it. We seed `/etc/hosts` in the guest so curl can dial
-/// it (any IP works — iptables REDIRECT catches all 443).
-const TEST_HOST: &str = "engram-test.invalid";
-
-/// The value of the session's injected header. Only the host holds it.
-const INJECTED_VALUE: &str = "Basic ZTJlLWluamVjdGVkLXZhbHVl";
 
 /// Separates the request output from the guest's process state in stdout.
 const GUEST_STATE_MARKER: &str = "--- guest process state ---";
@@ -83,74 +70,6 @@ fn require_root() -> bool {
         return false;
     }
     true
-}
-
-/// Spin up a TLS upstream that captures the first request and replies 200 OK.
-/// The test creates a private CA and gives only that CA to the proxy. This
-/// preserves the production certificate-verification path without network
-/// access or a public certificate.
-async fn fake_upstream(captured: Arc<Mutex<Vec<u8>>>) -> (SocketAddr, rustls::RootCertStore) {
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.distinguished_name = {
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "Engrams proxy e2e test CA");
-        dn
-    };
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
-    let mut params = CertificateParams::new(vec![TEST_HOST.to_string()]).unwrap();
-    params.distinguished_name = {
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, TEST_HOST);
-        dn
-    };
-    params.subject_alt_names = vec![SanType::DnsName(TEST_HOST.try_into().unwrap())];
-    let kp = KeyPair::generate().unwrap();
-    let cert = params
-        .signed_by(&kp, &Issuer::from_params(&ca_params, &ca_key))
-        .unwrap();
-    let cert_der = CertificateDer::from(cert.der().to_vec());
-    let ca_der = CertificateDer::from(ca_cert.der().to_vec());
-    let key_der: PrivateKeyDer<'static> =
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der()));
-    let cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der, ca_der.clone()], key_der)
-        .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(cfg));
-
-    // Bind to all interfaces so the proxy's TLS dial (which
-    // resolves engram-test.invalid → 127.0.0.1) reaches us.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let captured = captured.clone();
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let mut buf = vec![0u8; 8192];
-                if let Ok(n) = tls.read(&mut buf).await {
-                    captured.lock().extend_from_slice(&buf[..n]);
-                }
-                let _ = tls
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
-                    .await;
-                let _ = tls.shutdown().await;
-            });
-        }
-    });
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(ca_der).unwrap();
-    (addr, roots)
 }
 
 /// Model the metadata-concealment listener that GKE installs before the
@@ -547,7 +466,7 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
             ),
         ],
         stdin: None,
-        env: diag_env,
+        env: diag_env.clone(),
         workdir: None,
         timeout: Some(Duration::from_secs(15)),
         exec_id: None,
@@ -563,7 +482,35 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
     // Capture upstream bytes BEFORE asserting (so we can dump on
     // failure even if destroy hangs).
     let captured_bytes = captured.lock().clone();
+    registry.register(mcp_vm::policy(session_id, sandbox_id, guest_ip));
+    let mut checks = Vec::new();
+    for checkpoint in [false, true] {
+        if checkpoint {
+            backend
+                .snapshot(sandbox_id)
+                .await
+                .expect("checkpoint and resume");
+        }
+        captured.lock().clear();
+        let req = ExecRequest {
+            command: vec!["/bin/sh".into(), "-ec".into(), mcp_vm::SCRIPT.into()],
+            stdin: None,
+            env: diag_env.clone(),
+            workdir: None,
+            timeout: Some(Duration::from_secs(15)),
+            exec_id: None,
+            stdout_offset: None,
+            stderr_offset: None,
+            wake: None,
+        };
+        let stream = backend
+            .exec_stream(sandbox_id, req)
+            .await
+            .expect("MCP checks");
+        let (mcp_out, mcp_err, mcp_exit) = drain(stream.events).await;
 
+        checks.push((mcp_out, mcp_err, mcp_exit, captured.lock().clone()));
+    }
     // On failure, dump iptables + TAP state for diagnosis.
     if exit != Some(0) {
         let ipt = std::process::Command::new("iptables-save").output();
@@ -599,6 +546,10 @@ async fn proxy_substitutes_real_value_into_outbound_https() {
         "curl should succeed (CA must be installed + proxy reachable). \
          stdout=`{stdout}` stderr=`{stderr}`",
     );
+    for (mcp_out, mcp_err, mcp_exit, requests) in checks {
+        assert_eq!(mcp_exit, Some(0), "{}", String::from_utf8_lossy(&mcp_err));
+        mcp_vm::check(&String::from_utf8_lossy(&mcp_out), &requests);
+    }
     let body = String::from_utf8_lossy(&captured_bytes);
     assert!(
         body.contains("Authorization: Bearer sk-real-secret-from-host"),

@@ -55,6 +55,10 @@ dispatch2 = "0.3"
 libc = "0.2"
 
 [dev-dependencies]
+engram-egress-proxy.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 futures.workspace = true
 tempfile = "3"
 tracing-subscriber.workspace = true
