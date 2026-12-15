@@ -6,13 +6,15 @@ import {
 } from "./schema.ts";
 import { projectPolicy } from "./policy.ts";
 import { projectCli, projectMcp } from "./harness.ts";
+import { isTool } from "./mcp.ts";
 
 /** Extra capabilities can authorize egress without publishing a model tool. */
-export function compileSessionIntegrations(
+export async function compileSessionIntegrations(
   grants: readonly (IntegrationGrantSelection & { visible: boolean })[],
   registry: Map<string, Connector>,
   inputs: SessionPolicyInputs,
   replaced: boolean,
+  bindingFor?: (item: PlannedOperationGrant) => Promise<string>,
 ) {
   const visible = new Set<IntegrationGrantSelection>(grants.filter((g) => g.visible));
   const plan = resolveOperations(grants, registry);
@@ -35,5 +37,20 @@ export function compileSessionIntegrations(
       entry.mcpDoc = registry.get(entry.provider)?.mcp?.doc ?? "";
     }
   }
-  return { cli, mcp, policy: projectPolicy(replaced ? [] : plan, inputs) };
+  const bindings = new Map<string, string>();
+  if (!replaced) {
+    for (const item of plan) {
+      const { grant, connector, operations } = item;
+      if (
+        connector.mcp?.transport !== "http" ||
+        !connector.mcp.authorization ||
+        !operations.some((op) => isTool(op.match)) ||
+        bindings.has(grant.connectionId)
+      )
+        continue;
+      if (!bindingFor) throw new Error("Missing authorization resolver");
+      bindings.set(grant.connectionId, await bindingFor(item));
+    }
+  }
+  return { cli, mcp, policy: projectPolicy(replaced ? [] : plan, { ...inputs, bindings }) };
 }

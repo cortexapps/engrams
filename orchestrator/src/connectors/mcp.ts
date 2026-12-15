@@ -13,6 +13,27 @@ export const facetSchema = z.discriminatedUnion("transport", [
   z
     .strictObject({
       transport: z.literal("http"),
+      authorization: z
+        .strictObject({
+          issuer: z
+            .string()
+            .url()
+            .refine((value) => {
+              const url = new URL(value);
+              return (
+                url.protocol === "https:" &&
+                !url.username &&
+                !url.password &&
+                !url.search &&
+                !url.hash &&
+                !url.port
+              );
+            }),
+          scopes: z.array(z.string().regex(/^[\x21\x23-\x5b\x5d-\x7e]{1,200}$/)).max(50),
+          clientId: literal.optional(),
+          allowRegistration: z.boolean().optional(),
+        })
+        .optional(),
       endpoint: z
         .string()
         .regex(/^\/(?!\/)[^\\#*\s\p{Cc}]*$/u)
@@ -129,6 +150,7 @@ export function resolveOperations(
   const plan: PlannedOperationGrant[] = [];
   const selected = new Map<string, Surface>();
   const owners = new Map<string, string>();
+  const identities = new Map<string, boolean>();
   const needsTool = new Set<string>();
   const hasTool = new Set<string>();
   for (const grant of grants) {
@@ -139,6 +161,13 @@ export function resolveOperations(
     const operations = operationsFor(connector, grant.operation, surface);
     if (!options.includes(surface) || (connector.mcp && !operations.length))
       throw new Error(`Unsupported surface for ${connector.provider} ${grant.operation}`);
+    if (nativeAuthorization(connector)) {
+      const personal = grant.userScoped === true;
+      const priorOwner = identities.get(grant.connectionId);
+      if (priorOwner !== undefined && priorOwner !== personal)
+        throw new Error("Choose one credential owner per connection");
+      identities.set(grant.connectionId, personal);
+    }
     const prior = selected.get(grant.connectionId);
     if (prior && prior !== surface) throw new Error("Choose one surface for each connection");
     selected.set(grant.connectionId, surface);
@@ -164,4 +193,8 @@ export function remoteHost(mcp: Extract<McpFacet, { transport: "http" }>, hosts:
   if (!host || !hosts.includes(host) || !/^[a-z0-9][a-z0-9.-]*$/.test(host))
     throw new Error("MCP requires an exact configured host");
   return host;
+}
+
+export function nativeAuthorization(c: Connector | undefined) {
+  return c?.mcp?.transport === "http" ? c.mcp.authorization : undefined;
 }

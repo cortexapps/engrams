@@ -3,7 +3,11 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 
 import { getDb } from "./client.ts";
-import { integrationConnection as connectionTable } from "./schema.ts";
+import {
+  integrationConnection as connectionTable,
+  integrationBinding,
+  mcpRetirement,
+} from "./schema.ts";
 
 export interface GoogleCloudConnectionConfig {
   workloadIdentityProvider: string;
@@ -84,17 +88,16 @@ export function makeIntegrationConnectionStore(
     const rows = await db
       .select()
       .from(connectionTable)
-      .where(and(
-        eq(connectionTable.provider, provider),
-        eq(connectionTable.isDefault, true),
-      ))
+      .where(and(eq(connectionTable.provider, provider), eq(connectionTable.isDefault, true)))
       .limit(1);
     return rows[0] ? toRow(rows[0]) : null;
   }
 
   return {
     async list() {
-      return (await db.select().from(connectionTable).orderBy(asc(connectionTable.alias))).map(toRow);
+      return (await db.select().from(connectionTable).orderBy(asc(connectionTable.alias))).map(
+        toRow,
+      );
     },
 
     async get(id) {
@@ -135,11 +138,31 @@ export function makeIntegrationConnectionStore(
     },
 
     async delete(id) {
-      const rows = await db
-        .delete(connectionTable)
-        .where(eq(connectionTable.id, id))
-        .returning({ id: connectionTable.id });
-      return rows.length > 0;
+      return db.transaction(async (tx) => {
+        // Lock the parent before removing slots so a new consent cannot race deletion.
+        const [connection] = await tx
+          .select()
+          .from(connectionTable)
+          .where(eq(connectionTable.id, id))
+          .for("update");
+        if (!connection) return false;
+        const slots = await tx
+          .delete(integrationBinding)
+          .where(
+            and(eq(integrationBinding.connectionId, id), eq(integrationBinding.endpoint, "mcp")),
+          )
+          .returning();
+        const jobs = slots
+          .filter((s) => s.status !== "pending")
+          .map(({ revision }) => ({
+            revision,
+            provider: connection.provider,
+            retireAt: new Date(),
+          }));
+        if (jobs.length) await tx.insert(mcpRetirement).values(jobs).onConflictDoNothing();
+        await tx.delete(connectionTable).where(eq(connectionTable.id, id));
+        return true;
+      });
     },
 
     async markTested(id, testedAt) {
@@ -172,17 +195,20 @@ export function makeIntegrationConnectionStore(
     async ensureDefault(provider, displayName) {
       const existing = await getDefault(provider);
       if (existing) return existing;
-      await db.insert(connectionTable).values({
-        id: crypto.randomUUID(),
-        alias: `${provider}-default`,
-        provider,
-        displayName,
-        isDefault: true,
-        config: {},
-        genericOidcIssuer: true,
-        enabled: true,
-        testedAt: new Date(0),
-      }).onConflictDoNothing();
+      await db
+        .insert(connectionTable)
+        .values({
+          id: crypto.randomUUID(),
+          alias: `${provider}-default`,
+          provider,
+          displayName,
+          isDefault: true,
+          config: {},
+          genericOidcIssuer: true,
+          enabled: true,
+          testedAt: new Date(0),
+        })
+        .onConflictDoNothing();
       const created = await getDefault(provider);
       if (!created) {
         throw new Error(`failed to create default integration connection for "${provider}"`);

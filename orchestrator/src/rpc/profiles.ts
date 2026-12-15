@@ -13,7 +13,7 @@
  * Injectable deps (getSession, store, images) for tests.
  */
 
-import { resolveOperations } from "../connectors/mcp.ts";
+import { nativeAuthorization, resolveOperations } from "../connectors/mcp.ts";
 import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -461,7 +461,9 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       }
       scopeByConnection.set(grant.connectionId, scope);
       if (scope !== "user") continue;
-      if (registry.get(connection.provider)?.userCredential === undefined) {
+      const connector = registry.get(connection.provider);
+      if (nativeAuthorization(connector) && (grant.surface === "mcp" || (!grant.surface && !connector?.cli))) continue;
+      if (connector?.userCredential === undefined) {
         throw new ConnectError(
           `connector "${connection.provider}" does not support user-scoped credentials`,
           Code.InvalidArgument,
@@ -494,7 +496,7 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       const surface = grant.surface || prior;
       if (surface !== undefined && surface !== "cli" && surface !== "mcp" && surface !== "both") throw new ConnectError("Invalid integration surface",Code.InvalidArgument);
       if (surface && surface !== prior && process.env.ENGRAM_MCP_ENABLED !== "1") throw new ConnectError("MCP is unavailable",Code.FailedPrecondition);
-      const scope = (grant.credentialScope ?? "").trim();
+      const scope = (grant.credentialScope || previous.find(g=>g.connectionId===grant.connectionId)?.credentialScope || "").trim();
       if (scope !== "" && scope !== "org" && scope !== "user") {
         throw new ConnectError(
           `invalid credential scope "${scope}" (expected "org" or "user")`,

@@ -121,12 +121,12 @@ test("invalid MCP definitions fail before compilation", () => {
     expect(() => registry({ ...base, ...override })).toThrow();
 });
 
-test("extra authority stays out of native descriptors", () => {
+test("extra authority stays out of native descriptors", async () => {
   const r = registry({
     ...base,
     operations: [...base.operations, { grants: ["docs:extra"], match: { mcpTool: "extra" } }],
   });
-  const { policy, mcp } = compileSessionIntegrations(
+  const { policy, mcp } = await compileSessionIntegrations(
     [
       { ...grant, visible: true },
       { ...grant, operation: "docs:extra", visible: false },
@@ -139,14 +139,68 @@ test("extra authority stays out of native descriptors", () => {
   expect(mcp.servers[0]?.allowedTools).toEqual(["find"]);
 });
 
-test("two named connections cannot silently share CLI settings", () => {
+test("two named connections cannot silently share CLI settings", async () => {
   const r = registry({
     ...base,
     cli: { bins: ["docs"], doc: "Read docs" },
     operations: base.operations.map((op) => ({ ...op, surfaces: ["cli", "mcp"] })),
   });
   const first = { ...grant, visible: true };
-  expect(() =>
+  await expect(
     compileSessionIntegrations([first, { ...first, connectionId: "secondary" }], r, {}, false),
-  ).toThrow("same CLI");
+  ).rejects.toThrow("same CLI");
+});
+
+test("native authorization never emits a public gate or a provider token", async () => {
+  const r = registry({
+    ...base,
+    mcp: {
+      ...base.mcp,
+      authorization: { issuer: "https://issuer.example.test", scopes: ["read"] },
+    },
+  });
+  expect(() => compileIntegrationPolicy([grant], r)).toThrow("Connect");
+  const inputs = [{ ...grant, visible: true, userScoped: true }];
+  const result = await compileSessionIntegrations(inputs, r, {}, false, async (item) => {
+    expect(item.grant.userScoped).toBe(true);
+    return "version-1";
+  });
+  expect(result.policy.gates).toBeUndefined();
+  expect(result.policy.mcp_injects?.[0]?.mint_source).toEqual({
+    oauth_binding: {
+      revision: "version-1",
+      provider: "docs",
+      endpoint: "https://docs.example.test/mcp?version=2",
+    },
+  });
+  expect(JSON.stringify(result.mcp.servers)).not.toContain("version-1");
+});
+
+test("personal credentials never resolve for unattended callers", async () => {
+  const { bindingKey } = await import("../integrations/authorization.ts");
+  expect(() => bindingKey("one", true)).toThrow("organization");
+  expect(bindingKey("one", true, "member")).toMatchObject({ ownerKind: "user", ownerId: "member" });
+  expect(bindingKey("one", false, "member")).toMatchObject({ ownerKind: "org", ownerId: "one" });
+});
+
+test("one connection cannot mix owners across MCP powers", async () => {
+  const r = registry({
+    ...base,
+    mcp: {
+      ...base.mcp,
+      authorization: { issuer: "https://issuer.example.test", scopes: ["read"] },
+    },
+  });
+  await expect(
+    compileSessionIntegrations(
+      [
+        { ...grant, visible: true, userScoped: true },
+        { ...grant, visible: false, userScoped: false },
+      ],
+      r,
+      {},
+      false,
+      async () => "wrong",
+    ),
+  ).rejects.toThrow("credential owner");
 });

@@ -113,7 +113,8 @@ export function projectPolicy(
       const hosts =
         tool && target ? [target] : available.filter((h) => available.length === 1 || h !== target);
       const rule = tool ? { mcp_tool: tool } : {};
-      if (tool && federated && !federatedReady) throw new Error("MCP credential is unavailable");
+      if (tool && !remote?.authorization && federated && !federatedReady)
+        throw new Error("MCP credential is unavailable");
       // A federated connector's hosts are reachable through its inject entries
       // only. A failed mint then leaves the host unreachable, where an
       // allow-list entry would let the request through with no credential.
@@ -142,58 +143,142 @@ export function projectPolicy(
         path_globs = op.match?.path ? [op.match.path] : [];
       }
 
-      if (connector.credential.source === "none") {
-        if (hosts.length)
-          gates.push({ hosts, methods, path_globs, graphql_operation, graphql_field, ...rule });
-      } else if (
-        tool &&
-        "injects" in connector.credential &&
-        !connector.credential.injects.some(
-          (inj) => !inj.hosts || inj.hosts.some((h) => hosts.includes(h)),
-        )
-      ) {
-        throw new Error("Missing credentials for the MCP host");
-      }
-      // ADR 0115: a user-scoped grant on a human compile (userSubjectId set)
-      // swaps the VALUE SOURCE to the launching user's sealed credential; the
-      // gating and the header shape are unchanged. Programmatic sessions never
-      // supply a subject, so they compile the org credential below.
-      const userScoped =
-        grant.userScoped === true &&
-        inputs?.userSubjectId !== undefined &&
-        connector.userCredential !== undefined;
-      const userMintSource = (): CredentialMintSourceJson => ({
-        oauth_user: {
-          user_id: inputs?.userSubjectId ?? "",
-          connection_id: grant.connectionId,
-          provider: connector.provider,
-        },
-      });
+      if (tool && remote?.authorization) {
+        const revision = inputs?.bindings?.get(grant.connectionId);
+        if (!revision || !target) throw new Error("Connect this MCP account before launch");
+        pushInject(
+          {
+            hosts,
+            methods,
+            path_globs,
+            graphql_operation,
+            graphql_field,
+            ...rule,
+            header_name: "Authorization",
+            header_template: "Bearer {}",
+            secret_ref: "",
+            mint_source: {
+              oauth_binding: {
+                revision,
+                provider: connector.provider,
+                endpoint: `https://${target}${remote.endpoint}`,
+              },
+            },
+          },
+          grant.connectionId,
+          connector.provider,
+        );
+      } else {
+        if (connector.credential.source === "none") {
+          if (hosts.length)
+            gates.push({ hosts, methods, path_globs, graphql_operation, graphql_field, ...rule });
+        } else if (
+          tool &&
+          "injects" in connector.credential &&
+          !connector.credential.injects.some(
+            (inj) => !inj.hosts || inj.hosts.some((h) => hosts.includes(h)),
+          )
+        ) {
+          throw new Error("Missing credentials for the MCP host");
+        }
+        // ADR 0115: a user-scoped grant on a human compile (userSubjectId set)
+        // swaps the VALUE SOURCE to the launching user's sealed credential; the
+        // gating and the header shape are unchanged. Programmatic sessions never
+        // supply a subject, so they compile the org credential below.
+        const userScoped =
+          grant.userScoped === true &&
+          inputs?.userSubjectId !== undefined &&
+          connector.userCredential !== undefined;
+        const userMintSource = (): CredentialMintSourceJson => ({
+          oauth_user: {
+            user_id: inputs?.userSubjectId ?? "",
+            connection_id: grant.connectionId,
+            provider: connector.provider,
+          },
+        });
 
-      if (connector.credential.source === "inject") {
-        // One egress inject per declared header (most connectors have one; e.g.
-        // Datadog `pup` injects DD-API-KEY AND DD-APPLICATION-KEY). An
-        // oauth-facet connector's single header has no secretRef: the value is
-        // the store-resolved OAuth token, carried as a brokered source so the
-        // proxy's refresh rail keeps it fresh (ADR 0106 addendum).
-        for (const inj of connector.credential.injects) {
-          const scoped = inj.hosts ? hosts.filter((h) => inj.hosts?.includes(h)) : hosts;
-          if (!scoped.length) continue;
+        if (connector.credential.source === "inject") {
+          // One egress inject per declared header (most connectors have one; e.g.
+          // Datadog `pup` injects DD-API-KEY AND DD-APPLICATION-KEY). An
+          // oauth-facet connector's single header has no secretRef: the value is
+          // the store-resolved OAuth token, carried as a brokered source so the
+          // proxy's refresh rail keeps it fresh (ADR 0106 addendum).
+          for (const inj of connector.credential.injects) {
+            const scoped = inj.hosts ? hosts.filter((h) => inj.hosts?.includes(h)) : hosts;
+            if (!scoped.length) continue;
+            const entry: IntegrationInjectJson = {
+              hosts: scoped,
+              header_name: inj.header,
+              header_template: inj.template ?? "{}",
+              secret_ref: userScoped ? "" : (inj.secretRef ?? ""),
+              mint_source: userScoped
+                ? userMintSource()
+                : connector.oauth
+                  ? {
+                      oauth_connector: {
+                        connection_id: grant.connectionId,
+                        provider: connector.provider,
+                      },
+                    }
+                  : null,
+              methods,
+              path_globs,
+              graphql_operation,
+              graphql_field,
+              ...rule,
+            };
+            pushInject(entry, grant.connectionId, connector.provider);
+          }
+        }
+
+        if (connector.credential.source === "federated" && federatedReady) {
+          for (const inj of connector.credential.injects) {
+            const scoped = inj.hosts ? hosts.filter((h) => inj.hosts?.includes(h)) : hosts;
+            if (!scoped.length) continue;
+            pushInject(
+              {
+                hosts: scoped,
+                header_name: inj.header,
+                header_template: inj.template ?? "{}",
+                secret_ref: "",
+                mint_source: {
+                  federated: { connection_id: grant.connectionId, provider: connector.provider },
+                },
+                methods,
+                path_globs,
+                graphql_operation,
+                graphql_field,
+                ...rule,
+              },
+              grant.connectionId,
+              connector.provider,
+            );
+          }
+        }
+
+        // ADR 0056 amendment: a mint connector rides the SAME egress inject plane —
+        // the coordinator mints the value (scoped to caps) instead of resolving a
+        // static secret, and the *integration* renders the header (scheme is the
+        // provider's, not hardcoded here). So we emit only the GATING + the mint
+        // marker; `header_name`/`header_template` are filled coordinator-side.
+        if (connector.credential.source === "mint") {
+          // ADR 0115: user mode on a mint connector renders through the facet's
+          // OWN header spec (the mint engine renders the org header, so parse
+          // requires `userCredential.inject` on mint connectors).
+          const userInject = userScoped ? connector.userCredential?.inject : undefined;
           const entry: IntegrationInjectJson = {
-            hosts: scoped,
-            header_name: inj.header,
-            header_template: inj.template ?? "{}",
-            secret_ref: userScoped ? "" : (inj.secretRef ?? ""),
-            mint_source: userScoped
+            hosts,
+            header_name: userInject?.header ?? "",
+            header_template: userInject?.template ?? "",
+            secret_ref: "",
+            mint_source: userInject
               ? userMintSource()
-              : connector.oauth
-                ? {
-                    oauth_connector: {
-                      connection_id: grant.connectionId,
-                      provider: connector.provider,
-                    },
-                  }
-                : null,
+              : {
+                  connection: {
+                    connection_id: grant.connectionId,
+                    provider: connector.provider,
+                  },
+                },
             methods,
             path_globs,
             graphql_operation,
@@ -202,63 +287,6 @@ export function projectPolicy(
           };
           pushInject(entry, grant.connectionId, connector.provider);
         }
-      }
-
-      if (connector.credential.source === "federated" && federatedReady) {
-        for (const inj of connector.credential.injects) {
-          const scoped = inj.hosts ? hosts.filter((h) => inj.hosts?.includes(h)) : hosts;
-          if (!scoped.length) continue;
-          pushInject(
-            {
-              hosts: scoped,
-              header_name: inj.header,
-              header_template: inj.template ?? "{}",
-              secret_ref: "",
-              mint_source: {
-                federated: { connection_id: grant.connectionId, provider: connector.provider },
-              },
-              methods,
-              path_globs,
-              graphql_operation,
-              graphql_field,
-              ...rule,
-            },
-            grant.connectionId,
-            connector.provider,
-          );
-        }
-      }
-
-      // ADR 0056 amendment: a mint connector rides the SAME egress inject plane —
-      // the coordinator mints the value (scoped to caps) instead of resolving a
-      // static secret, and the *integration* renders the header (scheme is the
-      // provider's, not hardcoded here). So we emit only the GATING + the mint
-      // marker; `header_name`/`header_template` are filled coordinator-side.
-      if (connector.credential.source === "mint") {
-        // ADR 0115: user mode on a mint connector renders through the facet's
-        // OWN header spec (the mint engine renders the org header, so parse
-        // requires `userCredential.inject` on mint connectors).
-        const userInject = userScoped ? connector.userCredential?.inject : undefined;
-        const entry: IntegrationInjectJson = {
-          hosts,
-          header_name: userInject?.header ?? "",
-          header_template: userInject?.template ?? "",
-          secret_ref: "",
-          mint_source: userInject
-            ? userMintSource()
-            : {
-                connection: {
-                  connection_id: grant.connectionId,
-                  provider: connector.provider,
-                },
-              },
-          methods,
-          path_globs,
-          graphql_operation,
-          graphql_field,
-          ...rule,
-        };
-        pushInject(entry, grant.connectionId, connector.provider);
       }
 
       if (op.asset) {

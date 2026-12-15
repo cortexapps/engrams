@@ -66,3 +66,106 @@ test.skipIf(!live)("binding ownership and revision fence replacement and disconn
     await connections.delete(connection.id);
   }
 });
+
+test.skipIf(!live)(
+  "lost grant responses, replacement and deletion retire only unpublished or superseded revisions",
+  async () => {
+    const { replaceAccount, retireMcpAccounts } = await import("../integrations/mcp-accounts.ts");
+    const store = makeBindingStore();
+    const connections = makeIntegrationConnectionStore();
+    const provider = "test-" + crypto.randomUUID();
+    const c = await connections.create({
+      provider,
+      alias: provider,
+      displayName: "Test",
+      config: {},
+    });
+    const account = {
+      connectionId: c.id,
+      ownerKind: "org",
+      ownerId: c.id,
+      endpoint: "mcp",
+      issuer: "https://example.test",
+      resource: "https://example.test/mcp",
+      method: "authorization_code",
+      scopes: ["read"],
+    } as const;
+    const org = { ...account, scopes: [...account.scopes] };
+    const lost = crypto.randomUUID(),
+      first = crypto.randomUUID(),
+      second = crypto.randomUUID();
+    const revoked: string[] = [];
+    const disconnect = async (_: string, id: string) => {
+      revoked.push(id);
+    };
+    const pending = await store.reserve(org);
+    await expect(
+      replaceAccount(
+        org,
+        provider,
+        lost,
+        pending,
+        async () => {
+          throw new Error("lost response");
+        },
+        store,
+        disconnect,
+      ),
+    ).rejects.toThrow("lost response");
+    await replaceAccount(
+      org,
+      provider,
+      first,
+      pending,
+      async () => ({ revision: first }),
+      store,
+      disconnect,
+    );
+    const active = await store.active(org);
+    if (!active) throw new Error("Missing account");
+    await replaceAccount(
+      org,
+      provider,
+      second,
+      active,
+      async () => ({ revision: second }),
+      store,
+      async () => {
+        throw new Error("offline");
+      },
+    );
+    await retireMcpAccounts(new Date(Date.now() + 360000), disconnect, store);
+    expect(revoked.sort()).toEqual([lost, first].sort());
+    expect((await store.active(org))?.revision).toBe(second);
+    await connections.delete(c.id);
+    await retireMcpAccounts(new Date(), disconnect, store);
+    expect(revoked).toContain(second);
+    expect(await store.read(org)).toBeNull();
+  },
+);
+
+test.skipIf(!live)("abandoned MCP slots expire after the consent window", async () => {
+  const store = makeBindingStore();
+  const connections = makeIntegrationConnectionStore();
+  const provider = "test-" + crypto.randomUUID();
+  const c = await connections.create({
+    provider,
+    alias: provider,
+    displayName: "Test",
+    config: {},
+  });
+  const account = {
+    connectionId: c.id,
+    ownerKind: "org" as const,
+    ownerId: c.id,
+    endpoint: "mcp" as const,
+    issuer: "https://example.test",
+    resource: "https://example.test/mcp",
+    method: "authorization_code" as const,
+    scopes: ["read"],
+  };
+  const pending = await store.reserve(account);
+  await store.retireInactive(new Date(pending.reservedAt.getTime() + 31 * 60000));
+  expect(await store.read(account)).toBeNull();
+  expect(await connections.delete(c.id)).toBe(true);
+});

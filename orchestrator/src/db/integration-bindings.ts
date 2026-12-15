@@ -1,10 +1,18 @@
-import { and, eq, ne } from "drizzle-orm";
+import { sql, and, eq, gt, ne, exists, not, or, isNull, lte } from "drizzle-orm";
 import { getDb } from "./client.ts";
-import { integrationBinding as bindings } from "./schema.ts";
+import {
+  integrationBinding as bindings,
+  integrationConsent as consent,
+  integrationConnection,
+  mcpRetirement as retirements,
+  user,
+} from "./schema.ts";
 
 type Binding = typeof bindings.$inferSelect;
 type Key = Pick<Binding, "connectionId" | "endpoint" | "ownerKind" | "ownerId">;
-type Authority = Omit<Binding, "id" | "revision" | "status">;
+type Authority = Omit<Binding, "reservedAt" | "id" | "revision" | "status" | "targetHash"> & {
+  targetHash?: string;
+};
 type Version = Pick<Binding, "id" | "revision">;
 
 function matches(key: Key) {
@@ -20,8 +28,120 @@ function version({ id, revision }: Version) {
   return and(eq(bindings.id, id), eq(bindings.revision, revision));
 }
 
-export function makeBindingStore(db = getDb()) {
+type Database = ReturnType<typeof getDb>;
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+export function makeBindingStore(db: Database | Transaction = getDb()) {
+  const eligible = or(
+    eq(bindings.ownerKind, "org"),
+    exists(
+      db
+        .select({ id: user.id })
+        .from(user)
+        .where(and(eq(user.id, bindings.ownerId), or(isNull(user.banned), eq(user.banned, false)))),
+    ),
+  )!;
   return {
+    async active(key: Key) {
+      const [row] = await db
+        .select()
+        .from(bindings)
+        .where(and(matches(key), eq(bindings.status, "active"), eligible));
+      return row ?? null;
+    },
+
+    // Persist the decision before contacting the coordinator. If the process
+    // stops, the next scan resumes the same revision even after a ban ends.
+    async retireInactive(now: Date) {
+      return db.transaction(async (tx) => {
+        await tx.delete(consent).where(lte(consent.expiresAt, now));
+        await tx
+          .delete(bindings)
+          .where(
+            and(
+              eq(bindings.endpoint, "mcp"),
+              eq(bindings.status, "pending"),
+              lte(bindings.reservedAt, new Date(now.getTime() - 30 * 60_000)),
+              not(
+                exists(
+                  tx
+                    .select({ state: consent.state })
+                    .from(consent)
+                    .where(eq(consent.bindingId, bindings.id)),
+                ),
+              ),
+            ),
+          );
+        await tx
+          .update(bindings)
+          .set({ status: "revoking" })
+          .where(and(eq(bindings.endpoint, "mcp"), ne(bindings.status, "revoking"), not(eligible)));
+        return tx
+          .select({ row: bindings, provider: integrationConnection.provider })
+          .from(bindings)
+          .innerJoin(integrationConnection, eq(bindings.connectionId, integrationConnection.id))
+          .where(and(eq(bindings.endpoint, "mcp"), eq(bindings.status, "revoking")));
+      });
+    },
+
+    // A revision stays scheduled for retirement until its publication commits.
+    async stage(provider: string, revision: string, deadline: Date) {
+      await db.insert(retirements).values({ provider, revision, retireAt: deadline });
+    },
+
+    async due(now: Date) {
+      // Serialize with the publication DELETE. A stale reader must not revoke
+      // a credential that another replica successfully published.
+      return db
+        .update(retirements)
+        .set({ retireAt: new Date(0) })
+        .where(lte(retirements.retireAt, now))
+        .returning();
+    },
+
+    async retired(revision: string) {
+      await db.delete(retirements).where(eq(retirements.revision, revision));
+    },
+
+    async publishStaged(authority: Authority, revision: string, previous: Binding, now: Date) {
+      return db.transaction(async (tx) => {
+        const [job] = await tx
+          .delete(retirements)
+          .where(
+            and(
+              eq(retirements.revision, revision),
+              gt(retirements.retireAt, sql`clock_timestamp()`),
+            ),
+          )
+          .returning();
+        if (!job) throw new Error("Authorization expired");
+        const current = await makeBindingStore(tx).publish(authority, revision, previous);
+        if (!current) throw new Error("Authorization was cancelled");
+        if (previous.status === "active")
+          await tx
+            .insert(retirements)
+            .values({ provider: job.provider, revision: previous.revision, retireAt: now });
+      });
+    },
+
+    async consumeConsent(
+      browser: Pick<typeof consent.$inferSelect, "state" | "sessionId" | "userId" | "targetHash">,
+      now: Date,
+    ) {
+      const [flow] = await db
+        .delete(consent)
+        .where(
+          and(
+            eq(consent.state, browser.state),
+            eq(consent.sessionId, browser.sessionId),
+            eq(consent.userId, browser.userId),
+            eq(consent.targetHash, browser.targetHash),
+            gt(consent.expiresAt, now),
+          ),
+        )
+        .returning();
+      return flow ?? null;
+    },
+
     async read(key: Key) {
       const [row] = await db.select().from(bindings).where(matches(key));
       return row ?? null;

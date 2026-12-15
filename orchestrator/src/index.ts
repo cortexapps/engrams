@@ -14,6 +14,7 @@ import connectorLogoRoute from "./routes/connector-logo.ts";
 import meRoute from "./routes/me.ts";
 import adminRoute from "./routes/admin.ts";
 import integrationOpRoute from "./routes/integration-op.ts";
+import mcpConsentRoute from "./routes/mcp-consent.ts";
 import integrationOauthRoute from "./routes/integration-oauth.ts";
 import slackEventsRoute from "./routes/slack-events.ts";
 import slackInteractivityRoute from "./routes/slack-interactivity.ts";
@@ -25,6 +26,7 @@ import reviewsDispatchRoute from "./routes/reviews-dispatch.ts";
 import { makeOidcRoute } from "./routes/oidc.ts";
 import { makeConnectionCredentialBrokerRoute } from "./routes/connection-credential-broker.ts";
 import { makeOidcKeyAdminRoute } from "./routes/oidc-key-admin.ts";
+import { startMcpAccountCleanup } from "./integrations/mcp-accounts.ts";
 import { startOidcKeyRotation } from "./integrations/oidc-key-rotation.ts";
 import { makeIntegrationOidcKeyStore } from "./db/integration-oidc-keys.ts";
 // Importing registers the Slack adapter on the generic SDK seam.
@@ -270,7 +272,8 @@ setSpecPresence(specSyncHub);
 // Request logging (hono/logger) routed through pino, so every HTTP leg — the
 // Slack webhooks included — logs `<-- METHOD path` / `--> METHOD path status ms`.
 const httpLog = log.child({ component: "http" });
-app.use(honoLogger((message) => httpLog.info(message)));
+const requestLogger = honoLogger((message) => httpLog.info(message));
+app.use((c, next) => c.req.path.startsWith("/api/v1/mcp/callback/") ? next() : requestLogger(c, next));
 
 // ADR 0064 P2b: live-host preview reverse-proxy. Mounted FIRST so a request to
 // `<slug>.<previewBaseDomain>` is resolved + tunneled to the guest port before
@@ -441,6 +444,7 @@ app.route("/", adminRoute);
 app.route("/", integrationOpRoute);
 // OAuth acquisition for connectors with an `oauth` facet (e.g. Slack "Add to Slack").
 app.route("/", integrationOauthRoute);
+app.route("/", mcpConsentRoute);
 // ADR 0060: Slack external-trigger webhooks (events + interactivity). Both
 // verify every request with the SDK against the slack.signing_secret org secret.
 app.route("/", slackEventsRoute);
@@ -713,6 +717,7 @@ const modelRouterRefresher = new ModelRouterCatalogRefresher({
   store: makeModelRouterStore(getDb()),
 });
 modelRouterRefresher.start();
+const mcpAccountCleanup = startMcpAccountCleanup();
 // ADR 0109: scheduled OIDC signing-key rotation. The first step also creates
 // the active key, so the public JWKS GET stays read-only.
 const oidcKeyRotation = startOidcKeyRotation({
@@ -731,6 +736,7 @@ process.on("SIGTERM", () => {
     });
     // Quiesce DBOS after the HTTP server stops accepting connections.
     oidcKeyRotation.stop();
+    await mcpAccountCleanup.stop();
     modelRouterRefresher.stop();
     await automationScheduler.stop();
     await integrationEventSweeper.stop();
