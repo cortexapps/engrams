@@ -797,3 +797,36 @@ as read access. An administrator reviews the proposed powers before save.
 
 Session Overview uses the task launch snapshot. It receives names and
 powers without server URLs, arguments, or environment values.
+
+### Built-in connectors and activation
+
+Datadog uses twelve exact names from the
+[profiling tool list](https://docs.datadoghq.com/mcp_server/tools/).
+The CLI uses the same rules as the native server. A REST grant alone
+does not open the profiling host. There is no generic POST rule.
+
+Linear uses the [Streamable HTTP endpoint](https://linear.app/docs/mcp).
+The connector maps a subset of the [published tool inventory](https://www.speakeasy.com/product/mcp-gateway/catalog/linear)
+to existing powers. The default CLI keeps GraphQL on the API host.
+MCP uses separate consent at the [MCP issuer](https://mcp.linear.app/.well-known/oauth-authorization-server).
+Verify a live call with that account before release.
+
+1. Deploy the readers and the enforcing proxy first. Check wire v42 and
+   daemon v2 across the fleet. Keep an MCP-aware rollback build.
+2. Enable the coordinator switch before the orchestrator switch. Limit
+   authoring to a controlled deployment for the canary. The switch is
+   process-wide. Test allowed and denied calls, list filtering, renewal,
+   restore and child sessions. Check both clients against both vendors.
+3. Deploy the new Datadog seed only after coordinator admission is on.
+   Otherwise a profile with profiling access fails admission, even in
+   CLI mode. For rollback, revert the seed release before stopping writes.
+   Keep enforcement for active and stored sessions.
+4. Check denial, credential, filtering, discovery and startup errors.
+   Exclude credentials, arguments and bodies. Remove the write switch
+   only after the rollback window closes.
+
+Implementation chain through authoring: `cab98247f`, `09dadecbf`,
+`6091eff6d`, `c980b32ac`, `2d5b69d79`, `569f50594`, `defd5dfb8`,
+`547f6b33c`, `07e685322`, `9917a49be`, `3a33f888c`. The authorization
+changes are recorded in ADR 0130. Record the built-in release commit
+and canary evidence before acceptance.

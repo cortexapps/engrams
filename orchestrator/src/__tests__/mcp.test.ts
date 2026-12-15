@@ -4,6 +4,7 @@ import {
   compileSessionIntegrations,
   compileMcpIntegrations,
   connectorStatus,
+  connectorRegistry,
   parseConnector,
   type IntegrationGrantSelection,
 } from "../connectors/registry.ts";
@@ -216,4 +217,30 @@ test("a saved OAuth target can await review without granting any tools", () => {
   });
   expect(() => compileIntegrationPolicy([grant], r)).toThrow();
   expect(() => registry({ ...base, operations: [] })).toThrow();
+});
+
+test("built-in tools stay on their endpoint and respect the connection surface", () => {
+  const registry = connectorRegistry();
+  for (const surface of ["cli", "mcp", "both"] as const) {
+    const linear = [{ ...grant, provider: "linear", operation: "issues:read", surface }];
+    if (surface !== "cli") {
+      expect(() => compileIntegrationPolicy(linear, registry)).toThrow("Connect");
+    }
+    const policy = compileIntegrationPolicy(linear, registry, {
+      bindings: new Map([[grant.connectionId, "revision"]]),
+    });
+    expect(policy.injects.length > 0).toBe(surface !== "mcp");
+    for (const inject of policy.injects) expect(inject.hosts).toEqual(["api.linear.app"]);
+    const remote = policy.mcp_injects ?? [];
+    expect(remote.length > 0).toBe(surface !== "cli");
+    for (const inject of remote) {
+      expect(inject.mint_source).toEqual({
+        oauth_binding: { provider: "linear", revision: "revision", endpoint: "https://mcp.linear.app/mcp" },
+      });
+      expect(inject.hosts).toEqual(["mcp.linear.app"]);
+      expect(inject.path_globs).toEqual(["/mcp"]);
+      expect(["list_issues", "get_issue", "list_comments"]).toContain(inject.mcp_tool ?? "");
+      expect(inject.header_name).toBe("Authorization");
+    }
+  }
 });
