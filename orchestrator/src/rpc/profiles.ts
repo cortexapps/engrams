@@ -281,7 +281,9 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
   const harnessCatalog: HarnessCatalogClient =
     deps?.harnessCatalog ?? defaultHarnessCatalog;
   const mountCatalog: MountCatalogClient = deps?.mountCatalog ?? defaultCatalog();
-  const connectors: CustomConnectorSource = deps?.connectors ?? { list: () => makeConnectorStore(getDb()).list() };
+  const connectors: CustomConnectorSource = deps?.connectors ?? {
+    list: () => makeConnectorStore(getDb()).list(),
+  };
   const connections = deps?.connections ?? makeIntegrationConnectionStore(getDb());
   // Keep the production store lazy. Most requests do not select a router, and
   // tests that inject the other stores must not acquire a database connection

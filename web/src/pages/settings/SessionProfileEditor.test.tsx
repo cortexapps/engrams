@@ -144,7 +144,7 @@ const GOOGLE_CATALOG_VIEW = {
 vi.mock("../../components/integrations/useConnectorViews", async (orig) => ({
   ...(await orig<object>()),
   useConnectorViews: () => ({
-    views: [GOOGLE_CATALOG_VIEW],
+    views: [GOOGLE_CATALOG_VIEW, ...additional],
     isLoading: false,
     error: null,
   }),
@@ -161,7 +161,10 @@ vi.mock("@tanstack/react-router", async (orig) => ({
   }: Record<string, unknown> & { children: React.ReactNode }) => <a {...rest}>{children}</a>,
 }));
 
+const additional: unknown[] = [];
+vi.mock("../../components/integrations/McpAccount", () => ({ McpReadiness: () => null }));
 beforeEach(() => {
+  additional.length = 0;
   profileHolder.value = undefined;
   paramsHolder.value = {};
   connectionsHolder.value = [];
@@ -175,6 +178,48 @@ beforeEach(() => {
 const openAdvanced = () => fireEvent.click(screen.getByRole("button", { name: /advanced/i }));
 
 describe("SessionProfileEditor (create)", () => {
+  it("suggests MCP when the CLI account is absent", () => {
+    additional.push({
+      ...GOOGLE_CATALOG_VIEW,
+      connectionModel: "singleton",
+      defaultConnectionId: "linear",
+      provider: "linear",
+      name: "Linear",
+      mcpOauth: true,
+      status: "available",
+      surfaces: ["cli", "mcp", "both"],
+      capabilities: [{ action: "issues:read", access: "read", surfaces: ["cli", "mcp", "both"] }],
+    });
+    render(<SessionProfileEditor mode="create" />);
+    expect(screen.getByLabelText<HTMLSelectElement>("Linear surface").value).toBe("mcp");
+    expect(screen.getByText(/Organization CLI account/).textContent).toContain("Not connected");
+  });
+  it("requires an MCP power for Both", () => {
+    additional.push({
+      ...GOOGLE_CATALOG_VIEW,
+      connectionModel: "singleton",
+      defaultConnectionId: "dd",
+      provider: "datadog",
+      name: "Datadog",
+      requiresMcpTool: true,
+      surfaces: ["cli", "mcp", "both"],
+      capabilities: [
+        { action: "metrics:read", access: "read", surfaces: ["cli", "both"] },
+        { action: "profiling:read", access: "write", surfaces: ["cli", "mcp", "both"] },
+      ],
+    });
+    render(<SessionProfileEditor mode="create" />);
+    fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+    fireEvent.change(screen.getByLabelText("Datadog surface"), { target: { value: "both" } });
+    expect(screen.getByText(/Select at least one MCP power/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /create profile/i }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    fireEvent.change(screen.getByLabelText("Datadog surface"), { target: { value: "cli" } });
+    expect(screen.getByRole("button", { name: /create profile/i }).hasAttribute("disabled")).toBe(
+      false,
+    );
+  });
   it("defaults to user availability and can save a programmatic-only profile", async () => {
     render(<SessionProfileEditor mode="create" />);
     const toggle = screen.getByRole("switch", { name: "Programmatic only" });

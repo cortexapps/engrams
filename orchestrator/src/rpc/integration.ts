@@ -650,6 +650,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         return {
           provider: e.provider,
           surfaces: supported,
+          requiresMcpTool: connector.mcp?.transport === "http",
           mcpOauth: !!nativeAuthorization(connector),
           mcpAccounts: nativeAuthorization(connector) && isNamedConnector(connector)
             ? Object.fromEntries(namedAccounts.filter(row => row.provider === connector.provider && row.enabled && !row.isDefault).map(row => [row.id, row.displayName]))

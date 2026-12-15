@@ -16,7 +16,7 @@ service IntegrationService {
   // carries the derived connected/available `status`.
   rpc ListConnectors(ListConnectorsRequest) returns (ListConnectorsResponse);
   // Create or replace a custom connector. Rejects a built-in provider id and
-  // any config `parseConnector` refuses. Invalidates the registry cache.
+  // any config `parseConnector` refuses.
   rpc UpsertConnector(UpsertConnectorRequest) returns (UpsertConnectorResponse);
   // Delete a custom connector (idempotent). Rejects a built-in provider id.
   rpc DeleteConnector(DeleteConnectorRequest) returns (DeleteConnectorResponse);
@@ -285,6 +285,8 @@ message ProviderCatalogEntry {
   repeated string surfaces = 9;
   bool mcp_oauth = 10;
   map<string,string> mcp_accounts = 11;
+  // HTTP servers need at least one MCP power when the server is visible.
+  bool requires_mcp_tool = 12;
 }
 
 // ADR 0115: which personal-credential modes a connector accepts, plus the

@@ -21,6 +21,7 @@ import { useNavigate, useParams, Link } from "@tanstack/react-router";
 import { Controller, useController, useForm, type Control } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
+import { McpReadiness } from "../../components/integrations/McpAccount";
 import { toast } from "sonner";
 import {
   CheckIcon,
@@ -414,8 +415,12 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   const imageUri = images?.find((i) => i.id === imageId)?.image_uri;
 
   // --- capability helpers (enable→select) -----------------------------------
-  const selectedSurface = (id: string) =>
-    integrationGrants.find((g) => g.connectionId === id)?.surface || selectedSurfaces[id];
+  const selectedSurface = (id: string) => {
+    const saved = integrationGrants.find((g) => g.connectionId === id);
+    if (saved || selectedSurfaces[id]) return saved?.surface || selectedSurfaces[id];
+    const view = connected.find((v) => v.defaultConnectionId === id);
+    return view?.mcpOauth && view.status !== "connected" ? "mcp" : undefined;
+  };
   const available = (view: ConnectorView, surface: string) =>
     view.capabilities.filter((c) => !c.surfaces?.length || c.surfaces.includes(surface));
   const capOn = (connectionId: string, action: string) => {
@@ -493,7 +498,15 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   const disableProvider = (v: ConnectorView) =>
     setGrants(integrationGrants.filter((grant) => grant.connectionId !== v.defaultConnectionId));
 
+  const missingTool = connected.find(
+    (v) =>
+      v.requiresMcpTool &&
+      selectedSurface(v.defaultConnectionId) === "both" &&
+      integrationGrants.some((g) => g.connectionId === v.defaultConnectionId) &&
+      !available(v, "mcp").some((c) => capOn(v.defaultConnectionId, c.action)),
+  );
   const onSubmit = async (vals: ProfileFormValues) => {
+    if (missingTool) return;
     const payload = {
       name: vals.name.trim(),
       description: vals.description,
@@ -951,6 +964,27 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                           </select>
                         </label>
                       )}
+                      {v.mcpOauth && (
+                        <div className="grid gap-1 px-4 pb-2">
+                          {v.surfaces?.includes("cli") && (
+                            <p className="text-xs">
+                              Organization CLI account ·{" "}
+                              {v.status === "connected" ? "Connected" : "Not connected"}
+                            </p>
+                          )}
+                          {surface !== "cli" && (
+                            <McpReadiness id={id} personal={userScopedOn(id)} />
+                          )}
+                          {surface !== "mcp" && v.status !== "connected" && !userScopedOn(id) && (
+                            <p role="alert">Connect the CLI account or select MCP before launch.</p>
+                          )}
+                        </div>
+                      )}
+                      {missingTool === v && (
+                        <p role="alert" className="px-4 pb-2">
+                          Select at least one MCP power for Both or switch to CLI.
+                        </p>
+                      )}
                       {(on || manualSelection) && (
                         <div className="border-t">
                           <PowerSelector
@@ -1252,7 +1286,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
         >
           Cancel
         </Button>
-        <Button type="submit" disabled={busy}>
+        <Button type="submit" disabled={busy || !!missingTool}>
           <CheckIcon className="size-4" />
           {mode === "edit" ? "Save changes" : "Create profile"}
         </Button>

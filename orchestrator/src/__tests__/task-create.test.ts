@@ -350,10 +350,18 @@ describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", ()
       const expected = [{ name:"acme", transport:"http", url:"https://api.acme.test/mcp", allowedTools:["create"], writeTools:["create"] }];
       const snapshot = buildLaunchPolicy(current, input);
       expect(JSON.parse(snapshot.mcpServersJson!)).toEqual(expected);
-      const child=await compileSessionCreateInput(current,{
-        ...userDeps([{provider:"acme",status:"connected"}]),
-        connectors:{list:async()=>{throw new Error("No live registry for a child")}},
-      },{snapshot});
+      const child = await compileSessionCreateInput(
+        current,
+        {
+          ...userDeps([{ provider: "acme", status: "connected" }]),
+          connectors: {
+            list: async () => {
+              throw new Error("No live registry for a child");
+            },
+          },
+        },
+        { snapshot },
+      );
       expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
       expect(child.integrationPolicyJson).toEqual(input.integrationPolicyJson);
       expect(snapshot.integrationConnections[0]?.mcpPowers).toEqual(["issues:write"]);
@@ -500,7 +508,6 @@ const inp = await compileSessionCreateInput(
 });
 
 describe("compileSessionCreateInput: federated connectors", () => {
-
   const TENANT = "11111111-1111-4111-8111-111111111111";
   const CLIENT = "22222222-2222-4222-8222-222222222222";
   const federatedProfile = () =>
