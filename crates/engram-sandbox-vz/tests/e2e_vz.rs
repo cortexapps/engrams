@@ -28,6 +28,9 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "../../engram-egress-proxy/tests/common/mcp_vm.rs"]
+mod mcp_vm;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -682,8 +685,7 @@ async fn e2e_vz_warm_restore_falls_back_to_cold() {
 /// Soft egress steering. The backend passes
 /// `ENGRAM_EGRESS=<proxy>:<dns>:<metadata>` on the kernel cmdline; the
 /// init shim installs DNAT rules for tcp/443, {udp,tcp}/53, and the
-/// metadata address. The full traffic path through a proxy is exercised
-/// by `just dev`; this harness runs no proxy.
+/// metadata address. Exercise MCP through the same redirect before and after a snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "live VZ boot: run via `just vz-e2e` (macOS + codesigned + staged artifacts)"]
 async fn e2e_vz_egress_steering_installs_guest_redirect() {
@@ -700,14 +702,31 @@ async fn e2e_vz_egress_steering_installs_guest_redirect() {
     )
     .expect("VzBackend::new");
 
+    use engram_egress_proxy::{Ca, CertMint, Proxy, ProxyConfig, Registry, StaticResolver};
+    use std::sync::Arc;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let captured = Arc::new(parking_lot::Mutex::new(vec![]));
+    let (addr, roots) = mcp_vm::fake_upstream(captured.clone()).await;
+    let ca = Arc::new(Ca::load_or_generate(work.path()).unwrap());
+    let registry = Arc::new(Registry::new());
+    let mut config = ProxyConfig::new(
+        "0.0.0.0:18443".parse().unwrap(),
+        registry.clone(),
+        Arc::new(CertMint::new(ca)),
+    );
+    config.resolver = Arc::new(StaticResolver::new().with(mcp_vm::TEST_HOST, addr));
+    config.upstream_test_roots = Some(roots);
+    config.dns_bind_addr = None;
+    let proxy = Proxy::new(config);
+    let listeners = proxy.bind().await.unwrap();
+    tokio::spawn(async move {
+        proxy.serve(listeners).await;
+    });
     let id = SandboxId::new();
-    b.boot(
-        id,
-        spec(&session_rootfs(&env, work.path(), id)),
-        engram_core::BootPurpose::Session,
-    )
-    .await
-    .expect("create");
+    let rootfs = session_rootfs(&env, work.path(), id);
+    b.boot(id, spec(&rootfs), engram_core::BootPurpose::Session)
+        .await
+        .expect("create");
     await_agent(&b, id).await;
 
     let (out, code) = exec(&b, id, "iptables -t nat -S OUTPUT").await;
@@ -725,6 +744,17 @@ async fn e2e_vz_egress_steering_installs_guest_redirect() {
         "metadata DNAT must target only the metadata address; rules: {out}",
     );
 
+    let ip = b.guest_endpoints(id).await.unwrap().egress_identity;
+    registry.register(mcp_vm::policy(engram_core::SessionId::new(), id, ip));
+    for resumed in [false, true] {
+        if resumed {
+            snapshot_with_disk(&b, id, &rootfs, work.path()).await;
+        }
+        let (out, exit) = exec(&b, id, mcp_vm::SCRIPT).await;
+        assert_eq!(exit, Some(0), "{out}");
+        mcp_vm::check(&out, &captured.lock());
+        captured.lock().clear();
+    }
     b.destroy(id).await.expect("destroy");
 }
 
