@@ -310,10 +310,14 @@ impl OAuthManager {
         key: &OAuthCredentialKey,
         expected_version: i64,
     ) -> Result<SealedOAuthCredential, OAuthServiceError> {
-        Ok(self
+        let row = self
             .meta
             .revoke_oauth_credential(key, expected_version)
-            .await?)
+            .await?;
+        if key.subject_kind == OAuthSubjectKind::Mcp && self.revoke_resource(&row).await.is_err() {
+            tracing::warn!("MCP credential revoked locally, upstream revocation unconfirmed");
+        }
+        Ok(row)
     }
 
     async fn harness_binding(

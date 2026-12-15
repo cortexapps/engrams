@@ -170,6 +170,7 @@ impl OAuthManager {
                 authentication: None,
                 endpoint: req.endpoint,
                 client_id: client_id.clone(),
+                revocation_endpoint: metadata.revocation_endpoint,
                 resource: metadata.resource.clone(),
             },
             expires: self.clock.now_utc() + chrono::Duration::minutes(10),
@@ -348,6 +349,7 @@ impl OAuthManager {
         });
         let client = ResourceClient {
             endpoint: req.endpoint,
+            revocation_endpoint: metadata.revocation_endpoint,
             resource: metadata.resource,
             client_id: req.client_id,
             authentication,
@@ -368,15 +370,51 @@ impl OAuthManager {
         })
     }
 
-    pub(super) async fn resource_grant(
+    pub(super) async fn revoke_resource(
         &self,
-        url: &str,
+        row: &engram_core::types::oauth::SealedOAuthCredential,
+    ) -> Result<(), OAuthServiceError> {
+        let bundle = ConnectorOAuthBundle::from_json(&self.open(row).await?)
+            .map_err(|_| OAuthServiceError::InvalidBundle)?;
+        let Some(spec) = bundle.refresh else {
+            return Ok(());
+        };
+        let Some(client) = spec.native else {
+            return Ok(());
+        };
+        if client.revocation_endpoint.is_empty() {
+            return Ok(());
+        }
+        let url = https(&client.revocation_endpoint).ok_or(OAuthServiceError::InvalidBundle)?;
+        // A provisioned client secret is scoped to the reviewed token origin.
+        if client.authentication.is_some()
+            && Some(url.origin()) != https(&spec.token_url).map(|u| u.origin())
+        {
+            return Err(OAuthServiceError::InvalidBundle);
+        }
+        let (token, hint) = match bundle.refresh_token {
+            Some(value) => (value, "refresh_token"),
+            None => (bundle.access_token, "access_token"),
+        };
+        let response = self
+            .client_request(
+                url,
+                &client,
+                vec![("token", token), ("token_type_hint", hint.into())],
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(OAuthServiceError::Busy);
+        }
+        Ok(())
+    }
+
+    async fn client_request(
+        &self,
+        url: reqwest::Url,
         client: &ResourceClient,
         mut form: Vec<(&str, String)>,
-        scope: &str,
-    ) -> Result<TokenGrant, OAuthServiceError> {
-        let url = https(url).ok_or(OAuthServiceError::InvalidBundle)?;
-        form.push(("resource", client.resource.clone()));
+    ) -> Result<reqwest::Response, OAuthServiceError> {
         let mut request = pinned(&url)
             .await
             .ok_or(OAuthServiceError::Busy)?
@@ -413,11 +451,23 @@ impl OAuthManager {
             }
             None => form.push(("client_id", client.client_id.clone())),
         }
-        let response = request
+        request
             .form(&form)
             .send()
             .await
-            .map_err(|_| OAuthServiceError::Busy)?;
+            .map_err(|_| OAuthServiceError::Busy)
+    }
+
+    pub(super) async fn resource_grant(
+        &self,
+        url: &str,
+        client: &ResourceClient,
+        mut form: Vec<(&str, String)>,
+        scope: &str,
+    ) -> Result<TokenGrant, OAuthServiceError> {
+        let url = https(url).ok_or(OAuthServiceError::InvalidBundle)?;
+        form.push(("resource", client.resource.clone()));
+        let response = self.client_request(url, client, form).await?;
         let status = response.status();
         let value: Value = super::oauth_metadata::bounded_json(response)
             .await

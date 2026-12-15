@@ -5,6 +5,8 @@ import { useIntegrationCatalog } from "@/hooks/useIntegrations";
 
 interface Account {
   connected: boolean;
+  revoking: boolean;
+  hasBinding: boolean;
   method?: string;
   issuer: string;
   scopes: string[];
@@ -38,7 +40,10 @@ export function McpAccount({
         if (typeof authorizeUrl !== "string" || new URL(authorizeUrl).protocol !== "https:")
           throw new Error("Invalid consent URL");
         window.location.assign(authorizeUrl);
-      } else await account.refetch();
+      } else {
+        await account.refetch();
+        return "disconnected";
+      }
     },
   });
   return (
@@ -67,19 +72,19 @@ export function McpAccount({
             )}
             <Button
               type="button"
-              disabled={action.isPending}
+              disabled={action.isPending || account.data.revoking}
               onClick={() => action.mutate("connect")}
             >
               {account.data.connected ? "Reconnect" : "Connect"} {name} MCP
             </Button>
-            {account.data.connected && (
+            {account.data.hasBinding && (
               <Button
                 type="button"
                 variant="outline"
                 disabled={action.isPending}
                 onClick={() => action.mutate("disconnect")}
               >
-                Disconnect
+                {account.data.revoking ? "Retry disconnect" : "Disconnect"}
               </Button>
             )}
           </div>
@@ -87,6 +92,11 @@ export function McpAccount({
       )}
       {!personal && account.data && (
         <MachineAccount path={path} connected={() => void account.refetch()} />
+      )}
+      {action.data === "disconnected" && !account.data?.connected && (
+        <p role="status">
+          Disconnected. Existing sessions can retain access for up to five minutes.
+        </p>
       )}
       {account.isPending && <p>Checking account…</p>}
       {(action.isError || account.isError) && (

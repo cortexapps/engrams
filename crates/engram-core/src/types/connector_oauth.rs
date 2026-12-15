@@ -323,6 +323,8 @@ pub struct ResourceClient {
     pub endpoint: String,
     pub client_id: String,
     pub resource: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revocation_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<ResourceAuthentication>,
 }
