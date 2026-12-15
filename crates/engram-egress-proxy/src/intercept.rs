@@ -980,10 +980,10 @@ async fn process_h2_stream(
                             .release_capacity(data.len())
                             .ok()?;
                         if decoder.push(&data)? {
-                            return decoder.finish(true);
+                            return decoder.finish();
                         }
                     }
-                    decoder.finish(false)
+                    decoder.finish()
                 })
                 .await
                 .ok()
@@ -2539,18 +2539,18 @@ async fn filtered_h1_list<R: AsyncRead + Unpin>(
         }
         for &(start, len) in &ranges {
             if decoder.push(&data[start..start + len])? {
-                break 'response decoder.finish(true)?;
+                break 'response decoder.finish()?;
             }
         }
         if framing.is_complete() {
-            break decoder.finish(false)?;
+            break decoder.finish()?;
         }
         let n = reader.read(&mut chunk).await.ok()?;
         if n == 0 {
             if !matches!(framing.state, Http1ResponseState::CloseDelimited) {
                 return None;
             }
-            break decoder.finish(false)?;
+            break decoder.finish()?;
         }
         data = &chunk[..n];
     };
@@ -3166,6 +3166,48 @@ mod hardening_tests {
         assert!(!text.contains("method-override"), "{text}");
         assert!(!text.contains("x-http-method:"), "{text}");
         assert!(text.contains("accept: */*"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn mixed_mcp_access_is_denied_before_injection() {
+        let entry = InjectEntry {
+            header_name: "authorization".into(),
+            header_template: "Bearer {}".into(),
+            allow: HostList::from_manifest(&["api.example".into()], &[]).unwrap(),
+            policy: RequestPolicy {
+                path_globs: vec!["/mcp".into()],
+                mcp_tool: Some("find".into()),
+                ..RequestPolicy::default()
+            },
+            mint_source: None,
+            purpose: Default::default(),
+            cred: RefreshableCred::new("test-token".into(), None),
+        };
+        let public = crate::registry::GateEntry {
+            allow: HostList::from_manifest(&["api.example".into()], &[]).unwrap(),
+            policy: RequestPolicy {
+                path_globs: vec!["/mcp".into()],
+                mcp_tool: Some("find".into()),
+                ..Default::default()
+            },
+        };
+        let gated = StreamContext {
+            gates: &[&public],
+            sni: "api.example",
+            port: 443,
+            secrets: &[],
+            injects: &[&entry],
+            observes: &[],
+            foreign_placeholders: &[],
+            session_id: SessionId::new(),
+            sink: None,
+            refresher: None,
+        };
+        let list = mcp::Request::List(serde_json::json!(1));
+        assert!(matches!(
+            evaluate_stream(&gated, "POST", "/mcp", None, Some(&list)).await,
+            Err(InterceptError::RequestRejected { .. })
+        ));
     }
 
     #[tokio::test]

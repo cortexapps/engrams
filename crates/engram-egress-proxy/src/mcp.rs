@@ -175,6 +175,7 @@ pub struct ListDecoder<'a> {
     id: &'a Value,
     patterns: &'a [&'a str],
     sse: bool,
+    matched: bool,
     event: Vec<u8>,
     output: Vec<u8>,
     remaining: usize,
@@ -192,6 +193,7 @@ impl<'a> ListDecoder<'a> {
             id,
             patterns,
             sse,
+            matched: false,
             event: vec![],
             output: vec![],
             remaining: LIST_LIMIT,
@@ -220,6 +222,7 @@ impl<'a> ListDecoder<'a> {
                 self.output.extend(event);
                 self.event.clear();
                 if matched {
+                    self.matched = true;
                     return Some(true);
                 }
             }
@@ -227,9 +230,9 @@ impl<'a> ListDecoder<'a> {
         Some(false)
     }
 
-    pub fn finish(self, matched: bool) -> Option<Vec<u8>> {
+    pub fn finish(self) -> Option<Vec<u8>> {
         if self.sse {
-            return matched.then_some(self.output);
+            return self.matched.then_some(self.output);
         }
         let (body, found) = filter_event(&self.event, false, self.id, self.patterns)?;
         (found && body.len() <= LIST_LIMIT).then_some(body)
@@ -239,8 +242,8 @@ impl<'a> ListDecoder<'a> {
 #[cfg(test)]
 fn filter(bytes: &[u8], mime: &str, id: &Value, patterns: &[&str]) -> Option<Vec<u8>> {
     let mut decoder = ListDecoder::new(mime, id, patterns)?;
-    let matched = decoder.push(bytes)?;
-    decoder.finish(matched)
+    decoder.push(bytes)?;
+    decoder.finish()
 }
 
 fn filter_event(bytes: &[u8], sse: bool, id: &Value, patterns: &[&str]) -> Option<(Vec<u8>, bool)> {
