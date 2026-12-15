@@ -5,7 +5,7 @@
  * headers put both credentials on it.
  */
 
-import type { IntegrationInjectJson } from "./registry.ts";
+import type { IntegrationGateJson } from "./registry.ts";
 
 const SEGMENT_PATH = "segment-path:";
 const SEGMENT = "segment:";
@@ -90,7 +90,7 @@ export function hostPatternsOverlap(a: string, b: string): boolean {
 }
 
 /** True when some request (method, path) satisfies both entries. Hosts are not compared. */
-export function matchersOverlap(a: IntegrationInjectJson, b: IntegrationInjectJson): boolean {
+export function matchersOverlap(a: IntegrationGateJson, b: IntegrationGateJson): boolean {
   const methodsOverlap =
     a.methods.length === 0 ||
     b.methods.length === 0 ||

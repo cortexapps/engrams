@@ -44,8 +44,7 @@ import {
 } from "../db/schema.ts";
 import * as schema from "../db/schema.ts";
 import {
-  compileIntegrationPolicy,
-  compileCliIntegrations,
+  compileSessionIntegrations,
   policyHasContent,
   loadRegistry,
   connectionSettings,
@@ -285,6 +284,7 @@ export interface SessionCompileOpts {
    * not stop the compile.
    */
   integrationPolicyReplaced?: boolean;
+  frozenMcpServersJson?: string;
 }
 
 /** The deployment's fallback harness when neither the session nor the profile
@@ -495,7 +495,10 @@ export async function compileSessionCreateInput(
   const effectiveGrants =
     opts.capabilityOverride !== undefined
       ? overrideGrants
-      : [...profile.integrationGrants, ...overrideGrants];
+      : [...profile.integrationGrants, ...overrideGrants.map(grant => {
+          const surface = profile.integrationGrants.find(g => g.connectionId === grant.connectionId)?.surface;
+          return surface ? { ...grant, surface } : grant;
+        })];
   const resolvedEffectiveGrants = await resolveIntegrationGrants(effectiveGrants, connections);
   const disabledConnection = resolvedEffectiveGrants.find(({ connection }) => !connection.enabled);
   if (disabledConnection) {
@@ -552,28 +555,29 @@ export async function compileSessionCreateInput(
     );
   }
   const capabilities = grantsToCapabilities(activeResolvedGrants);
-  // A capability override is the complete session authority and therefore
-  // also owns its CLI/tool surface. Without one, preserve the narrower
-  // profile-owned surface: extra integration grants do not add model tools.
-  // The profile-only resolution is LAZY: under an override it never runs (its
-  // result would be unused), and without one the memo makes it query-free
-  // (profile grants are a subset of the effective grants resolved above).
-  const surfacedCapabilities =
-    opts.capabilityOverride !== undefined
-      ? capabilities
-      : grantsToCapabilities(
-          (await resolveIntegrationGrants(profile.integrationGrants, connections)).filter(
-            grantAvailable,
-          ),
-        );
-  // Each granted connection's stored connector settings (e.g. the API host),
-  // keyed by provider: the CLI env and the egress policy below read the same
-  // values, so the CLI reaches exactly the host the policy opens.
-  const settingsByProvider: Record<string, Record<string, string>> = {};
-  for (const { connection } of resolvedEffectiveGrants) {
-    settingsByProvider[connection.provider] ??= connectionSettings(connection);
-  }
-  const cliPlan = compileCliIntegrations(surfacedCapabilities, registry, settingsByProvider);
+  const profileGrants = new Set(profile.integrationGrants);
+  const visible = (grant: typeof effectiveGrants[number]) =>
+    opts.capabilityOverride !== undefined || profileGrants.has(grant);
+  const surfacedCapabilities = grantsToCapabilities(activeResolvedGrants.filter(({grant}) => visible(grant)));
+  const {cli: cliPlan, mcp: mcpPlan, policy} = compileSessionIntegrations(
+    activeResolvedGrants.map(({ grant, connection }) => ({
+      ...grant,
+      visible: visible(grant),
+      provider: connection.provider,
+      userScoped: grant.credentialScope === "user",
+      settings: connectionSettings(connection),
+      connection,
+    })),
+    registry,
+    {
+      network: opts.networkOverride ?? profile.network,
+      secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
+      ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
+    },
+    !!opts.integrationPolicyReplaced,
+  );
+  if ((mcpPlan.servers.length || policy.gates?.length || policy.mcp_injects?.length || policy.observes.some(o=>o.mcp_tool || o.success_no_mcp_error)) && process.env.ENGRAM_MCP_ENABLED !== "1")
+    throw new Error("MCP is unavailable");
   for (const [k, v] of Object.entries(cliPlan.dummyEnv)) harness[k] = v;
   for (const [k, v] of Object.entries(cliPlan.settingsEnv)) harness[k] = v;
   const activeExtensions = extensionGrants(activeResolvedGrants);
@@ -663,6 +667,7 @@ export async function compileSessionCreateInput(
     ...new Set([
       ...profile.skills,
       ...cliPlan.bundles,
+      ...mcpPlan.bundles,
       ...activeExtensions.flatMap(({ extension }) => [...extension.guestBundles]),
     ]),
   ];
@@ -672,30 +677,14 @@ export async function compileSessionCreateInput(
   // The human credential remains the final, principal-authoritative env write,
   // so no descriptor or trigger can replace it.
   if (isHuman && !router && userEnv && humanUserToken !== undefined) harness[userEnv] = humanUserToken;
+  delete harness.ENGRAM_MCP_SERVERS;
+  if (opts.integrationPolicyReplaced) {
+    if (opts.frozenMcpServersJson) harness.ENGRAM_MCP_SERVERS = opts.frozenMcpServersJson;
+  } else if (mcpPlan.servers.length) {
+    harness.ENGRAM_MCP_SERVERS = JSON.stringify(mcpPlan.servers);
+  }
   const harnessEnv = Object.keys(harness).length > 0 ? harness : undefined;
 
-  // Per-session integration policy (caps + network + secrets), shipped only
-  // when it carries content.
-  const policy = compileIntegrationPolicy(
-    activeResolvedGrants.map(({ grant, connection }) => ({
-      connectionId: connection.id,
-      provider: connection.provider,
-      operation: grant.operation,
-      resourceConstraints: grant.resourceConstraints,
-      // ADR 0115: only a human compile stamps the user subject below, so a
-      // programmatic session's user-scoped grants fall back to org authority.
-      userScoped: grant.credentialScope === "user",
-      settings: connectionSettings(connection),
-      connection,
-    })),
-    registry,
-    {
-      network: opts.networkOverride ?? profile.network,
-      secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
-      ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
-      ...(opts.integrationPolicyReplaced ? { skipCredentialConflictCheck: true } : {}),
-    },
-  );
   const routeEgress = routerHost ? [routerHost] : (descriptor.nativeEgress?.allowHosts ?? []);
   policy.network.allow_hosts = [...new Set([...policy.network.allow_hosts, ...routeEgress])];
   policy.network.allow_host_patterns = [
@@ -945,6 +934,7 @@ export function buildLaunchPolicy(
     ...(sessionInput.effort != null ? { effort: sessionInput.effort } : {}),
     includeUserTokens: profile.includeUserTokens,
     envVars: { ...profile.envVars },
+    ...(sessionInput.harnessEnv?.ENGRAM_MCP_SERVERS ? {mcpServersJson: sessionInput.harnessEnv.ENGRAM_MCP_SERVERS}:{}),
     skills: [...(sessionInput.selectedSkills ?? [])],
     capabilities: [...(sessionInput.capabilities ?? [])],
     integrationPolicyJson: sessionInput.integrationPolicyJson ?? "",
@@ -1284,7 +1274,8 @@ export async function createTaskWithSession(
   // SpawnHarness frame agentd applies to everything it spawns.
   if (appRows.length > 0) {
     const ingress = buildIngressEnv(appRows, deps.previewBaseDomain ?? config.previewBaseDomain);
-    const { env: remapped, unresolved } = interpolateEnv(sessionInput.harnessEnv ?? {}, ingress);
+    const { ENGRAM_MCP_SERVERS, ...templateEnv } = sessionInput.harnessEnv ?? {};
+    const { env: remapped, unresolved } = interpolateEnv(templateEnv, ingress);
     if (unresolved.length > 0) {
       log.warn(
         { sessionId, unresolved },
@@ -1293,6 +1284,8 @@ export async function createTaskWithSession(
     }
     // Ingress vars first so a profile may deliberately override one by name.
     sessionInput.harnessEnv = { ...ingress, ...remapped };
+    delete sessionInput.harnessEnv.ENGRAM_MCP_SERVERS;
+    if (ENGRAM_MCP_SERVERS) sessionInput.harnessEnv.ENGRAM_MCP_SERVERS = ENGRAM_MCP_SERVERS;
     // ADR 0118 P3: the coordinator needs the resolved addresses too, so the
     // host's egress proxy can recognise one of this guest's own hostnames at
     // SNI-peek time and splice the call back in.

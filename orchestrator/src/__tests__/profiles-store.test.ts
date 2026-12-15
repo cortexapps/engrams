@@ -41,7 +41,7 @@ describe("ProfileStore", () => {
       skills: ["skills"],
       integrationGrants: [
         { connectionId: "connection-github", operation: "issues:write", resourceConstraints: [] },
-        { connectionId: "connection-datadog", operation: "metrics:read", resourceConstraints: [] },
+        { connectionId: "connection-datadog", operation: "metrics:read", surface: "both" as const, resourceConstraints: [] },
       ],
       network: { default: "deny" as const, allowHosts: [], allowHostPatterns: [] },
       secrets: [],
@@ -72,6 +72,7 @@ describe("ProfileStore", () => {
 
       const updated = await store.update(created.id, { ...input, includeUserTokens: true, programmaticOnly: true });
       expect(updated?.programmaticOnly).toBe(true);
+      expect(updated?.integrationGrants).toEqual(input.integrationGrants);
       expect((await store.getActive(created.id))?.programmaticOnly).toBe(true);
       expect((await store.list({ includeArchived: false })).find((p) => p.id === created.id)?.programmaticOnly).toBe(true);
       expect((await store.update(created.id, input))?.programmaticOnly).toBe(true);
