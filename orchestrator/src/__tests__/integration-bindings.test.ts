@@ -72,7 +72,8 @@ test.skipIf(!live)(
   async () => {
     const { authorizationTarget, resolveBinding, bindingKey, validateBindingSnapshot } =
       await import("../integrations/authorization.ts");
-    const { parseConnector } = await import("../connectors/registry.ts");
+    const { parseConnector, compileSessionIntegrations } =
+      await import("../connectors/registry.ts");
     const connector = parseConnector(
       {
         protocol: "http",
@@ -117,7 +118,39 @@ test.skipIf(!live)(
       await expect(resolveBinding(plan)).rejects.toThrow("Connect");
       const revision = crypto.randomUUID();
       const row = await store.publish(authority, revision, slot);
-      const snapshot = { id: first.id, mcpBinding: await resolveBinding(plan) };
+      const compile = (userScoped: boolean) =>
+        compileSessionIntegrations(
+          [
+            {
+              provider: connector.provider,
+              connectionId: first.id,
+              operation: "docs:read",
+              resourceConstraints: [],
+              visible: true,
+              credentialScope: userScoped ? "user" : "org",
+            },
+          ],
+          new Map([[connector.provider, connector]]),
+          {},
+          (item) => resolveBinding(item),
+        );
+      await expect(compile(true)).rejects.toThrow("organization connection");
+      const { policy, mcp, bindings } = await compile(false);
+      expect(policy.injects).toEqual([]);
+      expect(policy.gates).toBeUndefined();
+      expect(policy.mcp_injects).toMatchObject([
+        {
+          mcp_tool: "find",
+          mint_source: {
+            oauth_binding: { revision, provider: connector.provider, endpoint: target.endpoint },
+          },
+        },
+      ]);
+      expect(mcp.servers).toMatchObject([
+        { name: connector.provider, url: target.endpoint, allowedTools: ["find"] },
+      ]);
+      expect(JSON.stringify(mcp.servers)).not.toContain(revision);
+      const snapshot = { id: first.id, mcpBinding: bindings.get(first.id)! };
       expect(snapshot.mcpBinding).toEqual({
         id: row!.id,
         revision,
@@ -135,9 +168,13 @@ test.skipIf(!live)(
         "Connect",
       );
       await expect(
-        resolveBinding({ ...plan, grant: { ...plan.grant, credentialScope: "user" } }, "member"),
+        resolveBinding(
+          { ...plan, grant: { ...plan.grant, credentialScope: "user" as const } },
+          "member",
+        ),
       ).rejects.toThrow("Connect");
       await store.revoke(authority, row!);
+      await expect(compile(false)).rejects.toThrow("Connect");
       await expect(validateBindingSnapshot(snapshot)).rejects.toThrow("original");
       await expect(resolveBinding(plan)).rejects.toThrow("Connect");
     } finally {
@@ -229,15 +266,13 @@ test.skipIf(!live)(
         const store = makeBindingStore(tx);
         const id = crypto.randomUUID();
         const now = new Date();
-        await tx
-          .insert(user)
-          .values({
-            id,
-            name: "Member",
-            email: id + "@example.test",
-            createdAt: now,
-            updatedAt: now,
-          });
+        await tx.insert(user).values({
+          id,
+          name: "Member",
+          email: id + "@example.test",
+          createdAt: now,
+          updatedAt: now,
+        });
         await tx
           .insert(integrationConnection)
           .values({ id, provider: id, alias: id, displayName: "Test" });
