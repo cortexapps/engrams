@@ -368,7 +368,8 @@ impl IntegrationPolicy {
         }
         for i in &self.mcp_injects {
             if i.mcp_tool.is_empty()
-                || i.header_name.trim().is_empty()
+                // The coordinator renders the provider header when it mints a connection token.
+                || (i.header_name.trim().is_empty() && !matches!(i.mint_source,Some(CredentialMintSource::Connection { .. })))
                 || [
                     i.mint_source.is_some(),
                     i.session_value.is_some(),
@@ -461,6 +462,14 @@ mod tests {
             super::IntegrationPolicy::parse(&json).unwrap().unwrap(),
             policy
         );
+        policy.mcp_injects[0].header_name.clear();
+        assert!(policy.validate_mcp().is_err());
+        policy.mcp_injects[0].secret_ref.clear();
+        policy.mcp_injects[0].mint_source = Some(CredentialMintSource::Connection {
+            connection_id: "example".into(),
+            provider: "example".into(),
+        });
+        policy.validate_mcp().unwrap();
         policy.injects.append(&mut policy.mcp_injects);
         assert!(policy.validate_mcp().is_err());
         policy.mcp_injects.append(&mut policy.injects);

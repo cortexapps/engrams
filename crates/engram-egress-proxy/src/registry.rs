@@ -52,6 +52,8 @@ pub struct SessionState {
     /// header. A request to an inject-gated host whose shape matches no
     /// entry is rejected. The guest never holds the injected secret.
     pub injects: Vec<InjectEntry>,
+    /// Request policies that authorize traffic without a credential.
+    pub gates: Vec<GateEntry>,
     /// ADR 0056 (Phase 4): response-observation specs. Any whose `allow`
     /// matches the SNI triggers MITM; for a request whose shape matches the
     /// entry's `RequestPolicy`, the proxy buffers + parses the *response* and
@@ -399,6 +401,12 @@ impl GraphqlMatch {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct GateEntry {
+    pub allow: HostList,
+    pub policy: RequestPolicy,
+}
+
 /// Request shapes permitted for a host-matched injection.
 /// Empty method and path lists allow any method and any path.
 /// Path globs match the whole target; `*` includes `/` unless the pattern has
@@ -406,6 +414,7 @@ impl GraphqlMatch {
 /// matching body-parsed operation and field.
 #[derive(Clone, Debug, Default)]
 pub struct RequestPolicy {
+    pub mcp_tool: Option<String>,
     pub methods: Vec<String>,
     pub path_globs: Vec<String>,
     pub graphql: Option<GraphqlMatch>,
@@ -458,7 +467,7 @@ impl RequestPolicy {
 /// literal, percent-encoded, with `;` parameters, or behind an encoded `/`.
 /// An encoded `/` alone is accepted, because APIs such as GitLab, npm and
 /// Cloud Storage use it inside one segment. The query string is not checked.
-fn path_is_unambiguous(target: &str) -> bool {
+pub(crate) fn path_is_unambiguous(target: &str) -> bool {
     if target == "*" {
         return true;
     }
@@ -508,7 +517,7 @@ fn percent_decode(segment: &str) -> Option<Vec<u8>> {
 /// must match the ENTIRE `text`. Iterative with backtracking (O(n·m), no
 /// recursion blow-up). `*` is the only metacharacter — connector match paths use
 /// nothing else.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     glob_match_with(pattern, text, true)
 }
 
@@ -565,6 +574,7 @@ pub enum SuccessRule {
     /// body, so [`Self::satisfied_by`] only covers the 2xx half; `observe::evaluate`
     /// applies the `errors` gate for this variant.
     NoGraphqlErrors,
+    NoMcpToolError,
 }
 
 impl SuccessRule {
@@ -574,7 +584,9 @@ impl SuccessRule {
     /// check is applied separately in `observe::evaluate`.
     pub fn satisfied_by(&self, status: u16) -> bool {
         match self {
-            Self::StatusClass2xx | Self::NoGraphqlErrors => (200..300).contains(&status),
+            Self::StatusClass2xx | Self::NoGraphqlErrors | Self::NoMcpToolError => {
+                (200..300).contains(&status)
+            }
             Self::Always => true,
         }
     }
@@ -726,8 +738,14 @@ impl SessionState {
             .iter()
             .filter(|o| o.allow.matches(hostname))
             .collect();
-        if !secrets.is_empty() || !injects.is_empty() || !observes.is_empty() {
+        let gates: Vec<_> = self
+            .gates
+            .iter()
+            .filter(|g| g.allow.matches(hostname))
+            .collect();
+        if !gates.is_empty() || !secrets.is_empty() || !injects.is_empty() || !observes.is_empty() {
             return Decision::Intercept {
+                gates,
                 foreign_placeholders: self.foreign_placeholders(hostname),
                 secrets,
                 injects,
@@ -741,6 +759,7 @@ impl SessionState {
             // policy relays the connection as before and lets the rule run.
             if crate::google_denylist::requires_inspection(hostname) {
                 return Decision::Intercept {
+                    gates: vec![],
                     secrets: Vec::new(),
                     injects: Vec::new(),
                     observes: Vec::new(),
@@ -798,6 +817,7 @@ pub enum Decision<'a> {
     /// substitute placeholders (`secrets`), inject + gate (`injects`), and/or
     /// observe the response (`observes`, ADR 0056 Phase 4).
     Intercept {
+        gates: Vec<&'a GateEntry>,
         secrets: Vec<&'a SecretEntry>,
         injects: Vec<&'a InjectEntry>,
         observes: Vec<&'a ObserveEntry>,
@@ -817,6 +837,7 @@ mod tests {
 
     fn state() -> SessionState {
         SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: Ipv4Addr::from_str("10.200.0.2").unwrap(),
@@ -836,6 +857,7 @@ mod tests {
                 header_template: "{}".into(),
                 allow: HostList::from_manifest(&["api.datadoghq.com".into()], &[]).unwrap(),
                 policy: RequestPolicy {
+                    mcp_tool: None,
                     methods: vec!["GET".into()],
                     path_globs: vec!["/api/v2/logs*".into()],
                     graphql: None,
@@ -847,6 +869,7 @@ mod tests {
             observes: vec![ObserveEntry {
                 allow: HostList::from_manifest(&["api.github.com".into()], &[]).unwrap(),
                 policy: RequestPolicy {
+                    mcp_tool: None,
                     methods: vec!["POST".into()],
                     path_globs: vec!["/repos/*/issues".into()],
                     graphql: None,

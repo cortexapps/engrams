@@ -2656,6 +2656,7 @@ dependencies = [
  "http",
  "memchr",
  "parking_lot 0.13.0",
+ "proptest",
  "rcgen",
  "rustls",
  "rustls-pemfile",

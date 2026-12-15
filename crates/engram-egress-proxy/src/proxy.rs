@@ -362,6 +362,7 @@ async fn handle(
             Ok(())
         }
         Decision::Intercept {
+            gates,
             secrets,
             injects,
             observes,
@@ -372,6 +373,7 @@ async fn handle(
                 peeked,
                 resolver,
                 intercept::StreamContext {
+                    gates: &gates,
                     sni: &sni,
                     port,
                     secrets: &secrets,

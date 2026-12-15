@@ -510,6 +510,7 @@ mod tests {
         // A trailing `*` lets the glob swallow the query string + sub-paths —
         // the shape the orchestrator emits for read ops (e.g. datadog logs).
         let p = RequestPolicy {
+            mcp_tool: None,
             methods: vec!["GET".into()],
             path_globs: vec!["/api/v2/logs*".into()],
             graphql: None,
@@ -525,6 +526,7 @@ mod tests {
         // `/repos/` prefix used to over-match both — injecting the token and
         // emitting a junk asset on branch creation).
         let pulls = RequestPolicy {
+            mcp_tool: None,
             methods: vec!["POST".into()],
             path_globs: vec!["/repos/*/pulls".into()],
             graphql: None,

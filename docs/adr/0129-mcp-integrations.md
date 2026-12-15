@@ -724,3 +724,13 @@ fixture returned 404 for an expired HTTP session.
   Deny unrelated paths and allow the MCP client to continue. Neither
   client required interactive login. The probe does not exercise real
   host injection, provider accounts, or the production VM network.
+
+### Host enforcement
+
+The proxy resolves gated hosts through the DNS policy, so an MCP-only
+grant needs no independent network permission. The host checks daemon
+protocol v2 on the same connection it uses for gated apply and replay.
+A daemon restart therefore cannot redirect a policy to an older reader.
+The coordinator accepts new gated sessions only with
+`ENGRAM_MCP_ENABLED=1`. Stored sessions keep their policy when the switch
+is off. Capture requests cannot carry integration gates.

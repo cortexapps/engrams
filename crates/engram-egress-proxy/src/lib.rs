@@ -24,6 +24,7 @@ pub mod graphql;
 pub mod guest_gateway;
 pub mod inject;
 pub mod intercept;
+pub mod mcp;
 pub mod observe;
 pub mod policy;
 pub mod proxy;

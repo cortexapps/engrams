@@ -71,9 +71,6 @@ async fn serve_conn(
                 FromProxyd::HelloAck(state.hello.clone())
             }
             ToProxyd::SyncPolicies(policies) => sync_policies(&state, policies),
-            ToProxyd::ApplyPolicy(policy) if policy.requires_mcp_enforcement() => {
-                FromProxyd::Err("unsupported MCP policy".into())
-            }
             ToProxyd::ApplyPolicy(policy) => match register_policy(&state.registry, *policy) {
                 Ok(()) => FromProxyd::Ok,
                 Err(e) => FromProxyd::Err(format!("translate egress policy: {e}")),
@@ -126,7 +123,8 @@ fn unregister_session(state: &ControlState, session_id: engram_core::SessionId) 
 /// Full replace: register everything in the set, then drop any
 /// registered session NOT in the set (the stale-entry prune).
 ///
-/// A translate failure follows the ADR 0111 lossy posture — a config
+/// A gated policy must translate before sync can change the registry.
+/// For other policies a translate failure follows the ADR 0111 posture. A config
 /// defect can reduce a session's policy but must never STRAND it. So
 /// a failed policy's session still lands in the keep-set: its
 /// existing registration (if any) stays live under the last policy
@@ -137,12 +135,10 @@ fn sync_policies(
     state: &ControlState,
     policies: Vec<engram_core::types::egress::SessionEgressPolicy>,
 ) -> FromProxyd {
-    if policies.iter().any(|p| p.requires_mcp_enforcement()) {
-        return FromProxyd::Err("unsupported MCP policy".into());
-    }
+    let mut translated = Vec::with_capacity(policies.len());
     let mut keep = std::collections::HashSet::with_capacity(policies.len());
     let mut failed = 0usize;
-    let mut applied = 0usize;
+
     let total = policies.len();
     for policy in policies {
         let session_id = policy.session_id;
@@ -150,8 +146,10 @@ fn sync_policies(
         // translate outcome — a defective UPDATE must not evict a
         // working registration.
         keep.insert(session_id);
-        match register_policy(&state.registry, policy) {
-            Ok(()) => applied += 1,
+        let gated = policy.requires_mcp_enforcement();
+        match translate_policy(policy) {
+            Ok(entry) => translated.push(entry),
+            Err(e) if gated => return FromProxyd::Err(e.to_string()),
             Err(e) => {
                 failed += 1;
                 tracing::error!(
@@ -162,6 +160,10 @@ fn sync_policies(
                 );
             }
         }
+    }
+    let applied = translated.len();
+    for entry in translated {
+        state.registry.register(entry);
     }
     let mut pruned = 0usize;
     for stale in state
@@ -242,6 +244,42 @@ pub(crate) fn register_policy(
     registry: &Registry,
     policy: engram_core::types::egress::SessionEgressPolicy,
 ) -> Result<(), engram_egress_proxy::policy::ParseError> {
+    registry.register(translate_policy(policy)?);
+    Ok(())
+}
+
+fn translate_policy(
+    policy: engram_core::types::egress::SessionEgressPolicy,
+) -> Result<engram_egress_proxy::SessionState, engram_egress_proxy::policy::ParseError> {
+    use engram_egress_proxy::{
+        policy::ParseError::InvalidGate, registry::GateEntry, HostList, RequestPolicy,
+    };
+    let gated = policy.requires_mcp_enforcement();
+    if policy.injects.iter().any(|i| !i.mcp_tool.is_empty())
+        || policy.mcp_injects.iter().any(|i| {
+            i.mcp_tool.is_empty() || i.secret.is_empty() || i.header_name.trim().is_empty()
+        })
+    {
+        return Err(InvalidGate);
+    }
+    let mut gates = vec![];
+    for g in policy.gates {
+        let allow = HostList::from_manifest(&g.allow_hosts, &g.allow_host_patterns)?;
+        if g.allow_hosts.is_empty() && g.allow_host_patterns.is_empty() {
+            return Err(InvalidGate);
+        }
+        let graphql =
+            graphql_match(&g.graphql_operation, &g.graphql_field).map_err(|()| InvalidGate)?;
+        gates.push(GateEntry {
+            allow,
+            policy: RequestPolicy {
+                methods: g.methods,
+                path_globs: g.path_globs,
+                graphql,
+                mcp_tool: (!g.mcp_tool.is_empty()).then_some(g.mcp_tool),
+            },
+        });
+    }
     let network_allow = engram_egress_proxy::HostList::from_manifest(
         &policy.network_allow_hosts,
         &policy.network_allow_host_patterns,
@@ -261,7 +299,7 @@ pub(crate) fn register_policy(
     // secret_ref → real `secret` (host-side); translate into the proxy's
     // InjectEntry + RequestPolicy.
     let mut injects = Vec::with_capacity(policy.injects.len());
-    for i in policy.injects {
+    for i in policy.injects.into_iter().chain(policy.mcp_injects) {
         let allow =
             engram_egress_proxy::HostList::from_manifest(&i.allow_hosts, &i.allow_host_patterns)?;
         // ADR 0059: a non-empty-but-unparseable graphql op is a corrupt entry —
@@ -269,6 +307,7 @@ pub(crate) fn register_policy(
         // on `/graphql`.
         let graphql = match graphql_match(&i.graphql_operation, &i.graphql_field) {
             Ok(g) => g,
+            Err(()) if gated => return Err(InvalidGate),
             Err(()) => {
                 tracing::warn!(
                     op = %i.graphql_operation,
@@ -282,6 +321,7 @@ pub(crate) fn register_policy(
             header_template: i.header_template,
             allow,
             policy: engram_egress_proxy::RequestPolicy {
+                mcp_tool: (!i.mcp_tool.is_empty()).then_some(i.mcp_tool),
                 methods: i.methods,
                 path_globs: i.path_globs,
                 graphql,
@@ -302,6 +342,7 @@ pub(crate) fn register_policy(
             engram_egress_proxy::HostList::from_manifest(&o.allow_hosts, &o.allow_host_patterns)?;
         let graphql = match graphql_match(&o.graphql_operation, &o.graphql_field) {
             Ok(g) => g,
+            Err(()) if gated => return Err(InvalidGate),
             Err(()) => {
                 tracing::warn!(
                     op = %o.graphql_operation,
@@ -312,7 +353,12 @@ pub(crate) fn register_policy(
         };
         // ADR 0059: a GraphQL observe gates success on the absence of top-level
         // `errors`; a REST observe on the 2xx status class (else Always).
-        let success = if o.success_no_graphql_errors {
+        if o.mcp_tool.is_empty() == o.success_no_mcp_error || o.mcp_tool.contains('*') {
+            return Err(InvalidGate);
+        }
+        let success = if o.success_no_mcp_error {
+            engram_egress_proxy::SuccessRule::NoMcpToolError
+        } else if o.success_no_graphql_errors {
             engram_egress_proxy::SuccessRule::NoGraphqlErrors
         } else {
             match o.success_status_class.as_deref() {
@@ -323,6 +369,7 @@ pub(crate) fn register_policy(
         observes.push(engram_egress_proxy::ObserveEntry {
             allow,
             policy: engram_egress_proxy::RequestPolicy {
+                mcp_tool: (!o.mcp_tool.is_empty()).then_some(o.mcp_tool),
                 methods: o.methods,
                 path_globs: o.path_globs,
                 graphql,
@@ -339,7 +386,23 @@ pub(crate) fn register_policy(
             }),
         });
     }
-    registry.register(engram_egress_proxy::SessionState {
+    for p in gates
+        .iter()
+        .map(|g| &g.policy)
+        .chain(injects.iter().map(|i| &i.policy))
+        .chain(observes.iter().map(|o| &o.policy))
+    {
+        if let Some(tool) = &p.mcp_tool {
+            if p.graphql.is_some()
+                || !engram_egress_proxy::mcp::valid_pattern(tool)
+                || !matches!(p.path_globs.as_slice(),[path] if path.starts_with('/') && !path.contains('*') && !path.contains('#'))
+            {
+                return Err(InvalidGate);
+            }
+        }
+    }
+    Ok(engram_egress_proxy::SessionState {
+        gates,
         session_id: policy.session_id,
         sandbox_id: policy.sandbox_id,
         guest_ip: policy.guest_ip,
@@ -352,8 +415,7 @@ pub(crate) fn register_policy(
         tunnels: policy.tunnels,
         // ADR 0118: the session's own app hostnames, for the SNI short circuit.
         apps: policy.apps,
-    });
-    Ok(())
+    })
 }
 
 #[cfg(test)]

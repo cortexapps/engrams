@@ -432,6 +432,7 @@ fn name_allowed(state: &SessionState, qname: &str) -> bool {
         return true;
     }
     state.secrets.iter().any(|s| s.allow.matches(qname))
+        || state.gates.iter().any(|g| g.allow.matches(qname))
         || state.injects.iter().any(|i| i.allow.matches(qname))
         || state.observes.iter().any(|o| o.allow.matches(qname))
 }
@@ -483,6 +484,7 @@ mod tests {
 
     fn local_registry() -> Arc<Registry> {
         registry_with(SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: Ipv4Addr::LOCALHOST,
@@ -743,6 +745,7 @@ mod tests {
     #[test]
     fn allows_exact_match_in_network_allow() {
         let state = SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: Ipv4Addr::new(10, 200, 0, 2),
@@ -779,6 +782,7 @@ mod tests {
             cred: crate::registry::RefreshableCred::new("token".into(), None),
         };
         let state = SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: Ipv4Addr::new(10, 200, 0, 2),
@@ -802,6 +806,7 @@ mod tests {
     #[test]
     fn refuses_to_resolve_a_credential_exchange_host() {
         let state = SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: Ipv4Addr::new(10, 200, 0, 2),
@@ -830,6 +835,7 @@ mod tests {
     #[test]
     fn allows_wildcard_pattern() {
         let state = SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: Ipv4Addr::new(10, 200, 0, 2),
@@ -863,6 +869,7 @@ mod tests {
     #[test]
     fn denies_name_not_in_allow_list() {
         let state = SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: Ipv4Addr::new(10, 200, 0, 2),
@@ -903,6 +910,7 @@ mod tests {
         // network_allow) should still resolve, mirroring the TCP
         // path's `Intercept` decision.
         let state = SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: Ipv4Addr::new(10, 200, 0, 2),
@@ -957,6 +965,7 @@ mod tests {
             panic!("client must be v4");
         };
         registry.register(SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: client_ip,
@@ -998,6 +1007,7 @@ mod tests {
             panic!("client must be v4");
         };
         registry.register(SessionState {
+            gates: vec![],
             session_id: SessionId::new(),
             sandbox_id: engram_core::SandboxId::new(),
             guest_ip: client_ip,
