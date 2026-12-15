@@ -312,6 +312,14 @@ message BeginMcpConsentRequest {
   string revision = 7;
   string provider = 8;
   bool allow_registration = 9;
+  McpClientAuthentication authentication = 10;
+}
+
+message McpClientAuthentication {
+  string method = 1;
+  string secret_ref = 2;
+  string key_id = 3;
+  string token_endpoint = 4;
 }
 
 message BeginMcpConsentResponse {
@@ -320,6 +328,7 @@ message BeginMcpConsentResponse {
   bytes sealed_flow = 3;
   string resource = 4;
   string client_id = 5;
+  string client_auth_method = 6;
 }
 
 message CompleteMcpConsentRequest {

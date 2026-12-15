@@ -277,6 +277,31 @@ test("only connection-scoped MCP authentication supports named HTTP accounts", a
   );
 });
 
+test("confidential consent requires a provisioned client and an approved token URL", () => {
+  const auth = { issuer: "https://issuer.example.test", scopes: ["read"], clientId: "registered" };
+  const authentication = {
+    method: "client_secret_basic",
+    secretRef: "mcp.example",
+    tokenEndpoint: "https://issuer.example.test/token",
+  };
+  const parse = (overrides: object) =>
+    registry({
+      ...base,
+      mcp: { ...base.mcp, authorization: { ...auth, authentication, ...overrides } },
+    });
+  expect(parse({}).get("docs")?.mcp).toMatchObject({ authorization: { authentication } });
+  expect(() => parse({ clientId: undefined })).toThrow();
+  expect(() => parse({ allowRegistration: true })).toThrow();
+  expect(() =>
+    parse({ authentication: { ...authentication, secretRef: "other.token" } }),
+  ).toThrow();
+  expect(() =>
+    parse({
+      authentication: { ...authentication, tokenEndpoint: "http://issuer.example.test/token" },
+    }),
+  ).toThrow();
+});
+
 test("persisted native grants reject incompatible credentials and unsupported readers", async () => {
   const { resolveOperations } = await import("../connectors/mcp.ts");
   const { storeGrant, readGrant } = await import("../db/profiles.ts");

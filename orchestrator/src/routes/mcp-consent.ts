@@ -13,6 +13,7 @@ import { HTTPException } from "hono/http-exception";
 import { extractApiKey } from "../auth/api-key-header.ts";
 import { getSessionFromHeaders } from "../auth/session.ts";
 import { config } from "../config.ts";
+import { clientAuthentication } from "../connectors/mcp.ts";
 import { loadRegistry, connectionSettings } from "../connectors/registry.ts";
 import { oauthCredential } from "../control-plane/client.ts";
 import { getDb } from "../db/client.ts";
@@ -150,13 +151,9 @@ app.get("/api/v1/mcp/accounts/:id/:scope", async (c) => {
   });
 });
 
-const machineInput = z.strictObject({
+const machineInput = clientAuthentication.extend({
   clientId: z.string().trim().min(1).max(4096),
-  keyId: z.string().max(256),
-  secretRef: z.string().regex(/^mcp\.[a-zA-Z0-9_.-]{1,120}$/),
-  tokenEndpoint: z.string().url(),
   resource: z.string().url(),
-  method: z.enum(["client_secret_post", "client_secret_basic", "private_key_jwt"]),
 });
 
 app.get("/api/v1/mcp/accounts/:id/org/methods", async (c) => {
@@ -248,8 +245,10 @@ app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
     clientMetadataUrl,
     registeredClientId: auth.clientId ?? registered?.clientId ?? "",
     allowRegistration: auth.allowRegistration === true,
+    authentication: auth.authentication,
   });
   if (
+    (auth.authentication && flow.clientAuthMethod !== auth.authentication.method) ||
     !flow.state ||
     !flow.resource ||
     !flow.clientId ||

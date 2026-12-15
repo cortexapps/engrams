@@ -9,6 +9,19 @@ const key = z
   .string()
   .regex(/^(?!(?:ENGRAM|CODEX|ANTHROPIC|CLAUDE|OPENAI|AWS_BEDROCK)_)[A-Za-z_][A-Za-z_0-9]*$/);
 const environment = z.record(key, literal);
+export const clientAuthentication = z.strictObject({
+  method: z.enum(["client_secret_post", "client_secret_basic", "private_key_jwt"]),
+  secretRef: z.string().regex(/^mcp\.[a-zA-Z0-9_.-]{1,120}$/),
+  keyId: literal.max(256).optional(),
+  tokenEndpoint: z
+    .string()
+    .url()
+    .refine((value) => {
+      const url = new URL(value);
+      return url.protocol === "https:" && !url.username && !url.password && !url.hash && !url.port;
+    }),
+});
+
 export const facetSchema = z.discriminatedUnion("transport", [
   z
     .strictObject({
@@ -30,9 +43,17 @@ export const facetSchema = z.discriminatedUnion("transport", [
               );
             }),
           scopes: z.array(z.string().regex(/^[\x21\x23-\x5b\x5d-\x7e]{1,200}$/)).max(50),
-          clientId: literal.optional(),
+          clientId: literal
+            .min(1)
+            .refine((value) => value === value.trim())
+            .optional(),
+          authentication: clientAuthentication.optional(),
           allowRegistration: z.boolean().optional(),
         })
+        .refine(
+          (auth) => !auth.authentication || (!!auth.clientId && !auth.allowRegistration),
+          "A confidential client requires manual registration",
+        )
         .optional(),
       endpoint: z
         .string()
@@ -106,7 +127,8 @@ export function checkFacet(connector: Connector) {
   if (tools.some((op) => op.asset && isTool(op.match) && op.match.mcpTool.includes("*")))
     throw new Error("An MCP asset needs an exact tool name");
   if (mcp.transport === "http") {
-    if (!tools.length && !(mcp.authorization && !operations.length && credential.source === "none")) throw new Error("HTTP MCP requires a tool operation");
+    if (!tools.length && !(mcp.authorization && !operations.length && credential.source === "none"))
+      throw new Error("HTTP MCP requires a tool operation");
     if (mcp.host && !hosts.includes(mcp.host)) throw new Error("MCP host must be a connector host");
     if (!mcp.host && hosts.length > 1) throw new Error("Specify the MCP host");
     return;

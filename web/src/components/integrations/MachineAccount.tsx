@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useOrgSecretNames } from "@/hooks/useOrgSecrets";
+import { ClientSecretField } from "./ClientRegistration";
 
 interface Methods {
   methods: string[];
@@ -15,7 +15,6 @@ export function MachineAccount({ path, connected }: { path: string; connected: (
   const [clientId, setClientId] = useState("");
   const [keyId, setKeyId] = useState("");
   const [secretRef, setSecretRef] = useState("");
-  const secrets = useOrgSecretNames();
   const check = useMutation({
     mutationFn: async (): Promise<Methods> => {
       const result = await fetch(path + "/methods");
@@ -88,22 +87,7 @@ export function MachineAccount({ path, connected }: { path: string; connected: (
                 <Input value={keyId} onChange={(e) => setKeyId(e.target.value)} />
               </label>
             )}
-            <p>
-              Save the{" "}
-              {method === "private_key_jwt" ? "RSA private key in PEM format" : "client secret"} in
-              Settings → Secrets with a name that starts with mcp.
-            </p>
-            <label>
-              Organization secret{" "}
-              <select value={secretRef} onChange={(e) => setSecretRef(e.target.value)}>
-                <option value="">Select a secret</option>
-                {secrets.data
-                  ?.filter((n) => n.startsWith("mcp."))
-                  .map((n) => (
-                    <option key={n}>{n}</option>
-                  ))}
-              </select>
-            </label>
+            <ClientSecretField method={method} secretRef={secretRef} onChange={setSecretRef} />
             <Button
               type="button"
               disabled={!secretRef || !clientId.trim() || !method || connect.isPending}
