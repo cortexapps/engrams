@@ -48,9 +48,9 @@ export async function resolveBinding(
 ) {
   const key = bindingKey(grant.connectionId, grant.credentialScope === "user", member);
   const target = authorizationTarget(connector, grant.settings);
-  const row = await (store ?? makeBindingStore()).read(key);
+  const row = await (store ?? makeBindingStore()).active(key);
   if (
-    !row || row.status!=="active" ||
+    !row ||
     row.issuer !== target.auth.issuer ||
     row.targetHash !== target.fingerprint ||
     target.auth.scopes.some((s) => !row.scopes.includes(s))
@@ -70,9 +70,9 @@ export async function validateBindingSnapshot(
 ) {
   if (!mcpBinding) return;
   const key = bindingKey(id, mcpBinding.ownerKind === "user", member);
-  const row = await makeBindingStore().read(key);
+  const row = await makeBindingStore().active(key);
   if (
-    !row || row.status!=="active" ||
+    !row ||
     row.id !== mcpBinding.id ||
     row.revision !== mcpBinding.revision ||
     row.method !== mcpBinding.method

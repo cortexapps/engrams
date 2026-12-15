@@ -217,6 +217,78 @@ test.skipIf(!live)(
 );
 
 test.skipIf(!live)(
+  "membership loss fences personal MCP accounts and retries failed disconnects",
+  async () => {
+    const { getDb } = await import("../db/client.ts");
+    const { user, integrationConnection } = await import("../db/schema.ts");
+    const { eq } = await import("drizzle-orm");
+    const { retireMcpAccounts } = await import("../integrations/mcp-accounts.ts");
+    const rollback = new Error("rollback test transaction");
+    await expect(
+      getDb().transaction(async (tx) => {
+        const store = makeBindingStore(tx);
+        const id = crypto.randomUUID();
+        const now = new Date();
+        await tx
+          .insert(user)
+          .values({
+            id,
+            name: "Member",
+            email: id + "@example.test",
+            createdAt: now,
+            updatedAt: now,
+          });
+        await tx
+          .insert(integrationConnection)
+          .values({ id, provider: id, alias: id, displayName: "Test" });
+        const shared = {
+          connectionId: id,
+          endpoint: "mcp" as const,
+          ownerKind: "org" as const,
+          ownerId: id,
+          issuer: "https://auth.example.test",
+          resource: "https://example.test/mcp",
+          method: "authorization_code" as const,
+          scopes: ["read"],
+        };
+        const personal = { ...shared, ownerKind: "user" as const };
+        const org = await store.publish(shared, crypto.randomUUID(), await store.reserve(shared));
+        const member = await store.publish(
+          personal,
+          crypto.randomUUID(),
+          await store.reserve(personal),
+        );
+        expect(await store.active(personal)).toEqual(member);
+        await tx.update(user).set({ banned: true }).where(eq(user.id, id));
+        expect(await store.active(personal)).toBeNull();
+        const failed = await retireMcpAccounts(
+          now,
+          async () => {
+            throw new Error("temporarily unavailable");
+          },
+          store,
+        );
+        expect(failed).toBeGreaterThan(0);
+        expect((await store.read(personal))?.status).toBe("revoking");
+        await tx.delete(user).where(eq(user.id, id));
+        const seen: string[] = [];
+        await retireMcpAccounts(
+          now,
+          async (provider, revision) => {
+            if (provider === id) seen.push(revision);
+          },
+          store,
+        );
+        expect(seen).toEqual([member!.revision]);
+        expect(await store.read(personal)).toBeNull();
+        expect(await store.active(shared)).toEqual(org);
+        throw rollback;
+      }),
+    ).rejects.toThrow(rollback.message);
+  },
+);
+
+test.skipIf(!live)(
   "lost grant responses, replacement and deletion retire only unpublished or superseded revisions",
   async () => {
     const { replaceAccount, retireMcpAccounts } = await import("../integrations/mcp-accounts.ts");
