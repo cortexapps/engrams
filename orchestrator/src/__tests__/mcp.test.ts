@@ -204,3 +204,16 @@ test("one connection cannot mix owners across MCP powers", async () => {
     ),
   ).rejects.toThrow("credential owner");
 });
+
+test("a saved OAuth target can await review without granting any tools", () => {
+  const r = registry({
+    ...base,
+    mcp: {
+      ...base.mcp,
+      authorization: { issuer: "https://issuer.example.test", scopes: ["read"] },
+    },
+    operations: [],
+  });
+  expect(() => compileIntegrationPolicy([grant], r)).toThrow();
+  expect(() => registry({ ...base, operations: [] })).toThrow();
+});

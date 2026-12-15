@@ -134,6 +134,7 @@ message IntegrationOpServiceDiscoverMcpToolsRequest {
   string host = 2;
   string endpoint = 3;
   CredentialSpec credential = 4;
+  string binding_revision = 5;
 }
 
 message DiscoveredMcpTool {

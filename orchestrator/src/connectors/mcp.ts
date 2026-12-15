@@ -106,7 +106,7 @@ export function checkFacet(connector: Connector) {
   if (tools.some((op) => op.asset && isTool(op.match) && op.match.mcpTool.includes("*")))
     throw new Error("An MCP asset needs an exact tool name");
   if (mcp.transport === "http") {
-    if (!tools.length) throw new Error("HTTP MCP requires a tool operation");
+    if (!tools.length && !(mcp.authorization && !operations.length && credential.source === "none")) throw new Error("HTTP MCP requires a tool operation");
     if (mcp.host && !hosts.includes(mcp.host)) throw new Error("MCP host must be a connector host");
     if (!mcp.host && hosts.length > 1) throw new Error("Specify the MCP host");
     return;

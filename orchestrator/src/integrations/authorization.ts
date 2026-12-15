@@ -35,7 +35,10 @@ export function bindingKey(connectionId: string, personal: boolean, userId?: str
 }
 
 export async function resolveBinding(
-  { grant, connector }: PlannedOperationGrant,
+  { grant, connector }: {
+    connector: Connector;
+    grant: Pick<PlannedOperationGrant["grant"], "connectionId" | "settings" | "userScoped">;
+  },
   member?: string,
   store = makeBindingStore(),
 ) {

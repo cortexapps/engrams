@@ -10,8 +10,9 @@
  * Injectable deps (getSession, connectors) for tests.
  */
 
+import { resolveBinding } from "../integrations/authorization.ts";
 import { defaultCatalog, type MountCatalogClient } from "../skills/catalog.ts";
-import { operationsFor, surfaces, remoteHost } from "../connectors/mcp.ts";
+import { nativeAuthorization, operationsFor, surfaces, remoteHost } from "../connectors/mcp.ts";
 import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -633,6 +634,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         return {
           provider: e.provider,
           surfaces: supported,
+          mcpOauth: !!nativeAuthorization(connector),
           display: {
             name: e.display.name,
             category: e.display.category,
@@ -774,7 +776,17 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
           Code.InvalidArgument,
         );
       }
-      if (c.credential.source === "mint") {
+      let bindingRevision = "";
+      if (c.mcp.authorization) {
+        if (draft || !connection?.enabled) {
+          throw new ConnectError("Connect the saved MCP account first", Code.FailedPrecondition);
+        }
+        bindingRevision = await resolveBinding({
+          connector: c,
+          grant: { connectionId: connection.id, settings: settings ?? undefined },
+        });
+        credential.source = "oauth_binding";
+      } else if (c.credential.source === "mint") {
         credential.mintProvider = c.provider;
         credential.mintKind = c.credential.mint.kind;
         credential.mintDraftFields = req.draftValues;
@@ -834,7 +846,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       try {
         const discovery = deps?.discovery ?? defaultIntegrationOp;
         const { tools } = await discovery.discoverMcpTools(
-          { provider: c.provider, host, endpoint: c.mcp.endpoint, credential },
+          { provider: c.provider, host, endpoint: c.mcp.endpoint, credential, bindingRevision },
           { timeoutMs: 22000 },
         );
         return { tools };

@@ -11,6 +11,7 @@
  * Continue; Review shows the powers this unlocks + the egress hosts it opens.
  */
 
+import { McpAccount } from "./McpAccount";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -118,6 +119,30 @@ export function ConnectSheet({
   // The profile a federated connector with the "profile" subject scope mints as.
   const [testProfileId, setTestProfileId] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  const [configureApi, setConfigureApi] = useState(false);
+  if (view.mcpOauth && !configureApi) {
+    return (
+      <Sheet
+        open
+        onOpenChange={(open) => {
+          if (!open) onClose();
+        }}
+      >
+        <SheetContent side="right" className="w-full overflow-auto p-6 pt-14 sm:max-w-[580px]">
+          <McpAccount name={view.name} id={view.defaultConnectionId} />
+          <p className="text-sm text-muted-foreground">
+            For personal access, open Settings → Credentials.
+          </p>
+          {view.surfaces?.includes("cli") && (
+            <Button type="button" variant="outline" onClick={() => setConfigureApi(true)}>
+              Configure CLI access
+            </Button>
+          )}
+        </SheetContent>
+      </Sheet>
+    );
+  }
 
   // OAuth connectors (e.g. Slack) take a dedicated "Add to {provider}" flow: the
   // credential is obtained by consent + stored server-side, not hand-entered.
