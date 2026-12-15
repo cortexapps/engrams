@@ -119,6 +119,21 @@ pub struct SandboxSpec {
     pub swap_manifest: Option<super::manifest::ManifestRef>,
 }
 
+impl SandboxSpec {
+    /// The guest defers swap activation until the first session bind.
+    pub const BASE_CAPTURE_ENV: &str = "ENGRAM_BASE_CAPTURE";
+
+    pub fn append_swap_boot_arg(&self, args: &mut String) {
+        if self
+            .env
+            .get(Self::BASE_CAPTURE_ENV)
+            .is_some_and(|v| v == "1")
+        {
+            args.push_str(" engram_base_capture=1");
+        }
+    }
+}
+
 /// The device paths of a session's disks, provisioned by the layer
 /// that owns them and handed to the backend that attaches them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

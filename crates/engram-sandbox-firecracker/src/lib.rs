@@ -1650,6 +1650,52 @@ impl FirecrackerBackend {
         }
     }
 
+    async fn verify_resume(
+        path: &Path,
+        child: &mut Child,
+        guard: &mut SpawnKillGuard,
+    ) -> Result<(), SandboxError> {
+        tokio::select! {
+            biased;
+            status = child.wait() => {
+                let status = status.map_err(SandboxError::Io)?;
+                // wait reaped the child. Its PID is free for reuse.
+                guard.disarm();
+                // A guest panic can give Firecracker exit code zero. Neither
+                // exit code proves the saved memory is unusable on another host.
+                Err(SandboxError::Unavailable(format!(
+                    "Firecracker exited before the guest answered on resume: {status}"
+                )))
+            }
+            ready = Self::wait_for_pong(|| Self::connect_fc_vsock_once(path, ENGRAM_AGENTD_PORT)) => ready,
+        }
+    }
+
+    async fn wait_for_pong<S, F>(dial: impl Fn() -> F) -> Result<(), SandboxError>
+    where
+        F: std::future::Future<Output = Result<S, SandboxError>>,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let probe = || async {
+            let mut conn = dial().await.ok()?;
+            match engram_host_core::guest_client::request(&mut conn, &WireRequest::Ping).await {
+                Ok(engram_agentd::WireResponse::Pong) => Some(()),
+                _ => None,
+            }
+        };
+        let poll = async {
+            while !matches!(
+                tokio::time::timeout(Duration::from_secs(1), probe()).await,
+                Ok(Some(()))
+            ) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), poll)
+            .await
+            .map_err(|_| SandboxError::Unavailable("guest agent did not answer ping".into()))
+    }
+
     /// One CONNECT-handshake attempt. See [`Self::connect_fc_vsock`] for the
     /// retry wrapper and why a fresh dial is always safe.
     async fn connect_fc_vsock_once(
@@ -2227,13 +2273,7 @@ impl FirecrackerBackend {
             boot_args.push_str(" engram_otel=");
             boot_args.push_str(ep);
         }
-        if spec
-            .env
-            .get("ENGRAM_BASE_CAPTURE")
-            .is_some_and(|v| v == "1")
-        {
-            boot_args.push_str(" engram_base_capture=1");
-        }
+        spec.append_swap_boot_arg(&mut boot_args);
         api.put_boot_source(&BootSource {
             kernel_image_path: self.config.kernel_image_path.to_string_lossy().into_owned(),
             boot_args,
@@ -2808,6 +2848,10 @@ impl FirecrackerBackend {
         // processes may hold fds into the pinned bundle. A missing stamp or
         // current file keeps the pin with a warning.
         let mut live_spec = manifest.spec.clone();
+        if fresh {
+            // Older hosts read this boot flag when they reattach a session.
+            live_spec.env.remove(SandboxSpec::BASE_CAPTURE_ENV);
+        }
         // The sidecar's disk paths describe the SOURCE residence; this
         // residence attaches the disks the caller provisioned.
         live_spec.rootfs_source = Some(disks.root.clone());
@@ -3015,7 +3059,7 @@ impl FirecrackerBackend {
 
         // On a failure the other leg's success tuple drops here and its
         // guards reap its resources.
-        let (netns_guard, socket, child, mut fc_guard, uffd_leg) = match (setup_res, uffd_res) {
+        let (netns_guard, socket, mut child, mut fc_guard, uffd_leg) = match (setup_res, uffd_res) {
             (Ok((netns_guard, socket, child, fc_guard)), Ok(uffd)) => {
                 (netns_guard, socket, child, fc_guard, uffd)
             }
@@ -3237,6 +3281,13 @@ impl FirecrackerBackend {
             Err(e) => return Err(e),
         };
 
+        // A loaded VM can exit on the first guest page fault. Check it
+        // while the spawn guards still own rollback. Post-copy has a
+        // separate handoff protocol once the destination starts running.
+        if !fresh && !post_copy {
+            Self::verify_resume(&vsock_uds_path, &mut child, &mut fc_guard).await?;
+        }
+
         // The host-side accept loops that served the source VM died with
         // it; the guest's post-resume reconnects need new ones.
         let vsock_cid = self.next_cid.fetch_add(1, Ordering::Relaxed);
@@ -3437,7 +3488,7 @@ fn describe_agentd_rpc_recv_failure(e: &std::io::Error) -> String {
 fn snapshot_spec(spec: &SandboxSpec) -> SandboxSpec {
     let mut result = spec.clone();
     for (key, value) in &mut result.env {
-        if key != "ENGRAM_BASE_CAPTURE" || value != "1" {
+        if key != SandboxSpec::BASE_CAPTURE_ENV || value != "1" {
             *value = "<redacted>".into();
         }
     }
@@ -4482,16 +4533,6 @@ impl SandboxBackend for FirecrackerBackend {
         path.starts_with("/dev").then_some(path)
     }
 
-    fn is_base_capture(&self, id: SandboxId) -> bool {
-        self.sandboxes.get(&id).is_some_and(|live| {
-            live.state
-                .spec
-                .env
-                .get("ENGRAM_BASE_CAPTURE")
-                .is_some_and(|v| v == "1")
-        })
-    }
-
     fn swap_device(&self, id: SandboxId) -> Option<PathBuf> {
         let path = self.sandboxes.get(&id)?.state.spec.swap_source.clone()?;
         path.starts_with("/dev").then_some(path)
@@ -4996,42 +5037,11 @@ impl SandboxBackend for FirecrackerBackend {
             return Ok(AgentRefresh::UpToDate);
         }
 
-        // Re-exec in flight: poll until the new agentd's listener
-        // answers a Ping. ~10 ms typical (copy+exec of a small static
-        // binary), so poll tight — this sits on the session-create
-        // path. The 10 s ceiling is pure paranoia.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let probe = async {
-                let mut conn = Self::connect_fc_vsock(
-                    &self.sandboxes,
-                    id,
-                    &vsock_uds_path,
-                    ENGRAM_AGENTD_PORT,
-                )
-                .await
-                .ok()?;
-                engram_agentd::write_msg(&mut conn, &WireRequest::Ping)
-                    .await
-                    .ok()?;
-                match engram_agentd::read_msg(&mut conn).await {
-                    Ok(engram_agentd::WireResponse::Pong) => Some(()),
-                    _ => None,
-                }
-            };
-            match tokio::time::timeout(Duration::from_millis(1000), probe).await {
-                Ok(Some(())) => {
-                    tracing::info!(sandbox_id = %id, "agentd re-exec'd onto the staged bundle generation");
-                    return Ok(AgentRefresh::Restarted);
-                }
-                _ if tokio::time::Instant::now() >= deadline => {
-                    return Err(SandboxError::Vm(
-                        "refresh_agent: agentd never answered after re-exec".into(),
-                    ));
-                }
-                _ => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
-        }
+        Self::wait_for_pong(|| {
+            Self::connect_fc_vsock(&self.sandboxes, id, &vsock_uds_path, ENGRAM_AGENTD_PORT)
+        })
+        .await?;
+        Ok(AgentRefresh::Restarted)
     }
 
     /// Ask agentd to ensure `ttyd` is running and accepting on its
@@ -8854,6 +8864,24 @@ Pss:             8200000 kB
         be.destroy(id).await.expect("retried destroy is Ok");
         assert!(!pid_alive(fc_pid), "FC process stays dead after retry");
         assert!(!be.sandboxes.contains_key(&id), "map entry stays absent");
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_a_dead_vm_even_on_successful_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        for program in ["true", "false"] {
+            let mut child = Command::new(program).spawn().unwrap();
+            let mut guard = SpawnKillGuard::new(child.id().unwrap());
+            let error = FirecrackerBackend::verify_resume(
+                &dir.path().join("vsock"),
+                &mut child,
+                &mut guard,
+            )
+            .await
+            .unwrap_err();
+            assert!(!guard.armed);
+            assert!(matches!(error, SandboxError::Unavailable(_)));
+        }
     }
 
     /// Issue #197: the `SpawnKillGuard` is now armed INSIDE the spawn

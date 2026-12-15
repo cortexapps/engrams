@@ -868,11 +868,6 @@ pub trait SandboxBackend: Send + Sync {
         None
     }
 
-    /// Base captures must not carry guest swap state.
-    fn is_base_capture(&self, _id: SandboxId) -> bool {
-        false
-    }
-
     /// Host block device that serves swap, when attached.
     fn swap_device(&self, _id: SandboxId) -> Option<PathBuf> {
         None

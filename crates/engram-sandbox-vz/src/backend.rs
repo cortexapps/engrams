@@ -258,19 +258,24 @@ impl VzBackend {
             .join(snapshot_id.to_string())
     }
 
-    /// The kernel cmdline a VM built today boots with. The warm block
-    /// records it, and a restore whose value differs goes cold: the
-    /// resumed guest's in-memory state (its egress DNAT rules) reflects
-    /// the saved cmdline, and only the init shim applies today's.
-    fn current_kernel_cmdline(&self) -> String {
-        VmConfig::new(
-            self.cfg.kernel_path.clone(),
-            std::path::PathBuf::new(),
-            0,
-            0,
-        )
-        .with_egress_ports(self.cfg.egress_ports)
-        .kernel_cmdline
+    /// The warm restore gate and the VM must use the same kernel arguments.
+    fn kernel_args(&self, spec: &SandboxSpec) -> String {
+        let mut args = VmConfig::kernel_args(self.cfg.egress_ports);
+        spec.append_swap_boot_arg(&mut args);
+        args
+    }
+
+    fn vm_config(
+        &self,
+        spec: &SandboxSpec,
+        root: PathBuf,
+        memory_mib: u32,
+        vcpus: u32,
+    ) -> VmConfig {
+        VmConfig {
+            kernel_cmdline: self.kernel_args(spec),
+            ..VmConfig::new(self.cfg.kernel_path.clone(), root, memory_mib, vcpus)
+        }
     }
 
     /// One request to the in-guest agentd, bounded by `within`. `None`:
@@ -379,7 +384,7 @@ impl VzBackend {
         if !src.join(crate::snapshot::MACHINE_STATE_FILENAME).exists() {
             return Err("machine.vzs missing from the snapshot dir".into());
         }
-        let current = self.current_kernel_cmdline();
+        let current = self.kernel_args(&manifest.spec);
         if w.kernel_cmdline != current {
             return Err(format!(
                 "kernel cmdline drift since save (saved {:?}, current {:?}) — cold reboot \
@@ -429,17 +434,12 @@ impl VzBackend {
         // The config must match the saved device shape, so the swap drive
         // follows the warm block's size, not today's spec.
         let swap_path = Self::swap_disk(w.swap_mib, disks.swap.clone())?;
-        let vm_cfg = VmConfig::new(
-            self.cfg.kernel_path.clone(),
-            disks.root.clone(),
-            w.memory_mib,
-            w.vcpus,
-        )
-        .with_swap_path(swap_path)
-        .with_aux_ro_drives(w.aux_ro_drives.clone(), self.cfg.bundle_dir.clone())
-        .with_egress_ports(self.cfg.egress_ports)
-        .with_machine_identifier(w.machine_identifier.clone())
-        .with_mac_address(w.mac_address.clone());
+        let vm_cfg = self
+            .vm_config(spec, disks.root.clone(), w.memory_mib, w.vcpus)
+            .with_swap_path(swap_path)
+            .with_aux_ro_drives(w.aux_ro_drives.clone(), self.cfg.bundle_dir.clone())
+            .with_machine_identifier(w.machine_identifier.clone())
+            .with_mac_address(w.mac_address.clone());
         let vm = Arc::new(VzVm::new(vm_cfg)?);
         vm.restore(&src.join(crate::snapshot::MACHINE_STATE_FILENAME))
             .await?;
@@ -492,6 +492,7 @@ impl VzBackend {
         spec.rootfs_source = Some(disks.root.clone());
         spec.swap_source = disks.swap.clone();
         if let Some(mounts) = mounts_override {
+            spec.env.remove(SandboxSpec::BASE_CAPTURE_ENV);
             spec.aux_ro_drives = mounts;
         }
         tokio::fs::create_dir_all(&self.work_dir).await?;
@@ -522,10 +523,10 @@ impl VzBackend {
         let (memory_mib, vcpus) = self.sizing(&spec);
         let (machine_identifier, mac_address) = mint_vm_identity();
         let swap_path = Self::swap_disk(spec.swap_mib, disks.swap)?;
-        let vm_cfg = VmConfig::new(self.cfg.kernel_path.clone(), disks.root, memory_mib, vcpus)
+        let vm_cfg = self
+            .vm_config(&spec, disks.root, memory_mib, vcpus)
             .with_swap_path(swap_path)
             .with_aux_ro_drives(spec.aux_ro_drives.clone(), self.cfg.bundle_dir.clone())
-            .with_egress_ports(self.cfg.egress_ports)
             .with_machine_identifier(machine_identifier.clone())
             .with_mac_address(mac_address.clone());
         let vm = Arc::new(VzVm::new(vm_cfg)?);
@@ -656,10 +657,10 @@ impl SandboxBackend for VzBackend {
         let (machine_identifier, mac_address) = mint_vm_identity();
         let resolved_aux_ro_drives = aux_ro_drives.clone();
         let swap_path = Self::swap_disk(spec.swap_mib, spec.swap_source.clone())?;
-        let vm_cfg = VmConfig::new(self.cfg.kernel_path.clone(), rootfs_path, memory_mib, vcpus)
+        let vm_cfg = self
+            .vm_config(&spec, rootfs_path, memory_mib, vcpus)
             .with_swap_path(swap_path)
             .with_aux_ro_drives(aux_ro_drives, self.cfg.bundle_dir.clone())
-            .with_egress_ports(self.cfg.egress_ports)
             .with_machine_identifier(machine_identifier.clone())
             .with_mac_address(mac_address.clone());
         // An error before the insert below drops the VM: no half-registered
@@ -905,7 +906,7 @@ impl SandboxBackend for VzBackend {
                 Ok(()) => Some(crate::snapshot::WarmMachineState {
                     machine_identifier: machine_identifier.clone(),
                     mac_address: mac_address.clone(),
-                    kernel_cmdline: self.current_kernel_cmdline(),
+                    kernel_cmdline: self.kernel_args(&spec),
                     aux_ro_drives: resolved_aux.clone(),
                     memory_mib,
                     vcpus,
