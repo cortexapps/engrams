@@ -13,8 +13,8 @@ use crate::types::endpoints::GuestEndpoints;
 use crate::types::ids::SandboxId;
 use crate::types::image::WarmConfig;
 use crate::types::sandbox::{
-    AgentSpec, ExecEvent, ExecHandle, ExecRequest, ExecStream, SandboxProbe, SandboxSpec,
-    SessionDisks, SessionFileMetadata, SessionFileSpec, SessionFileStream,
+    AgentSpec, BootPurpose, ExecEvent, ExecHandle, ExecRequest, ExecStream, SandboxProbe,
+    SandboxSpec, SessionDisks, SessionFileMetadata, SessionFileSpec, SessionFileStream,
 };
 use crate::types::snapshot::SnapshotMetadata;
 
@@ -160,10 +160,18 @@ pub enum AgentRefresh {
 
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
-    /// Boot a sandbox under `id`, which the caller mints. Every host
-    /// resource the sandbox owns (volumes, jail, sockets) is named by
-    /// `id` before the backend sees it.
-    async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError>;
+    /// Create a session on a fresh kernel, including disk-only recovery.
+    async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+        self.boot(id, spec, BootPurpose::Session).await
+    }
+
+    /// The caller mints the ID before provisioning resources for this boot.
+    async fn boot(
+        &self,
+        id: SandboxId,
+        spec: SandboxSpec,
+        purpose: BootPurpose,
+    ) -> Result<(), SandboxError>;
 
     /// Start the long-running agent process for this sandbox (the
     /// harness adapter — Claude Code, the dev noop). Idempotent:

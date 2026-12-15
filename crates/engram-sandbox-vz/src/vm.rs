@@ -258,6 +258,8 @@ mod vm_delegate {
 /// onto the queue — that's the only safe way to talk to a
 /// `VZVirtualMachine`, per Apple's contract.
 pub(crate) struct VzVm {
+    /// The warm snapshot must describe the arguments used at boot.
+    pub(crate) kernel_cmdline: String,
     vm: Retained<VZVirtualMachine>,
     queue: DispatchRetained<DispatchQueue>,
     /// ADR 0096 crash detection: set by the [`VmStopDelegate`] when the
@@ -366,6 +368,7 @@ impl VzVm {
         }
 
         Ok(Self {
+            kernel_cmdline: cfg.kernel_cmdline,
             vm,
             queue,
             dead,

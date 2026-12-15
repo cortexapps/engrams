@@ -2088,6 +2088,7 @@ impl FirecrackerBackend {
         sandbox_id: SandboxId,
         jail_dir: &Path,
         spec: SandboxSpec,
+        purpose: engram_core::BootPurpose,
     ) -> Result<(), SandboxError> {
         // Validate the spec carries a usable rootfs. We only accept an
         // ext4 image; a directory rootfs would need to be packed into
@@ -2139,7 +2140,7 @@ impl FirecrackerBackend {
         };
 
         let result = self
-            .create_in_jail_after_net(sandbox_id, jail_dir, spec, net_setup.as_ref())
+            .create_in_jail_after_net(sandbox_id, jail_dir, spec, purpose, net_setup.as_ref())
             .await;
         match result {
             Ok(()) => Ok(()),
@@ -2163,6 +2164,7 @@ impl FirecrackerBackend {
         sandbox_id: SandboxId,
         jail_dir: &Path,
         mut spec: SandboxSpec,
+        purpose: engram_core::BootPurpose,
         net_setup: Option<&net::NetSetup>,
     ) -> Result<(), SandboxError> {
         // ADR 0035: resolve symbolic aux drives ("attach whatever generation
@@ -2273,7 +2275,7 @@ impl FirecrackerBackend {
             boot_args.push_str(" engram_otel=");
             boot_args.push_str(ep);
         }
-        spec.append_swap_boot_arg(&mut boot_args);
+        purpose.append_kernel_args(&mut boot_args);
         api.put_boot_source(&BootSource {
             kernel_image_path: self.config.kernel_image_path.to_string_lossy().into_owned(),
             boot_args,
@@ -2848,10 +2850,6 @@ impl FirecrackerBackend {
         // processes may hold fds into the pinned bundle. A missing stamp or
         // current file keeps the pin with a warning.
         let mut live_spec = manifest.spec.clone();
-        if fresh {
-            // Older hosts read this boot flag when they reattach a session.
-            live_spec.env.remove(SandboxSpec::BASE_CAPTURE_ENV);
-        }
         // The sidecar's disk paths describe the SOURCE residence; this
         // residence attaches the disks the caller provisioned.
         live_spec.rootfs_source = Some(disks.root.clone());
@@ -3484,13 +3482,11 @@ fn describe_agentd_rpc_recv_failure(e: &std::io::Error) -> String {
     }
 }
 
-/// Preserve the host's base-capture marker while removing environment secrets.
+/// Snapshot diagnostics keep environment keys only.
 fn snapshot_spec(spec: &SandboxSpec) -> SandboxSpec {
     let mut result = spec.clone();
-    for (key, value) in &mut result.env {
-        if key != SandboxSpec::BASE_CAPTURE_ENV || value != "1" {
-            *value = "<redacted>".into();
-        }
+    for value in result.env.values_mut() {
+        *value = "<redacted>".into();
     }
     result
 }
@@ -4294,7 +4290,12 @@ impl SandboxBackend for FirecrackerBackend {
     fn captures_guest_memory(&self) -> bool {
         true
     }
-    async fn create(&self, sandbox_id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+    async fn boot(
+        &self,
+        sandbox_id: SandboxId,
+        spec: SandboxSpec,
+        purpose: engram_core::BootPurpose,
+    ) -> Result<(), SandboxError> {
         let jail_dir = self.work_dir.join(sandbox_id.to_string());
 
         // Two-pipe observability: span for forensics (one
@@ -4308,7 +4309,9 @@ impl SandboxBackend for FirecrackerBackend {
         let span = tracing::info_span!("fc.create", %sandbox_id);
         let _guard = span.enter();
 
-        let result = self.create_in_jail(sandbox_id, &jail_dir, spec).await;
+        let result = self
+            .create_in_jail(sandbox_id, &jail_dir, spec, purpose)
+            .await;
         let elapsed = start.elapsed().as_secs_f64();
 
         let outcome = match &result {
@@ -6308,14 +6311,6 @@ impl FirecrackerBackend {
         // contract as rootfs.
         let source_swap_canonical = live_swap_canonical;
         let source_vsock_canonical = Some(live_vsock_uds);
-        // ADR 0014 sec-hardening: `spec.env` carries session secrets
-        // (CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, etc.) verbatim
-        // — keeping them in the on-disk sidecar would leak them to
-        // any operator with read access to /var/lib/engram. Restore
-        // doesn't replay env (the running VM's process state already
-        // baked it in), so we clear values before serialize. Keys
-        // stay for diagnostic value (operators can see "this snapshot
-        // had ANTHROPIC_API_KEY set" without the secret itself).
         let redacted_spec = snapshot_spec(&spec);
         let manifest = FcSnapshotManifest {
             sandbox_id: id,
@@ -6721,16 +6716,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_redaction_preserves_only_the_base_capture_marker() {
+    fn snapshot_redacts_all_environment_values() {
         let mut original = spec();
-        original
-            .env
-            .insert("ENGRAM_BASE_CAPTURE".into(), "1".into());
+        original.env.insert("FLAG".into(), "1".into());
         original
             .env
             .insert("TEST_TOKEN".into(), "private-value".into());
         let redacted = snapshot_spec(&original);
-        assert_eq!(redacted.env["ENGRAM_BASE_CAPTURE"], "1");
+        assert_eq!(redacted.env["FLAG"], "<redacted>");
         assert_eq!(redacted.env["TEST_TOKEN"], "<redacted>");
     }
 

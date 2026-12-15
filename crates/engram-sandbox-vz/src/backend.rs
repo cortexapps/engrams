@@ -21,7 +21,7 @@ use engram_core::types::sandbox::{
     SessionFileSpec, SessionFileStream,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
-use engram_core::SandboxError;
+use engram_core::{BootPurpose, SandboxError};
 use engram_host_core::{guest_client, ENGRAM_AGENTD_PORT};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -259,21 +259,21 @@ impl VzBackend {
     }
 
     /// The warm restore gate and the VM must use the same kernel arguments.
-    fn kernel_args(&self, spec: &SandboxSpec) -> String {
+    fn kernel_args(&self, purpose: BootPurpose) -> String {
         let mut args = VmConfig::kernel_args(self.cfg.egress_ports);
-        spec.append_swap_boot_arg(&mut args);
+        purpose.append_kernel_args(&mut args);
         args
     }
 
     fn vm_config(
         &self,
-        spec: &SandboxSpec,
+        purpose: BootPurpose,
         root: PathBuf,
         memory_mib: u32,
         vcpus: u32,
     ) -> VmConfig {
         VmConfig {
-            kernel_cmdline: self.kernel_args(spec),
+            kernel_cmdline: self.kernel_args(purpose),
             ..VmConfig::new(self.cfg.kernel_path.clone(), root, memory_mib, vcpus)
         }
     }
@@ -384,7 +384,7 @@ impl VzBackend {
         if !src.join(crate::snapshot::MACHINE_STATE_FILENAME).exists() {
             return Err("machine.vzs missing from the snapshot dir".into());
         }
-        let current = self.kernel_args(&manifest.spec);
+        let current = self.kernel_args(BootPurpose::Session);
         if w.kernel_cmdline != current {
             return Err(format!(
                 "kernel cmdline drift since save (saved {:?}, current {:?}) — cold reboot \
@@ -435,7 +435,12 @@ impl VzBackend {
         // follows the warm block's size, not today's spec.
         let swap_path = Self::swap_disk(w.swap_mib, disks.swap.clone())?;
         let vm_cfg = self
-            .vm_config(spec, disks.root.clone(), w.memory_mib, w.vcpus)
+            .vm_config(
+                BootPurpose::Session,
+                disks.root.clone(),
+                w.memory_mib,
+                w.vcpus,
+            )
             .with_swap_path(swap_path)
             .with_aux_ro_drives(w.aux_ro_drives.clone(), self.cfg.bundle_dir.clone())
             .with_machine_identifier(w.machine_identifier.clone())
@@ -492,7 +497,6 @@ impl VzBackend {
         spec.rootfs_source = Some(disks.root.clone());
         spec.swap_source = disks.swap.clone();
         if let Some(mounts) = mounts_override {
-            spec.env.remove(SandboxSpec::BASE_CAPTURE_ENV);
             spec.aux_ro_drives = mounts;
         }
         tokio::fs::create_dir_all(&self.work_dir).await?;
@@ -524,7 +528,7 @@ impl VzBackend {
         let (machine_identifier, mac_address) = mint_vm_identity();
         let swap_path = Self::swap_disk(spec.swap_mib, disks.swap)?;
         let vm_cfg = self
-            .vm_config(&spec, disks.root, memory_mib, vcpus)
+            .vm_config(BootPurpose::Session, disks.root, memory_mib, vcpus)
             .with_swap_path(swap_path)
             .with_aux_ro_drives(spec.aux_ro_drives.clone(), self.cfg.bundle_dir.clone())
             .with_machine_identifier(machine_identifier.clone())
@@ -620,7 +624,12 @@ impl SandboxBackend for VzBackend {
         &self.cfg.bundle_dir
     }
 
-    async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+    async fn boot(
+        &self,
+        id: SandboxId,
+        spec: SandboxSpec,
+        purpose: BootPurpose,
+    ) -> Result<(), SandboxError> {
         warn_vz_soft_egress_once(&spec.network);
         let rootfs_path = spec.rootfs_source.clone().ok_or_else(|| {
             SandboxError::InvalidSpec(
@@ -658,7 +667,7 @@ impl SandboxBackend for VzBackend {
         let resolved_aux_ro_drives = aux_ro_drives.clone();
         let swap_path = Self::swap_disk(spec.swap_mib, spec.swap_source.clone())?;
         let vm_cfg = self
-            .vm_config(&spec, rootfs_path, memory_mib, vcpus)
+            .vm_config(purpose, rootfs_path, memory_mib, vcpus)
             .with_swap_path(swap_path)
             .with_aux_ro_drives(aux_ro_drives, self.cfg.bundle_dir.clone())
             .with_machine_identifier(machine_identifier.clone())
@@ -906,7 +915,7 @@ impl SandboxBackend for VzBackend {
                 Ok(()) => Some(crate::snapshot::WarmMachineState {
                     machine_identifier: machine_identifier.clone(),
                     mac_address: mac_address.clone(),
-                    kernel_cmdline: self.kernel_args(&spec),
+                    kernel_cmdline: vm.kernel_cmdline.clone(),
                     aux_ro_drives: resolved_aux.clone(),
                     memory_mib,
                     vcpus,

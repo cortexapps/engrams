@@ -22,7 +22,7 @@ use engram_core::types::sandbox::{
     SessionFileSpec, SessionFileStream,
 };
 use engram_core::types::snapshot::SnapshotMetadata;
-use engram_core::{SandboxError, SandboxId, SessionId};
+use engram_core::{BootPurpose, SandboxError, SandboxId, SessionId};
 use engram_fill::{Class, FillEngine};
 use tokio::fs;
 use tracing::Instrument as _;
@@ -4778,7 +4778,12 @@ impl SandboxBackend for PooledBackend {
         self.inner.guest_memory_stats().await
     }
 
-    async fn create(&self, id: SandboxId, mut spec: SandboxSpec) -> Result<(), SandboxError> {
+    async fn boot(
+        &self,
+        id: SandboxId,
+        mut spec: SandboxSpec,
+        purpose: BootPurpose,
+    ) -> Result<(), SandboxError> {
         let phase_total = crate::time_source::metrics_now();
         let mut image_resolve = std::time::Duration::ZERO;
         let mut materialize = std::time::Duration::ZERO;
@@ -4805,7 +4810,7 @@ impl SandboxBackend for PooledBackend {
                     spec.rootfs_source = Some(legacy_rootfs_path(cached)?);
                 }
                 materialize += t.elapsed();
-                return self.inner.create(id, spec).await;
+                return self.inner.boot(id, spec, purpose).await;
             };
             let root = match spec.rootfs_manifest {
                 Some(manifest) => Source::Continue {
@@ -4853,7 +4858,7 @@ impl SandboxBackend for PooledBackend {
             spec.rootfs_manifest = Some(provisioned.root_manifest);
             spec.swap_source = provisioned.swap;
             spec.swap_manifest = provisioned.swap_manifest;
-            let created = self.inner.create(id, spec).await;
+            let created = self.inner.boot(id, spec, purpose).await;
             match &created {
                 // A create from a manifest hydrates like a resume.
                 Ok(()) => self.settle_disks(id),
@@ -6138,36 +6143,8 @@ impl SandboxBackend for PooledBackend {
         self.inner.start_agent(id, agent).await
     }
 
-    /// ADR 0084 §B: cold-base / warm-overlay split.
-    ///
-    /// `req.cold_base_plan` (computed entirely coordinator-side —
-    /// `ColdBasePlan`'s doc) drives the stage plan:
-    ///
-    /// - `NotApplicable` (non-FC claiming host, or an FC host with no
-    ///   `fc_snapshot_version` reported): unchanged single-stage path —
-    ///   cold-boot (or the caller never even reaches this since a
-    ///   non-diffing backend can't have been claimed a `Hit`/`Miss`; see
-    ///   the hard-error gate below), run the hook if any, ONE snapshot
-    ///   call at the end. Warm-less images take this same single path
-    ///   naturally (`warm.is_none()` just skips the hook step) — no
-    ///   special-casing needed since there's only ever one snapshot call
-    ///   in this arm.
-    /// - `Miss { content_key }`: cold-boot, and — ONLY if this is a WARM
-    ///   image (a warm-less image's single final snapshot IS the cold
-    ///   base, see above) — take an extra Full snapshot BEFORE the hook
-    ///   runs (chain auto-seeds off it, `self.snapshot`'s own
-    ///   `advance_checkpoint_state` post-capture bookkeeping — no new
-    ///   plumbing needed), then run the hook, then the final overlay
-    ///   snapshot (now a cheap Diff, chain already seeded).
-    /// - `Hit { content_key, snapshot }`: `self.restore(snapshot)`
-    ///   instead of cold-booting (chain auto-seeds sparse off the
-    ///   restored base's OWN memory manifest — the same machinery a
-    ///   plain session resume uses), run the hook, take the final
-    ///   overlay snapshot (a cheap Diff). No cold boot at all.
-    ///
-    /// Every arm ends with exactly one snapshot call whose metadata
-    /// becomes [`engram_core::types::capture_job::CaptureJobResult::
-    /// snapshot`] — the artifact the enabled image points at.
+    /// Reuse a cold base when available. On a miss, capture it before the
+    /// warm hook so the final image only uploads the pages the hook changed.
     #[tracing::instrument(name = "host.build_base_snapshot", skip_all)]
     async fn build_base_snapshot(
         &self,
@@ -6177,15 +6154,12 @@ impl SandboxBackend for PooledBackend {
         use engram_core::types::capture_job::{CaptureJobResult, CapturedColdBase, ColdBasePlan};
 
         let engram_core::traits::sandbox::BuildBaseSnapshotRequest {
-            mut spec,
+            spec,
             warm,
             capture_env,
             capture_egress,
             cold_base_plan,
         } = req;
-
-        spec.env
-            .insert(SandboxSpec::BASE_CAPTURE_ENV.into(), "1".into());
 
         // ADR 0084 decision 11: a `Hit`/`Miss` plan means placement
         // pinned this host as FC-capable (`fc_snapshot_version` +
@@ -6240,7 +6214,7 @@ impl SandboxBackend for PooledBackend {
             }
             ColdBasePlan::Miss { .. } | ColdBasePlan::NotApplicable => {
                 let id = SandboxId::new();
-                self.create(id, spec).await?;
+                self.boot(id, spec, BootPurpose::BaseImage).await?;
                 id
             }
         };
@@ -7201,7 +7175,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn wait_agent_ready(&self, _: SandboxId) -> Result<(), SandboxError> {
@@ -7289,7 +7268,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn wait_agent_ready(&self, _: SandboxId) -> Result<(), SandboxError> {
@@ -7422,7 +7406,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -7528,7 +7517,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -7655,7 +7649,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -7786,7 +7785,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -7935,7 +7939,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Ok(())
             }
             async fn exec_stream(
@@ -8126,7 +8135,14 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                spec: SandboxSpec,
+                purpose: BootPurpose,
+            ) -> Result<(), SandboxError> {
+                assert_eq!(purpose, BootPurpose::BaseImage);
+                assert!(spec.env.is_empty());
                 self.create_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
@@ -9047,7 +9063,12 @@ mod tests {
         ) -> Result<Vec<u8>, SandboxError> {
             Ok(b"{}".to_vec())
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
         async fn exec_stream(
@@ -9114,7 +9135,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_checkpoint_restores_swap_even_with_an_inherited_image_marker() {
+    async fn session_checkpoint_requires_and_restores_swap() {
         let tmp = tempfile::tempdir().unwrap();
         let id = SandboxId::new();
         let blob = Arc::new(engram_storage_local::LocalBlobStorage::new(
@@ -9154,7 +9175,7 @@ mod tests {
         fs::write(
             src.join("manifest.json"),
             serde_json::to_vec(&serde_json::json!({
-                "spec": {"swap_mib": 1, "env": {"ENGRAM_BASE_CAPTURE":"1"}}
+                "spec": {"swap_mib": 1}
             }))
             .unwrap(),
         )
@@ -9516,7 +9537,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -9676,7 +9702,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -9827,7 +9858,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -10037,7 +10073,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -10218,7 +10259,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -10358,7 +10404,13 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _id: SandboxId,
+                spec: SandboxSpec,
+                purpose: BootPurpose,
+            ) -> Result<(), SandboxError> {
+                assert_eq!(purpose, BootPurpose::Session);
                 *self.captured.lock() = Some(spec);
                 Ok(())
             }
@@ -10533,7 +10585,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -10778,7 +10835,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -11015,7 +11077,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 false
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -11162,7 +11229,12 @@ mod tests {
             fn captures_guest_memory(&self) -> bool {
                 true
             }
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 Err(SandboxError::InvalidSpec("unused".into()))
             }
             async fn exec_stream(
@@ -11490,7 +11562,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             false
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Ok(())
         }
         async fn exec_stream(
@@ -12029,7 +12106,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             true
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
         async fn exec_stream(
@@ -12551,7 +12633,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             true
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
         async fn exec_stream(
@@ -12695,7 +12782,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             self.inner.captures_guest_memory()
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: BootPurpose,
+        ) -> Result<(), SandboxError> {
             Err(SandboxError::InvalidSpec("unused".into()))
         }
         async fn exec_stream(
@@ -12886,7 +12978,7 @@ mod tests {
         use engram_core::traits::sandbox::SandboxBackend;
         use engram_core::types::sandbox::{AgentSpec, ExecRequest, ExecStream, SandboxSpec};
         use engram_core::types::snapshot::SnapshotMetadata;
-        use engram_core::{SandboxError, SandboxId};
+        use engram_core::{BootPurpose, SandboxError, SandboxId};
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
@@ -12934,7 +13026,12 @@ mod tests {
             }
 
             // ---- unused required surface ----
-            async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+            async fn boot(
+                &self,
+                _: SandboxId,
+                _: SandboxSpec,
+                _: BootPurpose,
+            ) -> Result<(), SandboxError> {
                 unreachable!()
             }
             async fn exec_stream(
@@ -13073,8 +13170,13 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             self.inner.captures_guest_memory()
         }
-        async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
-            self.inner.create(id, spec).await
+        async fn boot(
+            &self,
+            id: SandboxId,
+            spec: SandboxSpec,
+            purpose: BootPurpose,
+        ) -> Result<(), SandboxError> {
+            self.inner.boot(id, spec, purpose).await
         }
         async fn exec_stream(
             &self,

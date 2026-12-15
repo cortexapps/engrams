@@ -1840,8 +1840,13 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             self.inner.captures_guest_memory()
         }
-        async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
-            self.inner.create(id, spec).await
+        async fn boot(
+            &self,
+            id: SandboxId,
+            spec: SandboxSpec,
+            purpose: engram_core::BootPurpose,
+        ) -> Result<(), SandboxError> {
+            self.inner.boot(id, spec, purpose).await
         }
         async fn destroy(&self, id: SandboxId) -> Result<(), SandboxError> {
             self.inner.destroy(id).await
@@ -4589,8 +4594,13 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             self.inner.captures_guest_memory()
         }
-        async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
-            self.inner.create(id, spec).await
+        async fn boot(
+            &self,
+            id: SandboxId,
+            spec: SandboxSpec,
+            purpose: engram_core::BootPurpose,
+        ) -> Result<(), SandboxError> {
+            self.inner.boot(id, spec, purpose).await
         }
         async fn destroy(&self, id: SandboxId) -> Result<(), SandboxError> {
             self.inner.destroy(id).await

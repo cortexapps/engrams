@@ -376,7 +376,12 @@ impl SandboxBackend for ProcessBackend {
         engram_core::traits::HarnessDial::HostTcp
     }
 
-    async fn create(&self, id: SandboxId, spec: SandboxSpec) -> Result<(), SandboxError> {
+    async fn boot(
+        &self,
+        id: SandboxId,
+        spec: SandboxSpec,
+        _: engram_core::BootPurpose,
+    ) -> Result<(), SandboxError> {
         let cwd = self.cwd_for(id);
         tokio::fs::create_dir_all(&cwd).await?;
         if let Some(src) = spec.rootfs_source.as_deref() {

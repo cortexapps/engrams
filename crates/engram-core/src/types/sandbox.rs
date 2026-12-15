@@ -119,17 +119,19 @@ pub struct SandboxSpec {
     pub swap_manifest: Option<super::manifest::ManifestRef>,
 }
 
-impl SandboxSpec {
-    /// The guest defers swap activation until the first session bind.
-    pub const BASE_CAPTURE_ENV: &str = "ENGRAM_BASE_CAPTURE";
+/// A host-local decision for one cold boot. It never travels with a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootPurpose {
+    Session,
+    BaseImage,
+}
 
-    pub fn append_swap_boot_arg(&self, args: &mut String) {
-        if self
-            .env
-            .get(Self::BASE_CAPTURE_ENV)
-            .is_some_and(|v| v == "1")
-        {
-            args.push_str(" engram_base_capture=1");
+impl BootPurpose {
+    /// Image builders leave swap inactive until a session binds its own disk.
+    pub fn append_kernel_args(self, args: &mut String) {
+        match self {
+            Self::Session => {}
+            Self::BaseImage => args.push_str(" engram_base_capture=1"),
         }
     }
 }
@@ -625,6 +627,15 @@ mod tests {
             sha256: None,
         };
         assert_eq!(bogus.slot_index(), None);
+    }
+
+    #[test]
+    fn only_an_image_boot_defers_swap() {
+        let mut args = String::from("quiet");
+        BootPurpose::Session.append_kernel_args(&mut args);
+        assert_eq!(args, "quiet");
+        BootPurpose::BaseImage.append_kernel_args(&mut args);
+        assert_eq!(args, "quiet engram_base_capture=1");
     }
 
     fn spec_with_aux_drives(drives: Vec<AuxRoDrive>) -> SandboxSpec {

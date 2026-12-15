@@ -640,7 +640,12 @@ mod tests {
         fn captures_guest_memory(&self) -> bool {
             false
         }
-        async fn create(&self, _: SandboxId, _: SandboxSpec) -> Result<(), SandboxError> {
+        async fn boot(
+            &self,
+            _: SandboxId,
+            _: SandboxSpec,
+            _: engram_core::BootPurpose,
+        ) -> Result<(), SandboxError> {
             self.create_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }

@@ -714,8 +714,8 @@ S7's base-capture rule lands with phase 2b, once the base must be swap-free for 
 - **2026-10-07, phase 2b:** Host swap uses a second chunked NBD disk.
   It attaches without a flush scheduler. Captures publish both disk roles,
   including durable eviction-finalize redrive and checkpoint adverts.
-  `ENGRAM_BASE_CAPTURE=1` in the spec becomes `engram_base_capture=1` on
-  the kernel command line. Agentd skips cold-boot arming for base captures;
+  An image boot sets `engram_base_capture=1` on the kernel command line.
+  Agentd skips cold-boot arming for base captures and
   fresh binds format the blank private swap device. Restored sessions keep
   their swap state. The disarm ladder, re-arm guard, refusal counters, and
   committed-swap disk reservation are removed. D7 still refuses live
