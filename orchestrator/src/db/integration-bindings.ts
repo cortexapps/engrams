@@ -150,6 +150,11 @@ export function makeBindingStore(db: Database | Transaction = getDb()) {
       await db.insert(retirements).values({ provider, revision, retireAt: deadline });
     },
 
+    // Queue issuer cleanup before freeing the confirmed locally revoked revision.
+    async deferRevocation(provider: string, revision: string) {
+      await db.insert(retirements).values({ provider, revision, retireAt: new Date(0) }).onConflictDoNothing();
+    },
+
     async due(now: Date) {
       // Serialize with the publication DELETE. A stale reader must not revoke
       // a credential that another replica successfully published.

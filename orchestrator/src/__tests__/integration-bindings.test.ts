@@ -1,3 +1,4 @@
+import { sessionFor } from "./projections.ts";
 import { expect, test } from "bun:test";
 import { checkDb } from "../db/client.ts";
 import { makeBindingStore } from "../db/integration-bindings.ts";
@@ -84,7 +85,7 @@ test.skipIf(!live)(
   async () => {
     const { authorizationTarget, resolveBinding, bindingKey, validateBindingSnapshot } =
       await import("../integrations/authorization.ts");
-    const { parseConnector, compileSessionIntegrations } =
+    const { parseConnector } =
       await import("../connectors/registry.ts");
     const connector = parseConnector(
       {
@@ -139,7 +140,7 @@ test.skipIf(!live)(
       const revision = crypto.randomUUID();
       const row = await store.publish(authority, revision, slot);
       const compile = (userScoped: boolean) =>
-        compileSessionIntegrations(
+        sessionFor(
           [
             {
               provider: connector.provider,
@@ -325,6 +326,7 @@ test.skipIf(!live)(
             throw new Error("temporarily unavailable");
           },
           store,
+          async () => undefined,
         );
         expect(failed).toBeGreaterThan(0);
         expect((await store.read(personal))?.status).toBe("revoking");
@@ -501,3 +503,30 @@ test.skipIf(!live)(
     }
   },
 );
+
+test.skipIf(!live)("an issuer outage keeps a retirement job only after local invalidation", async () => {
+  const { disconnectAccount } = await import("../integrations/mcp-accounts.ts");
+  const store = makeBindingStore();
+  const revision = crypto.randomUUID();
+  const fail = async () => { throw new Error("issuer unavailable"); };
+  await expect(disconnectAccount("example", revision, store, fail, async () => ({status:"connected"}))).rejects.toThrow("issuer unavailable");
+  await disconnectAccount("example", revision, store, fail, async () => ({status:"revoked"}));
+  expect((await store.due(new Date())).some(job => job.revision === revision)).toBe(true);
+  await store.retired(revision);
+});
+
+test.skipIf(!live)("only one concurrent connector create wins and edits require the saved definition", async () => {
+  const { makeConnectorStore } = await import("../db/connectors.ts");
+  const store = makeConnectorStore();
+  const id = "example-" + crypto.randomUUID();
+  try {
+    const rows = await Promise.all([1,2].map(version => store.upsert(id,{version})));
+    expect(rows.filter(Boolean)).toHaveLength(1);
+    const original = rows.find(Boolean)!.config;
+    expect((await store.get(id))?.config).toEqual(original);
+    expect(await store.upsert(id,{version:3},original)).not.toBeNull();
+    expect(await store.upsert(id,{version:4},original)).toBeNull();
+  } finally {
+    await store.delete(id);
+  }
+});

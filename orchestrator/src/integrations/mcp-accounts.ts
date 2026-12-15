@@ -19,10 +19,31 @@ export async function revoke(provider: string, revision: string) {
     );
 }
 
+/** Only a confirmed local revocation permits reuse after an issuer failure. */
+export async function disconnectAccount(
+  provider: string,
+  revision: string,
+  store: Store,
+  disconnect = revoke,
+  lookup: (
+    provider: string,
+    revision: string,
+  ) => Promise<{ status: string } | undefined> = credential,
+) {
+  try {
+    await disconnect(provider, revision);
+  } catch (error) {
+    if ((await lookup(provider, revision))?.status !== "revoked") throw error;
+    await store.deferRevocation(provider, revision);
+    log.warn("Local MCP credential revoked. Issuer cleanup will retry.");
+  }
+}
+
 export async function retireMcpAccounts(
   now: Date,
   disconnect = revoke,
   store = makeBindingStore(),
+  lookup = credential,
 ) {
   const pending = await store.retireInactive(now);
   const due = await store.due(now);
@@ -39,7 +60,7 @@ export async function retireMcpAccounts(
     for (let item = pending.pop(); item; item = pending.pop()) {
       const { row, provider } = item;
       try {
-        await disconnect(provider, row.revision);
+        await disconnectAccount(provider, row.revision, store, disconnect, lookup);
         await store.release(row, row);
       } catch {
         failed++;
