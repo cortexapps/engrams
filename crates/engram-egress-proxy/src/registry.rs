@@ -182,7 +182,7 @@ impl InjectEntry {
         )
     }
 
-    /// WS4: if this is a refreshable (minted) entry within 5 min of expiry,
+    /// If this entry is within its refresh window,
     /// re-mint it via `refresher`, single-flighted so concurrent connections
     /// re-mint at most once. On refresh failure the stale secret is kept while
     /// it has not expired (it still authenticates); past its expiry the entry
@@ -194,13 +194,13 @@ impl InjectEntry {
         let Some(mint_source) = &self.mint_source else {
             return;
         };
-        if self.cred.fresh_enough() || self.cred.in_failure_backoff() {
+        if self.cred.fresh_enough(mint_source) || self.cred.in_failure_backoff() {
             return;
         }
         // Single-flight: hold the async guard across the re-mint. Late arrivals
         // block here, then re-check and observe the freshly-minted value.
         let _guard = self.cred.refreshing.lock().await;
-        if self.cred.fresh_enough() || self.cred.in_failure_backoff() {
+        if self.cred.fresh_enough(mint_source) || self.cred.in_failure_backoff() {
             return; // another connection refreshed (or failed) while we waited
         }
         match refresher
@@ -219,7 +219,7 @@ impl InjectEntry {
                 // back is still inside the re-mint window, arm the backoff
                 // anyway — otherwise every guest request would repeat the
                 // coordinator round-trip for the whole outage window.
-                if self.cred.fresh_enough() {
+                if self.cred.fresh_enough(mint_source) {
                     *self.cred.failure_backoff_until.write() = None;
                 } else {
                     *self.cred.failure_backoff_until.write() =
@@ -310,15 +310,15 @@ impl RefreshableCred {
                     .is_none_or(|exp| exp > crate::time_source::wall_now()))
     }
 
-    /// Is the credential comfortably inside its validity window? A static secret
-    /// (no TTL) is always fresh; a minted one is fresh until 5 min before expiry —
-    /// the same window the coordinator's own token cache re-mints on
-    /// (`GitHubApp::mint_basic`), so the proxy asks for a re-mint exactly when a
-    /// fresh token is actually available.
-    fn fresh_enough(&self) -> bool {
+    fn fresh_enough(&self, source: &CredentialMintSource) -> bool {
+        // A binding lease lasts at most five minutes. Leave time to retry before hard expiry.
+        let window = match source {
+            CredentialMintSource::OauthBinding { .. } => Duration::seconds(30),
+            _ => Duration::minutes(5),
+        };
         match self.current.read().expires_at {
             None => true,
-            Some(exp) => exp > crate::time_source::wall_now() + Duration::minutes(5),
+            Some(exp) => exp > crate::time_source::wall_now() + window,
         }
     }
 }
@@ -1254,6 +1254,30 @@ mod tests {
         e.refresh_if_stale(SessionId::new(), &ok).await;
         assert_eq!(e.secret(), "fresh-token");
         assert!(e.cred.failure_backoff_until.read().is_none());
+    }
+
+    #[tokio::test]
+    async fn binding_refresh_waits_until_the_end_of_its_short_lease() {
+        for (seconds, calls) in [(240, 0), (10, 1)] {
+            let entry = InjectEntry {
+                mint_source: Some(CredentialMintSource::OauthBinding {
+                    provider: "example".into(),
+                    revision: "v1".into(),
+                    endpoint: "https://example.org/mcp".into(),
+                }),
+                ..mint_entry("token", Some(Utc::now() + Duration::seconds(seconds)))
+            };
+            let refresher = StubRefresher {
+                calls: Default::default(),
+                purposes: Default::default(),
+                result: None,
+            };
+            entry.refresh_if_stale(SessionId::new(), &refresher).await;
+            assert_eq!(
+                refresher.calls.load(std::sync::atomic::Ordering::SeqCst),
+                calls
+            );
+        }
     }
 
     #[tokio::test]
