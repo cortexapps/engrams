@@ -1,3 +1,4 @@
+import { mcpEnabled } from "../integrations/selection.ts";
 /**
  * Native IntegrationService (ADR 0057 C3) — connector catalog CRUD (Plane B).
  *
@@ -105,6 +106,7 @@ export interface MintAccess {
 /** The slice of OAuthCredentialService the status surface reads: a kind-wide
  * listing of connector credentials (empty subject id). */
 export interface OauthCredentialAccess {
+  discoverMcpAuthorization?: typeof defaultOauthCredential.discoverMcpAuthorization;
   listCredentials(req: {
     subject: { kind: OauthSubjectKind; id: string };
   }): Promise<{ credentials: Array<{ provider: string; status: string }> }>;
@@ -563,7 +565,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       let parsed;
       try {
         parsed = parseConnector(raw, "upload");
-        if ((parsed.mcp || parsed.credential.source === "none") && process.env.ENGRAM_MCP_ENABLED !== "1") throw new Error("MCP is unavailable");
+        if ((parsed.mcp || parsed.credential.source === "none") && !mcpEnabled()) throw new Error("MCP is unavailable");
       } catch (e) {
         throw new ConnectError((e as Error).message, Code.InvalidArgument);
       }
@@ -587,6 +589,8 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
         }
       }
       const row = await connectors.upsert(parsed.provider, raw, expected);
+      if (!row && expected === undefined)
+        throw new ConnectError("This provider already exists. Choose another name or edit the existing integration.", Code.AlreadyExists);
       if (!row)
         throw new ConnectError("Connector changed. Reload before publishing tools.", Code.Aborted);
       if (parsed.connectionModel !== "named") {
@@ -759,7 +763,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     // `{ ok: false, message }`, not an RPC error.
     async discoverMcpTools(req, ctx) {
       const admin = await requireAdmin(ctx, getSession);
-      if (process.env.ENGRAM_MCP_ENABLED !== "1")
+      if (!mcpEnabled())
         throw new ConnectError("MCP is unavailable", Code.FailedPrecondition);
       const registry = await loadRegistry(connectors);
       const saved = registry.get(req.provider);
@@ -866,19 +870,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
             throw new ConnectError("Connect this integration first", Code.FailedPrecondition);
           credential.oauthConnectionId = connection.id;
         }
-        for (const entry of c.credential.injects) {
-          if (entry.hosts && !entry.hosts.includes(host)) continue;
-          const draftSecret =
-            token || (entry.secretRef ? req.draftValues[entry.secretRef] : "") || "";
-          if (draft && !draftSecret)
-            throw new ConnectError("Enter a draft value for each header", Code.InvalidArgument);
-          credential.injects.push({
-            header: entry.header,
-            template: entry.template ?? "{}",
-            secretRef: draft ? "" : (entry.secretRef ?? ""),
-            draftSecret,
-          });
-        }
+        credential.injects = probeHeaders(c.credential.injects, host, req.draftValues, draft, token);
         if (!credential.injects.length)
           throw new ConnectError("No credentials for this host", Code.InvalidArgument);
       }
@@ -892,16 +884,16 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       } catch (error) {
         // Only pass fixed guidance to the browser. Upstream errors can contain secrets.
         const hints = new Map([
-          ["MCP setup failed", "Check the server address and credential settings before retrying."],
-          ["MCP server unreachable", "Cannot reach the server. Check the HTTPS address and certificate."],
-          ["MCP access denied", "The server denied access. Check the credential and its permissions."],
-          ["MCP request failed", "The server rejected the request. Check the Streamable HTTP endpoint."],
-          ["Invalid MCP response", "The server returned an invalid or oversized MCP response. Check protocol support."],
-          ["MCP pagination limit", "The server returned too many pages. Narrow the account’s tool access."],
-          ["MCP discovery timed out", "Discovery timed out. Check the server and try again."],
+          [Code.InvalidArgument, "Check the server address and credential settings before retrying."],
+          [Code.Unavailable, "Cannot reach the server. Check the HTTPS address and certificate."],
+          [Code.PermissionDenied, "The server denied access. Check the credential and its permissions."],
+          [Code.FailedPrecondition, "The server rejected the request. Check the Streamable HTTP endpoint."],
+          [Code.DataLoss, "The server returned an invalid or oversized MCP response. Check protocol support."],
+          [Code.ResourceExhausted, "The server returned too many pages. Narrow the account’s tool access."],
+          [Code.DeadlineExceeded, "Discovery timed out. Check the server and try again."],
         ]);
         throw new ConnectError(
-          hints.get(ConnectError.from(error).rawMessage) ?? "MCP discovery failed. Check the endpoint and credentials.",
+          hints.get(ConnectError.from(error).code) ?? "MCP discovery failed. Check the endpoint and credentials.",
           Code.FailedPrecondition,
         );
       }
@@ -922,7 +914,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       if (settingsIssue) return { ok: false, message: settingsIssue };
       const storedSettings = storedSettingsOf((await connections.getDefault(c.provider))?.config);
       if (c.credential.source === "none" && nativeAuthorization(c))
-        return testMcpIssuer(c, { ...storedSettings, ...draftSettings });
+        return testMcpIssuer(oauthCredential, c, { ...storedSettings, ...draftSettings });
       if (c.credential.source === "none") {
         const ok = settingsComplete(c, { ...storedSettings, ...draftSettings });
         return { ok, message: ok ? "Settings are complete. No authentication is required." : "Complete the connection settings." };
@@ -961,14 +953,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
               // Probe every header that applies to the test host. A connector
               // can use different spellings on separate first-party surfaces
               // (Datadog REST uses hyphens; its MCP server uses underscores).
-              injects: c.credential.injects
-                .filter((inj) => inj.hosts === undefined || inj.hosts.includes(host))
-                .map((inj) => ({
-                  header: inj.header,
-                  template: inj.template ?? "{}",
-                  secretRef: inj.secretRef ?? "",
-                  draftSecret: (inj.secretRef !== undefined ? draft[inj.secretRef] : "") ?? "",
-                })),
+              injects: probeHeaders(c.credential.injects, host, draft),
               mintProvider: "",
               oauthConnectionId: c.oauth
                 ? await connectionIdFor(c.provider, `${c.display.name} (default)`)
@@ -1083,7 +1068,7 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       if (connector.credential.source !== "federated") {
         const saved = await connectors.get(row.provider);
         const current = saved ? parseConnector(saved.config, "test") : connector;
-        const result = await testMcpIssuer(current, connectionSettings(row));
+        const result = await testMcpIssuer(oauthCredential, current, connectionSettings(row));
         if (!result.ok) return result;
         if (!(await connections.markTested(row.id, testedAt, row.config)))
           throw new ConnectError("Settings changed. Test again.", Code.Aborted);
@@ -1216,10 +1201,26 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
   });
 }
 
-async function testMcpIssuer(connector: Connector, settings: Record<string, string>) {
+function probeHeaders(
+  rules: readonly {hosts?: readonly string[]; header: string; template?: string; secretRef?: string}[],
+  host: string,
+  values: Record<string,string>,
+  draftOnly = false,
+  token = "",
+) {
+  return rules.filter(rule => !rule.hosts || rule.hosts.includes(host)).map(rule => {
+    const draftSecret = token || (rule.secretRef ? values[rule.secretRef] : "") || "";
+    if (draftOnly && !draftSecret)
+      throw new ConnectError("Enter a draft value for each header", Code.InvalidArgument);
+    return { header: rule.header, template: rule.template ?? "{}", secretRef: draftOnly ? "" : (rule.secretRef ?? ""), draftSecret };
+  });
+}
+
+async function testMcpIssuer(client: OauthCredentialAccess, connector: Connector, settings: Record<string, string>) {
   const { endpoint, auth } = authorizationTarget(connector, settings);
   try {
-    const metadata = await defaultOauthCredential.discoverMcpAuthorization({
+    if (!client.discoverMcpAuthorization) throw new Error("MCP metadata unavailable");
+    const metadata = await client.discoverMcpAuthorization({
       endpoint,
       approvedIssuer: auth.issuer,
     });

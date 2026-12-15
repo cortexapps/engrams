@@ -722,6 +722,40 @@ describe("user-scoped grants (ADR 0115)", () => {
     }
   });
 
+  test("ordinary CLI selection works without MCP and an empty scope switches back to org", async () => {
+    const previous = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "0";
+    const s = await spawn(acmeDeps());
+    try {
+      const saved = await s.client.createProfile({...base, integrationGrants:[{...grant("default-acme","user"),surface:"cli"}]});
+      const updated = await s.client.updateProfile({...base,id:saved.profile!.id,integrationGrants:[grant("default-acme","")]});
+      expect(updated.profile!.integrationGrants[0]?.credentialScope).toBe("");
+      expect(updated.profile!.integrationGrants[0]?.surface).toBe("cli");
+    } finally {
+      await s.close();
+      if(previous === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = previous;
+    }
+  });
+
+  test("programmatic profiles reject personal native MCP even without a browser", async () => {
+    const previous = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    const connector = {...acmeConnector, credential: { source: "none" }, userCredential:undefined,
+      mcp:{transport:"http",endpoint:"/mcp",authorization:{issuer:"https://auth.example.test",scopes:["read"]}},
+      operations:[{grants:["issues:write"],match:{mcpTool:"create"}}]};
+    const s = await spawn({...acmeDeps(), connectors:{list:async()=>[{provider:"acme",config:connector}]}});
+    try {
+      const request = {...base,programmaticOnly:true,integrationGrants:[grant("default-acme","user")]};
+      await expect(s.client.createProfile(request)).rejects.toThrow("organization MCP account");
+      await s.client.createProfile({...request, integrationGrants:[grant("default-acme","org")]});
+    } finally {
+      await s.close();
+      if(previous === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = previous;
+    }
+  });
+
   test("a user-scoped grant on a supporting connector round-trips", async () => {
     const s = await spawn(acmeDeps());
     try {

@@ -1,5 +1,6 @@
 import { Code, ConnectError } from "@connectrpc/connect";
-import { resolveConnections } from "../connectors/resolve.ts";
+import { IntegrationBlocker, selectConnections, requireAvailable } from "./selection.ts";
+import { credential } from "./mcp-accounts.ts";
 import { projectSession } from "../connectors/plan.ts";
 import { resolveBinding } from "./authorization.ts";
 import {
@@ -45,15 +46,12 @@ export interface IntegrationOptions {
   execution?: ExecutionIdentity;
 }
 
-export async function planIntegrations(
-  profile: ProfileRow,
+async function resolveLaunchGrants(
+  profile: Pick<ProfileRow, "integrationGrants">,
   deps: LaunchSources,
   opts: IntegrationOptions,
 ) {
-  const isHuman = !opts.programmatic;
-  const registry = await loadRegistry(deps.connectors);
-  // One memo per create: every grant-resolution step below reuses the rows the
-  // first step fetched, so a create resolves each connection id exactly once.
+  // Override lookup and profile resolution share one connection snapshot.
   const connections = withConnectionMemo(deps.connections);
   const overrideGrants = await defaultConnectionGrants(
     opts.capabilityOverride ?? opts.extraCapabilities ?? [],
@@ -80,33 +78,36 @@ export async function planIntegrations(
       ...(original?.authority ? { authority: original.authority } : {}),
     };
   });
-  const effectiveGrants =
-    opts.capabilityOverride !== undefined
-      ? overrides
-      : [...profile.integrationGrants, ...overrides];
-  const resolvedEffectiveGrants = await resolveIntegrationGrants(effectiveGrants, connections);
-  const disabledConnection = resolvedEffectiveGrants.find(({ connection }) => !connection.enabled);
-  if (disabledConnection) {
-    throw new ConnectError(
-      `integration connection "${disabledConnection.connection.alias}" is disabled`,
-      Code.FailedPrecondition,
-    );
+  const base = opts.capabilityOverride === undefined ? profile.integrationGrants : [];
+  const resolved = await resolveIntegrationGrants([...base, ...overrides], connections);
+  return resolved.map((entry, index) => ({
+    ...entry,
+    visible: opts.capabilityOverride !== undefined || index < base.length,
+  }));
+}
+
+export async function assessIntegrations(
+  profile: Pick<ProfileRow, "integrationGrants" | "network" | "secrets">,
+  deps: LaunchSources,
+  opts: IntegrationOptions,
+) {
+  const isHuman = !opts.programmatic;
+  const registry = await loadRegistry(deps.connectors);
+  const resolvedEffectiveGrants = await resolveLaunchGrants(profile, deps, opts);
+  const plan = selectConnections(resolvedEffectiveGrants, registry);
+  const unavailable = new Map<string, IntegrationBlocker>();
+  for (const { connection } of resolvedEffectiveGrants) {
+    if (!connection.enabled)
+      unavailable.set(
+        connection.id,
+        new IntegrationBlocker(
+          "disabled",
+          `integration connection "${connection.alias}" is disabled`,
+        ),
+      );
   }
-  const profileGrants = new Set(profile.integrationGrants);
-  const visible = (grant: (typeof effectiveGrants)[number]) =>
-    opts.capabilityOverride !== undefined || profileGrants.has(grant);
-  const plan = resolveConnections(
-    resolvedEffectiveGrants.map(({ grant, connection }) => ({
-      ...grant,
-      visible: visible(grant),
-      provider: connection.provider,
-      connection,
-      settings: connectionSettings(connection),
-    })),
-    registry,
-  );
   const personal = plan.filter((c) => isHuman && c.credentialScope === "user" && c.legacy);
-  const disabledIds = new Set<string>();
+  const omittedIds = new Set<string>();
   const droppedIntegrations: string[] = [];
   if (personal.length) {
     const rows = (await deps.listUserConnectorCredentials?.()) ?? [];
@@ -114,22 +115,22 @@ export async function planIntegrations(
       rows.filter((row) => row.status === "connected").map((row) => row.provider),
     );
     for (const c of personal) {
-      if (connected.has(c.connector.provider)) continue;
+      if (unavailable.has(c.connectionId) || connected.has(c.connector.provider)) continue;
       if (c.native)
-        throw new ConnectError(
-          "Connect your CLI account to use both surfaces",
-          Code.FailedPrecondition,
+        unavailable.set(
+          c.connectionId,
+          new IntegrationBlocker("cli", "Connect your CLI account to use both surfaces"),
         );
-      disabledIds.add(c.connectionId);
+      omittedIds.add(c.connectionId);
       droppedIntegrations.push(c.connector.display.name);
     }
   }
   const activeResolvedGrants = resolvedEffectiveGrants.filter(
-    ({ connection }) => !disabledIds.has(connection.id),
+    ({ connection }) => !omittedIds.has(connection.id),
   );
   const capabilities = grantsToCapabilities(activeResolvedGrants);
   const surfacedCapabilities = grantsToCapabilities(
-    activeResolvedGrants.filter(({ grant }) => visible(grant)),
+    activeResolvedGrants.filter(({ visible }) => visible),
   );
   const execution =
     opts.execution?.kind === "interactive" &&
@@ -137,28 +138,72 @@ export async function planIntegrations(
     isHuman
       ? opts.execution
       : undefined;
-  const {
-    cli: cliPlan,
-    mcp: mcpPlan,
-    bindings,
-    policy,
-  } = await projectSession(
-    plan.filter((c) => !disabledIds.has(c.connectionId)),
-    {
-      network: opts.networkOverride ?? profile.network,
-      secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
-      ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
-    },
-    (item) => resolveBinding(item, execution),
+  const accounts = new Map<string, Awaited<ReturnType<typeof resolveBinding>>>();
+  await Promise.all(
+    plan.map(async (item) => {
+      const id = item.connectionId;
+      if (omittedIds.has(id) || unavailable.has(id)) return;
+      try {
+        if (item.native && item.credentialScope === "user" && !execution)
+          throw new IntegrationBlocker(
+            "unattended",
+            "Select an organization connection for unattended runs",
+          );
+        requireAvailable(item);
+        if (!item.native) return;
+        const binding = await resolveBinding(item, execution);
+        if ((await credential(item.connector.provider, binding.revision))?.status !== "connected")
+          throw new IntegrationBlocker("account", "Reconnect the selected MCP account");
+        accounts.set(id, binding);
+      } catch (error) {
+        if (!(error instanceof ConnectError) || error.code !== Code.FailedPrecondition) throw error;
+        unavailable.set(
+          id,
+          error instanceof IntegrationBlocker
+            ? error
+            : new IntegrationBlocker("account", error.rawMessage),
+        );
+      }
+    }),
   );
-  if (
-    (mcpPlan.servers.length ||
-      policy.gates?.length ||
-      policy.mcp_injects?.length ||
-      policy.observes.some((o) => o.mcp_tool || o.success_no_mcp_error)) &&
-    process.env.ENGRAM_MCP_ENABLED !== "1"
-  )
-    throw new Error("MCP is unavailable");
+  const active = plan.filter(
+    (c) => !omittedIds.has(c.connectionId) && !unavailable.has(c.connectionId),
+  );
+  const projection = projectSession(active, {
+    bindings: accounts,
+    network: opts.networkOverride ?? profile.network,
+    secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
+    ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
+  });
+  return {
+    projection: { ...projection, bindings: accounts },
+    plan,
+    unavailable,
+    omittedIds,
+    registry,
+    activeResolvedGrants,
+    capabilities,
+    surfacedCapabilities,
+    droppedIntegrations,
+  };
+}
+
+export async function planIntegrations(
+  profile: ProfileRow,
+  deps: LaunchSources,
+  opts: IntegrationOptions,
+) {
+  const {
+    projection,
+    unavailable,
+    registry,
+    activeResolvedGrants,
+    capabilities,
+    surfacedCapabilities,
+    droppedIntegrations,
+  } = await assessIntegrations(profile, deps, opts);
+  for (const error of unavailable.values()) throw error;
+  const { cli: cliPlan, mcp: mcpPlan, bindings, policy } = projection;
   const { integrationEnv, bundles } = guestConfiguration(
     cliPlan,
     activeResolvedGrants,

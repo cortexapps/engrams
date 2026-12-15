@@ -48,16 +48,7 @@ export interface CliIntegrationPlan {
   bundles: string[];
 }
 
-/**
- * Compile a profile's bound capabilities → the per-session {@link CliIntegrationPlan}.
- *
- * A connector's CLI is *enabled* iff the profile holds ≥1 capability the connector
- * actually grants (same gating as {@link compileIntegrationPolicy} — a granted
- * `provider:action`). For each enabled CLI we collect its dummy env/files (so the
- * tool stops gating on local auth), its bins + doc (for discovery), and flag the
- * shared bundle. Auth itself is unchanged: the proxy already injects the real
- * header (static *or* minted) for the connector's hosts.
- */
+/** Restore CLI visibility for snapshots that predate the frozen guest environment. */
 export function compileCliIntegrations(
   capabilities: string[],
   registry: Map<string, Connector> = connectorRegistry(),
@@ -111,13 +102,6 @@ export function projectCli(
 }
 
 /** Descriptors contain only public settings. Credentials stay in the egress policy. */
-export function compileMcpIntegrations(
-  grants: readonly IntegrationGrantSelection[],
-  registry: Map<string, Connector>,
-) {
-  return projectMcp(resolveConnections(grants, registry));
-}
-
 export function projectMcp(plan: ResolvedConnection[]) {
   const bundles = new Set<string>();
   const servers = [];

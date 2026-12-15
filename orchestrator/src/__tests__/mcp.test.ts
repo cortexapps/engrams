@@ -1,9 +1,7 @@
+import { policyFor, sessionFor, serversFor } from "./projections.ts";
 import { requestIdentity } from "../auth/execution.ts";
 import { expect, test } from "bun:test";
 import {
-  compileIntegrationPolicy,
-  compileSessionIntegrations,
-  compileMcpIntegrations,
   connectorStatus,
   connectorRegistry,
   parseConnector,
@@ -42,7 +40,7 @@ test("a write tool dominates the power label and operation order", async () => {
 
 test("public MCP gates grant no unrestricted host and carry no credentials", () => {
   const r = registry(base);
-  const p = compileIntegrationPolicy([grant], r);
+  const p = policyFor([grant], r);
   expect(p.gates).toEqual([
     {
       hosts: base.hosts,
@@ -56,7 +54,7 @@ test("public MCP gates grant no unrestricted host and carry no credentials", () 
   expect(p.network.allow_hosts).toEqual([]);
   expect(p.injects).toEqual([]);
   expect(connectorStatus(r.get("docs")!, new Set(), [])).toBe("connected");
-  expect(compileMcpIntegrations([grant], r).servers).toEqual([
+  expect(serversFor([grant], r).servers).toEqual([
     {
       name: "docs",
       transport: "http",
@@ -65,7 +63,7 @@ test("public MCP gates grant no unrestricted host and carry no credentials", () 
       writeTools: [],
     },
   ]);
-  expect(() => compileMcpIntegrations([grant, { ...grant, connectionId: "second" }], r)).toThrow();
+  expect(() => serversFor([grant, { ...grant, connectionId: "second" }], r)).toThrow();
 });
 
 test("an explicit CLI-backed power uses only the remote host's headers", () => {
@@ -87,7 +85,7 @@ test("an explicit CLI-backed power uses only the remote host's headers", () => {
   });
   for (const surface of ["cli", "mcp", "both"] as const) {
     const grants = [{ ...grant, surface }];
-    const p = compileIntegrationPolicy(grants, r);
+    const p = policyFor(grants, r);
     expect(p.injects).toEqual([]);
     expect(p.mcp_injects).toHaveLength(1);
     expect(p.mcp_injects?.[0]).toMatchObject({
@@ -95,9 +93,9 @@ test("an explicit CLI-backed power uses only the remote host's headers", () => {
       mcp_tool: "find",
       header_name: "X_MCP",
     });
-    expect(compileMcpIntegrations(grants, r).servers.length).toBe(surface === "cli" ? 0 : 1);
+    expect(serversFor(grants, r).servers.length).toBe(surface === "cli" ? 0 : 1);
   }
-  expect(() => compileIntegrationPolicy([grant, { ...grant, surface: "mcp" }], r)).toThrow();
+  expect(() => policyFor([grant, { ...grant, surface: "mcp" }], r)).toThrow();
 });
 
 test("local stdio has no network authority", () => {
@@ -106,10 +104,10 @@ test("local stdio has no network authority", () => {
     hosts: [],
     mcp: { transport: "stdio", command: "docs", binSource: "bundled" },
   });
-  const p = compileIntegrationPolicy([grant], r);
+  const p = policyFor([grant], r);
   expect(p.network.allow_hosts).toEqual([]);
   expect(p.gates).toBeUndefined();
-  expect(compileMcpIntegrations([grant], r).bundles).toEqual(["integrations-cli"]);
+  expect(serversFor([grant], r).bundles).toEqual(["integrations-cli"]);
 });
 
 test("invalid MCP definitions fail before compilation", () => {
@@ -140,7 +138,7 @@ test("extra authority stays out of native descriptors", async () => {
     ...base,
     operations: [...base.operations, { grants: ["docs:extra"], match: { mcpTool: "extra" } }],
   });
-  const { policy, mcp } = await compileSessionIntegrations(
+  const { policy, mcp } = await sessionFor(
     [
       { ...grant, visible: true },
       { ...grant, operation: "docs:extra", visible: false },
@@ -160,7 +158,7 @@ test("two named connections cannot silently share CLI settings", async () => {
   });
   const first = { ...grant, visible: true };
   await expect(
-    compileSessionIntegrations([first, { ...first, connectionId: "secondary" }], r, {}),
+    sessionFor([first, { ...first, connectionId: "secondary" }], r, {}),
   ).rejects.toThrow("same CLI");
 });
 
@@ -176,9 +174,9 @@ test("native authorization never emits a public gate or a provider token", async
       authorization: { issuer: "https://issuer.example.test", scopes: ["read"] },
     },
   });
-  expect(() => compileIntegrationPolicy([grant], r)).toThrow("Connect");
+  expect(() => policyFor([grant], r)).toThrow("Connect");
   const inputs = [{ ...grant, visible: true, credentialScope: "user" as const }];
-  const result = await compileSessionIntegrations(inputs, r, {}, async (item) => {
+  const result = await sessionFor(inputs, r, {}, async (item) => {
     expect(item.credentialScope).toBe("user");
     return binding("version-1", "user");
   });
@@ -210,7 +208,7 @@ test("one connection cannot mix owners across MCP powers", async () => {
     },
   });
   await expect(
-    compileSessionIntegrations(
+    sessionFor(
       [
         { ...grant, visible: true, credentialScope: "user" as const },
         { ...grant, visible: false, credentialScope: "org" as const },
@@ -231,7 +229,7 @@ test("a saved OAuth target can await review without granting any tools", () => {
     },
     operations: [],
   });
-  expect(() => compileIntegrationPolicy([grant], r)).toThrow();
+  expect(() => policyFor([grant], r)).toThrow();
   expect(() => registry({ ...base, operations: [] })).toThrow();
 });
 
@@ -240,9 +238,9 @@ test("built-in tools stay on their endpoint and respect the connection surface",
   for (const surface of ["cli", "mcp", "both"] as const) {
     const linear = [{ ...grant, provider: "linear", operation: "issues:read", surface }];
     if (surface !== "cli") {
-      expect(() => compileIntegrationPolicy(linear, registry)).toThrow("Connect");
+      expect(() => policyFor(linear, registry)).toThrow("Connect");
     }
-    const policy = compileIntegrationPolicy(linear, registry, {
+    const policy = policyFor(linear, registry, {
       bindings: new Map([[grant.connectionId, binding("revision")]]),
     });
     expect(policy.injects.length > 0).toBe(surface !== "mcp");
@@ -278,14 +276,14 @@ test("only connection-scoped MCP authentication supports named HTTP accounts", a
   const first = { ...grant, visible: true };
   const second = { ...first, connectionId: "second" };
   for (const item of [first, second]) {
-    const { policy } = await compileSessionIntegrations([item], r, {}, async ({ connectionId }) =>
+    const { policy } = await sessionFor([item], r, {}, async ({ connectionId }) =>
       binding(connectionId),
     );
     expect(policy.mcp_injects?.[0]?.mint_source).toMatchObject({
       oauth_binding: { revision: item.connectionId },
     });
   }
-  await expect(compileSessionIntegrations([first, second], r, {})).rejects.toThrow(
+  await expect(sessionFor([first, second], r, {})).rejects.toThrow(
     "Duplicate MCP server",
   );
 });
@@ -341,7 +339,7 @@ test("persisted native grants reject incompatible credentials and unsupported re
     base,
     { ...base, credential: { source: "inject", injects: [{ header: "X-Key", secretRef: "KEY" }] } },
   ]) {
-    expect(() => compileIntegrationPolicy([saved], registry(changed))).toThrow(
+    expect(() => policyFor([saved], registry(changed))).toThrow(
       "authentication changed",
     );
   }
@@ -359,4 +357,9 @@ test("only interactive members can use personal consent", () => {
     expect(requestIdentity(headers, "member", false)).toEqual({ kind: "unattended" });
   }
   expect(requestIdentity(new Headers(), "service", true)).toEqual({ kind: "unattended" });
+});
+
+test("MCP server names cannot overlap the qualified tool delimiter", () => {
+  expect(() => registry({ ...base, provider: "docs_" })).toThrow("Reserved MCP");
+  expect(() => registry({ ...base, provider: "docs_api" })).not.toThrow();
 });

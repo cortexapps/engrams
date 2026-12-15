@@ -1,10 +1,11 @@
+import { mcpEnabled } from "../integrations/selection.ts";
+import { matchesTarget } from "../integrations/authorization.ts";
 import { projectMcp } from "../connectors/harness.ts";
 import { abilityFor } from "../authz/ability.ts";
 import type { ProfileIntegrationGrant } from "../db/schema.ts";
 import { makeProfileStore } from "../db/profiles.ts";
-import { resolveIntegrationGrants } from "../integrations/grants.ts";
-import { resolveConnections } from "../connectors/resolve.ts";
-import { resolveBinding } from "../integrations/authorization.ts";
+import { assessIntegrations } from "../integrations/launch.ts";
+import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import { log } from "../log.ts";
 import { z } from "zod";
 import { createHash } from "node:crypto";
@@ -29,7 +30,7 @@ import {
   previewDestination,
 } from "../integrations/mcp-destination.ts";
 import { integrationBinding as binding, integrationConsent as consent } from "../db/schema.ts";
-import { credential, revoke, replaceAccount } from "../integrations/mcp-accounts.ts";
+import { credential, disconnectAccount, replaceAccount } from "../integrations/mcp-accounts.ts";
 import { authorizationTarget, bindingKey } from "../integrations/authorization.ts";
 import { requireAdmin } from "./guard.ts";
 
@@ -77,7 +78,7 @@ app.post("/api/v1/mcp/metadata", async (c) => {
   if (c.req.header("Origin") !== base) throw new HTTPException(403);
   await browser(c.req.raw.headers);
   await requireAdmin(c.req.raw.headers);
-  if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new HTTPException(404);
+  if (!mcpEnabled()) throw new HTTPException(404);
   const url = z.string().max(4096).url().refine((value) => {
     const u = URL.parse(value);
     return u?.protocol === "https:" && !u.username && !u.password && !u.port && !u.hash;
@@ -98,7 +99,7 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
     throw new HTTPException(403);
   const profile = await makeProfileStore().getActive(c.req.param("profile"));
   if (!profile || (profile.programmaticOnly && user.role !== "admin")) throw new HTTPException(404);
-  return c.json(await previewAccess(profile.integrationGrants, execution, c.req.query("execution") === "automation"));
+  return c.json(await previewAccess(profile.integrationGrants, execution, c.req.query("execution") === "automation", profile));
 });
 
 const draftGrants = z.array(z.object({
@@ -122,39 +123,28 @@ async function previewAccess(
   input: ProfileIntegrationGrant[],
   execution: Awaited<ReturnType<typeof browser>>["execution"],
   unattended: boolean,
+  profile?: Pick<import("../db/profiles.ts").ProfileRow, "network" | "secrets">,
 ) {
-  const grants = await resolveIntegrationGrants(
-    input,
-    makeIntegrationConnectionStore(),
+  const member = execution.kind === "interactive" && !unattended ? execution.memberId : undefined;
+  const { plan, unavailable, omittedIds, projection, activeResolvedGrants } = await assessIntegrations(
+    { integrationGrants: input, network: profile?.network ?? { default: "deny", allowHosts: [], allowHostPatterns: [] }, secrets: profile?.secrets ?? [] },
+    {
+      connections: makeIntegrationConnectionStore(),
+      connectors: makeConnectorStore(getDb()),
+      oauthSubject: member ? { id: member } : undefined,
+      listUserConnectorCredentials: async () => member ? (await oauthCredential.listCredentials({
+        subject: { kind: OauthSubjectKind.USER_CONNECTOR, id: member },
+      })).credentials : [],
+    },
+    { execution, programmatic: unattended },
   );
-  const registry = await loadRegistry(makeConnectorStore(getDb()));
-  const plan = resolveConnections(
-    grants.map(({ grant, connection }) => ({
-      ...grant,
-      provider: connection.provider,
-      settings: connectionSettings(connection),
-    })),
-    registry,
-  );
-  const names = new Map(grants.map(({connection}) => [connection.id, connection.displayName]));
-
-  const results = await Promise.all(
-    plan.map(async (item) => {
+  const names = new Map(activeResolvedGrants.map(({connection}) => [connection.id, connection.displayName]));
+  return plan.map((item) => {
       const { connector, native, legacy } = item;
       const personal = item.credentialScope === "user";
       const server = projectMcp([item]).servers[0];
-      let method;
-      let connected = true;
-      if (native) {
-        try {
-          const account = await resolveBinding(item, unattended ? { kind: "unattended" } : execution);
-          method = account.method;
-          connected =
-            (await credential(connector.provider, account.revision))?.status === "connected";
-        } catch {
-          connected = false;
-        }
-      }
+      const method = projection.bindings.get(item.connectionId)?.method;
+      const connected = !unavailable.has(item.connectionId) && !omittedIds.has(item.connectionId);
       return {
         id: item.connectionId,
         provider: connector.provider,
@@ -168,10 +158,9 @@ async function previewAccess(
         native,
         legacy,
         connected,
+        blocker: unavailable.get(item.connectionId)?.reason,
       };
-    }),
-  );
-  return results;
+    });
 }
 
 app.get("/api/v1/mcp/client/:hash", (c) => {
@@ -207,9 +196,7 @@ app.get("/api/v1/mcp/accounts/:id/:scope", async (c) => {
     revoking: row?.status === "revoking",
     connected:
       row?.status === "active" &&
-      row.targetHash === account.fingerprint &&
-      row.issuer === account.auth.issuer &&
-      account.auth.scopes.every((scope) => row.scopes.includes(scope)) &&
+      matchesTarget(row, account) &&
       (await credential(account.provider, row.revision))?.status === "connected",
     ...(scope === "org" && account.auth.clientId
       ? { redirectUri: urls(account.fingerprint).redirectUri }
@@ -227,7 +214,7 @@ const machineInput = clientAuthentication.extend({
 app.get("/api/v1/mcp/accounts/:id/org/methods", async (c) => {
   await browser(c.req.raw.headers);
   await requireAdmin(c.req.raw.headers);
-  if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new HTTPException(404);
+  if (!mcpEnabled()) throw new HTTPException(404);
   const account = await target(c.req.param("id"));
   const { metadata: meta, destination, hash } = await previewDestination(account);
   const prior = await approvedDestination(account.fingerprint);
@@ -259,13 +246,13 @@ app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
     const connection = await makeIntegrationConnectionStore().get(id);
     if (!row || !connection) throw new HTTPException(404);
     if (row.status === "active" && !(await store.revoke(key, row))) throw new HTTPException(409);
-    if (row.status !== "pending") await revoke(connection.provider, row.revision);
+    if (row.status !== "pending") await disconnectAccount(connection.provider, row.revision, store);
     // A cleanup worker can finish the same disconnect concurrently.
     if (!(await store.release(key, row)) && (await store.read(key))) throw new HTTPException(409);
     log.info({ caller: session.user.id, connectionId: id, scope }, "MCP account disconnected");
     return c.json({ ok: true });
   }
-  if (process.env.ENGRAM_MCP_ENABLED !== "1") throw new HTTPException(404);
+  if (!mcpEnabled()) throw new HTTPException(404);
   const { provider, endpoint, auth, fingerprint } = await target(id);
   if (action === "approve") {
     if (scope !== "org") throw new HTTPException(403);

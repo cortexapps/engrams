@@ -1,3 +1,4 @@
+import { policyFor as compileConnectionPolicy } from "./projections.ts";
 /**
  * ADR 0056 (B′): connector parsing + the capability→IntegrationPolicy compile.
  *
@@ -15,7 +16,6 @@ import {
   parseCapability,
   grantsCapability,
   isGraphqlMatch,
-  compileIntegrationPolicy as compileConnectionPolicy,
   compileCliIntegrations,
   INTEGRATIONS_CLI_BUNDLE,
   policyHasContent,

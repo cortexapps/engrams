@@ -13,7 +13,7 @@
  * Injectable deps (getSession, store, images) for tests.
  */
 
-import { resolveConnections } from "../connectors/resolve.ts";
+import { selectConnections, mcpEnabled, requireAvailable } from "../integrations/selection.ts";
 import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -48,8 +48,6 @@ import {
   grantsCapability,
   loadRegistry,
   type Connector,
-  connectionSettings,
-  type IntegrationGrantSelection,
   type CustomConnectorSource,
 } from "../connectors/registry.ts";
 import { makeConnectorStore } from "../db/connectors.ts";
@@ -411,6 +409,7 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
     resolved: ResolvedIntegrationGrant[],
     registry: Map<string, Connector>,
     builtInToolCapabilities: Set<string>,
+    programmaticOnly: boolean,
   ): void {
     // Profile save validates grant SHAPE only. Connection STATE (enabled,
     // endpoint membership) is enforced at session-create — editing a
@@ -436,25 +435,18 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       }
     }
 
-    try {
-      const selections: IntegrationGrantSelection[] = resolved.map(({ grant, connection }) => ({
-        ...grant,
-        provider: connection.provider,
-        settings: connectionSettings(connection),
-      }));
-      const originals = new Map(selections.map((selection, i) => [selection, resolved[i]!.grant]));
-      for (const connection of resolveConnections(selections, registry)) {
-        for (const power of connection.powers) {
-          if (!power.authority) continue;
-          const grant = originals.get(power.grant)!;
-          if (!grant.authority && process.env.ENGRAM_MCP_ENABLED !== "1")
-            throw new Error("MCP is unavailable");
-          grant.authority = power.authority;
-          grant.surface = connection.surface;
-        }
+    for (const connection of selectConnections(resolved, registry)) {
+      if (programmaticOnly && connection.native && connection.credentialScope === "user")
+        throw new ConnectError("Programmatic profiles require an organization MCP account", Code.InvalidArgument);
+      const authorities = new Map(connection.powers.map(p => [p.grant.operation, p.authority]));
+      for (const { grant } of resolved) {
+        if (grant.connectionId !== connection.connectionId) continue;
+        const authority = authorities.get(grant.operation);
+        if (!authority) continue;
+        if (!grant.authority) requireAvailable(connection);
+        grant.authority = authority;
+        grant.surface = connection.surface;
       }
-    } catch(error) {
-      throw new ConnectError(error instanceof Error?error.message:"Invalid integration surface",Code.InvalidArgument);
     }
   }
 
@@ -473,9 +465,8 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       const prior = previous.find(g=>g.connectionId===grant.connectionId)?.surface;
       const surface = grant.surface || prior;
       if (surface !== undefined && surface !== "cli" && surface !== "mcp" && surface !== "both") throw new ConnectError("Invalid integration surface",Code.InvalidArgument);
-      if (surface && surface !== prior && process.env.ENGRAM_MCP_ENABLED !== "1") throw new ConnectError("MCP is unavailable",Code.FailedPrecondition);
-      const scope = (grant.credentialScope || previous.find(g=>g.connectionId===grant.connectionId)?.credentialScope || "").trim();
-      if(existing?.authority && (scope||"org")!==(existing.credentialScope??"org") && process.env.ENGRAM_MCP_ENABLED!=="1")
+      const scope = (grant.credentialScope ?? "").trim();
+      if(existing?.authority && (scope||"org")!==(existing.credentialScope??"org") && !mcpEnabled())
         throw new ConnectError("MCP is unavailable",Code.FailedPrecondition);
       if (scope !== "" && scope !== "org" && scope !== "user") {
         throw new ConnectError(
@@ -543,6 +534,7 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
         resolvedGrants,
         await loadRegistry(connectors),
         toolCapabilities(),
+        req.programmaticOnly ?? false,
       );
       const network = normalizeNetwork(req.network);
       const secrets = normalizeSecrets(req.secrets ?? []);
@@ -581,12 +573,14 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       const effort = catalogOptionId(req.effort);
       const harness = await assertHarnessValid(catalogOptionId(req.harness), modelRouter, model, effort);
       await assertSkillsValid(req.skills ?? []);
-      const integrationGrants = normalizeIntegrationGrants(req.integrationGrants ?? [], (await store.get(req.id))?.integrationGrants);
+      const previous = await store.get(req.id);
+      const integrationGrants = normalizeIntegrationGrants(req.integrationGrants ?? [], previous?.integrationGrants);
       const resolvedGrants = await resolveIntegrationGrants(integrationGrants, connections);
       assertResolvedGrantsValid(
         resolvedGrants,
         await loadRegistry(connectors),
         toolCapabilities(),
+        req.programmaticOnly ?? previous?.programmaticOnly ?? false,
       );
       const network = normalizeNetwork(req.network);
       const secrets = normalizeSecrets(req.secrets ?? []);

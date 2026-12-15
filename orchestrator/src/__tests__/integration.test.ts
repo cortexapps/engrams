@@ -130,7 +130,8 @@ function fakeStore(seed: ConnectorRow[] = []): { store: ConnectorStore; rec: Rec
     async get(provider) {
       return rows.get(provider) ?? null;
     },
-    async upsert(provider, config) {
+    async upsert(provider, config, expected) {
+      if (expected === undefined && rows.has(provider)) return null;
       rec.upserts.push({ provider, config });
       const row: ConnectorRow = {
         provider,
@@ -885,6 +886,7 @@ describe("IntegrationService (native)", () => {
       const r = await s.client.upsertConnector({ configJson: CUSTOM });
       expect(rec.upserts).toHaveLength(1);
       expect(rec.upserts[0]!.provider).toBe("customco");
+      await expectErr(s.client.upsertConnector({configJson:CUSTOM}),Code.AlreadyExists);
       expect(r.connector?.provider).toBe("customco");
       expect(r.connector?.builtin).toBe(false);
       expect((await connections.getDefault("customco"))?.id).toBe("default-customco");
@@ -1757,7 +1759,7 @@ test("MCP discovery requires an admin and never sends stored secrets to a draft"
             calls++;
             expect(req.host).toBe("docs.example.test");
             expect(req.credential?.injects?.[0]).toMatchObject({ secretRef: "", draftSecret: "sample" });
-            if (calls === 2) throw new ConnectError("MCP access denied", Code.FailedPrecondition);
+            if (calls === 2) throw new ConnectError("sensitive upstream message", Code.PermissionDenied);
             if (calls === 3) throw new ConnectError("private upstream message", Code.Internal);
             return create(DiscoverMcpToolsResponseSchema, {
               tools: [{ name: "find", readOnlyHint: true, inputSchemaJson: '{"type":"object"}' }],

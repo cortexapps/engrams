@@ -332,6 +332,33 @@ describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", ()
     }
   });
 
+  test("child sessions keep both discovery surfaces after a connector edit", async () => {
+    const previous = process.env.ENGRAM_MCP_ENABLED;
+    process.env.ENGRAM_MCP_ENABLED = "1";
+    try {
+      const current = userScopedProfile();
+      current.integrationGrants[0]!.surface = "both";
+      const connector = {...acmeConnector,
+        cli: { bins: ["acme"], doc: "CLI usage" },
+        mcp: { transport:"http", endpoint:"/mcp", doc:"Remote usage" },
+        operations:[...acmeConnector.operations,{grants:["issues:write"],match:{mcpTool:"create"}}],
+      };
+      const sources = userDeps([{provider:"acme",status:"connected"}]);
+      const parent = await compileSessionCreateInput(current, {
+        ...sources, connectors:{list:async()=>[{provider:"acme",config:connector}]},
+      });
+      const snapshot = buildLaunchPolicy(current,parent);
+      const child = await compileSessionCreateInput(current, sources, {snapshot});
+      expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toBe(parent.harnessEnv?.ENGRAM_MCP_SERVERS);
+      expect(JSON.parse(child.harnessEnv!.ENGRAM_CLI_INTEGRATIONS)[0]).toMatchObject({
+        mcpServer:"acme", mcpDoc:"Remote usage",
+      });
+    } finally {
+      if(previous === undefined) delete process.env.ENGRAM_MCP_ENABLED;
+      else process.env.ENGRAM_MCP_ENABLED = previous;
+    }
+  });
+
   test("freeze the generated MCP descriptor without guest credentials or trigger overrides", async () => {
     const old = process.env.ENGRAM_MCP_ENABLED;
     process.env.ENGRAM_MCP_ENABLED = "1";

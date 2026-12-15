@@ -1,3 +1,4 @@
+import { policyFor } from "./projections.ts";
 /** The `federated` credential source of a connector: parse, settings, resolve, compile, status. */
 
 import { describe, expect, test } from "bun:test";
@@ -8,7 +9,6 @@ import { hostPatternsOverlap, matchersOverlap } from "../connectors/matchers.ts"
 import {
   buildProviderCatalog,
   buildRegistry,
-  compileIntegrationPolicy,
   connectorRegistry,
   connectorStatus,
   effectiveHosts,
@@ -374,7 +374,7 @@ describe("compile", () => {
   });
 
   test("a federated grant emits its header with the federated source and opens no allow-list host", () => {
-    const policy = compileIntegrationPolicy([grant("entra_graph", "conn-entra", SETTINGS)], buildRegistry([entra]));
+    const policy = policyFor([grant("entra_graph", "conn-entra", SETTINGS)], buildRegistry([entra]));
     expect(policy.injects).toEqual([
       {
         hosts: ["graph.microsoft.com"],
@@ -394,7 +394,7 @@ describe("compile", () => {
   });
 
   test("a connection whose exchange does not resolve gets no entry", () => {
-    const policy = compileIntegrationPolicy([grant("entra_graph", "conn-entra")], buildRegistry([entra]));
+    const policy = policyFor([grant("entra_graph", "conn-entra")], buildRegistry([entra]));
     expect(policy.injects).toEqual([]);
     expect(policy.network.allow_hosts).toEqual([]);
   });
@@ -413,7 +413,7 @@ describe("compile", () => {
 
   test("an entry of another connection that shares a request is refused", () => {
     expect(() =>
-      compileIntegrationPolicy(
+      policyFor(
         [grant("entra_graph", "conn-entra", SETTINGS), grant("graph_static", "conn-static")],
         buildRegistry([entra, other("/v1.0/users/*/manager")]),
       ),
@@ -428,7 +428,7 @@ describe("compile", () => {
   });
 
   test("an entry of another connection on other paths is accepted", () => {
-    const policy = compileIntegrationPolicy(
+    const policy = policyFor(
       [grant("entra_graph", "conn-entra", SETTINGS), grant("graph_static", "conn-static")],
       buildRegistry([entra, other("/v1.0/groups*")]),
     );

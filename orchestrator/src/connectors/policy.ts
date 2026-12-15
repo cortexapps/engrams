@@ -1,7 +1,7 @@
 import { ConnectError, Code } from "@connectrpc/connect";
 import { connectorExtension, type ExtensionGrant } from "./extensions.ts";
 import { isTool } from "./mcp.ts";
-import { resolveConnections, type ResolvedConnection } from "./resolve.ts";
+import { type ResolvedConnection } from "./resolve.ts";
 import { hostPatternsOverlap, matchersOverlap } from "./matchers.ts";
 import {
   isGraphqlMatch,
@@ -18,7 +18,7 @@ import {
   type IntegrationGrantSelection,
   resolveConnectorFederated,
 } from "./schema.ts";
-import { connectorRegistry } from "./registry.ts";
+
 
 /**
  * Compile structured connection grants → the per-session IntegrationPolicy.
@@ -35,14 +35,6 @@ import { connectorRegistry } from "./registry.ts";
  * rejected them; a clamp-drop here is the defensive belt). Exact-duplicate
  * entries are deduped.
  */
-export function compileIntegrationPolicy(
-  grants: readonly IntegrationGrantSelection[],
-  registry: Map<string, Connector> = connectorRegistry(),
-  inputs?: SessionPolicyInputs,
-): IntegrationPolicyJson {
-  return projectPolicy(resolveConnections(grants, registry), inputs);
-}
-
 export function projectPolicy(
   plan: ResolvedConnection[],
   inputs?: SessionPolicyInputs,

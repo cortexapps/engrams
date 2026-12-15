@@ -39,6 +39,17 @@ export function bindingKey(connectionId: string, personal: boolean, userId?: str
   };
 }
 
+export function matchesTarget(
+  row: { issuer: string; targetHash: string | null; scopes: string[] },
+  { auth, fingerprint }: ReturnType<typeof authorizationTarget>,
+) {
+  return (
+    row.issuer === auth.issuer &&
+    row.targetHash === fingerprint &&
+    auth.scopes.every((scope) => row.scopes.includes(scope))
+  );
+}
+
 export async function resolveBinding(
   connection: Pick<ResolvedConnection, "connectionId" | "connector" | "credentialScope" | "remote">,
   execution: ExecutionIdentity = { kind: "unattended" },
@@ -46,14 +57,9 @@ export async function resolveBinding(
 ) {
   const member = execution.kind === "interactive" ? execution.memberId : undefined;
   const key = bindingKey(connection.connectionId, connection.credentialScope === "user", member);
-  const { auth, fingerprint } = target(connection.connector, connection.remote);
+  const expected = target(connection.connector, connection.remote);
   const row = await (store ?? makeBindingStore()).active(key);
-  if (
-    !row ||
-    row.issuer !== auth.issuer ||
-    row.targetHash !== fingerprint ||
-    auth.scopes.some((s) => !row.scopes.includes(s))
-  ) {
+  if (!row || !matchesTarget(row, expected)) {
     throw new ConnectError(
       "Connect the selected MCP account before launch",
       Code.FailedPrecondition,

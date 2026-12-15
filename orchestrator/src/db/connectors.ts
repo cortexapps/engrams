@@ -32,7 +32,7 @@ export interface ConnectorStore {
   list(): Promise<ConnectorRow[]>;
   /** One admin-authored connector by provider, or null. */
   get(provider: string): Promise<ConnectorRow | null>;
-  /** Create or replace a custom connector (validated upstream). Returns the row. */
+  /** Create only unless the caller supplied the original definition for an edit. */
   upsert(provider: string, config: unknown, expected?: unknown): Promise<ConnectorRow | null>;
   /** Delete a custom connector; returns whether a row was removed (idempotent). */
   delete(provider: string): Promise<boolean>;
@@ -73,12 +73,9 @@ export function makeConnectorStore(db: ReturnType<typeof getDb> = getDb()): Conn
       const rows = await db
         .insert(connectorTable)
         .values({ provider, config })
-        .onConflictDoUpdate({
-          target: connectorTable.provider,
-          set: { config, updatedAt: new Date() },
-        })
+        .onConflictDoNothing({ target: connectorTable.provider })
         .returning();
-      return toRow(rows[0]!);
+      return rows[0] ? toRow(rows[0]) : null;
     },
     async delete(provider) {
       const rows = await db

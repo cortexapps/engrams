@@ -1,3 +1,4 @@
+import { policyFor } from "./projections.ts";
 /** The Google Cloud connector extension: stored config, operation policy, and its place in policy compile. */
 
 import { describe, expect, test } from "bun:test";
@@ -17,7 +18,6 @@ import {
 } from "../connectors/gcp-extension.ts";
 import {
   buildRegistry,
-  compileIntegrationPolicy,
   connectionSettings,
   connectorRegistry,
   grantsCapability,
@@ -97,7 +97,7 @@ function compile(
   resolved: readonly ResolvedIntegrationGrant[],
   registry: Map<string, Connector> = buildRegistry([gcpConnector()]),
 ): IntegrationPolicyJson {
-  return compileIntegrationPolicy(resolved.map(selection), registry);
+  return policyFor(resolved.map(selection), registry);
 }
 
 function extensionGrant({ grant: g, connection }: ResolvedIntegrationGrant): ExtensionGrant {
@@ -555,7 +555,7 @@ describe("the gcp connector and its place in policy compile", () => {
       },
       "acme",
     );
-    const policy = compileIntegrationPolicy(
+    const policy = policyFor(
       [{ connectionId: "acme-1", provider: "acme", operation: "widgets:read", resourceConstraints: [] }],
       buildRegistry([gcpConnector(), acme]),
     );
@@ -566,7 +566,7 @@ describe("the gcp connector and its place in policy compile", () => {
 
   test("a Google Cloud grant without its connection row cannot compile", () => {
     const { connection: _row, ...withoutRow } = selection(grant("compute.instances.get"));
-    expect(() => compileIntegrationPolicy([withoutRow], buildRegistry([gcpConnector()]))).toThrow(
+    expect(() => policyFor([withoutRow], buildRegistry([gcpConnector()]))).toThrow(
       /needs its connection to compile/,
     );
   });
@@ -604,11 +604,11 @@ describe("the gcp connector and its place in policy compile", () => {
       settings: {},
     };
     // Each compiles alone.
-    expect(compileIntegrationPolicy([customGrant], registry).injects).toHaveLength(1);
+    expect(policyFor([customGrant], registry).injects).toHaveLength(1);
     expect(compile([grant("compute.instances.get")], registry).injects).toHaveLength(1);
 
     expect(() =>
-      compileIntegrationPolicy([selection(grant("compute.instances.get")), customGrant], registry),
+      policyFor([selection(grant("compute.instances.get")), customGrant], registry),
     ).toThrow(/select different credentials for the same requests to compute\.googleapis\.com/);
   });
 
@@ -626,7 +626,7 @@ describe("the gcp connector and its place in policy compile", () => {
       },
       "compute_static",
     );
-    const policy = compileIntegrationPolicy(
+    const policy = policyFor(
       [
         selection(grant("compute.instances.get")),
         {

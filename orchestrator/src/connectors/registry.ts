@@ -103,11 +103,8 @@ export function grantsCapability(
 
 export * from "./schema.ts";
 export * from "./catalog.ts";
-export { compileIntegrationPolicy } from "./policy.ts";
-export { compileSessionIntegrations } from "./plan.ts";
 export {
   compileCliIntegrations,
-  compileMcpIntegrations,
   INTEGRATIONS_CLI_BUNDLE,
   type EnabledCli,
   type CliIntegrationPlan,
