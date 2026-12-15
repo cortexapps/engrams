@@ -1349,7 +1349,7 @@ pub async fn apply_rung1_rewind(
 /// `sandbox_id` are bound to the target (caller's responsibility).
 ///
 /// Apply the resolved plan, then transition to Active and emit StatusChanged.
-/// An explicit no-harness plan skips start_agent.
+/// Plain VMs without a policy skip registration.
 ///
 /// Failure modes are honest per ADR 0015 M2:
 /// - `start_agent` fails → session stays at `Created`, returns
@@ -1371,7 +1371,6 @@ pub(crate) async fn finish_resume_to_active(
     let id = session.id;
     match (plan, new_sandbox_id) {
         (HarnessPlan::None, _) => {}
-        #[cfg(feature = "harness")]
         (HarnessPlan::Spawn { agent, policy }, sandbox) => {
             if let Err(e) = state
                 .services

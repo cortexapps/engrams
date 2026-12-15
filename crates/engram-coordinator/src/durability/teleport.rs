@@ -1060,12 +1060,13 @@ mod steps {
         use crate::workload::resume::HarnessPlan;
         match (plan, epoch) {
             (HarnessPlan::None, _) => {}
-            #[cfg(feature = "harness")]
             (HarnessPlan::Spawn { agent, policy }, epoch) => {
                 let state = ctx.state;
                 let sandbox = row.dest_sandbox_id.expect("committed destination");
                 let host = state.host_registry.backend_for(row.dest_host_id).await?;
+                let expects_attach = !agent.argv.is_empty();
                 match host.start_agent(sandbox, agent, *policy, ctx.fence()).await {
+                    Ok(()) if !expects_attach => return finish_attach(ctx, row).await,
                     Ok(()) => {}
                     // The same classification ordinary resume uses: a guest
                     // that cannot spawn this harness today will not spawn it
