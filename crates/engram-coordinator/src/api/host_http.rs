@@ -1641,6 +1641,7 @@ pub async fn refresh_inject(
             } if !state.providers.integrations.has_local_provider(provider) => Some(connection_id),
             Source::Connection { .. }
             | Source::OauthConnector { .. }
+            | Source::OauthBinding { .. }
             | Source::OauthUser { .. } => None,
         }
     };

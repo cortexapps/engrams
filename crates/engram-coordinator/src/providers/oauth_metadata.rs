@@ -39,7 +39,7 @@ struct Server {
     scopes_supported: Vec<String>,
 }
 
-fn https(value: &str) -> Option<Url> {
+pub(super) fn https(value: &str) -> Option<Url> {
     if value.len() > 4096 {
         return None;
     }
@@ -54,7 +54,7 @@ fn https(value: &str) -> Option<Url> {
         .then_some(url)
 }
 
-async fn pinned(url: &Url) -> Option<Client> {
+pub(super) async fn pinned(url: &Url) -> Option<Client> {
     let host = url.domain()?;
     let addr = SystemResolver.resolve(host, 443).await.ok()?;
     engram_tls::client_builder()
@@ -67,13 +67,19 @@ async fn pinned(url: &Url) -> Option<Client> {
 }
 
 async fn document<T: serde::de::DeserializeOwned>(url: Url) -> Option<T> {
-    let mut response = pinned(&url)
+    let response = pinned(&url)
         .await?
         .get(url)
         .header("accept", "application/json")
         .send()
         .await
         .ok()?;
+    bounded(response).await
+}
+
+pub(super) async fn bounded<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Option<T> {
     if !response.status().is_success() {
         return None;
     }

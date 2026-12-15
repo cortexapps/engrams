@@ -251,10 +251,36 @@ pub(crate) fn register_policy(
 fn translate_policy(
     policy: engram_core::types::egress::SessionEgressPolicy,
 ) -> Result<engram_egress_proxy::SessionState, engram_egress_proxy::policy::ParseError> {
+    use engram_core::types::{CredentialMintSource, CredentialPurpose};
     use engram_egress_proxy::{
         policy::ParseError::InvalidGate, registry::GateEntry, HostList, RequestPolicy,
     };
     let gated = policy.requires_mcp_enforcement();
+    for entry in policy.injects.iter().chain(&policy.mcp_injects) {
+        if let Some(CredentialMintSource::OauthBinding {
+            endpoint,
+            provider,
+            revision,
+        }) = &entry.mint_source
+        {
+            let ([host], [path]) = (entry.allow_hosts.as_slice(), entry.path_globs.as_slice())
+            else {
+                return Err(InvalidGate);
+            };
+            if entry.mcp_tool.is_empty()
+                || !entry.allow_host_patterns.is_empty()
+                || provider.trim().is_empty()
+                || revision.trim().is_empty()
+                || *endpoint != format!("https://{host}{path}")
+                || !entry.header_name.eq_ignore_ascii_case("authorization")
+                || entry.header_template != "Bearer {}"
+                || entry.purpose != CredentialPurpose::api()
+                || entry.expires_at.is_none()
+            {
+                return Err(InvalidGate);
+            }
+        }
+    }
     if policy.injects.iter().any(|i| !i.mcp_tool.is_empty())
         || policy.mcp_injects.iter().any(|i| {
             i.mcp_tool.is_empty() || i.secret.is_empty() || i.header_name.trim().is_empty()
@@ -476,6 +502,43 @@ mod tests {
         ));
         assert!(state.registry.lookup(ip).is_some());
         assert_eq!(state.registry.live_count(), 1);
+    }
+
+    #[test]
+    fn binding_requires_a_lease_on_registration_and_replay() {
+        use engram_core::types::{CredentialMintSource, CredentialPurpose, EgressInjectEntry};
+        let state = state();
+        let ip = Ipv4Addr::new(10, 200, 0, 2);
+        let mut p = policy(SessionId::new(), ip);
+        p.mcp_injects.push(EgressInjectEntry {
+            secret: "placeholder".into(),
+            header_name: "Authorization".into(),
+            header_template: "Bearer {}".into(),
+            allow_hosts: vec!["example.com".into()],
+            allow_host_patterns: vec![],
+            methods: vec!["POST".into()],
+            path_globs: vec!["/mcp".into()],
+            graphql_operation: String::new(),
+            graphql_field: String::new(),
+            mint_source: Some(CredentialMintSource::OauthBinding {
+                provider: "docs".into(),
+                revision: "revision".into(),
+                endpoint: "https://example.com/mcp".into(),
+            }),
+            expires_at: None,
+            purpose: CredentialPurpose::api(),
+            mcp_tool: "read".into(),
+        });
+        assert!(register_policy(&state.registry, p.clone()).is_err());
+        assert!(matches!(
+            sync_policies(&state, vec![p.clone()]),
+            FromProxyd::Err(_)
+        ));
+        // A replayed expired lease can renew, but cannot serve a request.
+        p.mcp_injects[0].expires_at = Some(chrono::DateTime::UNIX_EPOCH);
+        assert!(translate_policy(p.clone()).unwrap().injects[0].credential_unavailable());
+        p.mcp_injects[0].path_globs = vec!["/other".into()];
+        assert!(translate_policy(p).is_err());
     }
 
     #[test]

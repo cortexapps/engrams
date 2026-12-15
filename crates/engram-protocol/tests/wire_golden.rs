@@ -672,6 +672,15 @@ fn nested_enum_variant_indices() {
 
     assert_golden("network_default_allow", &NetworkDefault::Allow);
     assert_golden("network_default_deny", &NetworkDefault::Deny);
+    assert_variant_index(
+        &CredentialMintSource::OauthBinding {
+            revision: "r".into(),
+            provider: "docs".into(),
+            endpoint: "https://example.test/mcp".into(),
+        },
+        4,
+        "CredentialMintSource::OauthBinding",
+    );
     assert_variant_index(&NetworkDefault::Allow, 0, "NetworkDefault::Allow");
     assert_variant_index(&NetworkDefault::Deny, 1, "NetworkDefault::Deny");
 
@@ -815,7 +824,7 @@ fn wire_version_pinned() {
     // golden is ADDED.
     // 40 -> 41: MCP matchers, separate MCP injects and credential-free gates.
     assert_eq!(
-        WIRE_VERSION, 41,
+        WIRE_VERSION, 42,
         "WIRE_VERSION changed — confirm payload goldens were regenerated too"
     );
 }

@@ -181,7 +181,8 @@ use serde::{Deserialize, Serialize};
 // v40: `EgressInjectEntry` gains the trailing `purpose`, for the git host
 // credential the egress proxy injects. Lockstep coordinator and host roll.
 // v41: MCP matchers, separate MCP injects and credential-free gates.
-pub const WIRE_VERSION: u32 = 41;
+// v42 adds resource-bound OAuth renewal with hard expiry.
+pub const WIRE_VERSION: u32 = 42;
 
 /// Whether a host-agent build can adopt the microVMs the previous build left
 /// running (ADR 0126). Two builds with the same number can reattach each
