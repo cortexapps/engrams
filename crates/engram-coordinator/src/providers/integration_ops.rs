@@ -13,6 +13,8 @@
 
 mod discovery;
 pub(crate) use discovery::discover;
+#[cfg(test)]
+pub(super) use discovery::list_tools;
 use std::collections::HashMap;
 use std::time::Duration;
 

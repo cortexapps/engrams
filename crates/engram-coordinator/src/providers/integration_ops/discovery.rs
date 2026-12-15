@@ -200,6 +200,14 @@ async fn run(
             }
         }
     }
+    list_tools(http, base, needles).await
+}
+
+pub(in crate::providers) async fn list_tools(
+    http: Client,
+    base: reqwest::Request,
+    needles: Vec<String>,
+) -> Option<app::DiscoverMcpToolsResponse> {
     let mut client = Discovery {
         http,
         base,

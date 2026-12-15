@@ -54,8 +54,15 @@ pub(super) fn https(value: &str) -> Option<Url> {
         .then_some(url)
 }
 
+#[cfg(test)]
+mod machine_fixture;
+
 pub(super) async fn pinned(url: &Url) -> Option<Client> {
     let host = url.domain()?;
+    #[cfg(test)]
+    if host == machine_fixture::HOST {
+        return machine_fixture::CLIENT.try_with(Clone::clone).ok();
+    }
     let addr = SystemResolver.resolve(host, 443).await.ok()?;
     engram_tls::client_builder()
         .no_proxy()

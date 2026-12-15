@@ -103,6 +103,8 @@ tempfile = "3"
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+rcgen.workspace = true
+tokio-rustls.workspace = true
 tar.workspace = true
 flate2.workspace = true
 engram-host-agent.workspace = true
