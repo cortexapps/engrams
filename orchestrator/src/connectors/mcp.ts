@@ -80,7 +80,7 @@ export function checkFacet(connector: Connector) {
     if (setting.env) key.parse(setting.env);
   }
   for (const name of Object.keys(cli?.dummyEnv ?? {})) key.parse(name);
-  if (provider === "engrams" || provider.includes("__"))
+  if (provider === "engrams" || provider.includes("__") || provider.endsWith("_"))
     throw new Error("Reserved MCP server name");
   if (tools.some((op) => op.asset && isTool(op.match) && op.match.mcpTool.includes("*")))
     throw new Error("An MCP asset needs an exact tool name");
