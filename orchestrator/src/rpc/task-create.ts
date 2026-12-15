@@ -18,9 +18,8 @@ import {restoreIntegrations} from "../integrations/snapshot.ts";
  * policy.
  */
 
-import {resolveOperations} from "../connectors/mcp.ts";
-import {projectSession,accountRequirements} from "../connectors/plan.ts";
-import { resolveBinding } from "../integrations/authorization.ts";
+import { planIntegrations, type IntegrationOptions } from "../integrations/launch.ts";
+import type { ExecutionIdentity } from "../auth/execution.ts";
 import { resolveIntegrationHost } from "../integrations/run-op.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import { and, eq, isNull } from "drizzle-orm";
@@ -49,16 +48,10 @@ import {
 import * as schema from "../db/schema.ts";
 import {
   policyHasContent,
-  loadRegistry,
-  connectionSettings,
-  resolveConnectorFederated,
   storedSettingsOf,
-  type Connector,
   type CustomConnectorSource,
   type IntegrationSecretJson,
 } from "../connectors/registry.ts";
-import { connectorExtension } from "../connectors/extensions.ts";
-import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import { compileToolManifest } from "../tools/manifest.ts";
 import { tools as productionTools, type ToolRegistry } from "../tools/registry.ts";
 import { systemPromptForTaskType } from "../prompts/base.ts";
@@ -70,18 +63,9 @@ import {
 } from "../control-plane/client.ts";
 import {
   makeIntegrationConnectionStore,
-  type IntegrationConnectionRow,
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
-import {
-  defaultConnectionGrants,
-  grantsToCapabilities,
-  integrationSnapshotHash,
-  extensionGrants,
-  resolveIntegrationGrants,
-  snapshotConnection,
-  withConnectionMemo,
-} from "../integrations/grants.ts";
+import { integrationSnapshotHash } from "../integrations/grants.ts";
 import { makeModelRouterStore, type ModelRouterStore } from "../db/model-routers.ts";
 import {
   getModelRouterDefinition,
@@ -232,7 +216,7 @@ export interface SessionCompileDeps {
   modelRouters?: ModelRouterStore;
 }
 
-export interface SessionCompileOpts {
+export interface SessionCompileOpts extends IntegrationOptions {
   prompt?: string;
   /** Orchestrator task context used to select prompt and tool surfaces. This
    *  value is not sent to the sandbox. */
@@ -245,26 +229,6 @@ export interface SessionCompileOpts {
   /** ADR 0107: session mode riding the initial prompt (e.g. "plan").
    *  Validated against the selected harness's declared modes. */
   harnessMode?: string;
-  /** Per-session integration grants layered on top of the profile. These may
-   *  affect the bound capabilities and integration policy, but never the tool
-   *  manifest (for example, a scoped clone credential). */
-  extraCapabilities?: readonly string[];
-  /** Replace every profile/per-session capability with this exact set. */
-  capabilityOverride?: readonly string[];
-  /** Replace the profile's network policy for this session. */
-  networkOverride?: ProfileNetwork;
-  /** Exclude profile-defined secrets and harness env from this session. */
-  dropProfileSecretsAndEnv?: boolean;
-  /** The task type ("chat" = human/interactive; anything else = programmatic,
-   *  e.g. "slack_thread"). Drives the strict-by-run-type credential pick (ADR
-   *  0063 B4): human → the harness's `user_env` (per-user token); programmatic →
-   *  its `org_env` (org secret, resolved host-side). Default "chat". */
-  /** The creator is a service-account principal (an ADR 0086 API key — e.g. a
-   *  `ci-<repo>` CI key). Picks the PROGRAMMATIC credential (`org_env`): a
-   *  service account has no per-user harness token. Human-owned tasks get the
-   *  owner's token regardless of surface (chat UI, Slack, …). */
-  programmatic?: boolean;
-  interactiveMember?: boolean;
   /** ADR 0063 B2: per-session override of the profile's default harness / model /
    *  effort. Unset = use the profile's default. */
   harness?: string;
@@ -305,125 +269,6 @@ export function droppedIntegrationsPrompt(names: readonly string[]): string {
     `If the task needs ${list}, tell the person to connect their personal credential under ` +
     `Settings → Credentials in engrams, then start a new session.`
   );
-}
-
-async function resolveLaunchIntegrations(profile:ProfileRow,deps:SessionCompileDeps,opts:SessionCompileOpts) {
-  const isHuman=isHumanPrincipal(opts);
-  const registry = await loadRegistry(deps.connectors);
-  // One memo per create: every grant-resolution step below reuses the rows the
-  // first step fetched, so a create resolves each connection id exactly once.
-  const connections = withConnectionMemo(deps.connections);
-  const overrideGrants = await defaultConnectionGrants(
-    opts.capabilityOverride ?? opts.extraCapabilities ?? [],
-    connections,
-  );
-  const overrides=overrideGrants.map(grant=>{
-    const original=profile.integrationGrants.find(g=>g.connectionId===grant.connectionId && g.operation===grant.operation);
-    const connection=original??profile.integrationGrants.find(g=>g.connectionId===grant.connectionId);
-    if(!connection)return grant;
-    // Legacy overrides select organization powers. Native accounts must retain their owner.
-    if(opts.capabilityOverride!==undefined && !connection.authority && (!connection.surface || connection.surface==="cli"))return grant;
-    return {...grant, ...(connection.surface?{surface:connection.surface}:{}),
-      ...(connection.credentialScope?{credentialScope:connection.credentialScope}:{}),
-      ...(original?.authority?{authority:original.authority}:{})};
-  });
-  const effectiveGrants=opts.capabilityOverride!==undefined?overrides:[...profile.integrationGrants,...overrides];
-  const resolvedEffectiveGrants = await resolveIntegrationGrants(effectiveGrants, connections);
-  const disabledConnection = resolvedEffectiveGrants.find(({ connection }) => !connection.enabled);
-  if (disabledConnection) {
-    throw new ConnectError(
-      `integration connection "${disabledConnection.connection.alias}" is disabled`,
-      Code.FailedPrecondition,
-    );
-  }
-  const profileGrants=new Set(profile.integrationGrants);
-  const visible=(grant:typeof effectiveGrants[number])=>opts.capabilityOverride!==undefined || profileGrants.has(grant);
-  const plan=resolveOperations(resolvedEffectiveGrants.map(({grant,connection})=>({
-    ...grant,visible:visible(grant),provider:connection.provider,connection,settings:connectionSettings(connection),
-  })),registry);
-  const accounts=accountRequirements(plan);
-  const userScopedGrants=isHuman?resolvedEffectiveGrants.filter(({grant})=>
-    grant.credentialScope==="user" && accounts.get(grant.connectionId)?.legacy):[];
-  const unavailableUserProviders = new Set<string>();
-  const unavailableGrants = new Set<(typeof userScopedGrants)[number]>();
-  if (userScopedGrants.length > 0) {
-    const rows = (await deps.listUserConnectorCredentials?.()) ?? [];
-    const connected = new Set(
-      rows.filter((row) => row.status === "connected").map((row) => row.provider),
-    );
-    for (const item of userScopedGrants) {
-      const { grant, connection } = item;
-      if (connected.has(connection.provider)) continue;
-      if (accounts.get(grant.connectionId)?.native) {
-        throw new ConnectError("Connect your CLI account to use both surfaces", Code.FailedPrecondition);
-      }
-      unavailableGrants.add(item);
-      unavailableUserProviders.add(connection.provider);
-    }
-  }
-  const activeResolvedGrants = resolvedEffectiveGrants.filter(item => !unavailableGrants.has(item));
-  // Only the web start screen shows the drop. A Slack, automation, or CLI
-  // launch has no such screen, so the session itself must know which
-  // integrations are off and why, or it reports them as "not connected" and
-  // sends the person to the org connection, which is healthy.
-  const droppedIntegrations = [...unavailableUserProviders].map(
-    (provider) => registry.get(provider)?.display.name ?? provider,
-  );
-  if (droppedIntegrations.length > 0) {
-    log.info(
-      { providers: [...unavailableUserProviders] },
-      "task-create: user-scoped integrations disabled (no connected personal credential)",
-    );
-  }
-  const capabilities = grantsToCapabilities(activeResolvedGrants);
-  const surfacedCapabilities = grantsToCapabilities(activeResolvedGrants.filter(({grant}) => visible(grant)));
-  const disabledIds=new Set([...unavailableGrants].map(({grant})=>grant.connectionId));
-  const {cli:cliPlan,mcp:mcpPlan,bindings,policy}=await projectSession(
-    plan.filter(({grant})=>!disabledIds.has(grant.connectionId)),
-    registry,
-    {
-      network: opts.networkOverride ?? profile.network,
-      secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
-      ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
-    },
-    item=>resolveBinding(item, isHuman && opts.interactiveMember ? deps.oauthSubject?.id : undefined),
-  );
-  if ((mcpPlan.servers.length || policy.gates?.length || policy.mcp_injects?.length || policy.observes.some(o=>o.mcp_tool || o.success_no_mcp_error)) && process.env.ENGRAM_MCP_ENABLED !== "1")
-    throw new Error("MCP is unavailable");
-  const activeExtensions = extensionGrants(activeResolvedGrants);
-  // The CLIs of connector `cli` facets, then the CLIs of extensions.
-  const enabledCli = [
-    ...cliPlan.enabled,
-    ...activeExtensions.map(({ provider, extension }) => ({
-      provider,
-      displayName: extension.cli.displayName,
-      bins: [...extension.cli.bins],
-      doc: extension.cli.doc,
-    })),
-  ];
-  const integrationEnv:Record<string,string>={...cliPlan.dummyEnv,...cliPlan.settingsEnv};
-  if (enabledCli.length) integrationEnv.ENGRAM_CLI_INTEGRATIONS=JSON.stringify(enabledCli);
-  for (const {extension} of activeExtensions) Object.assign(integrationEnv,extension.guestEnv);
-  const bundles=[...cliPlan.bundles,...mcpPlan.bundles,...activeExtensions.flatMap(({extension})=>[...extension.guestBundles])];
-  return {policy, integrationEnv, bundles, capabilities,surfacedCapabilities,droppedIntegrations,
-    mcpServersJson:mcpPlan.servers.length?JSON.stringify(mcpPlan.servers):undefined,
-
-    // The snapshot records the authority the session ACTUALLY holds — a
-    // dropped user-scoped integration leaves no grant behind.
-    integrationGrants: activeResolvedGrants.map(({ grant }) => grant),
-    integrationConnections: [
-      ...new Map(
-        activeResolvedGrants.map(({ connection }) => [
-          connection.id,
-          {
-            ...snapshotConnection(connection, launchFederated(registry, connection)),
-            ...(mcpPlan.powers.has(connection.id) ? { mcpPowers: mcpPlan.powers.get(connection.id) } : {}),
-            ...(bindings.has(connection.id) ? { mcpBinding: bindings.get(connection.id) } : {}),
-          },
-        ]),
-      ).values(),
-    ],
-  };
 }
 
 /**
@@ -603,11 +448,12 @@ export async function compileSessionCreateInput(
       for (const [k, v] of Object.entries(await deps.resolveAllUserTokens())) harness[k] = v;
     }
   }
-  const integrations=opts.snapshot
-    ? await restoreIntegrations(opts.snapshot,deps)
-    : await resolveLaunchIntegrations(profile,deps,opts);
-  const {integrationEnv,policy,capabilities,surfacedCapabilities,droppedIntegrations}=integrations;
-  Object.assign(harness,integrationEnv);
+  const integrations = opts.snapshot
+    ? await restoreIntegrations(opts.snapshot, deps)
+    : await planIntegrations(profile, deps, opts);
+  const { integrationEnv, policy, capabilities, surfacedCapabilities, droppedIntegrations } =
+    integrations;
+  Object.assign(harness, integrationEnv);
   const baseToolRegistry = deps.toolRegistry ?? productionTools;
   const manifestRegistry: ToolRegistry = opts.excludeHumanInteractionTools
     ? {
@@ -747,30 +593,6 @@ export async function compileSessionCreateInput(
   };
 }
 
-/**
- * The exchange a federated connector's connection launches with. Undefined
- * for another credential source, and for an exchange that does not resolve:
- * the policy then holds no entry for the connection either. Undefined also
- * for a connector with an extension: the broker resolves that exchange from
- * the snapshot config, which is the snapshot shape every build reads.
- */
-function launchFederated(
-  registry: Map<string, Connector>,
-  connection: IntegrationConnectionRow,
-): FederatedSpec | undefined {
-  const connector = registry.get(connection.provider);
-  if (!connector || connectorExtension(connection.provider)) return undefined;
-  try {
-    return resolveConnectorFederated(connector, connectionSettings(connection)) ?? undefined;
-  } catch (error) {
-    log.warn(
-      { provider: connection.provider, connectionId: connection.id, error: errorMessage(error) },
-      "task-create: federated connection is not configured; the session gets no credential for it",
-    );
-    return undefined;
-  }
-}
-
 function isHumanPrincipal(opts: SessionCompileOpts): boolean {
   return !opts.programmatic;
 }
@@ -831,6 +653,7 @@ export interface CreateTaskParams {
   /** The owner is a service-account principal (API key) — forces the
    *  programmatic (org-credential) compile path; see SessionCompileOpts. */
   ownerIsServiceAccount?: boolean;
+  execution?: ExecutionIdentity;
   /** Trusted role from the authenticated caller; permits an admin test launch. */
   ownerIsAdmin?: boolean;
   /** The profile to start from; must be active (else NotFound). */
@@ -1186,7 +1009,7 @@ export async function createTaskWithSession(
     },
     {
       taskType: params.type,
-      interactiveMember: !params.ownerIsServiceAccount && ["chat","spec"].includes(params.type),
+      execution: params.execution ?? { kind: "unattended" },
       ...(params.ownerIsServiceAccount ? { programmatic: true } : {}),
       ...(params.prompt != null ? { prompt: params.prompt } : {}),
       ...(params.harness != null ? { harness: params.harness } : {}),

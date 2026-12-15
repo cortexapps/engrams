@@ -1,3 +1,4 @@
+import { requestIdentity } from "../auth/execution.ts";
 import { expect, test } from "bun:test";
 import {
   compileIntegrationPolicy,
@@ -26,6 +27,18 @@ const grant: IntegrationGrantSelection = {
 function registry(raw: unknown) {
   return new Map([["docs", parseConnector(raw, "fixture")]]);
 }
+
+test("a write tool dominates the power label and operation order", async () => {
+  const { buildProviderCatalog } = await import("../connectors/catalog.ts");
+  const write = { grants: ["docs:read"], match: { mcpTool: "publish", access: "write" } };
+  for (const operations of [
+    [write, ...base.operations],
+    [...base.operations, write],
+  ]) {
+    const [provider] = buildProviderCatalog(registry({ ...base, operations }));
+    expect(provider?.capabilities[0]?.access).toBe("write");
+  }
+});
 
 test("public MCP gates grant no unrestricted host and carry no credentials", () => {
   const r = registry(base);
@@ -166,7 +179,7 @@ test("native authorization never emits a public gate or a provider token", async
   expect(() => compileIntegrationPolicy([grant], r)).toThrow("Connect");
   const inputs = [{ ...grant, visible: true, credentialScope: "user" as const }];
   const result = await compileSessionIntegrations(inputs, r, {}, async (item) => {
-    expect(item.grant.credentialScope).toBe("user");
+    expect(item.credentialScope).toBe("user");
     return binding("version-1", "user");
   });
   expect(result.bindings.get(grant.connectionId)).toEqual(binding("version-1", "user"));
@@ -265,8 +278,8 @@ test("only connection-scoped MCP authentication supports named HTTP accounts", a
   const first = { ...grant, visible: true };
   const second = { ...first, connectionId: "second" };
   for (const item of [first, second]) {
-    const { policy } = await compileSessionIntegrations([item], r, {}, async ({ grant }) =>
-      binding(grant.connectionId),
+    const { policy } = await compileSessionIntegrations([item], r, {}, async ({ connectionId }) =>
+      binding(connectionId),
     );
     expect(policy.mcp_injects?.[0]?.mint_source).toMatchObject({
       oauth_binding: { revision: item.connectionId },
@@ -303,7 +316,7 @@ test("confidential consent requires a provisioned client and an approved token U
 });
 
 test("persisted native grants reject incompatible credentials and unsupported readers", async () => {
-  const { resolveOperations } = await import("../connectors/mcp.ts");
+  const { resolveConnections } = await import("../connectors/resolve.ts");
   const { storeGrant, readGrant } = await import("../db/profiles.ts");
   const native = registry({
     ...base,
@@ -318,7 +331,7 @@ test("persisted native grants reject incompatible credentials and unsupported re
     credentialScope: "user" as const,
     surface: "mcp" as const,
   };
-  const authority = resolveOperations([personal], native)[0]!.credentials.authority;
+  const authority = resolveConnections([personal], native)[0]!.powers[0]!.authority;
   const stored = storeGrant({ ...personal, authority });
   expect(stored.operation).toBe("v1/docs:read");
   expect(() => readGrant({ ...stored, operation: "v2/docs:read" })).toThrow("Unsupported");
@@ -332,4 +345,18 @@ test("persisted native grants reject incompatible credentials and unsupported re
       "authentication changed",
     );
   }
+});
+
+test("only interactive members can use personal consent", () => {
+  expect(requestIdentity(new Headers(), "member", false)).toEqual({
+    kind: "interactive",
+    memberId: "member",
+  });
+  for (const headers of [
+    new Headers({ "x-api-key": "engk_test" }),
+    new Headers({ authorization: "Bearer engk_test" }),
+  ]) {
+    expect(requestIdentity(headers, "member", false)).toEqual({ kind: "unattended" });
+  }
+  expect(requestIdentity(new Headers(), "service", true)).toEqual({ kind: "unattended" });
 });

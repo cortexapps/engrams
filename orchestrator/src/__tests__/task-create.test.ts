@@ -306,9 +306,13 @@ describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", ()
       ...userDeps([]),
       connectors: { list: async () => [{ provider: "acme", config: connector }] },
     };
-    for (const options of [{programmatic:true}, {interactiveMember:false}]) {
-      await expect(compileSessionCreateInput(userScopedProfile(), launch, options))
-        .rejects.toThrow("organization connection");
+    for (const options of [
+      { programmatic: true },
+      { execution: { kind: "unattended" as const } },
+    ]) {
+      await expect(compileSessionCreateInput(userScopedProfile(), launch, options)).rejects.toThrow(
+        "organization connection",
+      );
     }
   });
 

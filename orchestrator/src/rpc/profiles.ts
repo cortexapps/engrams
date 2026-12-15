@@ -13,7 +13,7 @@
  * Injectable deps (getSession, store, images) for tests.
  */
 
-import { resolveOperations } from "../connectors/mcp.ts";
+import { resolveConnections } from "../connectors/resolve.ts";
 import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -48,6 +48,7 @@ import {
   grantsCapability,
   loadRegistry,
   type Connector,
+  connectionSettings,
   type IntegrationGrantSelection,
   type CustomConnectorSource,
 } from "../connectors/registry.ts";
@@ -434,14 +435,21 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
     }
 
     try {
-      const selections:IntegrationGrantSelection[]=resolved.map(({grant,connection})=>({...grant,provider:connection.provider}));
-      const originals=new Map(selections.map((selection,i)=>[selection,resolved[i]!.grant]));
-      for(const item of resolveOperations(selections,registry)){
-        if(!item.credentials.authority) continue;
-        const grant=originals.get(item.grant)!;
-        if(!grant.authority && process.env.ENGRAM_MCP_ENABLED!=="1") throw new Error("MCP is unavailable");
-        grant.authority=item.credentials.authority;
-        grant.surface=item.surface;
+      const selections: IntegrationGrantSelection[] = resolved.map(({ grant, connection }) => ({
+        ...grant,
+        provider: connection.provider,
+        settings: connectionSettings(connection),
+      }));
+      const originals = new Map(selections.map((selection, i) => [selection, resolved[i]!.grant]));
+      for (const connection of resolveConnections(selections, registry)) {
+        for (const power of connection.powers) {
+          if (!power.authority) continue;
+          const grant = originals.get(power.grant)!;
+          if (!grant.authority && process.env.ENGRAM_MCP_ENABLED !== "1")
+            throw new Error("MCP is unavailable");
+          grant.authority = power.authority;
+          grant.surface = connection.surface;
+        }
       }
     } catch(error) {
       throw new ConnectError(error instanceof Error?error.message:"Invalid integration surface",Code.InvalidArgument);

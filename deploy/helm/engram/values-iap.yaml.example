@@ -139,7 +139,11 @@ web:
     hosts:
       - host: engram.REPLACE_DOMAIN
         paths:
-          # The ONLY carve-outs left on the app host: an identity
+          # The bridge accepts only GET for a 64-digit client document ID.
+          - path: /api/v1/mcp/client/
+            pathType: Prefix
+            service: '{{ include "engram.orchestrator.fullname" . }}-webhooks'
+          # An identity
           # provider that trusts this deployment fetches these public,
           # read-only OIDC documents, and the issuer URI inside them
           # derives from `orchestrator.publicUrl` — i.e. THIS host —

@@ -12,7 +12,7 @@
  * (the admin-trust boundary) validates it at the RPC before it ever reaches here.
  */
 
-import { eq } from "drizzle-orm";
+import { eq, and } from "drizzle-orm";
 
 import { getDb } from "./client.ts";
 import { connector as connectorTable } from "./schema.ts";
@@ -33,7 +33,7 @@ export interface ConnectorStore {
   /** One admin-authored connector by provider, or null. */
   get(provider: string): Promise<ConnectorRow | null>;
   /** Create or replace a custom connector (validated upstream). Returns the row. */
-  upsert(provider: string, config: unknown): Promise<ConnectorRow>;
+  upsert(provider: string, config: unknown, expected?: unknown): Promise<ConnectorRow | null>;
   /** Delete a custom connector; returns whether a row was removed (idempotent). */
   delete(provider: string): Promise<boolean>;
 }
@@ -61,7 +61,15 @@ export function makeConnectorStore(db: ReturnType<typeof getDb> = getDb()): Conn
         .limit(1);
       return rows[0] ? toRow(rows[0]) : null;
     },
-    async upsert(provider, config) {
+    async upsert(provider, config, expected) {
+      if (expected !== undefined) {
+        const [row] = await db
+          .update(connectorTable)
+          .set({ config, updatedAt: new Date() })
+          .where(and(eq(connectorTable.provider, provider), eq(connectorTable.config, expected)))
+          .returning();
+        return row ? toRow(row) : null;
+      }
       const rows = await db
         .insert(connectorTable)
         .values({ provider, config })

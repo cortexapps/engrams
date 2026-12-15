@@ -1,5 +1,5 @@
+import { guestConfiguration, type LaunchSources } from "./launch.ts";
 import type { TaskLaunchPolicy } from "../db/schema.ts";
-import type { SessionCompileDeps } from "../rpc/task-create.ts";
 import { validateBindingSnapshot } from "./authorization.ts";
 import {
   compileCliIntegrations,
@@ -10,7 +10,7 @@ import {
 import { grantsToCapabilities, resolveIntegrationGrants } from "./grants.ts";
 
 /** Only account eligibility is live. Connection rows come from the launch snapshot. */
-export async function restoreIntegrations(snapshot: TaskLaunchPolicy, deps: SessionCompileDeps) {
+export async function restoreIntegrations(snapshot: TaskLaunchPolicy, deps: LaunchSources) {
   const owner = deps.oauthSubject?.id;
   for (const connection of snapshot.integrationConnections)
     await validateBindingSnapshot(connection, owner);
@@ -53,8 +53,7 @@ export async function restoreIntegrations(snapshot: TaskLaunchPolicy, deps: Sess
       await loadRegistry(deps.connectors),
       settings,
     );
-    integrationEnv = { ...cli.dummyEnv, ...cli.settingsEnv };
-    if (cli.enabled.length) integrationEnv.ENGRAM_CLI_INTEGRATIONS = JSON.stringify(cli.enabled);
+    integrationEnv = guestConfiguration(cli, grants).integrationEnv;
   }
   return {
     policy,

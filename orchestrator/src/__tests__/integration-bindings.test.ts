@@ -32,6 +32,15 @@ test.skipIf(!live)("binding ownership and revision fence replacement and disconn
     const pending = await store.reserve(org);
     const first = await store.publish(org, crypto.randomUUID(), pending);
     if (!first) throw new Error("Missing binding");
+    expect(await store.eligibleRevision(provider, first.revision)).toBe(false);
+    expect(await connections.setEnabled(connection.id, true)).toBeNull();
+    expect(
+      await connections.markTested(connection.id, new Date(), { settings: { site: "old" } }),
+    ).toBeNull();
+    await connections.markTested(connection.id, new Date(), connection.config);
+    await connections.setEnabled(connection.id, true);
+    expect(await store.eligibleRevision(provider, first.revision)).toBe(true);
+    expect(await store.eligibleRevision("other", first.revision)).toBe(false);
     expect(await store.read(personal)).toBeNull();
     expect(await store.read(api)).toBeNull();
     const member = await store.publish(
@@ -47,10 +56,13 @@ test.skipIf(!live)("binding ownership and revision fence replacement and disconn
     expect(attempts.filter(Boolean)).toHaveLength(1);
     const winner = attempts.find((item) => item)!;
     expect(winner.id).toBe(first.id);
+    expect(await store.eligibleRevision(provider, first.revision)).toBe(false);
+    expect(await store.eligibleRevision(provider, winner.revision)).toBe(true);
     expect(await store.revoke(org, first)).toBeNull();
     expect(await store.release(org, winner)).toBe(false);
     expect(await store.revoke(personal, winner)).toBeNull();
     expect(await store.revoke(org, winner)).toMatchObject({ status: "revoking" });
+    expect(await store.eligibleRevision(provider, winner.revision)).toBe(false);
     expect(await store.publish(org, crypto.randomUUID(), winner)).toBeNull();
     expect(await store.read(personal)).toEqual(member);
     expect(await store.read(api)).toEqual(rest);
@@ -98,6 +110,7 @@ test.skipIf(!live)(
         config: {},
       });
     const first = await create();
+    await connections.markTested(first.id, new Date(), first.config);
     await connections.setEnabled(first.id, true);
     const second = await create();
     const target = authorizationTarget(connector);
@@ -110,7 +123,13 @@ test.skipIf(!live)(
       scopes: target.auth.scopes,
       targetHash: target.fingerprint,
     };
-    const plan = { connector, grant: { connectionId: first.id } };
+    const { destination } = await import("../connectors/resolve.ts");
+    const plan = {
+      connector,
+      connectionId: first.id,
+      credentialScope: "org" as const,
+      ...destination(connector),
+    };
     try {
       await expect(
         store.reserve({ ...authority, ...bindingKey(first.id, true, "member") }),
@@ -159,19 +178,20 @@ test.skipIf(!live)(
         method: "client_credentials",
       });
       await validateBindingSnapshot(snapshot);
+      await connections.setEnabled(first.id, false);
+      await expect(validateBindingSnapshot(snapshot)).rejects.toThrow("original");
+      await connections.setEnabled(first.id, true);
       await expect(
         validateBindingSnapshot({
           ...snapshot,
           mcpBinding: { ...snapshot.mcpBinding, revision: "old" },
         }),
       ).rejects.toThrow("original");
-      await expect(resolveBinding({ ...plan, grant: { connectionId: second.id } })).rejects.toThrow(
-        "Connect",
-      );
+      await expect(resolveBinding({ ...plan, connectionId: second.id })).rejects.toThrow("Connect");
       await expect(
         resolveBinding(
-          { ...plan, grant: { ...plan.grant, credentialScope: "user" as const } },
-          "member",
+          { ...plan, credentialScope: "user" as const },
+          { kind: "interactive", memberId: "member" },
         ),
       ).rejects.toThrow("Connect");
       await store.revoke(authority, row!);
@@ -294,8 +314,11 @@ test.skipIf(!live)(
           await store.reserve(personal),
         );
         expect(await store.active(personal)).toEqual(member);
+        expect(await store.eligibleRevision(id, member!.revision)).toBe(true);
         await tx.update(user).set({ banned: true }).where(eq(user.id, id));
         expect(await store.active(personal)).toBeNull();
+        expect(await store.eligibleRevision(id, member!.revision)).toBe(false);
+        expect(await store.eligibleRevision(id, org!.revision)).toBe(true);
         const failed = await retireMcpAccounts(
           now,
           async () => {
@@ -336,6 +359,7 @@ test.skipIf(!live)(
       displayName: "Test",
       config: {},
     });
+    await connections.markTested(c.id, new Date(), c.config);
     await connections.setEnabled(c.id, true);
     const account = {
       connectionId: c.id,
@@ -425,6 +449,22 @@ test.skipIf(!live)("abandoned MCP slots expire after the consent window", async 
   await store.retireInactive(new Date(pending.reservedAt.getTime() + 31 * 60000));
   expect(await store.read(account)).toBeNull();
   expect(await connections.delete(c.id)).toBe(true);
+});
+
+test.skipIf(!live)("first consent shares one registration and fences expired claims", async () => {
+  const store = makeBindingStore();
+  const key = crypto.randomUUID();
+  const now = new Date();
+  const attempts = await Promise.all([
+    store.claimRegistration(key, now),
+    store.claimRegistration(key, now),
+  ]);
+  expect(attempts.filter(Boolean)).toHaveLength(1);
+  const first = attempts.find(Boolean)!.claimUntil!;
+  const next = await store.claimRegistration(key, new Date(first.getTime() + 1));
+  expect(await store.finishRegistration(key, first, "stale")).toBe(false);
+  expect(await store.finishRegistration(key, next!.claimUntil!, "client")).toBe(true);
+  expect((await store.claimRegistration(key, now))?.clientId).toBe("client");
 });
 
 test.skipIf(!live)(

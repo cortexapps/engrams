@@ -108,7 +108,7 @@ message Task {
   optional string spawning_session_id = 18;
   repeated Task descendants = 19;
   optional string model_router = 20;
-  repeated McpIntegration mcp_integrations = 21;
+  reserved 21;
 }
 
 message TaskSessionRef {
@@ -122,6 +122,7 @@ message TaskSessionRef {
   // ADR 0053: resolved profile identity for the session's originating profile,
   // for the app-wide chip (§9). Unset for legacy / profile-less sessions.
   optional ProfileSnapshot profile = 4;
+  repeated McpIntegration mcp_integrations = 5;
 }
 
 message ListTasksRequest {

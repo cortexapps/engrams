@@ -1,9 +1,10 @@
 /** Named integration connection store (ADR 0109). */
 
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { gt, notExists, isNotNull, and, asc, eq, inArray } from "drizzle-orm";
 
 import { getDb } from "./client.ts";
 import {
+  connector,
   integrationConnection as connectionTable,
   integrationBinding,
   mcpRetirement,
@@ -56,7 +57,11 @@ export interface IntegrationConnectionStore {
     input: Omit<IntegrationConnectionInput, "provider"> & { genericOidcIssuer?: true },
   ): Promise<IntegrationConnectionRow | null>;
   delete(id: string): Promise<boolean>;
-  markTested(id: string, testedAt: Date): Promise<IntegrationConnectionRow | null>;
+  markTested(
+    id: string,
+    testedAt: Date,
+    expectedConfig: IntegrationConnectionRow["config"],
+  ): Promise<IntegrationConnectionRow | null>;
   setEnabled(id: string, enabled: boolean): Promise<IntegrationConnectionRow | null>;
   /** Replace the non-secret config only. Unlike `update` this keeps `enabled`
    * and `testedAt`: a connector's settings (e.g. its API host) are part of a
@@ -93,6 +98,16 @@ export function makeIntegrationConnectionStore(
     return rows[0] ? toRow(rows[0]) : null;
   }
 
+  // A custom definition can change the destination without editing the connection.
+  const definitionUnchanged = (since: Date | typeof connectionTable.testedAt) =>
+    notExists(
+      db
+        .select({ provider: connector.provider })
+        .from(connector)
+        .where(
+          and(eq(connector.provider, connectionTable.provider), gt(connector.updatedAt, since)),
+        ),
+    );
   return {
     async list() {
       return (await db.select().from(connectionTable).orderBy(asc(connectionTable.alias))).map(
@@ -165,11 +180,17 @@ export function makeIntegrationConnectionStore(
       });
     },
 
-    async markTested(id, testedAt) {
+    async markTested(id, testedAt, expectedConfig) {
       const rows = await db
         .update(connectionTable)
         .set({ testedAt, updatedAt: testedAt })
-        .where(eq(connectionTable.id, id))
+        .where(
+          and(
+            eq(connectionTable.id, id),
+            eq(connectionTable.config, expectedConfig),
+            definitionUnchanged(testedAt),
+          ),
+        )
         .returning();
       return rows[0] ? toRow(rows[0]) : null;
     },
@@ -178,7 +199,17 @@ export function makeIntegrationConnectionStore(
       const rows = await db
         .update(connectionTable)
         .set({ enabled, updatedAt: new Date() })
-        .where(eq(connectionTable.id, id))
+        .where(
+          and(
+            eq(connectionTable.id, id),
+            enabled
+              ? and(
+                  isNotNull(connectionTable.testedAt),
+                  definitionUnchanged(connectionTable.testedAt),
+                )
+              : undefined,
+          ),
+        )
         .returning();
       return rows[0] ? toRow(rows[0]) : null;
     },

@@ -381,6 +381,7 @@ describe("POST /api/v1/specs", () => {
     expect(calls).toEqual([
       {
         orgId: ORG_ID,
+        execution: { kind: "interactive", memberId: OWNER_ID },
         ownerUserId: OWNER_ID,
         templateId: TEMPLATE_ID,
         profileId: PROFILE_ID,

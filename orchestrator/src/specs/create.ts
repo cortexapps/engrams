@@ -81,6 +81,7 @@ export interface SpecSessionInput {
    *  the programmatic credential, because such a principal has no per-user
    *  harness token (ADR 0063 B4). */
   ownerIsServiceAccount?: boolean;
+  execution?: import("../auth/execution.ts").ExecutionIdentity;
   ownerIsAdmin?: boolean;
   profileId: string;
   harness?: string;
@@ -107,6 +108,7 @@ export interface CreateSpecRequest {
   /** The caller is a service-account principal. Carried to the session so an
    *  API-key create compiles the programmatic credential path. */
   ownerIsServiceAccount?: boolean;
+  execution?: import("../auth/execution.ts").ExecutionIdentity;
   ownerIsAdmin?: boolean;
   /** The client's stable key for this create. It derives every reserved id. */
   idempotencyKey: string;
@@ -175,6 +177,7 @@ export async function createSpec(
       taskId,
       sessionId,
       ownerUserId: request.ownerUserId,
+      ...(request.execution ? {execution:request.execution}:{}),
       ...(request.ownerIsServiceAccount ? { ownerIsServiceAccount: true } : {}),
       ...(request.ownerIsAdmin ? { ownerIsAdmin: true } : {}),
       profileId: request.profileId,
@@ -307,6 +310,7 @@ export function specCreateTaskParams(input: SpecSessionInput): CreateTaskParams 
   return {
     type: "spec",
     ownerUserId: input.ownerUserId,
+    ...(input.execution ? {execution:input.execution}:{}),
     ...(input.ownerIsServiceAccount ? { ownerIsServiceAccount: true } : {}),
     ...(input.ownerIsAdmin ? { ownerIsAdmin: true } : {}),
     profileId: input.profileId,

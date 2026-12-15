@@ -203,6 +203,8 @@ message ListConnectorsResponse {
 }
 
 message UpsertConnectorRequest {
+  // When present, require an unchanged stored connector.
+  string expected_config_json = 2;
   // Raw connector JSON; `provider` is read from it.
   string config_json = 1;
 }
@@ -261,6 +263,7 @@ message CatalogCapability {
   // usable. Empty when the operation needs none.
   string requires_setting = 7;
   repeated string surfaces = 8;
+  repeated string personal_surfaces = 9;
 }
 
 message ProviderCatalogEntry {

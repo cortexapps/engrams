@@ -41,3 +41,13 @@ describe("GitHub webhook IAP exemption", () => {
     },
   );
 });
+
+test("only the exact public MCP client metadata document bypasses IAP", () => {
+  const hash = "a".repeat(64);
+  const url = "/api/v1/mcp/client/" + hash;
+  expect(isIapPublicPath(url)).toBe(true);
+  expect(isIapPublicPath(url, "POST")).toBe(false);
+  expect(isIapPublicPath(url + "/extra")).toBe(false);
+  expect(isIapPublicPath(url.slice(0, -1))).toBe(false);
+  expect(isIapPublicPath("/api/v1/mcp/callback/" + hash)).toBe(false);
+});

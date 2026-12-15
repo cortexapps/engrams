@@ -1,8 +1,7 @@
 import { abilityFor } from "../authz/ability.ts";
 import { makeProfileStore } from "../db/profiles.ts";
 import { resolveIntegrationGrants } from "../integrations/grants.ts";
-import { resolveOperations } from "../connectors/mcp.ts";
-import { accountRequirements } from "../connectors/plan.ts";
+import { resolveConnections } from "../connectors/resolve.ts";
 import { resolveBinding } from "../integrations/authorization.ts";
 import { log } from "../log.ts";
 import { z } from "zod";
@@ -10,7 +9,8 @@ import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { extractApiKey } from "../auth/api-key-header.ts";
+import { requestIdentity } from "../auth/execution.ts";
+import { isServiceAccountEmail } from "../rpc/api-key.ts";
 import { getSessionFromHeaders } from "../auth/session.ts";
 import { config } from "../config.ts";
 import { clientAuthentication } from "../connectors/mcp.ts";
@@ -36,10 +36,15 @@ const root = "/api/v1/mcp";
 const base = new URL(config.baseUrl).origin;
 
 async function browser(headers: Headers) {
-  if (extractApiKey(headers)) throw new HTTPException(403);
   const session = await getSessionFromHeaders(headers);
   if (!session || !session.session.id) throw new HTTPException(401);
-  return session;
+  const execution = requestIdentity(
+    headers,
+    session.user.id,
+    isServiceAccountEmail(session.user.email ?? ""),
+  );
+  if (execution.kind !== "interactive") throw new HTTPException(403);
+  return { ...session, execution };
 }
 
 async function target(id: string) {
@@ -67,7 +72,7 @@ app.onError((error, c) => {
 });
 
 app.get("/api/v1/mcp/preflight/:profile", async (c) => {
-  const { user } = await browser(c.req.raw.headers);
+  const { user, execution } = await browser(c.req.raw.headers);
   if (!abilityFor({ id: user.id, role: user.role ?? "user" }).can("read", "Profile"))
     throw new HTTPException(403);
   const profile = await makeProfileStore().getActive(c.req.param("profile"));
@@ -77,7 +82,7 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
     makeIntegrationConnectionStore(),
   );
   const registry = await loadRegistry(makeConnectorStore(getDb()));
-  const plan = resolveOperations(
+  const plan = resolveConnections(
     grants.map(({ grant, connection }) => ({
       ...grant,
       provider: connection.provider,
@@ -85,15 +90,14 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
     })),
     registry,
   );
-  const accounts = accountRequirements(plan);
   const results = await Promise.all(
-    [...accounts.values()].map(async ({ item, native, legacy }) => {
-      const { grant, connector } = item;
-      const personal = grant.credentialScope === "user";
+    plan.map(async (item) => {
+      const { connector, native, legacy } = item;
+      const personal = item.credentialScope === "user";
       let connected = true;
       if (native) {
         try {
-          const account = await resolveBinding(item, user.id);
+          const account = await resolveBinding(item, execution);
           connected =
             (await credential(connector.provider, account.revision))?.status === "connected";
         } catch {
@@ -101,7 +105,7 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
         }
       }
       return {
-        id: grant.connectionId,
+        id: item.connectionId,
         provider: connector.provider,
         name: connector.display.name,
         personal,

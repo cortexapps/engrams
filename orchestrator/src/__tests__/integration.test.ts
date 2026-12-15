@@ -1182,9 +1182,20 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("deleteConnector also clears the connector's logo", async () => {
-    const custom: ConnectorRow = { provider: "customco", config: JSON.parse(CUSTOM), createdAt: new Date(), updatedAt: new Date() };
-    const fl = fakeLogoStore({ customco: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) } });
-    const s = await spawn({ getSession: makeGetSession("a", "admin"), connectors: fakeStore([custom]).store, connectorLogos: fl.store });
+    const custom: ConnectorRow = {
+      provider: "customco",
+      config: JSON.parse(CUSTOM),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const fl = fakeLogoStore({
+      customco: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) },
+    });
+    const s = await spawn({
+      getSession: makeGetSession("a", "admin"),
+      connectors: fakeStore([custom]).store,
+      connectorLogos: fl.store,
+    });
     try {
       await s.client.deleteConnector({ provider: "customco" });
       expect(fl.rows.has("customco")).toBe(false);
@@ -1754,7 +1765,19 @@ test("MCP discovery requires an admin and never sends stored secrets to a draft"
         const req = { provider: "docs", configJson };
         await expectErr(s.client.discoverMcpTools(req), admin ? Code.InvalidArgument : Code.PermissionDenied);
         if (admin) {
-          const result = await s.client.discoverMcpTools({ ...req, draftValues: { KEY: "sample" } });
+          for (const headers of [
+            new Headers({ "x-api-key": "engk_example" }),
+            new Headers({ authorization: "Bearer engk_example" }),
+          ]) {
+            await expectErr(
+              s.client.discoverMcpTools({ provider: "linear", personal: true }, { headers }),
+              Code.PermissionDenied,
+            );
+          }
+          const result = await s.client.discoverMcpTools({
+            ...req,
+            draftValues: { KEY: "sample" },
+          });
           expect(result.tools[0]?.name).toBe("find");
         }
       } finally {

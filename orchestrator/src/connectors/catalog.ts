@@ -1,5 +1,12 @@
 import { connectorExtension } from "./extensions.ts";
-import { isTool } from "./mcp.ts";
+import {
+  isTool,
+  nativeAuthorization,
+  operationsFor,
+  requirements,
+  surfaces,
+  type Surface,
+} from "./mcp.ts";
 import {
   type Credential,
   isGraphqlMatch,
@@ -52,7 +59,8 @@ export function connectorStatus(
   // A setting without a default (e.g. a self-hosted API host) is part of the
   // connection: until it is set there is no host to inject onto.
   if (!settingsComplete(connector, storedSettings)) return "available";
-  if (connector.credential.source === "none") return "connected";
+  if (connector.credential.source === "none")
+    return nativeAuthorization(connector) ? "available" : "connected";
   if (connector.oauth) {
     if (oauthStatus === undefined) return "available";
     return oauthStatus === "connected" ? "connected" : "needs_reconnect";
@@ -84,7 +92,8 @@ export type CatalogAccess = "read" | "write";
 export interface CatalogCapability {
   /** The capability `action` (e.g. `issues:write`). */
   action: string;
-  /** See `powerAccess`. */
+  surfaces?: Surface[];
+  personalSurfaces?: Surface[];
   access: CatalogAccess;
   /** The asset kind this op surfaces, if any (e.g. `pull_request`). */
   asset?: string;
@@ -163,15 +172,26 @@ export function buildProviderCatalog(
       for (const action of op.grants) {
         const existing = byAction.get(action);
         if (existing) {
+          if (isTool(op.match) && access === "write") existing.access = "write";
           if (existing.asset === undefined && op.asset) existing.asset = op.asset.kind;
           continue;
         }
         byAction.set(action, {
           action,
-          access: powerAccess(action, access),
+          access: isTool(op.match) && access === "write" ? "write" : powerAccess(action, access),
           ...(op.asset ? { asset: op.asset.kind } : {}),
         });
       }
+    }
+    for (const capability of byAction.values()) {
+      if (!connector.mcp) continue;
+      const selected = surfaces(connector)
+        .map((surface) => ({ surface, ops: operationsFor(connector, capability.action, surface) }))
+        .filter(({ ops }) => ops.length);
+      capability.surfaces = selected.map((s) => s.surface);
+      capability.personalSurfaces = selected
+        .filter(({ surface, ops }) => requirements(connector, surface, ops).personal)
+        .map((s) => s.surface);
     }
     // An extension serves its own operations: their reach depends on each
     // connection, so the catalog lists the hosts the operations name.

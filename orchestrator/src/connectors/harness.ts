@@ -1,11 +1,11 @@
-import { isTool, type PlannedOperationGrant, remoteHost, resolveOperations } from "./mcp.ts";
+import { isTool } from "./mcp.ts";
+import { settingsEnvironment, resolveConnections, type ResolvedConnection } from "./resolve.ts";
 import {
   type CliDummyFile,
   type Connector,
   type IntegrationGrantSelection,
   parseCapability,
   resolveSettings,
-  effectiveHosts,
 } from "./schema.ts";
 import { connectorRegistry } from "./registry.ts";
 
@@ -74,13 +74,16 @@ export function compileCliIntegrations(
     }
   }
 
-  return projectCli(grantedProviders, registry, settingsByProvider);
+  return projectCli(
+    [...grantedProviders].map((provider) => {
+      const connector = registry.get(provider)!;
+      return { connector, settings: resolveSettings(connector, settingsByProvider[provider]) };
+    }),
+  );
 }
 
 export function projectCli(
-  grantedProviders: Iterable<string>,
-  registry: Map<string, Connector>,
-  settingsByProvider: Readonly<Record<string, Readonly<Record<string, string>>>>,
+  entries: readonly { connector: Connector; settings: Readonly<Record<string, string>> }[],
 ): CliIntegrationPlan {
   const dummyEnv: Record<string, string> = {};
   const settingsEnv: Record<string, string> = {};
@@ -91,8 +94,9 @@ export function projectCli(
   // each uploaded connector's own catalog bundle (the binary itself).
   const bundles = new Set<string>();
 
-  for (const provider of [...grantedProviders].sort()) {
-    const connector = registry.get(provider)!;
+  const byProvider = new Map(entries.map((entry) => [entry.connector.provider, entry]));
+  for (const provider of [...byProvider.keys()].sort()) {
+    const { connector, settings: resolved } = byProvider.get(provider)!;
     const cli = connector.cli;
     if (!cli) continue;
     enabled.push({ provider, displayName: connector.display.name, bins: cli.bins, doc: cli.doc });
@@ -100,11 +104,7 @@ export function projectCli(
     if (cli.binSource === "uploaded" && cli.bundle) bundles.add(cli.bundle);
     for (const [k, v] of Object.entries(cli.dummyEnv ?? {})) dummyEnv[k] = v;
     for (const f of cli.dummyFiles ?? []) dummyFiles.push(f);
-    const resolved = resolveSettings(connector, settingsByProvider[provider]);
-    for (const setting of connector.settings ?? []) {
-      const value = resolved[setting.name];
-      if (setting.env !== undefined && value !== undefined) settingsEnv[setting.env] = value;
-    }
+    Object.assign(settingsEnv, settingsEnvironment(connector, resolved));
   }
 
   return { dummyEnv, settingsEnv, dummyFiles, enabled, bundles: [...bundles] };
@@ -115,24 +115,18 @@ export function compileMcpIntegrations(
   grants: readonly IntegrationGrantSelection[],
   registry: Map<string, Connector>,
 ) {
-  return projectMcp(resolveOperations(grants, registry));
+  return projectMcp(resolveConnections(grants, registry));
 }
 
-export function projectMcp(plan: PlannedOperationGrant[]) {
-  const groups = new Map<string, PlannedOperationGrant[]>();
-  for (const item of plan) {
-    if (item.surface === "cli") continue;
-    const id = item.grant.connectionId;
-    const group = groups.get(id);
-    if (group) group.push(item);
-    else groups.set(id, [item]);
-  }
+export function projectMcp(plan: ResolvedConnection[]) {
   const bundles = new Set<string>();
   const servers = [];
   const both = new Set<string>();
   const powers = new Map<string, string[]>();
-  for (const group of groups.values()) {
-    const { grant: first, connector, surface } = group[0]!;
+  for (const { connector, surface, powers: items, settings, remote, connectionId } of plan) {
+    if (surface === "cli") continue;
+    const group = items.filter(({ grant }) => grant.visible !== false);
+    if (!group.length) continue;
     const { provider: name, mcp } = connector;
     if (!mcp) throw new Error("Missing MCP server");
     if (surface === "both") both.add(name);
@@ -140,7 +134,7 @@ export function projectMcp(plan: PlannedOperationGrant[]) {
       ({ operations }) => mcp.transport === "stdio" || operations.some((op) => isTool(op.match)),
     );
     if (!published.length) continue;
-    powers.set(first.connectionId, [...new Set(published.map(({ grant }) => grant.operation))]);
+    powers.set(connectionId, [...new Set(published.map(({ grant }) => grant.operation))]);
     const allowed = new Set<string>();
     const writes = new Set<string>();
     for (const { operations } of group) {
@@ -155,18 +149,13 @@ export function projectMcp(plan: PlannedOperationGrant[]) {
       allowedTools: [...allowed].sort(),
       writeTools: allowed.size ? [...writes].sort() : ["*"],
     };
-    const settings = resolveSettings(connector, first.settings);
     if (mcp.transport === "http") {
-      const host = remoteHost(mcp, effectiveHosts(connector, settings));
-      servers.push({ ...tools, transport: mcp.transport, url: `https://${host}${mcp.endpoint}` });
+      if (!remote) throw new Error("Missing MCP endpoint");
+      servers.push({ ...tools, transport: mcp.transport, url: remote.url });
     } else {
       if (mcp.bundle) bundles.add(mcp.bundle);
       if (mcp.binSource === "bundled") bundles.add(INTEGRATIONS_CLI_BUNDLE);
-      const env = { ...mcp.env, ...mcp.dummyEnv };
-      for (const setting of connector.settings ?? []) {
-        const value = settings[setting.name];
-        if (setting.env && value !== undefined) env[setting.env] = value;
-      }
+      const env = { ...mcp.env, ...mcp.dummyEnv, ...settingsEnvironment(connector, settings) };
       servers.push({
         ...tools,
         transport: mcp.transport,
