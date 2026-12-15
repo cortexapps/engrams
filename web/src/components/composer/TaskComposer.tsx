@@ -1,5 +1,6 @@
-import { accountWarnings, type ProfileAccount } from "./accounts";
-import { useQuery } from "@tanstack/react-query";
+import { mcpAccountHref } from "../integrations/mcpAccountHref";
+import { accountWarnings } from "./accounts";
+import { useAccessPreview, AccessSummary } from "./AccessSummary";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
@@ -246,28 +247,18 @@ export function TaskComposer({
         credential.provider === effectiveOAuth &&
         credential.connected,
     );
-  const preflight = useQuery({
-    queryKey: ["profile-accounts", selected?.id, selected?.integrationGrants],
-    enabled: !!selected?.integrationGrants?.length,
-    queryFn: async ({ signal }): Promise<ProfileAccount[]> => {
-      if (!selected) return [];
-      const response = await fetch("/api/v1/mcp/preflight/" + encodeURIComponent(selected.id), {
-        signal,
-      });
-      if (!response.ok) throw new Error("Cannot check integration accounts");
-      return response.json();
-    },
-    retry: false,
-  });
-  const { userScopedProviders, connectorsMissing, required } = accountWarnings(
+  const preflight = useAccessPreview(selected?.id, selected?.integrationGrants);
+  const { userScopedProviders, connectorsMissing, missingMcp } = accountWarnings(
     preflight.data ?? [],
     credentials?.flatMap((c) =>
       c.kind === "connector" && c.connected && c.status === "connected" ? [c.provider] : [],
     ),
   );
-  const credentialMissing = userEnvMissing || oauthMissing || !!required;
-  const tokenHint = views.find((view) => view.provider === connectorsMissing[0]?.provider)
-    ?.userCredential?.tokenHint;
+  const credentialMissing =
+    userEnvMissing ||
+    oauthMissing ||
+    missingMcp.length > 0 ||
+    connectorsMissing.some((a) => a.native);
   const showCredentialBox = credentialMissing || connectorsMissing.length > 0 || preflight.isError;
   const hasContent = prompt.trim().length > 0 || (uploads?.tokens.length ?? 0) > 0;
   const valid =
@@ -276,6 +267,7 @@ export function TaskComposer({
     !pending &&
     !disabled &&
     !(uploads?.busy ?? false) &&
+    !preflight.isLoading &&
     !credentialMissing;
   const state = useMemo<TaskComposerState>(
     () => ({ prompt, profileId: selectedId, harnessOverride, valid }),
@@ -325,54 +317,79 @@ export function TaskComposer({
 
   return (
     <div className="flex flex-col gap-5">
+      {preflight.isLoading && <p role="status">Checking integration accounts…</p>}
+      {preflight.data && <AccessSummary accounts={preflight.data} />}
       {showCredentialBox && (
         <div className="flex flex-col gap-1.5 rounded-lg border border-instrument-caution/40 bg-secondary/60 px-3 py-2.5 text-sm">
-          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-            <span className="flex items-center gap-2">
-              <KeyRound className="size-4 shrink-0 text-instrument-caution" />
-              {userEnvMissing || oauthMissing ? (
-                <>
+          {(userEnvMissing || oauthMissing) && (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <KeyRound className="mr-2 inline size-4 text-instrument-caution" />
                   {oauthMissing ? (
-                    <>OpenAI is not connected</>
+                    "OpenAI is not connected"
                   ) : (
                     <>
-                      No <code className="font-mono">{effectiveUserEnv}</code> saved
+                      No <code>{effectiveUserEnv}</code> saved
                     </>
-                  )}{" "}
-                  — {effectiveHarness?.descriptor?.label || effectiveHarnessName} sessions need it
+                  )}
+                  . {effectiveHarness?.descriptor?.label || effectiveHarnessName} sessions need it
                   to launch.
-                </>
-              ) : preflight.isError ? (
-                "Could not verify integration accounts. Launch will check them again."
-              ) : required ? (
-                <>
-                  {required.name} requires {required.personal ? "your" : "an organization"}{" "}
-                  {required.connected ? "CLI" : "MCP"} account before launch.
-                </>
-              ) : (
-                <>
-                  {connectorsMissing.map((view) => view.name).join(", ")}{" "}
-                  {connectorsMissing.length === 1 ? "is" : "are"} turned off for this session — this
-                  profile runs {connectorsMissing.length === 1 ? "it" : "them"} as you, and you
-                  haven&apos;t connected a personal credential.
-                </>
-              )}
-            </span>
-            <Link
-              to={
-                required && !required.personal ? "/settings/integrations" : "/settings/credentials"
-              }
-              className="shrink-0 font-medium underline underline-offset-4"
-            >
-              Add credential
-            </Link>
-          </div>
-          {!credentialMissing && !preflight.isError && tokenHint && (
-            <p className="text-muted-foreground">{tokenHint}</p>
+                </span>
+                <Link
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  to="/settings/credentials"
+                  className="font-medium underline underline-offset-4"
+                >
+                  Add credential
+                </Link>
+              </div>
+              {userEnvHint && <p className="text-muted-foreground">{userEnvHint}</p>}
+            </div>
           )}
-          {(userEnvMissing || oauthMissing) && userEnvHint && (
-            <p className="text-muted-foreground">{userEnvHint}</p>
+          {preflight.isError && (
+            <p>Could not verify integration accounts. Launch will check them again.</p>
           )}
+          {missingMcp.map((a) => (
+            <div key={a.id} className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {a.name} requires {a.personal ? "your" : "an organization"} MCP account before
+                launch.
+              </span>
+              <a
+                target="_blank"
+                rel="noopener noreferrer"
+                href={mcpAccountHref(a.id, a.personal, a.provider)}
+                className="font-medium underline underline-offset-4"
+              >
+                Set up {a.name} MCP in a new tab
+              </a>
+            </div>
+          ))}
+          {connectorsMissing.map((a) => {
+            const tokenHint = views.find((view) => view.provider === a.provider)?.userCredential
+              ?.tokenHint;
+            return (
+              <div key={a.id} className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {a.native
+                    ? a.name + " requires your CLI credential before launch."
+                    : a.name +
+                      " is turned off for this session because your personal credential is missing."}
+                </span>
+                <Link
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  to="/settings/credentials"
+                  className="font-medium underline underline-offset-4"
+                >
+                  Add credential for {a.name}
+                </Link>
+                {tokenHint && <p className="basis-full text-muted-foreground">{tokenHint}</p>}
+              </div>
+            );
+          })}
         </div>
       )}
 

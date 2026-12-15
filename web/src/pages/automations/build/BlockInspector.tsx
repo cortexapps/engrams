@@ -1,3 +1,4 @@
+import { AutomationAccess } from "@/components/composer/AccessSummary";
 /** The right-hand inspector for one selected block (ADR 0119 phase 3.3).
  *
  * Dispatches on the client registry: generic typed-field forms for most
@@ -243,6 +244,9 @@ function CreateSessionInspector(props: BlockInspectorProps) {
         sessionSources={props.sessionSources}
         variablePaths={props.variablePaths}
       />
+      {!!profile?.integrationGrants?.length && (
+        <AutomationAccess id={profile.id} grants={profile.integrationGrants} />
+      )}
       <Field>
         <FieldLabel className="flex items-center gap-1.5">
           Harness override

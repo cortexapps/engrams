@@ -1,0 +1,77 @@
+import { useQuery } from "@tanstack/react-query";
+import type { ProfileAccount } from "./accounts";
+
+export function useAccessPreview(
+  id: string | undefined,
+  grants: readonly unknown[] | undefined,
+  automation = false,
+) {
+  return useQuery({
+    queryKey: ["profile-accounts", id, grants, automation],
+    enabled: !!id && !!grants?.length,
+    queryFn: async ({ signal }): Promise<ProfileAccount[]> => {
+      if (!id) return [];
+      const response = await fetch(
+        "/api/v1/mcp/preflight/" +
+          encodeURIComponent(id) +
+          (automation ? "?execution=automation" : ""),
+        { signal },
+      );
+      if (!response.ok) throw new Error("Cannot check integration accounts");
+      return response.json();
+    },
+    retry: false,
+    refetchOnWindowFocus: "always",
+  });
+}
+
+export function AccessSummary({
+  accounts,
+  automation = false,
+}: {
+  accounts: ProfileAccount[];
+  automation?: boolean;
+}) {
+  if (!accounts.length) return null;
+  return (
+    <details open={automation} className="text-xs">
+      <summary className="cursor-pointer">
+        {automation ? "Automation identity" : "Integration access"} · {accounts.length}
+      </summary>
+      {accounts.map((a) => (
+        <div key={a.id} className="my-2 break-words">
+          <strong>
+            {a.name} · {a.surface?.toUpperCase()}
+          </strong>{" "}
+          · {identity(a, automation)}
+          {a.native && !a.connected && " · Account required"}
+          <p>{a.powers?.join(", ")}</p>
+          {!!a.tools?.length && (
+            <p>
+              MCP tools ·{" "}
+              {a.tools.map((t) => (a.writes?.includes(t) ? t + " (write)" : t)).join(", ")}
+            </p>
+          )}
+        </div>
+      ))}
+    </details>
+  );
+}
+export function AutomationAccess({ id, grants }: { id: string; grants: readonly unknown[] }) {
+  const check = useAccessPreview(id, grants, true);
+  if (check.isError)
+    return (
+      <p role="alert">Could not check automation accounts. Verify the profile before running.</p>
+    );
+  if (check.isLoading) return <p>Checking automation accounts…</p>;
+  return <AccessSummary automation accounts={check.data ?? []} />;
+}
+
+function identity(a: ProfileAccount, automation: boolean) {
+  if (!a.native && !a.legacy) return "No credentials";
+  if (a.native && a.personal && automation)
+    return "Personal MCP unavailable for automations. Select an organization account.";
+  if (a.personal && !automation) return "Personal";
+  if (a.method === "client_credentials") return "Organization machine";
+  return a.method ? "Organization by consent" : "Organization";
+}

@@ -376,6 +376,43 @@ describe("StartScreen", () => {
     }
   });
 
+  test("shows separate setup links for a missing harness token and personal MCP account", async () => {
+    localStorage.setItem("engrams:lastProfileId", "pf4");
+    const original = global.fetch;
+    global.fetch = async (url) => {
+      if (String(url).endsWith("/mcp/preflight/pf4"))
+        return Response.json([
+          { ...personalAccounts[0], legacy: false, native: true, connected: false },
+        ]);
+      if (String(url).endsWith("/me/credentials")) return Response.json({ credentials: [] });
+      if (String(url).endsWith("/me/harness-env"))
+        return Response.json({
+          vars: [
+            {
+              envVar: "CLAUDE_CODE_OAUTH_TOKEN",
+              present: false,
+              harnesses: [{ name: "claude", label: "Claude Code" }],
+            },
+          ],
+        });
+      throw new Error("Unexpected fetch " + String(url));
+    };
+    try {
+      const { transport } = installTransport({ harnessUserEnv: true });
+      renderWithProviders(<StartScreen />, { transport });
+      expect(
+        (await screen.findByRole("link", { name: "Set up GitHub MCP in a new tab" })).getAttribute(
+          "href",
+        ),
+      ).toBe("/settings/credentials#account-connection-github");
+      expect(
+        (await screen.findByRole("link", { name: "Add credential" })).getAttribute("href"),
+      ).toBe("/settings/credentials");
+    } finally {
+      global.fetch = original;
+    }
+  });
+
   // ADR 0115 amendment: a missing personal credential WARNS (the integration
   // is disabled server-side for the session) but never blocks the launch.
   test("warns without blocking when a user-scoped integration credential is missing", async () => {

@@ -270,6 +270,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
   // The collections below have no registered input, so they ride useController
   // (see useFieldValue): a bare watch/setValue pair drops in-place row edits.
   const [selectedSurfaces, setSelectedSurfaces] = useState<Record<string, string>>({});
+  const [programmaticOnly] = useFieldValue(control, "programmaticOnly");
   const [integrationGrants, setGrants] = useFieldValue(control, "integrationGrants");
   const [skills, setSkills] = useFieldValue(control, "skills");
   const [envRows, setEnvRows] = useFieldValue(control, "envRows");
@@ -505,8 +506,23 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
       integrationGrants.some((g) => g.connectionId === v.defaultConnectionId) &&
       !available(v, "mcp").some((c) => capOn(v.defaultConnectionId, c.action)),
   );
+  const needsOrg =
+    programmaticOnly &&
+    integrationGrants.some(
+      (g) =>
+        g.credentialScope === "user" &&
+        (connected.some(
+          (v) =>
+            v.defaultConnectionId === g.connectionId &&
+            v.mcpOauth &&
+            (selectedSurface(g.connectionId) ?? v.surfaces?.[0]) !== "cli",
+        ) ||
+          namedConnections.some(
+            ({ connection, connector }) => connection.id === g.connectionId && connector.mcpOauth,
+          )),
+    );
   const onSubmit = async (vals: ProfileFormValues) => {
-    if (missingTool) return;
+    if (missingTool || needsOrg) return;
     const payload = {
       name: vals.name.trim(),
       description: vals.description,
@@ -864,6 +880,23 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                   const id = v.defaultConnectionId;
                   const surface = selectedSurface(id) ?? v.surfaces?.[0] ?? "cli";
                   const compatible = available(v, surface);
+                  if (v.requiresMcpTool && !v.capabilities.length)
+                    return (
+                      <div key={v.provider} className="rounded-md border p-4">
+                        <strong>{v.name} · Setup incomplete</strong>
+                        <p>
+                          Connect an account and{" "}
+                          <Link
+                            className="underline"
+                            to="/settings/integrations/$provider"
+                            params={{ provider: v.provider }}
+                          >
+                            review tools
+                          </Link>{" "}
+                          before granting powers.
+                        </p>
+                      </div>
+                    );
                   const personalAllowed = compatible
                     .filter((c) => capOn(id, c.action))
                     .every((c) => supportsPersonal(v, surface, c.action));
@@ -928,16 +961,11 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                             onChange={(e) => {
                               const next = e.target.value;
                               const choices = available(v, next);
-                              if (
-                                integrationGrants.some(
-                                  (g) =>
-                                    g.connectionId === id &&
-                                    !choices.some((c) => c.action === g.operation),
-                                )
-                              ) {
-                                toast.error("Remove incompatible powers first or choose Both.");
-                                return;
-                              }
+                              const incompatible = integrationGrants.filter(
+                                (g) =>
+                                  g.connectionId === id &&
+                                  !choices.some((c) => c.action === g.operation),
+                              );
                               if (
                                 userScopedOn(id) &&
                                 choices.some(
@@ -950,11 +978,24 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                                 );
                                 return;
                               }
+                              if (
+                                incompatible.length &&
+                                !window.confirm(
+                                  "Switch to " +
+                                    next.toUpperCase() +
+                                    " and remove " +
+                                    incompatible.map((g) => g.operation).join(", ") +
+                                    "? Cancel to keep the current powers or choose Both.",
+                                )
+                              )
+                                return;
                               setSelectedSurfaces((prev) => ({ ...prev, [id]: next }));
                               setGrants(
-                                integrationGrants.map((g) =>
-                                  g.connectionId === id ? { ...g, surface: next } : g,
-                                ),
+                                integrationGrants
+                                  .filter((g) => !incompatible.includes(g))
+                                  .map((g) =>
+                                    g.connectionId === id ? { ...g, surface: next } : g,
+                                  ),
                               );
                             }}
                           >
@@ -973,7 +1014,11 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                             </p>
                           )}
                           {surface !== "cli" && (
-                            <McpReadiness id={id} personal={userScopedOn(id)} />
+                            <McpReadiness
+                              provider={v.provider}
+                              id={id}
+                              personal={userScopedOn(id)}
+                            />
                           )}
                           {surface !== "mcp" && v.status !== "connected" && !userScopedOn(id) && (
                             <p role="alert">Connect the CLI account or select MCP before launch.</p>
@@ -1010,19 +1055,29 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                         <div className="flex items-center justify-between gap-3 border-t px-3 py-2">
                           <div className="min-w-0">
                             <Text variant="label" className="text-xs">
-                              Use each member&apos;s personal credential
+                              {v.mcpOauth && surface !== "cli"
+                                ? "MCP account"
+                                : "Use each member’s personal credential"}
                             </Text>
                             <div className="text-xs text-muted-foreground">
                               {v.mcpOauth && surface !== "cli"
-                                ? "Members connect under Settings → Credentials. For automations, turn this off and connect an organization account."
+                                ? "Members connect under Settings → Credentials. Automations require an organization account."
                                 : "Sessions use the member’s account when connected. Otherwise this integration is omitted. Automations use the organization account."}
                             </div>
                           </div>
-                          <Switch
-                            checked={userScopedOn(v.defaultConnectionId)}
-                            aria-label={`Use personal ${v.name} credentials`}
-                            onCheckedChange={(c) => setUserScoped(v.defaultConnectionId, c)}
-                          />
+                          {v.mcpOauth && surface !== "cli" ? (
+                            <AccountChoice
+                              name={v.name}
+                              personal={userScopedOn(id)}
+                              change={(value) => setUserScoped(id, value)}
+                            />
+                          ) : (
+                            <Switch
+                              checked={userScopedOn(v.defaultConnectionId)}
+                              aria-label={`Use personal ${v.name} credentials`}
+                              onCheckedChange={(c) => setUserScoped(v.defaultConnectionId, c)}
+                            />
+                          )}
                         </div>
                       )}
                     </div>
@@ -1073,15 +1128,18 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
                         </Text>
                       </div>
                       {connector.mcpOauth && grantedActions.size > 0 && (
-                        <label className="flex gap-2 p-3 text-sm">
-                          <input
-                            type="checkbox"
-                            checked={userScopedOn(connection.id)}
-                            onChange={(e) => setUserScoped(connection.id, e.target.checked)}
-                          />{" "}
-                          Use each member’s personal account. Automations require an organization
-                          account.
-                        </label>
+                        <div className="grid gap-2 p-3">
+                          <AccountChoice
+                            name={connection.displayName}
+                            personal={userScopedOn(connection.id)}
+                            change={(value) => setUserScoped(connection.id, value)}
+                          />
+                          <McpReadiness
+                            provider={connector.provider}
+                            id={connection.id}
+                            personal={userScopedOn(connection.id)}
+                          />
+                        </div>
                       )}
                       {!connection.enabled && (
                         <p className="border-t px-3.5 py-2 text-xs text-muted-foreground">
@@ -1286,7 +1344,13 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
         >
           Cancel
         </Button>
-        <Button type="submit" disabled={busy || !!missingTool}>
+        {needsOrg && (
+          <p role="alert" className="text-sm">
+            Programmatic profiles require organization MCP accounts. Change the account in
+            Integrations.
+          </p>
+        )}
+        <Button type="submit" disabled={busy || !!missingTool || needsOrg}>
           <CheckIcon className="size-4" />
           {mode === "edit" ? "Save changes" : "Create profile"}
         </Button>
@@ -1781,5 +1845,27 @@ function Advanced({
         </div>
       </div>
     </div>
+  );
+}
+
+function AccountChoice({
+  name,
+  personal,
+  change,
+}: {
+  name: string;
+  personal: boolean;
+  change: (value: boolean) => void;
+}) {
+  return (
+    <select
+      aria-label={name + " MCP account"}
+      className="rounded border p-2 text-sm"
+      value={personal ? "user" : "org"}
+      onChange={(e) => change(e.target.value === "user")}
+    >
+      <option value="org">Organization · sessions and automations</option>
+      <option value="user">Personal · sessions only</option>
+    </select>
   );
 }

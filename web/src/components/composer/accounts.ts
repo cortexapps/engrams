@@ -1,4 +1,9 @@
 export interface ProfileAccount {
+  method?: string;
+  surface?: string;
+  powers?: string[];
+  tools?: string[];
+  writes?: string[];
   id: string;
   provider: string;
   name: string;
@@ -16,8 +21,6 @@ export function accountWarnings(accounts: ProfileAccount[], legacyProviders?: st
   return {
     userScopedProviders: new Set(personal.map((account) => account.provider)),
     connectorsMissing,
-    required: accounts.find(
-      (account) => account.native && (!account.connected || connectorsMissing.includes(account)),
-    ),
+    missingMcp: accounts.filter((account) => account.native && !account.connected),
   };
 }
