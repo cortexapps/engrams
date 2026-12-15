@@ -9,7 +9,7 @@
  * connectors / the user-token resolver / the upstream session client / the DB.
  */
 
-import { expect, test, describe, beforeEach, afterAll } from "bun:test";
+import { expect, test, describe } from "bun:test";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { getTableName } from "drizzle-orm";
 import { z } from "zod";
@@ -41,7 +41,6 @@ import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
-import { invalidateRegistry } from "../connectors/registry.ts";
 import type { ModelRouterStore, RouterModelRow } from "../db/model-routers.ts";
 
 function defaultGrant(capability: string) {
@@ -254,10 +253,6 @@ describe("truncatePrompt — default title from the prompt", () => {
 // ADR 0115: user-scoped integration credentials — the launch gate and the
 // oauth_user policy stamp, mirroring the harness-credential principal rule.
 describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", () => {
-  // The merged registry caches globally; every test resets it so the custom
-  // acme connector is (only) visible where intended.
-  beforeEach(() => invalidateRegistry());
-  afterAll(() => invalidateRegistry());
   const acmeConnector = {
     provider: "acme",
     protocol: "http",
@@ -459,8 +454,6 @@ const inp = await compileSessionCreateInput(
 });
 
 describe("compileSessionCreateInput: federated connectors", () => {
-  beforeEach(() => invalidateRegistry());
-  afterAll(() => invalidateRegistry());
 
   const TENANT = "11111111-1111-4111-8111-111111111111";
   const CLIENT = "22222222-2222-4222-8222-222222222222";

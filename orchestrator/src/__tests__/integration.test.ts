@@ -28,7 +28,6 @@ import type { GuardedRequest } from "../integrations/guarded-https.ts";
 import { connectionIssuer, type MintIdentity } from "../integrations/oidc.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
 import { CURATED_GOOGLE_OPERATIONS, googleCloudExtension } from "../connectors/gcp-extension.ts";
-import { invalidateRegistry } from "../connectors/registry.ts";
 import { IntegrationService } from "../gen/engram/app/v1/integration_pb.ts";
 import type { MintKind } from "../gen/engram/app/v1/mint_pb.ts";
 
@@ -798,7 +797,6 @@ describe("IntegrationService (native)", () => {
   });
 
   test("the catalog serves Google Cloud as a named federated provider with the extension's operations", async () => {
-    invalidateRegistry();
     const s = await spawn({ getSession: makeGetSession("m"), connectors: fakeStore().store });
     try {
       const gcp = (await s.client.getIntegrationCatalog({})).providers.find((p) => p.provider === "gcp");
@@ -1031,7 +1029,6 @@ describe("IntegrationService — connector status (redesign)", () => {
 
 describe("GetIntegrationCatalog (member-readable)", () => {
   test("anon → Unauthenticated; a member gets the derived catalog", async () => {
-    invalidateRegistry();
     const anon = await spawn({ getSession: makeGetSession(null), connectors: fakeStore().store });
     try {
       await expectErr(anon.client.getIntegrationCatalog({}), Code.Unauthenticated);
@@ -1056,7 +1053,6 @@ describe("GetIntegrationCatalog (member-readable)", () => {
   });
 
   test("carries no secret material", async () => {
-    invalidateRegistry();
     const mem = await spawn({ getSession: makeGetSession("m"), connectors: fakeStore().store });
     try {
       const r = await mem.client.getIntegrationCatalog({});
@@ -1145,7 +1141,6 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("stores a sniffed PNG / SVG for an existing connector + returns the serve URL", async () => {
-    invalidateRegistry();
     const fl = fakeLogoStore();
     const s = await spawn({ getSession: makeGetSession("a", "admin"), connectors: fakeStore().store, connectorLogos: fl.store });
     try {
@@ -1160,7 +1155,6 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("rejects unknown provider / non-image / oversized; empty data clears", async () => {
-    invalidateRegistry();
     const fl = fakeLogoStore({ github: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) } });
     const s = await spawn({ getSession: makeGetSession("a", "admin"), connectors: fakeStore().store, connectorLogos: fl.store });
     try {
@@ -1176,7 +1170,6 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("getIntegrationCatalog overlays icon.logo only for providers that have one", async () => {
-    invalidateRegistry();
     const fl = fakeLogoStore({ github: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) } });
     const s = await spawn({ getSession: makeGetSession("m"), connectors: fakeStore().store, connectorLogos: fl.store });
     try {
@@ -1189,7 +1182,6 @@ describe("UploadConnectorLogo + catalog overlay", () => {
   });
 
   test("deleteConnector also clears the connector's logo", async () => {
-    invalidateRegistry();
     const custom: ConnectorRow = { provider: "customco", config: JSON.parse(CUSTOM), createdAt: new Date(), updatedAt: new Date() };
     const fl = fakeLogoStore({ customco: { mediaType: "image/png", data: Buffer.from(PNG_BYTES) } });
     const s = await spawn({ getSession: makeGetSession("a", "admin"), connectors: fakeStore([custom]).store, connectorLogos: fl.store });
@@ -1474,8 +1466,6 @@ describe("federated connectors: Test and the trust setup", () => {
   }) as unknown as ProfileStore;
 
   async function harness(over: Partial<IntegrationDeps> = {}, config: unknown = entraGraph) {
-    // The merged registry is cached for the process; each harness has its own connector rows.
-    invalidateRegistry();
     const minted: Array<{ connection: FederatedConnection; identity: MintIdentity }> = [];
     const probes: GuardedRequest[] = [];
     const connections = fakeConnectionStore();
@@ -1648,7 +1638,6 @@ describe("federated connectors: Test and the trust setup", () => {
   });
 
   test("a custom named connector has no default connection, and its connections carry their own settings", async () => {
-    invalidateRegistry();
     const minted: FederatedConnection[] = [];
     const connections = fakeConnectionStore();
     const s = await spawn({
@@ -1704,7 +1693,6 @@ describe("federated connectors: Test and the trust setup", () => {
       });
     } finally {
       await s.close();
-      invalidateRegistry();
     }
   });
 

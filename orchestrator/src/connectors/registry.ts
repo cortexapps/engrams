@@ -52,34 +52,10 @@ export interface CustomConnectorSource {
   list(): Promise<ReadonlyArray<{ provider: string; config: unknown }>>;
 }
 
-let mergedRegistry: Map<string, Connector> | null = null;
-
-/**
- * The full connector registry: built-in file seeds ∪ admin-authored DB
- * connectors, validated + cached until {@link invalidateRegistry}.
- *
- * Built-ins take precedence — a custom row whose provider collides with a seed
- * is ignored (the write path rejects collisions up front; this is the defensive
- * belt). A custom row that fails `parseConnector`, or whose `config.provider`
- * mismatches its row key, is skipped + logged — never fatal, so one bad row
- * can't break session-create fleet-wide. A DB-fetch failure degrades to
- * seeds-only rather than failing the request.
- */
+/** Each operation reads current custom definitions. Built-in seeds are immutable. */
 export async function loadRegistry(source: CustomConnectorSource): Promise<Map<string, Connector>> {
-  if (mergedRegistry !== null) return mergedRegistry;
-  // Copy the seed map so we never mutate the cached built-in registry.
   const map = new Map(connectorRegistry());
-  let custom: ReadonlyArray<{ provider: string; config: unknown }>;
-  try {
-    custom = await source.list();
-  } catch (e) {
-    console.error(
-      `loadRegistry: custom-connector fetch failed, using built-in seeds only — ${(e as Error).message}`,
-    );
-    mergedRegistry = map;
-    return map;
-  }
-  for (const row of custom) {
+  for (const row of await source.list()) {
     if (map.has(row.provider)) {
       console.error(
         `loadRegistry: custom connector "${row.provider}" shadows a built-in seed; ignored`,
@@ -103,14 +79,7 @@ export async function loadRegistry(source: CustomConnectorSource): Promise<Map<s
     }
     map.set(parsed.provider, parsed);
   }
-  mergedRegistry = map;
-  return mergedRegistry;
-}
-
-/** Drop the cached merged registry. Call after any connector write (C3) so the
- * next {@link loadRegistry} re-reads the DB. The seed cache is untouched. */
-export function invalidateRegistry(): void {
-  mergedRegistry = null;
+  return map;
 }
 
 // ---------------------------------------------------------------------------

@@ -279,10 +279,6 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
   const harnessCatalog: HarnessCatalogClient =
     deps?.harnessCatalog ?? defaultHarnessCatalog;
   const mountCatalog: MountCatalogClient = deps?.mountCatalog ?? defaultCatalog();
-  // Lazy default: construct the store (and thus touch getDb()) only when a
-  // handler actually reads connectors, so importing/registering without a DB
-  // (tests) doesn't throw. loadRegistry degrades to built-in seeds if the read
-  // fails.
   const connectors: CustomConnectorSource = deps?.connectors ?? { list: () => makeConnectorStore(getDb()).list() };
   const connections = deps?.connections ?? makeIntegrationConnectionStore(getDb());
   // Keep the production store lazy. Most requests do not select a router, and

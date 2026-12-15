@@ -6,7 +6,7 @@
  * a smoke check that the real on-disk connectors (datadog, github) load.
  */
 
-import { expect, test, describe, beforeEach } from "bun:test";
+import { expect, test, describe } from "bun:test";
 
 import { loadEventSample } from "../connectors/samples.ts";
 import {
@@ -21,7 +21,6 @@ import {
   policyHasContent,
   connectorRegistry,
   loadRegistry,
-  invalidateRegistry,
   connectorStatus,
   buildProviderCatalog,
   powerAccess,
@@ -1091,7 +1090,6 @@ describe("loadRegistry", () => {
   };
   const source = (rows: Array<{ provider: string; config: unknown }>) => ({ list: async () => rows });
 
-  beforeEach(() => invalidateRegistry());
 
   test("merges custom connectors with the built-in seeds", async () => {
     const reg = await loadRegistry(source([{ provider: "customco", config: customRaw }]));
@@ -1125,20 +1123,22 @@ describe("loadRegistry", () => {
     expect(reg.has("other")).toBe(false);
   });
 
-  test("degrades to built-in seeds only when the DB fetch fails", async () => {
-    const reg = await loadRegistry({
-      list: async () => {
-        throw new Error("db down");
-      },
-    });
-    expect(reg.has("datadog")).toBe(true);
-    expect(reg.has("github")).toBe(true);
+  test("a failed read does not install a partial registry", async () => {
+    await expect(
+      loadRegistry({
+        list: async () => {
+          throw new Error("db down");
+        },
+      }),
+    ).rejects.toThrow("db down");
+    expect(
+      (await loadRegistry(source([{ provider: "customco", config: customRaw }]))).has("customco"),
+    ).toBe(true);
   });
 
-  test("invalidateRegistry forces a re-read", async () => {
+  test("each operation reads current definitions", async () => {
     const first = await loadRegistry(source([]));
     expect(first.has("customco")).toBe(false);
-    invalidateRegistry();
     const second = await loadRegistry(source([{ provider: "customco", config: customRaw }]));
     expect(second.has("customco")).toBe(true);
   });

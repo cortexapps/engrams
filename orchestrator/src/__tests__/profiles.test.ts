@@ -1,4 +1,4 @@
-import { expect, test, describe, beforeAll, beforeEach, afterAll } from "bun:test";
+import { expect, test, describe, beforeAll } from "bun:test";
 import { ConnectError, Code, createClient, createRouterTransport } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 
@@ -10,7 +10,6 @@ import type { MountCatalogClient } from "../skills/catalog.ts";
 import { PR_REVIEW_CAPABILITY } from "../tools/review.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
-import { invalidateRegistry } from "../connectors/registry.ts";
 import { googleCloudExtension } from "../connectors/gcp-extension.ts";
 
 const protoGrant = (capability: string) =>
@@ -131,6 +130,7 @@ async function spawn(deps: ProfileDeps) {
     ensureDefault: async (provider) => (await connections.get(`default-${provider}`))!,
   };
   const withCatalog: ProfileDeps = {
+    connectors: { list: async () => [] },
     harnessCatalog: fakeHarnessCatalog(),
     connections,
     ...deps,
@@ -670,9 +670,6 @@ describe("ProfileService — auth + field filtering", () => {
 });
 
 describe("user-scoped grants (ADR 0115)", () => {
-  beforeEach(() => invalidateRegistry());
-  afterAll(() => invalidateRegistry());
-
   const acmeConnector = {
     provider: "acme",
     protocol: "http",

@@ -8,7 +8,7 @@
 import { expect, test, describe, beforeEach } from "bun:test";
 import { create } from "@bufbuild/protobuf";
 
-import { parseConnector, connectorRegistry, invalidateRegistry } from "../connectors/registry.ts";
+import { parseConnector, connectorRegistry } from "../connectors/registry.ts";
 import { makeIntegrationOauthRoute } from "../routes/integration-oauth.ts";
 import { getSlackClient, SLACK_SIGNING_SECRET_REF } from "../integrations/slack.ts";
 import { invalidateIntegrationClient } from "../integrations/clients.ts";
@@ -299,8 +299,6 @@ function fakeRedirectClient(opts?: {
 const connectionIdFor = async () => "conn-slack-default";
 
 describe("integration oauth route", () => {
-  beforeEach(() => invalidateRegistry());
-
   // A custom connector that grants by client credentials (the Vanta shape).
   const clientCredentialsSource = {
     list: async () => [
@@ -707,7 +705,6 @@ describe("integration oauth route", () => {
 
 describe("slack SDK adapter", () => {
   beforeEach(() => {
-    invalidateRegistry();
     invalidateIntegrationClient("slack");
   });
 
