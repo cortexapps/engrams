@@ -1,7 +1,12 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { render as mount, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SessionProfileEditor } from "./SessionProfileEditor";
+
+function render(ui: React.ReactNode) {
+  return mount(<QueryClientProvider client={new QueryClient()}>{ui}</QueryClientProvider>);
+}
 
 const profileHolder = vi.hoisted(() => ({ value: undefined as undefined | { profile: unknown } }));
 const paramsHolder = vi.hoisted(() => ({ value: {} as { id?: string } }));

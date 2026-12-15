@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { useQuery } from "@tanstack/react-query";
 import type { ProfileAccount } from "./accounts";
 
@@ -28,13 +29,15 @@ export function useAccessPreview(
 export function AccessSummary({
   accounts,
   automation = false,
+  expanded = false,
 }: {
   accounts: ProfileAccount[];
   automation?: boolean;
+  expanded?: boolean;
 }) {
   if (!accounts.length) return null;
   return (
-    <details open={automation} className="text-xs">
+    <details open={automation || expanded} className="text-xs">
       <summary className="cursor-pointer">
         {automation ? "Automation identity" : "Integration access"} · {accounts.length}
       </summary>
@@ -74,4 +77,41 @@ function identity(a: ProfileAccount, automation: boolean) {
   if (a.personal && !automation) return "Personal";
   if (a.method === "client_credentials") return "Organization machine";
   return a.method ? "Organization by consent" : "Organization";
+}
+
+export function DraftAccess({ grants }: { grants: readonly unknown[] }) {
+  const preview = useQuery({
+    queryKey: ["draft-access", grants],
+    enabled: false,
+    retry: false,
+    gcTime: 0,
+    queryFn: async ({ signal }): Promise<ProfileAccount[]> => {
+      const response = await fetch("/api/v1/mcp/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(grants),
+        signal,
+      });
+      if (!response.ok) throw new Error("Cannot preview access");
+      return response.json();
+    },
+  });
+  return (
+    <div className="grid gap-2">
+      <Button
+        type="button"
+        className="justify-self-start"
+        variant="outline"
+        disabled={preview.isFetching}
+        onClick={() => void preview.refetch()}
+      >
+        {preview.isFetching ? "Checking access…" : "Preview selected access"}
+      </Button>
+      {preview.isError ? (
+        <p role="alert">Cannot preview access. Check the selected powers and connections.</p>
+      ) : (
+        preview.data && <AccessSummary expanded accounts={preview.data} />
+      )}
+    </div>
+  );
 }

@@ -21,6 +21,7 @@ import { useNavigate, useParams, Link } from "@tanstack/react-router";
 import { Controller, useController, useForm, type Control } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
+import { DraftAccess } from "../../components/composer/AccessSummary";
 import { McpReadiness } from "../../components/integrations/McpAccount";
 import { toast } from "sonner";
 import {
@@ -868,6 +869,7 @@ export function SessionProfileEditor({ mode }: { mode: "create" | "edit" }) {
             title="Integrations"
             sub="Enable an integration to bind its credential and open its egress — then choose exactly which powers sessions get."
           >
+            {integrationGrants.length > 0 && <DraftAccess grants={integrationGrants} />}
             {connected.length === 0 && namedConnections.length === 0 ? (
               <EmptyIntegrations />
             ) : (

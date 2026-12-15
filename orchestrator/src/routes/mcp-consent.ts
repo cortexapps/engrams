@@ -1,5 +1,6 @@
 import { projectMcp } from "../connectors/harness.ts";
 import { abilityFor } from "../authz/ability.ts";
+import type { ProfileIntegrationGrant } from "../db/schema.ts";
 import { makeProfileStore } from "../db/profiles.ts";
 import { resolveIntegrationGrants } from "../integrations/grants.ts";
 import { resolveConnections } from "../connectors/resolve.ts";
@@ -97,8 +98,33 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
     throw new HTTPException(403);
   const profile = await makeProfileStore().getActive(c.req.param("profile"));
   if (!profile || (profile.programmaticOnly && user.role !== "admin")) throw new HTTPException(404);
+  return c.json(await previewAccess(profile.integrationGrants, execution, c.req.query("execution") === "automation"));
+});
+
+const draftGrants = z.array(z.object({
+  connectionId: z.string().min(1),
+  operation: z.string().min(1),
+  resourceConstraints: z.array(z.string()),
+  surface: z.enum(["cli", "mcp", "both"]).optional(),
+  credentialScope: z.enum(["user", "org"]).optional(),
+})).max(512);
+
+app.post("/api/v1/mcp/preview", async (c) => {
+  if (c.req.header("Origin") !== base) throw new HTTPException(403);
+  const { execution } = await browser(c.req.raw.headers);
+  await requireAdmin(c.req.raw.headers);
+  const input = draftGrants.safeParse(await c.req.json());
+  if (!input.success) throw new HTTPException(400);
+  return c.json(await previewAccess(input.data, execution, false));
+});
+
+async function previewAccess(
+  input: ProfileIntegrationGrant[],
+  execution: Awaited<ReturnType<typeof browser>>["execution"],
+  unattended: boolean,
+) {
   const grants = await resolveIntegrationGrants(
-    profile.integrationGrants,
+    input,
     makeIntegrationConnectionStore(),
   );
   const registry = await loadRegistry(makeConnectorStore(getDb()));
@@ -111,7 +137,7 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
     registry,
   );
   const names = new Map(grants.map(({connection}) => [connection.id, connection.displayName]));
-  const unattended = c.req.query("execution") === "automation";
+
   const results = await Promise.all(
     plan.map(async (item) => {
       const { connector, native, legacy } = item;
@@ -145,8 +171,8 @@ app.get("/api/v1/mcp/preflight/:profile", async (c) => {
       };
     }),
   );
-  return c.json(results);
-});
+  return results;
+}
 
 app.get("/api/v1/mcp/client/:hash", (c) => {
   const hash = c.req.param("hash");
