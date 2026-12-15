@@ -17,6 +17,8 @@
  * policy.
  */
 
+import { nativeAuthorization } from "../connectors/mcp.ts";
+import { resolveBinding } from "../integrations/authorization.ts";
 import { resolveIntegrationHost } from "../integrations/run-op.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import { and, eq, isNull } from "drizzle-orm";
@@ -259,6 +261,7 @@ export interface SessionCompileOpts {
    *  service account has no per-user harness token. Human-owned tasks get the
    *  owner's token regardless of surface (chat UI, Slack, …). */
   programmatic?: boolean;
+  interactiveMember?: boolean;
   /** ADR 0063 B2: per-session override of the profile's default harness / model /
    *  effort. Unset = use the profile's default. */
   harness?: string;
@@ -496,8 +499,10 @@ export async function compileSessionCreateInput(
     opts.capabilityOverride !== undefined
       ? overrideGrants
       : [...profile.integrationGrants, ...overrideGrants.map(grant => {
-          const surface = profile.integrationGrants.find(g => g.connectionId === grant.connectionId)?.surface;
-          return surface ? { ...grant, surface } : grant;
+          const original = profile.integrationGrants.find(g => g.connectionId === grant.connectionId);
+          if (!original) return grant;
+          return {...grant, ...(original.surface ? {surface:original.surface}:{}),
+            ...(original.credentialScope ? {credentialScope:original.credentialScope}:{})};
         })];
   const resolvedEffectiveGrants = await resolveIntegrationGrants(effectiveGrants, connections);
   const disabledConnection = resolvedEffectiveGrants.find(({ connection }) => !connection.enabled);
@@ -521,7 +526,8 @@ export async function compileSessionCreateInput(
     ? resolvedEffectiveGrants.filter(
         ({ grant, connection }) =>
           grant.credentialScope === "user" &&
-          registry.get(connection.provider)?.userCredential !== undefined,
+          registry.get(connection.provider)?.userCredential !== undefined &&
+          !(nativeAuthorization(registry.get(connection.provider)) && grant.surface === "mcp"),
       )
     : [];
   let unavailableUserProviders = new Set<string>();
@@ -559,7 +565,7 @@ export async function compileSessionCreateInput(
   const visible = (grant: typeof effectiveGrants[number]) =>
     opts.capabilityOverride !== undefined || profileGrants.has(grant);
   const surfacedCapabilities = grantsToCapabilities(activeResolvedGrants.filter(({grant}) => visible(grant)));
-  const {cli: cliPlan, mcp: mcpPlan, policy} = compileSessionIntegrations(
+  const {cli: cliPlan, mcp: mcpPlan, policy} = await compileSessionIntegrations(
     activeResolvedGrants.map(({ grant, connection }) => ({
       ...grant,
       visible: visible(grant),
@@ -575,6 +581,7 @@ export async function compileSessionCreateInput(
       ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
     },
     !!opts.integrationPolicyReplaced,
+    item=>resolveBinding(item, isHuman && opts.interactiveMember ? deps.oauthSubject?.id : undefined),
   );
   if ((mcpPlan.servers.length || policy.gates?.length || policy.mcp_injects?.length || policy.observes.some(o=>o.mcp_tool || o.success_no_mcp_error)) && process.env.ENGRAM_MCP_ENABLED !== "1")
     throw new Error("MCP is unavailable");
@@ -1191,6 +1198,7 @@ export async function createTaskWithSession(
     },
     {
       taskType: params.type,
+      interactiveMember: !params.ownerIsServiceAccount && ["chat","spec"].includes(params.type),
       ...(params.ownerIsServiceAccount ? { programmatic: true } : {}),
       ...(params.prompt != null ? { prompt: params.prompt } : {}),
       ...(params.harness != null ? { harness: params.harness } : {}),

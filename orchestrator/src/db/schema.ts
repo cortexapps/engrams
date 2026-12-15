@@ -1778,15 +1778,24 @@ export const integrationConnection = pgTable(
 );
 
 /** Credential material stays in the coordinator. A revision identifies one authorization. */
+// This queue survives deletion of the slot that requested the credential.
+export const mcpRetirement = pgTable("mcp_retirement", {
+  revision: text("revision").primaryKey(),
+  provider: text("provider").notNull(),
+  retireAt: timestamp("retire_at", {withTimezone:true}).notNull(),
+}, t => [index("mcp_retirement_due").on(t.retireAt)]);
+
 export const integrationBinding = pgTable(
   "integration_binding",
   {
     id: text("id").primaryKey(),
     connectionId: text("connection_id").notNull().references(() => integrationConnection.id, {onDelete: "restrict"}),
+    reservedAt: timestamp("reserved_at",{withTimezone:true}).notNull().defaultNow(),
     endpoint: text("endpoint", {enum:["api","mcp"]}).notNull(),
     ownerKind: text("owner_kind", {enum:["org","user"]}).notNull(),
     ownerId: text("owner_id").notNull(),
     resource: text("resource").notNull(),
+    targetHash:text("target_hash"),
     issuer: text("issuer").notNull(),
     method: text("method", {enum:["authorization_code","client_credentials"]}).notNull(),
     scopes: jsonb("scopes").$type<string[]>().notNull(),
@@ -1795,6 +1804,24 @@ export const integrationBinding = pgTable(
   },
   (t) => [uniqueIndex("binding_owner").on(t.connectionId, t.endpoint, t.ownerKind, t.ownerId)],
 );
+
+export const integrationConsent=pgTable("integration_consent",{
+  state:text("state").primaryKey(),
+  sessionId:text("session_id").notNull(),
+  userId:text("user_id").notNull(),
+  bindingId:text("binding_id").notNull().references(()=>integrationBinding.id,{onDelete:"cascade"}),
+  previousRevision:text("previous_revision").notNull(),
+  revision:text("revision").notNull().unique(),
+  targetHash:text("target_hash").notNull(),
+  resource:text("resource").notNull(),
+  sealedFlow:text("sealed_flow").notNull(),
+  expiresAt:timestamp("expires_at",{withTimezone:true}).notNull(),
+},t=>[index("integration_consent_expiry").on(t.expiresAt)]);
+
+export const integrationRegistration=pgTable("integration_registration",{
+  fingerprint:text("fingerprint").primaryKey(),
+  clientId:text("client_id").notNull(),
+});
 
 /** Inbound provider deliveries, verified and redacted (ADR 0119 D5).
  * One row per delivery; the unique index makes provider retries no-ops.

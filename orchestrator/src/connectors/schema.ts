@@ -587,6 +587,7 @@ export type FederatedConnector = Connector & { credential: FederatedCredential }
 /** The brokered-source union, snake_case + externally tagged to match the Rust
  * serde shape (`CredentialMintSource`, wire v24). */
 export type CredentialMintSourceJson =
+  | { oauth_binding: { revision: string; provider: string; endpoint: string } }
   | {
       connection: {
         connection_id: string;
@@ -714,6 +715,7 @@ export type GuestService = string;
 
 /** Profile-side inputs compiled into the policy's network + secrets (ADR 0057). */
 export interface SessionPolicyInputs {
+  bindings?: ReadonlyMap<string, string>;
   network?: { default?: string; allowHosts?: string[]; allowHostPatterns?: string[] };
   secrets?: ReadonlyArray<{
     ref: string;

@@ -729,6 +729,20 @@
       "when": 1797285800000,
       "tag": "0103_integration_binding",
       "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1797285900000,
+      "tag": "0104_integration_consent",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1797286000000,
+      "tag": "0105_mcp_retirement",
+      "breakpoints": true
     }
   ]
 }
