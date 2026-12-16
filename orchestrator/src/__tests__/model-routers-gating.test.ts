@@ -101,7 +101,11 @@ describe("router connection gating", () => {
     const check = spyOn(definition, "checkReadiness");
     try {
       await user.listModelRouters({});
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(reads).toBe(1);
       await user.listRouterModels(catalog);
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(reads).toBe(2);
       await admin.refreshRouterModels(request);
       expect(check).toHaveBeenCalledTimes(3);
       expect(reads).toBe(3);

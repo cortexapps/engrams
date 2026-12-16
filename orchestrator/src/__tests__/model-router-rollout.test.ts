@@ -107,6 +107,7 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
       case "seed":
         await assertDisconnected();
         await setGeneration(1);
+        expect(requests).toHaveLength(0);
         await admin.refreshRouterModels(router);
         await admin.updateRouterModelPolicy({ ...model, userEnabled: true });
         await assertSaved(1, true);
@@ -115,6 +116,7 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
         await assertSaved(1, true);
         expect((await user.listRouterModels(catalog)).models[0].upstreamUrl).toBe("https://openrouter.ai/a/model");
         expect((await admin.listModelRouters({})).routers[0].egressHosts).toEqual(["us.openrouter.ai"]);
+        expect(requests).toHaveLength(0);
         await runSchedule();
         await assertSaved(1, true);
         break;
@@ -125,6 +127,7 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
       case "rotate":
         await assertSaved(1, false);
         await setGeneration(2);
+        expect(requests).toHaveLength(0);
         await admin.refreshRouterModels(router);
         expect(requests).toHaveLength(1);
         await assertSaved(2, false);
@@ -150,6 +153,7 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
         await setGeneration(2);
         expect((await user.listModelRouters({})).routers.map(r => r.id)).toEqual(["openrouter"]);
         expect((await user.listRouterModels(catalog)).models).toEqual([]);
+        expect(requests).toHaveLength(0);
         await admin.refreshRouterModels(router);
         await assertSaved(2, false);
         break;

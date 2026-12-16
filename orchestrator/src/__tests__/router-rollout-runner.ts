@@ -32,6 +32,13 @@ async function runPhases(baseline: string, candidate: string, databaseUrl: strin
     for (const table of ["router_model", "router_model_policy", "router_sync_state"]) {
       await client.query(`CREATE TABLE ${schema}.${table} (LIKE public.${table} INCLUDING ALL)`);
     }
+    // LIKE INCLUDING ALL omits foreign keys.
+    await client.query(`
+      ALTER TABLE ${schema}.router_model_policy
+      ADD CONSTRAINT router_model_policy_model_fk
+      FOREIGN KEY (router_id, model_id)
+      REFERENCES ${schema}.router_model (router_id, model_id) ON DELETE CASCADE
+    `);
     await client.query(`CREATE TABLE ${schema}.fixture_key (generation integer NOT NULL)`);
     await client.query(`INSERT INTO ${schema}.fixture_key VALUES (0)`);
 
