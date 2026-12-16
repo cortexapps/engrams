@@ -114,6 +114,7 @@ for (const url of [
   "http://docs.example.test/mcp",
   "https://user:pass@docs.example.test/mcp",
   "https://docs.example.test:443/mcp",
+  "https://999.999.999.999/mcp",
   "https://docs..test/mcp",
   "https://docs-.test/mcp",
   "https://docs.example.test/mcp#",

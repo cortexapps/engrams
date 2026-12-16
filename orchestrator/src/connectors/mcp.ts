@@ -120,7 +120,7 @@ const compiledServer = z
       url: z.string().refine((raw) => {
         // The URL parser rewrites some numeric hosts. The compiler keeps their spelling.
         const parts = /^https:\/\/([^/]+)(\/.*)$/s.exec(raw);
-        if (!parts) return false;
+        if (!parts || !URL.canParse(raw)) return false;
         const [, host, path] = parts;
         return compiledHost.safeParse(host).success && endpoint.safeParse(path).success;
       }),
