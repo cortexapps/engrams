@@ -155,7 +155,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
         );
       }
       try {
-        return await refresh(req.routerId, { store });
+        return await refresh(req.routerId, { store, integration: deps?.integration });
       } catch (error) {
         throw new ConnectError(
           `router catalog refresh failed: ${error instanceof Error ? error.message : String(error)}`,

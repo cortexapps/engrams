@@ -1,45 +1,95 @@
 import { z } from "zod";
 
 import type { RouterModelInput } from "../db/model-routers.ts";
+import type { IntegrationOpResult } from "../integrations/run-op.ts";
+
+type GetPage = (path: string) => Promise<IntegrationOpResult>;
+const PAGE_SIZE = 100;
 
 const OpenRouterModelSchema = z.object({
-  id: z.string(),
+  id: z.string().min(1).refine(id => id === id.trim()),
   canonical_slug: z.string().optional(),
   name: z.string().optional(),
   description: z.string().nullish(),
-  context_length: z.number().int().nonnegative().optional(),
+  context_length: z.number().int().nonnegative().nullish(),
   hugging_face_id: z.string().nullish(),
-  supported_parameters: z.array(z.string()).optional(),
-  pricing: z.object({ prompt: z.string().optional(), completion: z.string().optional() }).passthrough().optional(),
-  architecture: z.object({ input_modalities: z.array(z.string()).optional(), output_modalities: z.array(z.string()).optional() }).passthrough().optional(),
+  supported_parameters: z.array(z.string()),
+  pricing: z.object({
+    prompt: z.string().optional(),
+    completion: z.string().optional(),
+  }).passthrough().optional(),
+  architecture: z.object({
+    input_modalities: z.array(z.string()),
+    output_modalities: z.array(z.string()),
+  }).passthrough(),
 }).passthrough();
 
-const OpenRouterCatalogSchema = z.object({ data: z.array(OpenRouterModelSchema) });
+const OpenRouterPageSchema = z.object({
+  data: z.array(OpenRouterModelSchema).max(PAGE_SIZE),
+  total_count: z.int().nonnegative(),
+  links: z.object({ next: z.string().trim().min(1).nullable() }),
+});
 
-export function parseOpenRouterCatalog(body: Uint8Array): RouterModelInput[] {
-  const decoded: unknown = JSON.parse(new TextDecoder().decode(body));
-  const parsed = OpenRouterCatalogSchema.parse(decoded);
-  const byId = new Map<string, RouterModelInput>();
-  for (const raw of parsed.data) {
-    const output = raw.architecture?.output_modalities ?? [];
-    const parameters = raw.supported_parameters ?? [];
-    if (raw.id.endsWith(":batch") || !output.includes("text") || !parameters.includes("tools")) continue;
-    byId.set(raw.id, {
-      routerId: "openrouter",
-      modelId: raw.id,
-      canonicalSlug: raw.canonical_slug ?? raw.id,
-      name: raw.name ?? raw.id,
-      author: raw.id.split("/", 1)[0] ?? null,
-      description: raw.description ?? null,
-      contextLength: raw.context_length ?? 0,
-      promptPrice: raw.pricing?.prompt ?? null,
-      completionPrice: raw.pricing?.completion ?? null,
-      inputModalities: raw.architecture?.input_modalities ?? [],
-      outputModalities: output,
-      supportedParameters: parameters,
-      huggingFaceId: raw.hugging_face_id ?? null,
-      upstream: raw as Record<string, unknown>,
-    });
+function readPage(response: IntegrationOpResult) {
+  if (response.status !== 200) throw new Error(`catalog returned HTTP ${response.status}`);
+  if (response.truncated) throw new Error("catalog response was truncated");
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(response.body);
+    return OpenRouterPageSchema.parse(JSON.parse(text));
+  } catch {
+    // Decoder and validation errors can contain private response data.
+    throw new Error("invalid OpenRouter catalog page");
   }
-  return [...byId.values()];
+}
+
+function modelInput(raw: z.infer<typeof OpenRouterModelSchema>): RouterModelInput {
+  return {
+    routerId: "openrouter",
+    modelId: raw.id,
+    canonicalSlug: raw.canonical_slug ?? raw.id,
+    name: raw.name ?? raw.id,
+    author: raw.id.split("/", 1)[0] ?? null,
+    description: raw.description ?? null,
+    contextLength: raw.context_length ?? 0,
+    promptPrice: raw.pricing?.prompt ?? null,
+    completionPrice: raw.pricing?.completion ?? null,
+    inputModalities: raw.architecture.input_modalities,
+    outputModalities: raw.architecture.output_modalities,
+    supportedParameters: raw.supported_parameters,
+    huggingFaceId: raw.hugging_face_id ?? null,
+    upstream: raw,
+  };
+}
+
+export async function discoverOpenRouterModels(get: GetPage): Promise<RouterModelInput[]> {
+  const byId = new Map<string, RouterModelInput>();
+  let total: number | undefined;
+  for (;;) {
+    // The next link can point to the public catalog. Keep the user scope on every page.
+    const path = `/api/v1/models/user?output_modalities=text&sort=newest&limit=${PAGE_SIZE}&offset=${byId.size}`;
+    const page = readPage(await get(path));
+    total ??= page.total_count;
+    if (page.total_count !== total) throw new Error("catalog total changed during refresh");
+    for (const raw of page.data) {
+      if (byId.has(raw.id)) throw new Error("duplicate model ID in catalog");
+      byId.set(raw.id, modelInput(raw));
+    }
+    const complete = byId.size === total;
+    if (byId.size > total || (page.links.next === null) !== complete) {
+      throw new Error("catalog pagination does not match the total");
+    }
+    if (complete) return [...byId.values()];
+    if (!page.data.length) throw new Error("catalog page made no progress");
+  }
+}
+
+export async function discoverOpenRouterSessions(get: GetPage): Promise<RouterModelInput[]> {
+  const models = await discoverOpenRouterModels(get);
+  const sessions = models.filter(model =>
+    !model.modelId.endsWith(":batch") &&
+    model.outputModalities.includes("text") &&
+    model.supportedParameters.includes("tools")
+  );
+  if (!sessions.length) throw new Error("catalog contained no eligible models");
+  return sessions;
 }

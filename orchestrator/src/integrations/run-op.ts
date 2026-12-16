@@ -125,6 +125,12 @@ async function defaultSettingsFor(provider: string): Promise<Record<string, stri
   return storedSettingsOf(row?.config);
 }
 
+export class IntegrationHostChangedError extends Error {
+  constructor(provider: string) {
+    super(`connector "${provider}" host changed`);
+  }
+}
+
 /** A request to the connector's configured host. */
 export interface IntegrationOpRequest {
   method: string;
@@ -223,7 +229,7 @@ export async function runIntegrationOp(
   const stored = await storedSettings(c, deps);
   const host = hostOf(c, stored);
   if (req.expectedHost !== undefined && req.expectedHost !== host) {
-    throw new Error(`connector "${provider}" host changed`);
+    throw new IntegrationHostChangedError(provider);
   }
   if (c.credential.source === "federated") {
     // Without the slash, the path would extend the hostname.

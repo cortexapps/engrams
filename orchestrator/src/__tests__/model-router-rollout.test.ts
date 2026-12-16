@@ -38,6 +38,10 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
 
   const deps: RouterCatalogDeps = {
     store,
+    integration: {
+      connectors: { list: async () => [] },
+      settingsFor: async () => ({ api_host: "us.openrouter.ai" }),
+    },
     now: () => new Date(`2026-12-16T00:00:0${generation}Z`),
     fetch: async (provider, { method, path }) => {
       requests.push({ provider, method, path });
@@ -49,7 +53,7 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
       }];
       return {
         status: 200, truncated: false, contentType: "application/json",
-        body: new TextEncoder().encode(JSON.stringify({ data })),
+        body: new TextEncoder().encode(JSON.stringify({ data, total_count: data.length, links: { next: null } })),
       };
     },
   };
@@ -58,10 +62,7 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
     const transport = createRouterTransport((routes) =>
       registerModelRouters(routes, {
         getSession: async () => ({ user: { id: "u1", role } }),
-        integration: {
-          connectors: { list: async () => [] },
-          settingsFor: async () => ({ api_host: "us.openrouter.ai" }),
-        },
+        integration: deps.integration,
         store,
         orgSecret: { listSecrets },
         refresh: (id) => refreshRouterCatalog(id, deps),
@@ -162,7 +163,9 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
     }
     expect(requests).toEqual(Array({ seed: 1, upgrade: 1, edit: 0, rotate: 2, rollback: 1 }[phase]).fill({
       provider: "openrouter", method: "GET",
-      path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
+      path: phase === "upgrade" || phase === "rotate"
+        ? "/api/v1/models/user?output_modalities=text&sort=newest&limit=100&offset=0"
+        : "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
     }));
     console.log(`router-rollout ${phase} passed`);
   } finally {

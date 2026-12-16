@@ -1,3 +1,7 @@
+import type { RouterModelInput } from "../db/model-routers.ts";
+import type { IntegrationOpResult } from "../integrations/run-op.ts";
+import { discoverOpenRouterSessions } from "./openrouter.ts";
+
 export const ROUTER_PROTOCOLS = ["anthropic_messages", "openai_responses"] as const;
 export type RouterProtocol = (typeof ROUTER_PROTOCOLS)[number];
 
@@ -20,7 +24,7 @@ export interface ModelRouterDefinition {
   defaultModel: string;
   catalog: {
     provider: string;
-    path: string;
+    discoverSessions(get: (path: string) => Promise<IntegrationOpResult>): Promise<RouterModelInput[]>;
     refreshIntervalMs: number;
   };
 }
@@ -43,7 +47,7 @@ const OPENROUTER: ModelRouterDefinition = {
   defaultModel: "deepseek/deepseek-v4-pro-0813",
   catalog: {
     provider: "openrouter",
-    path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
+    discoverSessions: discoverOpenRouterSessions,
     refreshIntervalMs: 6 * 60 * 60 * 1000,
   },
 };

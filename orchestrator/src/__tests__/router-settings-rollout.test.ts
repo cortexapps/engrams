@@ -91,7 +91,7 @@ test.skipIf(!web && !phase && !namespace)(`OpenRouter settings ${phase ?? "(pair
         }];
         return create(RunIntegrationOpResponseSchema, {
           status: 200, contentType: "application/json",
-          body: new TextEncoder().encode(JSON.stringify({ data })),
+          body: new TextEncoder().encode(JSON.stringify({ data, total_count: data.length, links: { next: null } })),
         });
       },
       resolveIntegrationCredential: async () => { throw new Error("unexpected credential resolution"); },
@@ -105,7 +105,7 @@ test.skipIf(!web && !phase && !namespace)(`OpenRouter settings ${phase ?? "(pair
     registerModelRouters(router, {
       getSession, orgSecret, integration, store,
       refresh: (id) => refreshRouterCatalog(id, {
-        store, fetch: (provider, request) => runIntegrationOp(provider, request, integration),
+        store, integration, fetch: (provider, request) => runIntegrationOp(provider, request, integration),
       }),
     });
   });
@@ -136,7 +136,9 @@ test.skipIf(!web && !phase && !namespace)(`OpenRouter settings ${phase ?? "(pair
     for (const request of requests) {
       expect(request).toMatchObject({
         provider: "openrouter", host: "us.openrouter.ai", method: "GET",
-        path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
+        path: phase === "edit" || phase === "rotate"
+          ? "/api/v1/models/user?output_modalities=text&sort=newest&limit=100&offset=0"
+          : "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
         credential: { injects: [expect.objectContaining({ secretRef: "openrouter.api_key" })] },
       });
     }

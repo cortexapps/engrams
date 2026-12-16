@@ -1,9 +1,13 @@
 import type { ModelRouterStore } from "../db/model-routers.ts";
-import { runIntegrationOp } from "../integrations/run-op.ts";
+import {
+  IntegrationHostChangedError,
+  resolveIntegrationHost,
+  runIntegrationOp,
+  type RunOpDeps,
+} from "../integrations/run-op.ts";
 import { errorMessage, log } from "../log.ts";
 import { getModelRouterDefinition, listModelRouterDefinitions } from "./registry.ts";
 import { isRouterConnected } from "./connected.ts";
-import { parseOpenRouterCatalog } from "./openrouter.ts";
 
 export interface RouterCatalogRefreshResult {
   discovered: number;
@@ -15,6 +19,7 @@ export interface RouterCatalogDeps {
   store: ModelRouterStore;
   now?: () => Date;
   fetch?: typeof runIntegrationOp;
+  integration?: RunOpDeps;
 }
 
 export async function refreshRouterCatalog(
@@ -25,17 +30,24 @@ export async function refreshRouterCatalog(
   if (!router) throw new Error(`unknown model router "${routerId}"`);
   const now = (deps.now ?? (() => new Date()))();
   try {
-    const response = await (deps.fetch ?? runIntegrationOp)(router.catalog.provider, {
-      method: "GET",
-      path: router.catalog.path,
+    const { provider } = router.catalog;
+    const resolveHost = () => resolveIntegrationHost(provider, deps.integration).catch(() => {
+      throw new Error("could not resolve the catalog host");
     });
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`catalog returned HTTP ${response.status}`);
-    }
-    if (response.truncated) throw new Error("catalog response was truncated");
-    const models = parseOpenRouterCatalog(response.body);
-    if (models.length === 0) throw new Error("catalog contained no eligible models");
-    const { markedUnavailable } = await deps.store.replaceCatalog(routerId, models, now);
+    const expectedHost = await resolveHost();
+    const fetch = deps.fetch ?? runIntegrationOp;
+    const models = await router.catalog.discoverSessions(async (path) => {
+      try {
+        return await fetch(provider, { method: "GET", path, expectedHost }, deps.integration);
+      } catch (error) {
+        if (error instanceof IntegrationHostChangedError) throw new Error("catalog host changed");
+        throw new Error("catalog request failed");
+      }
+    });
+    if ((await resolveHost()) !== expectedHost) throw new Error("catalog host changed");
+    const { markedUnavailable } = await deps.store.replaceCatalog(routerId, models, now).catch(() => {
+      throw new Error("could not save the catalog");
+    });
     log.info(
       { routerId, discovered: models.length, markedUnavailable },
       "model router catalog refreshed",
@@ -57,9 +69,6 @@ export class ModelRouterCatalogRefresher {
   async runOnce(): Promise<void> {
     await Promise.allSettled(
       listModelRouterDefinitions().map(async (router) => {
-        // A router without its credential is invisible to the product —
-        // refreshing its catalog would only hammer an API we cannot
-        // authenticate to and log failures nobody can act on.
         if (!(await isRouterConnected(router.id))) return;
         return refreshRouterCatalog(router.id, this.deps);
       }),
