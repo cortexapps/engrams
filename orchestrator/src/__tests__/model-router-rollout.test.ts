@@ -13,11 +13,14 @@ import { ModelRouterCatalogRefresher, refreshRouterCatalog, type RouterCatalogDe
 import { registerModelRouters } from "../rpc/model-routers.ts";
 
 const { ROUTER_TEST_SCHEMA: namespace, ROUTER_TEST_PHASE: phase, ORCHESTRATOR_DATABASE_URL } = process.env;
+const inventory = process.env.ROUTER_INVENTORY_ROLLOUT === "1";
+const scenario = inventory ? "OpenRouter inventory" : "OpenRouter rollout";
+const paired = inventory || phase !== undefined || namespace !== undefined;
 const catalog = { routerId: "openrouter", audience: RouterModelAudience.USER };
 const router = { routerId: "openrouter" };
 const model = { ...router, modelId: "a/model", enabled: true };
 
-test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout ${phase ?? "(paired run only)"}`, async () => {
+test.skipIf(!paired)(`${scenario} ${phase ?? "(paired run only)"}`, async () => {
   if (!namespace || !/^router_test_[0-9a-f]{32}$/.test(namespace)) throw new Error("invalid router test schema");
   if (!ORCHESTRATOR_DATABASE_URL) throw new Error("missing ORCHESTRATOR_DATABASE_URL");
   const client = new Client({ connectionString: ORCHESTRATOR_DATABASE_URL });
@@ -99,12 +102,29 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
     expect(state?.lastError).toBeNull();
   }
 
+  // The old service has no inventory reader.
+  async function assertTitleOnly(label: string): Promise<void> {
+    const { rows } = await client.query(`
+      SELECT targets FROM router_inventory
+      WHERE router_id = 'openrouter' AND configuration_revision = 'rev-a' AND operation = 'generate_text'
+    `);
+    expect(rows).toEqual([{ targets: [{ id: "a/no-tools", label, protocols: ["text"], features: [] }] }]);
+    expect(await store.getModel("openrouter", "a/no-tools")).toBeNull();
+  }
+
   const lookup = spyOn(orgSecret, "listSecrets").mockImplementation(listSecrets);
   try {
     await client.connect();
     await client.query(`SET search_path TO ${namespace}`);
+    if (inventory && (phase === "upgrade" || phase === "rotate")) {
+      const { exerciseInventory } = await import("./router-inventory-rollout.ts");
+      await exerciseInventory(client, phase);
+    }
     switch (phase) {
       case "seed":
+        if (inventory) {
+          expect((await client.query("SELECT to_regclass('router_inventory') AS name")).rows[0].name).toBeNull();
+        }
         await assertDisconnected();
         await setGeneration(1);
         expect(requests).toHaveLength(0);
@@ -119,10 +139,19 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
         expect(requests).toHaveLength(0);
         await runSchedule();
         await assertSaved(1, true);
+        if (inventory) expect((await user.listRouterModels(catalog)).models.map(m => m.id)).toEqual(["a/model"]);
         break;
       case "edit":
+        if (inventory) await assertTitleOnly("Title");
         await admin.updateRouterModelPolicy({ ...model, userEnabled: false });
         await assertSaved(1, false);
+        if (inventory) {
+          expect(requests).toHaveLength(0);
+          await admin.refreshRouterModels(router);
+          await assertSaved(1, false);
+          expect((await user.listRouterModels(catalog)).models).toEqual([]);
+          await assertTitleOnly("Title");
+        }
         break;
       case "rotate":
         await assertSaved(1, false);
@@ -141,11 +170,13 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
         await assertSaved(2, false);
         outage = false;
         expect((await user.listModelRouters({})).routers.map(r => r.id)).toEqual(["openrouter"]);
+        if (inventory) expect((await user.listRouterModels(catalog)).models).toEqual([]);
         await setGeneration(0);
         await assertDisconnected();
         await assertSaved(2, false);
         break;
       case "rollback":
+        if (inventory) await assertTitleOnly("Updated");
         await assertSaved(2, false);
         await assertDisconnected();
         await assertSaved(2, false);
@@ -156,14 +187,25 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
         expect(requests).toHaveLength(0);
         await admin.refreshRouterModels(router);
         await assertSaved(2, false);
+        if (inventory) {
+          await admin.updateRouterModelPolicy({ ...model, enabled: false, userEnabled: false });
+          expect(await store.getModel("openrouter", "a/model")).toMatchObject({
+            available: true, enabled: false, userEnabled: false,
+          });
+          expect((await user.listRouterModels(catalog)).models).toEqual([]);
+          await assertTitleOnly("Updated");
+        }
         break;
       default:
         throw new Error("invalid router test phase");
     }
-    expect(requests).toEqual(Array({ seed: 1, upgrade: 1, edit: 0, rotate: 2, rollback: 1 }[phase]).fill({
-      provider: "openrouter", method: "GET",
-      path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
-    }));
+    expect(requests).toHaveLength({ seed: 1, upgrade: 1, edit: inventory ? 1 : 0, rotate: 2, rollback: 1 }[phase]);
+    for (const request of requests) {
+      expect(request).toEqual({
+        provider: "openrouter", method: "GET",
+        path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
+      });
+    }
     console.log(`router-rollout ${phase} passed`);
   } finally {
     lookup.mockRestore();
