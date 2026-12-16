@@ -12,6 +12,7 @@ import {
   orgSecret,
   sessions,
 } from "../control-plane/client.ts";
+import { sessionStatusToTaskStatus } from "../control-plane/session-status.ts";
 import { getDb } from "../db/client.ts";
 import { makeConnectorStore } from "../db/connectors.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
@@ -299,21 +300,9 @@ async function prepareChild(parent: Parent, args: SpawnArgs, ids: CreatedTask) {
   };
 }
 
-const liveStatuses = new Set([
-  "pending",
-  "queued",
-  "created",
-  "active",
-  "unreachable",
-  "parked",
-  "idle",
-  "evacuating",
-  "evicting",
-]);
-
 async function liveChild(sessionId: string) {
   const { session } = await sessions.getSession({ sessionId });
-  if (session?.id !== sessionId || !liveStatuses.has(session.status)) {
+  if (session?.id !== sessionId || sessionStatusToTaskStatus(session.status) !== "working") {
     throw new Error("Cannot verify the active child session");
   }
 }
@@ -329,7 +318,10 @@ async function createChild(input: SessionCreateInput, sessionId: string) {
     });
     return;
   }
-  if (response.sessionId !== sessionId || (response.status && !liveStatuses.has(response.status)))
+  if (
+    response.sessionId !== sessionId ||
+    (response.status && sessionStatusToTaskStatus(response.status) !== "working")
+  )
     throw new Error("Cannot verify the new child session");
 }
 
@@ -511,16 +503,8 @@ async function readUpdate(sessionId: string, afterCursor?: string, limit = 100) 
       event.kind.includes("failed"),
   );
   let projectedState: "working" | "done" | "failed" | "open" | undefined;
-  switch (sessionResponse?.session?.status) {
-    case "completed":
-      projectedState = "done";
-      break;
-    case "failed":
-    case "dead":
-    case "host_lost":
-      projectedState = "failed";
-      break;
-  }
+  const status = sessionStatusToTaskStatus(sessionResponse?.session?.status ?? "");
+  if (status === "done" || status === "failed") projectedState = status;
   for (const event of relevant) {
     if (event.kind === "run_started") projectedState = "working";
     if (event.kind === "run_interrupted") projectedState = "open";
