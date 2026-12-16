@@ -172,11 +172,47 @@ describe.skipIf(!process.env["ORCHESTRATOR_DATABASE_URL"])("worker credentials",
     expect(route.calls).toHaveLength(7);
   });
 
+  test("several legacy grants can share one connection without changing the public hash", async () => {
+    const taskId = await newTask("owner");
+    const sessionId = crypto.randomUUID();
+    const [connection] = snapshot.integrationConnections;
+    const legacy = {
+      profileId,
+      integrationGrants: [
+        ...snapshot.integrationGrants,
+        { connectionId, operation: "write", resourceConstraints: [], authority: "write" },
+        { connectionId: "other", operation: "read", resourceConstraints: [] },
+      ],
+      integrationConnections: [
+        {
+          ...connection, genericOidcIssuer: true,
+          federated: { ...connection.federated, exchange: "client_assertion" as const, clientId: "test" },
+        },
+        { id: "other", alias: "other", provider: "test", displayName: "Test", config: {} },
+      ],
+    };
+    await getDb().insert(taskSession).values({ taskId, sessionId, ...legacy });
+
+    const { calls, mint } = broker();
+    expect((await mint(sessionId)).status).toBe(200);
+    expect(calls[0]?.profileSnapshotId).toBe(integrationSnapshotHash(legacy));
+  });
+
   for (const [name, change] of [
     ["null connection", sql`integration_connections = '[null]'::jsonb`],
     ["null grant", sql`integration_grants = '[null]'::jsonb`],
     ["partial connection", sql`integration_connections = integration_connections || '[{}]'::jsonb`],
     ["partial grant", sql`integration_grants = integration_grants || '[{}]'::jsonb`],
+    ["duplicate connection ID", sql`integration_connections = integration_connections ||
+      jsonb_set(integration_connections, '{0,federated,audience}', '"other"')`],
+    ["string issuer flag", sql`integration_connections =
+      jsonb_set(integration_connections, '{0,genericOidcIssuer}', '"false"')`],
+    ["client ID on a token exchange", sql`integration_connections =
+      jsonb_set(integration_connections, '{0,federated,clientId}', '{}')`],
+    ["null exchange", sql`integration_connections =
+      jsonb_set(integration_connections, '{0,federated}', 'null')`],
+    ["malformed URL on another connection", sql`integration_connections = integration_connections ||
+      jsonb_set(jsonb_set(integration_connections, '{0,id}', '"other"'), '{0,federated,tokenUrl}', '"invalid"')`],
   ] as const) {
     test(`the broker denies a legacy snapshot containing a ${name}`, async () => {
       const db = getDb();

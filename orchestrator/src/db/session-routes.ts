@@ -2,7 +2,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import type { SelectResultFields } from "drizzle-orm/query-builders/select.types";
 import { z } from "zod";
 
-import { decodeWorkerLaunch } from "../integrations/worker-launch.ts";
+import { decodeWorkerLaunch, federatedSnapshot } from "../integrations/worker-launch.ts";
 import { getDb } from "./client.ts";
 import { task, taskSession } from "./schema.ts";
 import { sessionRouteBinding, type SessionRouteBinding } from "./session-route-binding.ts";
@@ -76,8 +76,8 @@ export async function readWorkerLaunch(taskId: string, sessionId: string, db = g
   return decodeWorkerRow(row);
 }
 
-// Check the fields common to all legacy snapshots. Hash the original data
-// so optional fields remain part of the public claim.
+// Validate the fields the broker uses. Hash the original snapshot to include
+// optional fields that the broker does not read.
 const legacyBrokerSnapshot = z.object({
   integrationGrants: z.array(z.object({
     connectionId: z.string().min(1),
@@ -90,7 +90,9 @@ const legacyBrokerSnapshot = z.object({
     provider: z.string().min(1),
     displayName: z.string(),
     config: z.record(z.string(), z.unknown()),
-  })),
+    genericOidcIssuer: z.boolean().exactOptional(),
+    federated: federatedSnapshot.exactOptional(),
+  })).refine((connections) => new Set(connections.map(({ id }) => id)).size === connections.length),
 });
 
 /** A host supplies only the session ID. It must identify exactly one task. */
@@ -107,10 +109,10 @@ export async function readBrokerSession(sessionId: string, db = getDb()) {
   let saved;
   try {
     saved = await decodeWorkerRow(worker);
+    if (!saved) legacyBrokerSnapshot.parse(worker);
   } catch {
     return null;
   }
-  if (!saved && !legacyBrokerSnapshot.safeParse(worker).success) return null;
 
   const authority = saved?.authority ?? worker;
   const { taskId, profileId, integrationGrants, integrationConnections } = authority;
