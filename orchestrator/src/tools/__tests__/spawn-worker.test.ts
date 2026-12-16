@@ -547,6 +547,81 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
     expect(api.prompt).toHaveBeenCalledTimes(1);
   });
 
+  test("a failed preparation keeps the reservation available for a retry", async () => {
+    await enable(original, false);
+    await expect(spawn()).rejects.toMatchObject({ code: Code.PermissionDenied });
+    const { taskId, sessionId, promptId, row } = await reservation();
+    expect(row).toMatchObject({ status: "failed", result: null });
+    await enable(original, true);
+    expect(await spawn()).toEqual({ session_id: sessionId, canonical_task_name: "child" });
+    expect(await readWorkerLaunch(taskId, sessionId)).not.toBeNull();
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.prompt.mock.calls[0][0]).toMatchObject({ sessionId, promptId });
+  });
+
+  test.each(["create", "copy"])(
+    "a failed %s cannot recreate a deleted child on retry",
+    async (stage) => {
+      if (stage === "create") api.create.mockRejectedValueOnce(failure);
+      else api.copy.mockRejectedValueOnce(failure);
+      await expect(spawn()).rejects.toThrow();
+      const { taskId, sessionId, row } = await reservation();
+      const db = getDb();
+      await db.delete(task).where(eq(task.id, taskId));
+      await expect(spawn()).rejects.toThrow("Child session launch failed");
+      expect(row.status).toBe("failed");
+      expect(row.result).not.toBeNull();
+      expect((await reservation()).row.result).toEqual(row.result);
+      expect(await db.select().from(task).where(eq(task.id, taskId))).toHaveLength(0);
+      expect(
+        await db.select().from(taskSession).where(eq(taskSession.sessionId, sessionId)),
+      ).toHaveLength(0);
+      expect(api.harness).toHaveBeenCalledTimes(1);
+      expect(api.get).toHaveBeenCalledTimes(stage === "create" ? 1 : 0);
+      expect(api.create).toHaveBeenCalledTimes(1);
+      expect(api.copy).toHaveBeenCalledTimes(stage === "copy" ? 1 : 0);
+      expect(api.prompt).not.toHaveBeenCalled();
+    },
+  );
+
+  test("a deleted child cannot be recreated while the first create is pending", async () => {
+    const waiting = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    api.create.mockImplementationOnce(async ({ requestedSessionId }) => {
+      waiting.resolve();
+      await resume.promise;
+      return create(CreateSessionResponseSchema, { sessionId: requestedSessionId });
+    });
+    const pending = spawn();
+    try {
+      await Promise.race([pending, waiting.promise]);
+      const { taskId, row } = await reservation();
+      await getDb().delete(task).where(eq(task.id, taskId));
+      await expect(spawn()).rejects.toThrow();
+      resume.resolve();
+      await expect(pending).rejects.toThrow();
+      expect(row.status).toBe("reserved");
+      expect(row.result).not.toBeNull();
+      expect(api.create).toHaveBeenCalledTimes(1);
+      expect(api.get).not.toHaveBeenCalled();
+      expect(api.copy).not.toHaveBeenCalled();
+      expect(api.prompt).not.toHaveBeenCalled();
+    } finally {
+      resume.resolve();
+      await pending.catch(() => {});
+    }
+  });
+
+  test("a changed prompt ID after a failed copy invalidates the commitment", async () => {
+    api.copy.mockRejectedValueOnce(failure);
+    await expect(spawn()).rejects.toThrow();
+    await getDb().update(coordinationOperation).set({ promptId: crypto.randomUUID() }).where(key);
+    await expect(spawn()).rejects.toThrow();
+    expect(api.get).not.toHaveBeenCalled();
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.prompt).not.toHaveBeenCalled();
+  });
+
   test("a pre-boot failure retries the committed route and IDs only after authorization", async () => {
     const request = { ...args, model_override: selected };
     api.create.mockRejectedValueOnce(failure);

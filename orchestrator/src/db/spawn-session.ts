@@ -99,7 +99,13 @@ interface Lineage {
 
 const terminalTasks = ["cancelled", "done", "failed"];
 
-async function savedChild(tx: Transaction, taskId: string, sessionId: string, lineage: Lineage) {
+async function savedChild(
+  tx: Transaction,
+  taskId: string,
+  sessionId: string,
+  lineage: Lineage,
+  parent: Parent,
+) {
   const [child] = await tx.select().from(task).where(eq(task.id, taskId)).for("update");
   const rows = await tx
     .select({ taskId: taskSession.taskId, role: taskSession.role })
@@ -122,6 +128,7 @@ async function savedChild(tx: Transaction, taskId: string, sessionId: string, li
   )
     invalid();
   const worker = await readWorkerLaunch(taskId, sessionId, tx);
+  if (Boolean(worker) !== Boolean(parent.worker)) invalid();
   return { worker, status: child.status, launchPolicy: child.launchPolicy };
 }
 
@@ -206,22 +213,19 @@ async function inspectSpawn(tx: Transaction, { parent, operation, localTaskName 
   if (!isDeepStrictEqual(caller, parent)) invalid();
   const { taskId, sessionId, promptId, current } = await checkOperation(tx, operation);
   const result = { session_id: sessionId, canonical_task_name: lineage.canonicalTaskName };
-  const child = await savedChild(tx, taskId, sessionId, lineage);
-  if (child && Boolean(child.worker) !== Boolean(parent.worker)) invalid();
+  const child = await savedChild(tx, taskId, sessionId, lineage, parent);
   if (current.status === "complete") {
     // A historical legacy result can outlive the child rows.
     if ((!child && parent.worker) || !isDeepStrictEqual(current.result, result)) invalid();
     return { kind: "complete", result } as const;
   }
   if (current.status !== "reserved" && current.status !== "failed") invalid();
+  const ids = { taskId, sessionId, promptId };
+  const commitment = { committed: ids };
+  if (current.result !== null && (!child?.worker || !isDeepStrictEqual(current.result, commitment)))
+    invalid();
   if (child && terminalTasks.includes(child.status)) invalid();
-  return {
-    kind: "reserved",
-    ids: { taskId, sessionId, promptId },
-    child,
-    lineage,
-    result,
-  } as const;
+  return { kind: "reserved", ids, child, lineage, result, commitment } as const;
 }
 
 /** The first pass checks for a committed child. Preparation runs outside the tree lock. */
@@ -238,8 +242,22 @@ export async function resolveSpawn(reservation: Reservation, prepared?: Prepared
     if (prepared.session.taskId !== ids.taskId || prepared.session.sessionId !== ids.sessionId)
       invalid();
     await insertChild(tx, lineage, reservation.parent.createdByUserId, prepared);
-    const inserted = await savedChild(tx, ids.taskId, ids.sessionId, lineage);
+    const inserted = await savedChild(tx, ids.taskId, ids.sessionId, lineage, reservation.parent);
     if (!inserted) invalid();
+    if (inserted.worker) {
+      // A failure keeps this marker so deletion cannot reopen the reservation.
+      const { callerSessionId, idempotencyKey } = reservation.operation;
+      await tx
+        .update(coordinationOperation)
+        .set({ result: state.commitment })
+        .where(
+          and(
+            eq(coordinationOperation.callerSessionId, callerSessionId),
+            eq(coordinationOperation.operation, "spawn_session"),
+            eq(coordinationOperation.idempotencyKey, idempotencyKey),
+          ),
+        );
+    }
     return { kind: "created", reservation, ids, child: inserted, result } as const;
   });
 }
