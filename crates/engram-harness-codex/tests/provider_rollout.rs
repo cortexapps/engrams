@@ -14,7 +14,7 @@ use engram_harness_proto::{
 };
 use engram_harness_sdk::state::StateDir;
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
@@ -179,6 +179,12 @@ impl Session {
 
     async fn turn(&self, bin: &Path, routed: bool, id: Option<&str>, n: usize) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A loopback probe can close before it sends a frame.
+        drop(
+            TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+        );
         let mut cmd = self.command(bin, &listener, routed);
         if let Some(id) = id {
             cmd.env("ENGRAM_MODEL_ROUTER_ID", id);
@@ -318,8 +324,8 @@ async fn drive(listener: TcpListener, session: SessionId, token: AttachToken, n:
     let mut stream = loop {
         let (stream, _) = listener.accept().await.unwrap();
         let mut first = [0];
-        stream.peek(&mut first).await.unwrap();
-        if first != [0x16] {
+        let count = stream.peek(&mut first).await.unwrap();
+        if count > 0 && first != [0x16] {
             break stream;
         }
     };
@@ -378,7 +384,7 @@ async fn drive(listener: TcpListener, session: SessionId, token: AttachToken, n:
     assert!(read_msg::<_, HarnessFrame>(&mut stream).await.is_err());
 }
 
-async fn next_event(stream: &mut tokio::net::TcpStream) -> HarnessEvent {
+async fn next_event(stream: &mut TcpStream) -> HarnessEvent {
     let HarnessFrame::SeqEvent { seq, event, .. } = read_msg(stream).await.unwrap() else {
         panic!("expected a sequenced event");
     };
