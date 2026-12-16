@@ -6,7 +6,7 @@ import { orgSecret } from "../control-plane/client.ts";
 import type { ModelRouterStore, RouterModelInput } from "../db/model-routers.ts";
 import { ModelRouterCatalogRefresher, refreshRouterCatalog } from "../model-routers/catalog.ts";
 import { isRouterConnected } from "../model-routers/connected.ts";
-import { discoverOpenRouterSessions } from "../model-routers/openrouter.ts";
+import { discoverOpenRouter } from "../model-routers/openrouter.ts";
 import * as registry from "../model-routers/registry.ts";
 import { registerModelRouters } from "../rpc/model-routers.ts";
 import {
@@ -168,13 +168,14 @@ describe("OpenRouter readiness", () => {
 
 describe("OpenRouter model catalog", () => {
   test("keeps every text tool model and excludes batch or incompatible entries", async () => {
-    const parsed = await discoverOpenRouterSessions(async () => response([
+    const view = await discoverOpenRouter(async () => response([
       model("deepseek/deepseek-v4-pro-0813", { hugging_face_id: "deepseek-ai/DeepSeek-V4-Pro-0813", supported_parameters: ["tools", "reasoning_effort"] }),
       model("free/router:free"),
       model("provider/batch:batch"),
       model("provider/no-tools", { supported_parameters: ["temperature"] }),
       model("provider/image", { architecture: { input_modalities: ["text"], output_modalities: ["image"] } }),
     ]));
+    const parsed = view.sessions();
     expect(parsed.map((entry) => entry.modelId)).toEqual([
       "deepseek/deepseek-v4-pro-0813",
       "free/router:free",

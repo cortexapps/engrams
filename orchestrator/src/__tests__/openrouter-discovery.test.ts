@@ -9,7 +9,8 @@ import { ModelRouterService } from "../gen/engram/app/v1/model_router_pb.ts";
 import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts";
 import type { IntegrationOpResult, RunOpDeps } from "../integrations/run-op.ts";
 import { ModelRouterCatalogRefresher, refreshRouterCatalog } from "../model-routers/catalog.ts";
-import { discoverOpenRouterModels, discoverOpenRouterSessions } from "../model-routers/openrouter.ts";
+import { discoverOpenRouter, discoverOpenRouterModels } from "../model-routers/openrouter.ts";
+import { getModelRouterDefinition } from "../model-routers/registry.ts";
 import { registerModelRouters } from "../rpc/model-routers.ts";
 
 const model = {
@@ -32,16 +33,15 @@ function page(data: unknown[], total_count = data.length, link: string | null = 
   return response({ data, total_count, links: { next: link } });
 }
 
-function discovery() {
+function discovery(pages = [
+  page([noTools], 4, next),
+  page([
+    model,
+    { ...model, id: "a/model:batch" },
+    { ...model, id: "a/image", architecture: { ...model.architecture, output_modalities: ["image"] } },
+  ], 4),
+]) {
   const paths: string[] = [];
-  const pages = [
-    page([noTools], 4, next),
-    page([
-      model,
-      { ...model, id: "a/model:batch" },
-      { ...model, id: "a/image", architecture: { ...model.architecture, output_modalities: ["image"] } },
-    ], 4),
-  ];
   return {
     paths,
     async get(path: string) {
@@ -52,6 +52,73 @@ function discovery() {
     },
   };
 }
+
+const router = getModelRouterDefinition("openrouter");
+if (!router) throw new Error("OpenRouter definition is missing");
+const { discover, configurationRevision } = router.catalog;
+
+const chat = "/api/v1/chat/completions";
+const title = { ...noTools, name: "Title", endpoints: [chat] };
+const responses = { ...noTools, id: "a/responses", endpoints: ["/api/v1/responses"] };
+
+test("one query supplies independent text and session projections", async () => {
+  const { paths, get } = discovery([
+    page([title], 5, next),
+    page([
+      { ...model, name: "Model", endpoints: ["/api/v1/responses", chat] },
+      { ...title, id: "a/image", architecture: { ...model.architecture, output_modalities: ["image"] } },
+      responses,
+      { ...title, id: "a/audio", architecture: { ...model.architecture, input_modalities: ["audio"] } },
+    ], 5),
+  ]);
+  const view = await discover(get);
+  expect(view.sessions().map(m => m.modelId)).toEqual(["a/model"]);
+  expect(view.generateText?.()).toEqual([
+    { id: "a/no-tools", label: "Title", protocols: ["openai_chat_completions"], features: ["text"] },
+    { id: "a/model", label: "Model", protocols: ["openai_chat_completions"], features: ["text"] },
+  ]);
+  expect(paths).toHaveLength(2);
+});
+
+test("the inventory revision identifies the resolved host", () => {
+  expect(configurationRevision("openrouter.ai")).toBe("openrouter:v1:openrouter.ai");
+  expect(configurationRevision("us.openrouter.ai")).toBe("openrouter:v1:us.openrouter.ai");
+  expect(configurationRevision("eu.openrouter.ai")).toBe("openrouter:v1:eu.openrouter.ai");
+});
+
+test("a projection can fail independently", async () => {
+  const titleOnly = await discover(async () => page([title]));
+  expect(() => titleOnly.sessions()).toThrow();
+  expect(titleOnly.generateText?.().map(m => m.id)).toEqual(["a/no-tools"]);
+
+  for (const endpoints of [undefined, chat, [chat, { key: "private-payload" }]]) {
+    const incomplete = await discover(async () => page([title, { ...model, endpoints }]));
+    expect(() => incomplete.generateText?.()).toThrow();
+    expect(() => incomplete.generateText?.()).not.toThrow("private-payload");
+    expect(incomplete.sessions().map(m => m.modelId)).toEqual(["a/model"]);
+  }
+});
+
+test("even a row without text output must supply endpoint metadata", async () => {
+  const view = await discover(async () => page([
+    title,
+    { ...model, architecture: { ...model.architecture, output_modalities: ["image"] } },
+  ]));
+  expect(() => view.generateText?.()).toThrow();
+});
+
+test("a complete catalog without a chat endpoint has no text targets", async () => {
+  const noChat = await discover(async () => page([
+    responses,
+    { ...model, endpoints: [`${chat}/batch`] },
+    { ...noTools, endpoints: [] },
+  ]));
+  expect(noChat.generateText?.()).toEqual([]);
+});
+
+test("an empty catalog cannot supply either projection", async () => {
+  await expect(discover(async () => page([]))).rejects.toThrow();
+});
 
 test("the first page need not contain a session model", async () => {
   const { paths, get } = discovery();
@@ -64,7 +131,7 @@ test("the first page need not contain a session model", async () => {
 });
 
 test("session filters run after discovery", async () => {
-  const rows = await discoverOpenRouterSessions(discovery().get);
+  const rows = (await discoverOpenRouter(discovery().get)).sessions();
   expect(rows.map(m => m.modelId)).toEqual(["a/model"]);
   expect(rows[0]).toMatchObject({ contextLength: 0, supportedParameters: ["tools", "reasoning"] });
 });

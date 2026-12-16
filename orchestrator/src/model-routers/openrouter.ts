@@ -1,7 +1,9 @@
 import { z } from "zod";
 
 import type { RouterModelInput } from "../db/model-routers.ts";
+import type { InventoryTarget } from "../db/router-inventory.ts";
 import type { IntegrationOpResult } from "../integrations/run-op.ts";
+import type { RouterDiscovery } from "./registry.ts";
 
 type GetPage = (path: string) => Promise<IntegrationOpResult>;
 const PAGE_SIZE = 100;
@@ -86,8 +88,7 @@ export async function discoverOpenRouterModels(get: GetPage): Promise<RouterMode
   throw new Error(`catalog exceeds the ${MAX_PAGES}-page limit`);
 }
 
-export async function discoverOpenRouterSessions(get: GetPage): Promise<RouterModelInput[]> {
-  const models = await discoverOpenRouterModels(get);
+function sessionModels(models: RouterModelInput[]): RouterModelInput[] {
   const sessions = models.filter(model =>
     !model.modelId.endsWith(":batch") &&
     model.outputModalities.includes("text") &&
@@ -95,4 +96,36 @@ export async function discoverOpenRouterSessions(get: GetPage): Promise<RouterMo
   );
   if (!sessions.length) throw new Error("catalog contained no eligible models");
   return sessions;
+}
+
+const EndpointsSchema = z.array(z.string());
+
+function textTargets(models: RouterModelInput[]): InventoryTarget[] {
+  const targets: InventoryTarget[] = [];
+  for (const model of models) {
+    const endpoints = EndpointsSchema.safeParse(model.upstream.endpoints);
+    if (!endpoints.success) throw new Error("invalid OpenRouter catalog endpoints");
+    if (
+      endpoints.data.includes("/api/v1/chat/completions") &&
+      model.inputModalities.includes("text") &&
+      model.outputModalities.includes("text")
+    ) {
+      targets.push({
+        id: model.modelId,
+        label: model.name,
+        protocols: ["openai_chat_completions"],
+        features: ["text"],
+      });
+    }
+  }
+  return targets;
+}
+
+export async function discoverOpenRouter(get: GetPage): Promise<RouterDiscovery> {
+  const models = await discoverOpenRouterModels(get);
+  if (!models.length) throw new Error("catalog contained no models");
+  return {
+    sessions: () => sessionModels(models),
+    generateText: () => textTargets(models),
+  };
 }

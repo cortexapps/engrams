@@ -37,7 +37,7 @@ export async function refreshRouterCatalog(
     const expectedHost = await resolveHost();
     const fetch = deps.fetch ?? runIntegrationOp;
     let pages = 0;
-    const models = await router.catalog.discoverSessions(async (path) => {
+    const discovery = await router.catalog.discover(async (path) => {
       pages++;
       try {
         return await fetch(provider, { method: "GET", path, expectedHost }, deps.integration);
@@ -46,6 +46,7 @@ export async function refreshRouterCatalog(
         throw new Error("catalog request failed");
       }
     });
+    const models = discovery.sessions();
     // The coordinator resolves the saved key separately for each request.
     if (pages > 1 && !(await deps.connection.isCurrent().catch(() => false))) {
       throw new Error("could not verify the same connection across catalog pages");
