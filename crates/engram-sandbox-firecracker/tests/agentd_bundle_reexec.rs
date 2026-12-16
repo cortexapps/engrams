@@ -1,7 +1,7 @@
 //! ADR 0080: dynamic agentd end-to-end — boot from the bundle, roll the
 //! bundle, restore, re-exec.
 //!
-//! Proves the three properties the design rests on, with one boot + one
+//! Proves the four properties the design rests on, with one boot + one
 //! snapshot + one fresh restore (sized to the property, not to realism):
 //!
 //! 1. **Boot-from-bundle**: a rootfs carrying only the stage-1 init shim
@@ -17,6 +17,8 @@
 //!    guest is `UpToDate` (the guest-side stamp compare; the host-side
 //!    `agentd_slot_swapped` fast path is exercised by every other FC
 //!    restore test, whose unswapped restores must not RPC at all).
+//!
+//! 4. The new agent starts a harness from a larger replacement slot.
 //!
 //! Run via:
 //!
@@ -36,7 +38,7 @@ use std::time::Duration;
 use engram_core::traits::sandbox::{AgentRefresh, SandboxBackend};
 use engram_core::types::ids::SandboxId;
 use engram_core::types::sandbox::{
-    AuxRoDrive, CpuLimit, DiskLimit, ExecRequest, MemoryLimit, SandboxSpec,
+    AgentSpec, AuxRoDrive, CpuLimit, DiskLimit, ExecRequest, MemoryLimit, SandboxSpec,
 };
 use engram_rootfs_materializer::{InitInjection, Transport};
 use engram_sandbox_firecracker::{FirecrackerBackend, FirecrackerConfig, ENGRAM_AGENTD_PORT};
@@ -154,7 +156,10 @@ async fn agentd_rolls_via_bundle_without_recapture() {
         network: Default::default(),
         // Symbolic — the backend must resolve it to the staged `agentd`
         // stamp key (the capture-path resolution this test pins).
-        aux_ro_drives: vec![AuxRoDrive::reserved_slot(AuxRoDrive::AGENTD_SLOT_INDEX)],
+        aux_ro_drives: vec![
+            AuxRoDrive::reserved_slot(AuxRoDrive::HARNESS_SLOT_INDEX),
+            AuxRoDrive::reserved_slot(AuxRoDrive::AGENTD_SLOT_INDEX),
+        ],
         swap_mib: None,
         swap_source: None,
         swap_manifest: None,
@@ -192,18 +197,41 @@ async fn agentd_rolls_via_bundle_without_recapture() {
         .exists());
 
     // ---- 5. Fresh restore pinning v2, then RefreshAgent ----
+    use std::os::unix::fs::PermissionsExt;
+    let tree = tempfile::tempdir().unwrap();
+    let script = tree.path().join("harness");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho launched > /run/engram/launch-marker\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Incompressible bytes force a capacity change from the 4 KiB sentinel.
+    use sha2::Digest;
+    let padding: Vec<u8> = (0u32..512)
+        .flat_map(|i| sha2::Sha256::digest(i.to_le_bytes()))
+        .collect();
+    std::fs::write(tree.path().join("padding"), padding).unwrap();
+    let harness_sha = common::stage_squashfs(&bundle_dir, tree.path());
+    let harness = AuxRoDrive {
+        sha256: Some(harness_sha),
+        ..AuxRoDrive::reserved_slot(AuxRoDrive::HARNESS_SLOT_INDEX)
+    };
     let restored = SandboxId::new();
     backend
         .restore_fresh(
             restored,
             metadata,
             common::disks(&rootfs),
-            vec![AuxRoDrive {
-                drive_id: AuxRoDrive::slot_drive_id(AuxRoDrive::AGENTD_SLOT_INDEX),
-                guest_mount: AuxRoDrive::slot_guest_mount(AuxRoDrive::AGENTD_SLOT_INDEX),
-                fs_type: "squashfs".into(),
-                sha256: Some(v2.squashfs_sha.clone()),
-            }],
+            vec![
+                harness,
+                AuxRoDrive {
+                    drive_id: AuxRoDrive::slot_drive_id(AuxRoDrive::AGENTD_SLOT_INDEX),
+                    guest_mount: AuxRoDrive::slot_guest_mount(AuxRoDrive::AGENTD_SLOT_INDEX),
+                    fs_type: "squashfs".into(),
+                    sha256: Some(v2.squashfs_sha.clone()),
+                },
+            ],
         )
         .await
         .expect("fresh restore with v2 agentd selected");
@@ -218,6 +246,25 @@ async fn agentd_rolls_via_bundle_without_recapture() {
         AgentRefresh::Restarted,
         "a swapped agentd slot must re-exec the guest agentd",
     );
+    backend
+        .start_agent(
+            restored,
+            AgentSpec {
+                argv: vec![format!(
+                    "{}/harness",
+                    AuxRoDrive::slot_guest_mount(AuxRoDrive::HARNESS_SLOT_INDEX).display()
+                )],
+                binding_epoch: 1,
+                env: HashMap::new(),
+                session_env: HashMap::new(),
+                host_ca_pem: None,
+            },
+        )
+        .await
+        .expect("launch swapped harness immediately after re-exec");
+    let marker = exec_sh(&backend, restored,
+        "for i in 1 2 3 4 5; do [ -s /run/engram/launch-marker ] && break; sleep 0.1; done; cat /run/engram/launch-marker").await;
+    assert_eq!(marker, "launched");
     let serving = exec_sh(&backend, restored, "cat /run/engram/agentd.sha256").await;
     assert_eq!(
         serving, v2.binary_sha,

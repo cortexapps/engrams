@@ -333,6 +333,26 @@ impl StagedAgentdBundle {
     }
 }
 
+pub fn stage_squashfs(bundle_dir: &Path, tree: &Path) -> String {
+    use engram_core::types::sandbox::AuxRoDrive;
+    use sha2::Digest;
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("bundle.squashfs");
+    assert!(std::process::Command::new("mksquashfs")
+        .arg(tree)
+        .arg(&path)
+        .args(["-comp", "zstd", "-all-root", "-noappend", "-no-xattrs"])
+        .env("SOURCE_DATE_EPOCH", "0")
+        .status()
+        .expect("spawn mksquashfs")
+        .success());
+    let bytes = std::fs::read(path).expect("read squashfs");
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    std::fs::write(bundle_dir.join(AuxRoDrive::staged_file_name(&sha)), bytes)
+        .expect("stage squashfs");
+    sha
+}
+
 /// Stage an agentd bundle + sentinel into `bundle_dir` (created if
 /// missing). Requires `mksquashfs` — gate callers with
 /// `require_bin("mksquashfs")`.
@@ -340,38 +360,10 @@ pub fn stage_agentd_bundle(bundle_dir: &Path, agentd_binary: &Path) -> StagedAge
     use engram_core::types::sandbox::AuxRoDrive;
     std::fs::create_dir_all(bundle_dir).expect("bundle_dir");
 
-    let sha_hex = |bytes: &[u8]| -> String {
-        use sha2::Digest;
-        sha2::Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    };
-    let pack = |tree: &Path| -> Vec<u8> {
-        let out = tempfile::tempdir().expect("squashfs out dir");
-        let out_path = out.path().join("bundle.squashfs");
-        // Mirrors the reproducible recipe in deploy/bundles/_pack.sh /
-        // coordinator squashfs.rs.
-        let status = std::process::Command::new("mksquashfs")
-            .arg(tree)
-            .arg(&out_path)
-            .args(["-comp", "zstd", "-all-root", "-noappend", "-no-xattrs"])
-            .env("SOURCE_DATE_EPOCH", "0")
-            .status()
-            .expect("spawn mksquashfs (is squashfs-tools installed?)");
-        assert!(status.success(), "mksquashfs failed");
-        std::fs::read(&out_path).expect("read squashfs")
-    };
-    let stage = |bytes: &[u8]| -> String {
-        let sha = sha_hex(bytes);
-        std::fs::write(bundle_dir.join(AuxRoDrive::staged_file_name(&sha)), bytes)
-            .expect("stage squashfs");
-        sha
-    };
-
+    use sha2::Digest;
     // agentd bundle: the binary + its content stamp.
     let binary = std::fs::read(agentd_binary).expect("read agentd binary");
-    let binary_sha = sha_hex(&binary);
+    let binary_sha = hex::encode(sha2::Sha256::digest(&binary));
     let tree = tempfile::tempdir().expect("agentd tree");
     std::fs::write(tree.path().join("engram-agentd"), &binary).expect("write agentd");
     #[cfg(unix)]
@@ -385,7 +377,7 @@ pub fn stage_agentd_bundle(bundle_dir: &Path, agentd_binary: &Path) -> StagedAge
     }
     std::fs::write(tree.path().join("agentd.sha256"), format!("{binary_sha}\n"))
         .expect("write agentd stamp");
-    let agentd_sha = stage(&pack(tree.path()));
+    let agentd_sha = stage_squashfs(bundle_dir, tree.path());
 
     // Sentinel: the minimal placeholder every other reserved slot
     // resolves to at capture.
@@ -395,7 +387,7 @@ pub fn stage_agentd_bundle(bundle_dir: &Path, agentd_binary: &Path) -> StagedAge
         "{\"kind\":\"sentinel\"}\n",
     )
     .expect("write sentinel mount.json");
-    let sentinel_sha = stage(&pack(sentinel_tree.path()));
+    let sentinel_sha = stage_squashfs(bundle_dir, sentinel_tree.path());
 
     let stamp = format!(
         "{{\"{}\":\"{agentd_sha}\",\"{}\":\"{sentinel_sha}\"}}\n",

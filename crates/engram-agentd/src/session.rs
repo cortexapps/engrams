@@ -1,9 +1,11 @@
 //! Guest state shared by all control connections.
-use crate::{cacerts::CaCertInstaller, SpawnHarnessRequest};
+use crate::{cacerts::CaCertInstaller, remount::Bundles, SpawnHarnessRequest};
+use std::io;
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
 };
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 #[derive(Default, Clone)]
 pub(crate) struct ProcessContext {
@@ -14,6 +16,7 @@ pub(crate) struct ProcessContext {
 #[derive(Default)]
 pub struct GuestSession {
     context: RwLock<ProcessContext>,
+    bundles: Arc<Mutex<Option<Bundles>>>,
     #[cfg(feature = "harness")]
     harness: crate::harness_supervisor::HarnessSupervisor,
 }
@@ -26,7 +29,34 @@ pub(crate) struct GuestReady {
 
 impl GuestSession {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+        // Freeze device identities into the base snapshot before the host
+        // can replace the backing files. Retry discovery on initial I/O error.
+        let bundles = Bundles::discover()
+            .map_err(|error| tracing::warn!(%error, "bundle discovery failed"))
+            .ok();
+        Arc::new(Self {
+            bundles: Arc::new(Mutex::new(bundles)),
+            ..Self::default()
+        })
+    }
+
+    // The guard travels with blocking work so cancellation cannot release
+    // another bind into the detach window. Callers keep it through exec.
+    pub(crate) async fn prepare<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Bundles) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<(OwnedMutexGuard<Option<Bundles>>, T)> {
+        let mut lease = self.bundles.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let bundles = match lease.as_mut() {
+                Some(bundles) => bundles,
+                None => lease.insert(Bundles::discover()?),
+            };
+            let result = work(bundles)?;
+            Ok((lease, result))
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     pub(crate) fn context(&self) -> ProcessContext {
@@ -49,6 +79,10 @@ impl GuestSession {
                 "agent execution is unavailable",
             ));
         }
+        let executable = req.argv.first().map(std::path::PathBuf::from);
+        let (_lease, ()) = self
+            .prepare(move |bundles| bundles.bind(executable.as_deref()))
+            .await?;
         let ca_changed = match req.host_ca_pem.as_deref() {
             Some(pem) if !pem.is_empty() => Some(
                 cacerts
@@ -62,10 +96,6 @@ impl GuestSession {
             env: req.session_env.clone(),
             workdir: req.env.get(engram_harness_proto::HARNESS_CWD_ENV).cloned(),
         };
-        // A drive swapped while paused still has its old squashfs superblock.
-        tokio::task::spawn_blocking(crate::remount::remount_and_log)
-            .await
-            .map_err(std::io::Error::other)?;
         let mut gate_env = req.session_env.clone();
         gate_env.extend(req.env.clone());
         crate::swap::arm_at_bind(&gate_env);
@@ -99,6 +129,32 @@ impl GuestSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn retry_waits_for_the_first_bind_to_finish_using_its_mounts() {
+        let session = GuestSession::new();
+        let (lease, ()) = session.prepare(|_| Ok(())).await.unwrap();
+        let ca = CaCertInstaller::for_tests();
+        let retry = session.bind(
+            SpawnHarnessRequest {
+                argv: Vec::new(),
+                env: HashMap::new(),
+                session_env: HashMap::from([("attempt".into(), "retry".into())]),
+                host_ca_pem: None,
+            },
+            &ca,
+        );
+        tokio::pin!(retry);
+        tokio::select! {
+            biased;
+            _ = &mut retry => panic!("bind entered the mount window"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(session.context().env.is_empty());
+        drop(lease);
+        retry.await.unwrap();
+        assert_eq!(session.context().env["attempt"], "retry");
+    }
+
     #[tokio::test]
     async fn empty_argv_probe_records_session_env_without_spawning() {
         let sup = GuestSession::new();

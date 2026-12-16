@@ -27,7 +27,7 @@ pub mod port_relay;
 pub mod proto;
 pub mod reaper;
 pub mod refresh;
-pub mod remount;
+mod remount;
 mod session;
 pub mod share;
 pub mod shell;

@@ -9,7 +9,7 @@
 //! running agentd (the same asymmetry as the harness slot, ADR 0062).
 //!
 //! On a fresh-create restore the host sends `WireRequest::RefreshAgent`
-//! before any session state binds. We re-mount the bundle mounts (the
+//! before any session state binds. We re-mount only the agent slot (the
 //! device may carry swapped bytes), compare the slot's stamp against
 //! the one we booted from, and — on mismatch — stage the new binary
 //! over the tmpfs copy (temp + rename; the running inode is untouched)
@@ -54,7 +54,7 @@ pub enum Refresh {
 /// binary. Position-independent: FC keeps `dyn/<i> == slot i`, VZ
 /// compacts resolved drives, and either way exactly one mount carries
 /// `engram-agentd`.
-pub fn find_bundle_mount() -> Option<PathBuf> {
+pub(crate) fn find_bundle_mount() -> Option<PathBuf> {
     let entries = std::fs::read_dir(DYN_MOUNT_ROOT).ok()?;
     for entry in entries.flatten() {
         let dir = entry.path();
@@ -68,17 +68,15 @@ pub fn find_bundle_mount() -> Option<PathBuf> {
 /// Compare the slot's stamp against the running copy's and stage the
 /// new binary when they differ. Never execs — the caller sequences the
 /// wire reply between [`Refresh::Staged`] and [`exec_staged`].
-pub fn check_and_stage() -> io::Result<Refresh> {
-    let Some(bundle) = find_bundle_mount() else {
-        // No agentd bundle attached: an old-model image whose agentd is
-        // baked into the rootfs (transitional), or a backend without
-        // bundle drives. Nothing to adopt.
-        tracing::info!(
-            "RefreshAgent: no agentd bundle mounted under {DYN_MOUNT_ROOT}; keeping the running agentd"
-        );
-        return Ok(Refresh::UpToDate {
-            sha256: running_stamp(),
-        });
+pub(crate) fn check_and_stage(bundle: Option<&std::path::Path>) -> io::Result<Refresh> {
+    let Some(bundle) = bundle else {
+        if std::path::Path::new(RUN_STAMP).try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "running agent lost its bundle mount",
+            ));
+        }
+        return Ok(Refresh::UpToDate { sha256: None });
     };
     let staged = std::fs::read_to_string(bundle.join(BUNDLE_STAMP))
         .map(|s| s.trim().to_string())
@@ -96,7 +94,7 @@ pub fn check_and_stage() -> io::Result<Refresh> {
             sha256: Some(staged),
         });
     }
-    stage(&bundle, &staged)?;
+    stage(bundle, &staged)?;
     Ok(Refresh::Staged { sha256: staged })
 }
 
