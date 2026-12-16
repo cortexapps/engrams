@@ -8,16 +8,18 @@ const key = z
   .string()
   .regex(/^(?!(?:ENGRAM|CODEX|ANTHROPIC|CLAUDE|OPENAI|AWS_BEDROCK)_)[A-Za-z_][A-Za-z_0-9]*$/);
 const environment = z.record(key, literal);
-const endpoint = z.string().regex(/^\/(?!\/)[^\\#*\s\p{Cc}]*$/u);
+const endpoint = z
+  .string()
+  .regex(/^\/(?!\/)[^\\#*\s\p{Cc}]*$/u)
+  .refine((path) => {
+    const url = URL.parse(path, "https://example.test");
+    return !!url && url.pathname + url.search === path && !url.pathname.includes("//");
+  });
 const hostSchema = z.string().regex(/^[a-z0-9][a-z0-9.-]*$/);
 const command = z
   .string()
   .regex(/^(?:\/)?[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/);
 const args = z.array(literal).max(128);
-
-function endpointOf(url: URL) {
-  return url.pathname.includes("//") ? undefined : url.pathname + url.search;
-}
 
 export const clientAuthentication = z.strictObject({
   method: z.enum(["client_secret_post", "client_secret_basic", "private_key_jwt"]),
@@ -65,7 +67,7 @@ export const facetSchema = z.discriminatedUnion("transport", [
           "A confidential client requires manual registration",
         )
         .optional(),
-      endpoint: endpoint.refine((path) => endpointOf(new URL(path, "https://example.test")) === path),
+      endpoint,
       host: hostSchema,
       doc: literal.optional(),
     })
@@ -102,21 +104,25 @@ const selection = {
   writeTools: z.array(toolSchema.shape.mcpTool),
 };
 
+const compiledHost = hostSchema.refine((host) => {
+  const labels = host.split(".");
+  return (
+    labels.length >= 2 &&
+    labels.every((label) => label.length > 0 && !label.startsWith("-") && !label.endsWith("-"))
+  );
+});
+
 const compiledServer = z
   .discriminatedUnion("transport", [
     z.strictObject({
       ...selection,
       transport: z.literal("http"),
       url: z.string().refine((raw) => {
-        const url = URL.parse(raw);
-        if (!url) return false;
-        const path = endpointOf(url);
-        return (
-          path !== undefined &&
-          raw === `https://${url.hostname}${path}` &&
-          hostSchema.safeParse(url.hostname).success &&
-          endpoint.safeParse(path).success
-        );
+        // The URL parser rewrites some numeric hosts. The compiler keeps their spelling.
+        const parts = /^https:\/\/([^/]+)(\/.*)$/s.exec(raw);
+        if (!parts) return false;
+        const [, host, path] = parts;
+        return compiledHost.safeParse(host).success && endpoint.safeParse(path).success;
       }),
     }),
     z.strictObject({

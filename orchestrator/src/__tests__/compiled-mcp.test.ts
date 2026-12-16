@@ -20,7 +20,7 @@ const stdio = {
   writeTools: ["*"],
 };
 
-test("read real compiled descriptors without widening the tool list", () => {
+test.each(["docs.example.test", "192.0.2.01"])("preserve the host and tool lists for %s", (host) => {
   const base = {
     protocol: "http",
     credential: { source: "none" },
@@ -32,7 +32,7 @@ test("read real compiled descriptors without widening the tool list", () => {
     {
       ...base,
       provider: "docs",
-      hosts: ["docs.example.test"],
+      hosts: [host],
       operations: [
         { grants: ["docs:read"], match: { mcpTool: "find", access: "read" } },
         { grants: ["docs:extra"], match: { mcpTool: "delete" } },
@@ -67,7 +67,7 @@ test("read real compiled descriptors without widening the tool list", () => {
   );
   const json = JSON.parse(JSON.stringify(servers));
   expect(json).toStrictEqual([
-    http,
+    { ...http, url: `https://${host}/mcp?version=2` },
     stdio,
     {
       ...stdio,
@@ -114,8 +114,12 @@ for (const url of [
   "http://docs.example.test/mcp",
   "https://user:pass@docs.example.test/mcp",
   "https://docs.example.test:443/mcp",
+  "https://docs..test/mcp",
+  "https://docs-.test/mcp",
   "https://docs.example.test/mcp#",
   "https://docs.example.test/mcp/../other",
+  "https://docs.example.test/mcp/%2e%2e/other",
+  "https://docs.example.test/mcp//other",
   "https://docs.example.test//mcp",
   "https://docs.example.test//[",
   "https://docs.example.test",
