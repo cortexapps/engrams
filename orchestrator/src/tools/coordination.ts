@@ -163,7 +163,13 @@ async function descendants(ctx: ToolContext): Promise<Array<TaskRow & { sessionI
 type SpawnArgs = z.output<typeof SpawnInput>;
 type Parent = Awaited<ReturnType<typeof spawnParent>>;
 
-async function childDependencies(ownerId: string | null) {
+async function humanIdentity(ownerId: string | null) {
+  if (!ownerId) return undefined;
+  const identity = await makeUserIdentityStore(getDb()).getIdentity(ownerId);
+  return identity && !isServiceAccountEmail(identity.email) ? identity : undefined;
+}
+
+function childDependencies(ownerId: string | null) {
   const db = getDb();
   const common = {
     harnessCatalog,
@@ -173,34 +179,27 @@ async function childDependencies(ownerId: string | null) {
   };
   if (!ownerId) {
     return {
-      owner: undefined,
-      deps: {
-        ...common,
-        resolveUserToken: async () => null,
-        resolveAllUserTokens: async () => ({}),
-      },
+      ...common,
+      resolveUserToken: async () => null,
+      resolveAllUserTokens: async () => ({}),
     };
   }
   const secrets = makeUserSecretStore(db);
-  const identity = await makeUserIdentityStore(db).getIdentity(ownerId);
   const oauthSubject = { kind: OauthSubjectKind.USER, id: ownerId };
   return {
-    owner: identity && !isServiceAccountEmail(identity.email) ? identity : undefined,
-    deps: {
-      ...common,
-      oauthSubject,
-      resolveUserToken: (envVar: string) => secrets.get(ownerId, envVar),
-      resolveAllUserTokens: () => secrets.getAll(ownerId),
-      hasOAuthCredential: async (provider: string) => {
-        const response = await oauthCredential.listCredentials({ subject: oauthSubject });
-        return response.credentials.some((c) => c.provider === provider && c.connected);
-      },
-      listUserConnectorCredentials: async () => {
-        const response = await oauthCredential.listCredentials({
-          subject: { kind: OauthSubjectKind.USER_CONNECTOR, id: ownerId },
-        });
-        return response.credentials.map(({ provider, status }) => ({ provider, status }));
-      },
+    ...common,
+    oauthSubject,
+    resolveUserToken: (envVar: string) => secrets.get(ownerId, envVar),
+    resolveAllUserTokens: () => secrets.getAll(ownerId),
+    hasOAuthCredential: async (provider: string) => {
+      const response = await oauthCredential.listCredentials({ subject: oauthSubject });
+      return response.credentials.some((c) => c.provider === provider && c.connected);
+    },
+    listUserConnectorCredentials: async () => {
+      const response = await oauthCredential.listCredentials({
+        subject: { kind: OauthSubjectKind.USER_CONNECTOR, id: ownerId },
+      });
+      return response.credentials.map(({ provider, status }) => ({ provider, status }));
     },
   };
 }
@@ -208,7 +207,10 @@ async function childDependencies(ownerId: string | null) {
 async function workerDependencies(worker: Worker) {
   const subject =
     worker.launch.audience === "human" ? worker.authority.integrationPrincipalId : null;
-  const { owner, deps } = await childDependencies(subject);
+  const owner = await humanIdentity(subject);
+  if (worker.launch.audience === "human" && !owner)
+    throw new ConnectError("The worker needs a human account", Code.PermissionDenied);
+  const deps = childDependencies(subject);
   return { owner, deps: { ...deps, images, connections: makeIntegrationConnectionStore(getDb()) } };
 }
 
@@ -219,7 +221,8 @@ async function compileLegacyInput(
 ) {
   if (!policy)
     throw new Error("tasks created before launch-policy snapshots cannot spawn children");
-  const { owner, deps } = await childDependencies(ownerId);
+  const owner = await humanIdentity(ownerId);
+  const deps = childDependencies(ownerId);
   const syntheticProfile = {
     id: policy.profileId,
     name: "launch snapshot",

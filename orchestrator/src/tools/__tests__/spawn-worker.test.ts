@@ -392,14 +392,36 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
     });
   });
 
-  test("a service account cannot provide git attribution", async () => {
-    await getDb()
-      .update(user)
-      .set({ email: "apikey+" + member + "@service.local" })
-      .where(eq(user.id, member));
-    await getDb().update(taskSession).set(worker(caller, member)).where(pair);
-    await spawn();
-    expect(api.create.mock.calls[0][0].harnessEnv).not.toHaveProperty("ENGRAM_USER_NAME");
+  test.each(["service", "missing"])(
+    "a %s account cannot supply human credentials",
+    async (account) => {
+      const db = getDb();
+      await db.update(taskSession).set(worker(caller, member)).where(pair);
+      if (account === "service") {
+        await db
+          .update(user)
+          .set({ email: "apikey+" + member + "@service.local" })
+          .where(eq(user.id, member));
+      } else {
+        await db.delete(user).where(eq(user.id, member));
+      }
+      await expect(spawn()).rejects.toMatchObject({ code: Code.PermissionDenied });
+      expect(api.credentials).not.toHaveBeenCalled();
+      expect(api.create).not.toHaveBeenCalled();
+      expect(api.events).toEqual([]);
+    },
+  );
+
+  test("a missing human identity blocks a pre-boot retry", async () => {
+    const db = getDb();
+    await db.update(taskSession).set(worker(caller, member)).where(pair);
+    api.create.mockRejectedValueOnce(failure);
+    await expect(spawn()).rejects.toThrow();
+    await db.delete(user).where(eq(user.id, member));
+    await expect(spawn()).rejects.toMatchObject({ code: Code.PermissionDenied });
+    expect(api.credentials).toHaveBeenCalledTimes(1);
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.events).toEqual([]);
   });
 
   test("a legacy caller keeps the task snapshot and two SQL nulls", async () => {
