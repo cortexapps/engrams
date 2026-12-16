@@ -23,7 +23,7 @@ import {
   type CommittedSpawn,
 } from "../db/spawn-session.ts";
 import { makeUserSecretStore } from "../db/user-secrets.ts";
-import { makeUserIdentityStore } from "../db/users.ts";
+import { readUserIdentity } from "../db/users.ts";
 import { coordinationOperation, task, taskSession, type TaskLaunchPolicy } from "../db/schema.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import { integrationSnapshotHash, snapshotConnectionStore } from "../integrations/grants.ts";
@@ -162,9 +162,9 @@ async function descendants(ctx: ToolContext): Promise<Array<TaskRow & { sessionI
 type SpawnArgs = z.output<typeof SpawnInput>;
 type Parent = Awaited<ReturnType<typeof spawnParent>>;
 
-async function humanIdentity(ownerId: string | null) {
+async function humanIdentity(ownerId: string | null, scope: "active" | "all") {
   if (!ownerId) return undefined;
-  const identity = await makeUserIdentityStore(getDb()).getIdentity(ownerId);
+  const identity = await readUserIdentity(getDb(), ownerId, scope);
   return identity && !isServiceAccountEmail(identity.email) ? identity : undefined;
 }
 
@@ -206,7 +206,7 @@ function childDependencies(ownerId: string | null) {
 async function workerDependencies(worker: Worker) {
   const subject =
     worker.launch.audience === "human" ? worker.authority.integrationPrincipalId : null;
-  const owner = await humanIdentity(subject);
+  const owner = await humanIdentity(subject, "active");
   if (worker.launch.audience === "human" && !owner)
     throw new ConnectError("The worker needs a human account", Code.PermissionDenied);
   const deps = childDependencies(subject);
@@ -220,7 +220,7 @@ async function compileLegacyInput(
 ) {
   if (!policy)
     throw new Error("tasks created before launch-policy snapshots cannot spawn children");
-  const owner = await humanIdentity(ownerId);
+  const owner = await humanIdentity(ownerId, "all");
   const deps = childDependencies(ownerId);
   const syntheticProfile = {
     id: policy.profileId,

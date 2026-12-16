@@ -382,17 +382,21 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
     expect(api.events).toEqual(["copy", "prompt", "copy", "prompt"]);
   });
 
-  test("a human worker uses its own account and git identity", async () => {
-    await getDb().update(taskSession).set(worker(caller, member)).where(pair);
-    await spawn();
-    expect(api.credentials.mock.calls[0][0].subject?.id).toBe(member);
-    expect(api.create.mock.calls[0][0]).toMatchObject({
-      oauthCredential: { subject: { id: member } },
-      harnessEnv: { ENGRAM_USER_NAME: member },
-    });
-  });
+  test.each([false, null])(
+    "a human worker uses its own account and git identity with banned = %j",
+    async (banned) => {
+      await getDb().update(user).set({ banned }).where(eq(user.id, member));
+      await getDb().update(taskSession).set(worker(caller, member)).where(pair);
+      await spawn();
+      expect(api.credentials.mock.calls[0][0].subject?.id).toBe(member);
+      expect(api.create.mock.calls[0][0]).toMatchObject({
+        oauthCredential: { subject: { id: member } },
+        harnessEnv: { ENGRAM_USER_NAME: member },
+      });
+    },
+  );
 
-  test.each(["service", "missing"])(
+  test.each(["service", "missing", "banned"])(
     "a %s account cannot supply human credentials",
     async (account) => {
       const db = getDb();
@@ -402,6 +406,8 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
           .update(user)
           .set({ email: "apikey+" + member + "@service.local" })
           .where(eq(user.id, member));
+      } else if (account === "banned") {
+        await db.update(user).set({ banned: true }).where(eq(user.id, member));
       } else {
         await db.delete(user).where(eq(user.id, member));
       }
@@ -412,17 +418,24 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
     },
   );
 
-  test("a missing human identity blocks a pre-boot retry", async () => {
-    const db = getDb();
-    await db.update(taskSession).set(worker(caller, member)).where(pair);
-    api.create.mockRejectedValueOnce(failure);
-    await expect(spawn()).rejects.toThrow();
-    await db.delete(user).where(eq(user.id, member));
-    await expect(spawn()).rejects.toMatchObject({ code: Code.PermissionDenied });
-    expect(api.credentials).toHaveBeenCalledTimes(1);
-    expect(api.create).toHaveBeenCalledTimes(1);
-    expect(api.events).toEqual([]);
-  });
+  test.each(["missing", "banned"])(
+    "a %s human identity blocks a pre-boot retry",
+    async (account) => {
+      const db = getDb();
+      await db.update(taskSession).set(worker(caller, member)).where(pair);
+      api.create.mockRejectedValueOnce(failure);
+      await expect(spawn()).rejects.toThrow();
+      if (account === "banned") {
+        await db.update(user).set({ banned: true }).where(eq(user.id, member));
+      } else {
+        await db.delete(user).where(eq(user.id, member));
+      }
+      await expect(spawn()).rejects.toMatchObject({ code: Code.PermissionDenied });
+      expect(api.credentials).toHaveBeenCalledTimes(1);
+      expect(api.create).toHaveBeenCalledTimes(1);
+      expect(api.events).toEqual([]);
+    },
+  );
 
   test("a legacy caller keeps the task snapshot and two SQL nulls", async () => {
     const db = getDb();
