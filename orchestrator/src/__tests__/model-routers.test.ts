@@ -6,7 +6,7 @@ import { orgSecret } from "../control-plane/client.ts";
 import type { ModelRouterStore, RouterModelInput } from "../db/model-routers.ts";
 import { ModelRouterCatalogRefresher, refreshRouterCatalog } from "../model-routers/catalog.ts";
 import { isRouterConnected } from "../model-routers/connected.ts";
-import { parseOpenRouterCatalog } from "../model-routers/openrouter.ts";
+import { discoverOpenRouter } from "../model-routers/openrouter.ts";
 import * as registry from "../model-routers/registry.ts";
 import { registerModelRouters } from "../rpc/model-routers.ts";
 import {
@@ -18,9 +18,15 @@ import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts
 const { getModelRouterDefinition, selectRouterProtocol } = registry;
 const invalidKeyNames = ["", "  ", " example.key", "example.key "];
 
-const response = (data: unknown, truncated = false) => ({
+const stableConnection = { isCurrent: async () => true };
+const integration = {
+  connectors: { list: async () => [] },
+  settingsFor: async () => ({ api_host: "eu.openrouter.ai" }),
+};
+
+const response = (data: unknown[], truncated = false) => ({
   status: 200,
-  body: new TextEncoder().encode(JSON.stringify(data)),
+  body: new TextEncoder().encode(JSON.stringify({ data, total_count: data.length, links: { next: null } })),
   contentType: "application/json",
   truncated,
 });
@@ -95,14 +101,25 @@ describe("OpenRouter readiness", () => {
       },
     };
 
-    expect(await router.checkReadiness(client)).toBe(false);
+    expect(await router.checkReadiness(client)).toBeNull();
     names = ["openrouter.api_key"];
-    expect(await router.checkReadiness(client)).toBe(true);
+    expect(await router.checkReadiness(client)).toMatchObject({ isCurrent: expect.any(Function) });
     names = [];
-    expect(await router.checkReadiness(client)).toBe(false);
+    expect(await router.checkReadiness(client)).toBeNull();
     expect(reads).toBe(3);
     expect(await isRouterConnected("unknown", client)).toBe(false);
     expect(reads).toBe(3);
+  });
+
+  test.each([
+    { name: "openrouter.api_key" },
+    { name: "openrouter.api_key", createdAt: "", updatedAt: "2026-02-01T00:00:00Z" },
+    { name: "openrouter.api_key", createdAt: "2026-01-01T00:00:00Z", updatedAt: "" },
+  ])("readiness without both timestamps cannot verify a paged result (%#)", async (key) => {
+    const client = { listSecrets: async () => ({ secrets: [key] }) };
+    expect(await isRouterConnected("openrouter", client)).toBe(true);
+    const connection = await router.checkReadiness(client);
+    expect(await connection?.isCurrent()).toBe(false);
   });
 
   test("separates lookup failure from a missing key", async () => {
@@ -122,9 +139,10 @@ describe("OpenRouter readiness", () => {
     let fetches = 0;
     const refresher = new ModelRouterCatalogRefresher({
       store: fake.value,
+      integration,
       fetch: async () => {
         fetches++;
-        return response({ data: [model("a/model")] });
+        return response([model("a/model")]);
       },
     });
 
@@ -156,20 +174,27 @@ describe("OpenRouter readiness", () => {
 });
 
 describe("OpenRouter model catalog", () => {
-  test("keeps every text tool model and excludes batch or incompatible entries", () => {
-    const parsed = parseOpenRouterCatalog(response({ data: [
+  test("keeps every text tool model and excludes batch or incompatible entries", async () => {
+    const view = await discoverOpenRouter(async () => response([
       model("deepseek/deepseek-v4-pro-0813", { hugging_face_id: "deepseek-ai/DeepSeek-V4-Pro-0813", supported_parameters: ["tools", "reasoning_effort"] }),
       model("free/router:free"),
       model("provider/batch:batch"),
       model("provider/no-tools", { supported_parameters: ["temperature"] }),
-      model("provider/image", { architecture: { output_modalities: ["image"] } }),
-    ] }).body);
+      model("provider/image", { architecture: { input_modalities: ["text"], output_modalities: ["image"] } }),
+    ]));
+    const parsed = view.sessions();
     expect(parsed.map((entry) => entry.modelId)).toEqual([
       "deepseek/deepseek-v4-pro-0813",
       "free/router:free",
     ]);
     expect(parsed[0]).toMatchObject({
+      routerId: "openrouter",
       canonicalSlug: "deepseek/deepseek-v4-pro-0813-canonical",
+      promptPrice: "0.000001",
+      completionPrice: "0.000002",
+      inputModalities: ["text"],
+      outputModalities: ["text"],
+      supportedParameters: ["tools", "reasoning_effort"],
       huggingFaceId: "deepseek-ai/DeepSeek-V4-Pro-0813",
     });
   });
@@ -177,8 +202,10 @@ describe("OpenRouter model catalog", () => {
   test("commits one complete refresh and reports unseen rows", async () => {
     const fake = store();
     const result = await refreshRouterCatalog("openrouter", {
+      connection: stableConnection,
       store: fake.value,
-      fetch: async () => response({ data: [model("a/model"), model("b/model")] }),
+      integration,
+      fetch: async () => response([model("a/model"), model("b/model")]),
       now: () => new Date("2026-08-13T00:00:00Z"),
     });
     expect(result).toEqual({ discovered: 2, available: 2, markedUnavailable: 4 });
@@ -187,10 +214,12 @@ describe("OpenRouter model catalog", () => {
   });
 
   test("retains the prior cache after a truncated or empty refresh", async () => {
-    for (const result of [response({ data: [model("a/model")] }, true), response({ data: [] })]) {
+    for (const result of [response([model("a/model")], true), response([])]) {
       const fake = store();
       await expect(refreshRouterCatalog("openrouter", {
+        connection: stableConnection,
         store: fake.value,
+        integration,
         fetch: async () => result,
       })).rejects.toThrow();
       expect(fake.calls.replacements).toEqual([]);
@@ -246,14 +275,35 @@ describe("ModelRouterService policy audiences", () => {
         getSession: async () => ({ user: { id: "u1", role } }),
         store: fake,
         orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
-        integration: {
-          connectors: { list: async () => [] },
-          settingsFor: async () => ({ api_host: "eu.openrouter.ai" }),
-        },
+        integration,
       }),
     );
     return { api: createClient(ModelRouterService, transport), audiences };
   }
+
+  test("admin refresh uses the configured regional connection", async () => {
+    const fake = store();
+    const transport = createRouterTransport((router) =>
+      registerModelRouters(router, {
+        getSession: async () => ({ user: { id: "u1", role: "admin" } }),
+        store: fake.value,
+        orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+        integration,
+        refresh: (id, deps) => refreshRouterCatalog(id, {
+          ...deps,
+          fetch: async (provider, request, connection) => {
+            expect(provider).toBe("openrouter");
+            expect(request).toMatchObject({ method: "GET", expectedHost: "eu.openrouter.ai" });
+            expect(connection).toBe(integration);
+            return response([model("a/model")]);
+          },
+        }),
+      }),
+    );
+    const api = createClient(ModelRouterService, transport);
+    expect(await api.refreshRouterModels({ routerId: "openrouter" })).toMatchObject({ available: 1 });
+    expect(fake.calls.replacements).toHaveLength(1);
+  });
 
   test("human callers can list only the user audience", async () => {
     const { api, audiences } = client("user");
@@ -327,7 +377,7 @@ describe("ModelRouterService policy audiences", () => {
       credentialSecret: undefined,
       setupUrl: "https://example.org/setup",
       modelUrl: undefined,
-      checkReadiness: async () => true,
+      checkReadiness: async (): Promise<registry.RouterConnection | null> => stableConnection,
     };
     const list = spyOn(registry, "listModelRouterDefinitions").mockReturnValue([fixture]);
     const get = spyOn(registry, "getModelRouterDefinition").mockReturnValue(fixture);
@@ -344,7 +394,7 @@ describe("ModelRouterService policy audiences", () => {
       const { model: updated } = await admin.updateRouterModelPolicy({ routerId: fixture.id, modelId: row.modelId });
       expect(listed.upstreamUrl).toBe("");
       expect(updated?.upstreamUrl).toBe("");
-      fixture.checkReadiness = async () => false;
+      fixture.checkReadiness = async () => null;
       await expect(admin.refreshRouterModels({ routerId: fixture.id })).rejects.toMatchObject({
         code: Code.FailedPrecondition, rawMessage: "configure Fixture before refreshing the catalog",
       });

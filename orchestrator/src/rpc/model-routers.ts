@@ -15,7 +15,7 @@ import {
   RouterModelAudience,
   type ModelRouterCapabilities,
 } from "../gen/engram/app/v1/model_router_pb.ts";
-import { refreshRouterCatalog, type RouterCatalogDeps } from "../model-routers/catalog.ts";
+import { refreshRouterCatalog } from "../model-routers/catalog.ts";
 import {
   getModelRouterDefinition,
   listModelRouterDefinitions,
@@ -31,7 +31,7 @@ export interface ModelRouterServiceDeps {
   integration?: RunOpDeps;
   store?: ModelRouterStore;
   orgSecret?: SecretNameClient;
-  refresh?: (routerId: string, deps: RouterCatalogDeps) => ReturnType<typeof refreshRouterCatalog>;
+  refresh?: typeof refreshRouterCatalog;
 }
 
 function setupFor(definition: ModelRouterDefinition): ModelRouterCapabilities["setup"] {
@@ -79,7 +79,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
       const isAdmin = user.role === "admin";
       const routers = await Promise.all(
         listModelRouterDefinitions().map(async (definition) => {
-          const credentialConfigured = await definition.checkReadiness(secrets);
+          const credentialConfigured = (await definition.checkReadiness(secrets)) !== null;
           if (!isAdmin && !credentialConfigured) return null;
 
           const [models, state, host] = await Promise.all([
@@ -146,7 +146,8 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
       if (!definition) {
         throw new ConnectError("model router not found", Code.NotFound);
       }
-      if (!(await definition.checkReadiness(secrets))) {
+      const connection = await definition.checkReadiness(secrets);
+      if (!connection) {
         throw new ConnectError(
           routerKeyName(definition)
             ? `save the ${definition.label} key first — the catalog cannot be fetched without it`
@@ -155,7 +156,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
         );
       }
       try {
-        return await refresh(req.routerId, { store });
+        return await refresh(req.routerId, { store, connection, integration: deps?.integration });
       } catch (error) {
         throw new ConnectError(
           `router catalog refresh failed: ${error instanceof Error ? error.message : String(error)}`,

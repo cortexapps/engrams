@@ -1,10 +1,26 @@
+import type { RouterModelInput } from "../db/model-routers.ts";
+import type { InventoryTarget } from "../db/router-inventory.ts";
+import type { IntegrationOpResult } from "../integrations/run-op.ts";
+import { discoverOpenRouter } from "./openrouter.ts";
+
 export const ROUTER_PROTOCOLS = ["anthropic_messages", "openai_responses"] as const;
 export type RouterProtocol = (typeof ROUTER_PROTOCOLS)[number];
 
 export type RouterOperation = "session" | "generate_text" | "decide";
 
 export interface SecretNameClient {
-  listSecrets(req: Record<string, never>): Promise<{ secrets: Array<{ name: string }> }>;
+  listSecrets(req: Record<string, never>): Promise<{
+    secrets: Array<{ name: string; createdAt?: string; updatedAt?: string }>;
+  }>;
+}
+
+export interface RouterConnection {
+  isCurrent(): Promise<boolean>;
+}
+
+export interface RouterDiscovery {
+  sessions(): RouterModelInput[];
+  generateText?(): InventoryTarget[];
 }
 
 export interface ModelRouterDefinition {
@@ -15,13 +31,14 @@ export interface ModelRouterDefinition {
   credentialSecret?: string;
   setupUrl?: string;
   modelUrl?(modelId: string): string;
-  checkReadiness(client: SecretNameClient): Promise<boolean>;
+  checkReadiness(client: SecretNameClient): Promise<RouterConnection | null>;
   protocols: Readonly<Partial<Record<RouterProtocol, { basePath: string }>>>;
   defaultModel: string;
   compileSession?(input: import("./session.ts").SessionRouteInput): import("./session.ts").CompiledSessionRoute;
   catalog: {
     provider: string;
-    path: string;
+    discover(get: (path: string) => Promise<IntegrationOpResult>): Promise<RouterDiscovery>;
+    configurationRevision(host: string): string;
     refreshIntervalMs: number;
   };
 }
@@ -35,7 +52,19 @@ const OPENROUTER: ModelRouterDefinition = {
   modelUrl: (modelId) => `https://openrouter.ai/${modelId}`,
   async checkReadiness(client) {
     const { secrets } = await client.listSecrets({});
-    return secrets.some((secret) => secret.name === this.credentialSecret);
+    const key = secrets.find((secret) => secret.name === this.credentialSecret);
+    if (!key) return null;
+    const { name, createdAt, updatedAt } = key;
+    return {
+      async isCurrent() {
+        // The sealing key can stay the same when the saved value changes.
+        const current = await client.listSecrets({});
+        if (!createdAt?.trim() || !updatedAt?.trim()) return false;
+        return current.secrets.some((secret) =>
+          secret.name === name && secret.createdAt === createdAt && secret.updatedAt === updatedAt
+        );
+      },
+    };
   },
   protocols: {
     anthropic_messages: { basePath: "/api" },
@@ -72,7 +101,8 @@ const OPENROUTER: ModelRouterDefinition = {
   },
   catalog: {
     provider: "openrouter",
-    path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
+    discover: discoverOpenRouter,
+    configurationRevision: host => `openrouter:v1:${host}`,
     refreshIntervalMs: 6 * 60 * 60 * 1000,
   },
 };

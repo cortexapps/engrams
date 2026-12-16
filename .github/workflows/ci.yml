@@ -944,6 +944,11 @@ jobs:
         run: bun run typecheck
       - name: apply orchestrator migrations
         run: bun run migrate
+      - name: Test OpenRouter inventory upgrade and rollback
+        run: |
+          export ROUTER_BASE_REV=2514146e5544711de3c9cc979727faefaa7e47a6
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
+          ROUTER_INVENTORY_ROLLOUT=1 bun run src/__tests__/router-rollout-runner.ts
       - name: Test OpenRouter upgrade and rollback
         run: |
           export ROUTER_BASE_REV=14b076fa10b3394222d16903150d85bb75c494e4
@@ -965,6 +970,16 @@ jobs:
           export ROUTER_SETTINGS_BASE_REV=2514146e5544711de3c9cc979727faefaa7e47a6
           git cat-file -e "$ROUTER_SETTINGS_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_SETTINGS_BASE_REV"
           bun run src/__tests__/router-rollout-runner.ts
+      - name: Test OpenRouter discovery across mixed releases and rollback
+        run: |
+          export ROUTER_BASE_REV=38c0b98bf70b53dd1a7db60b19ca6603e16b36f8
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
+          ROUTER_DISCOVERY_ROLLOUT=1 bun run src/__tests__/router-rollout-runner.ts
+      - name: Test OpenRouter text inventory through rollback and re-upgrade
+        run: |
+          export ROUTER_BASE_REV=8daafb9d004fb2a8b4b56c8fce8b23e2be3f0e3f
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
+          ROUTER_TEXT_ROLLOUT=1 bun run src/__tests__/router-rollout-runner.ts
       - name: bun test
         run: bun test
 
