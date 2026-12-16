@@ -1905,6 +1905,16 @@ describe("session route fields", () => {
     expect(child.integrationPolicyJson).toBe(snapshot.integrationPolicyJson);
   });
 
+  test("a human child with no saved policy or native egress gets no organization access", async () => {
+    const current = profile();
+    const snapshot = buildLaunchPolicy(current, await compileSessionCreateInput(current, deps()));
+    Reflect.deleteProperty(snapshot, "integrationPolicyJson");
+    const child = await compileSessionCreateInput(current, deps(), { snapshot });
+    expect(child.integrationPolicyJson).toBeUndefined();
+    expect(child.harnessEnv?.[ORG_ENV] === undefined).toBe(true);
+    expect(child.harnessEnv?.[USER_ENV] !== undefined).toBe(true);
+  });
+
   test("a child rebuilds an absent policy but preserves an explicit empty policy", async () => {
     const current = profile();
     const options = { programmatic: true };
@@ -1915,12 +1925,12 @@ describe("session route fields", () => {
     expect(empty.integrationPolicyJson).toBe("");
     Reflect.deleteProperty(snapshot, "integrationPolicyJson");
     const legacy = await compileSessionCreateInput(current, deps(), { ...options, snapshot });
-    expect(JSON.parse(legacy.integrationPolicyJson!)).toEqual({
+    expect(legacy.integrationPolicyJson).toBe(JSON.stringify({
       network: { default: "deny", allow_hosts: [], allow_host_patterns: [] },
       injects: [],
       observes: [],
       secrets: [{ secret_ref: ORG_ENV, env_var: ORG_ENV, mode: "literal", allow_hosts: [], allow_host_patterns: [] }],
-    });
+    }));
   });
 
   test("app addresses expand in ordinary settings and leave the route and MCP JSON intact", async () => {
