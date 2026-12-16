@@ -1,22 +1,15 @@
 //! A plan decision starts a separate turn. The coordinator retains the decision
 //! until the app server accepts that turn or a newer plan supersedes it.
 use super::{
-    emit, interrupt_turn, send_turn, AppServer, HarnessEvent, ParkedCall, ParkedCallStore, Pending,
-    QueuedPrompt, RouteCtx,
+    emit, send_turn, AppServer, HarnessEvent, ParkedCall, ParkedCallKind, ParkedCallStore, Pending,
+    QueuedPrompt,
 };
 use engram_harness_sdk::{mode_stamp, plan};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use tokio::sync::mpsc;
 
 pub(super) const TOOL: &str = "exit_plan_mode";
-
-#[derive(Default)]
-pub(super) struct Reviews {
-    // A Codex item can close before its review, or after we answer it.
-    pub live: HashMap<String, String>,
-    pub waiting: Option<Continuation>,
-}
 
 #[derive(Debug)]
 pub(super) struct Continuation {
@@ -32,7 +25,11 @@ fn client_id(call_id: &str) -> String {
 impl Continuation {
     fn new(call: &ParkedCall, decision: &plan::PlanDecision) -> Self {
         let approved = decision.approved();
-        let mut text = plan::decision_message(decision);
+        let mut text = if approved {
+            plan::APPROVED_MESSAGE.to_owned()
+        } else {
+            format!("{} Submit a revised plan.", decision.reject_reason())
+        };
         if let Some(markdown) = call.context["plan"].as_str() {
             text.push_str("\n\nReviewed plan:\n");
             text.push_str(markdown);
@@ -103,23 +100,45 @@ pub(super) async fn accepted(
     .await;
 }
 
-async fn answer(server: &mut AppServer, call: &ParkedCall, ok: bool, text: &str) {
-    if call.request_generation == server.generation
-        && !call.request_id.is_null()
-        && server.reviews.live.contains_key(&call.tool_call_id)
-    {
-        if let Err(error) = server
-            .respond(
-                call.request_id.clone(),
-                json!({
-                    "success": ok, "contentItems": [{"type":"inputText","text":text}]
-                }),
-            )
-            .await
-        {
-            tracing::warn!(%error, "could not answer Codex plan item");
-        }
+// A completed native plan has no outstanding JSON-RPC request. Only the
+// Engrams review remains pending.
+pub(super) async fn propose(
+    server: &mut AppServer,
+    parked: &mut ParkedCallStore,
+    events: &mpsc::Sender<HarnessEvent>,
+    run: &str,
+    item: &Value,
+) {
+    let (Some(id), Some(plan)) = (item["id"].as_str(), item["text"].as_str()) else {
+        return;
+    };
+    if plan.trim().is_empty() || parked.get(id).is_some() || has_receipt(server, id) {
+        return;
     }
+    let call = ParkedCall::new(
+        id,
+        ParkedCallKind::DynamicTool,
+        Value::Null,
+        TOOL,
+        server.generation,
+        json!({"turnId":run,"plan":plan}),
+    );
+    if let Err(error) = parked.record(call) {
+        tracing::error!(%error, "could not park Codex plan");
+        return;
+    }
+    supersede(server, parked, events, id).await;
+    emit(
+        events,
+        HarnessEvent::ToolCallRequested {
+            run_id: run.into(),
+            call_id: id.into(),
+            name: TOOL.into(),
+            args_json: json!({"plan":plan}).to_string(),
+        },
+    )
+    .await;
+    emit(events, HarnessEvent::Parked).await;
 }
 
 pub(super) async fn supersede(
@@ -135,14 +154,12 @@ pub(super) async fn supersede(
     {
         let id = &old.tool_call_id;
         if server
-            .reviews
-            .waiting
+            .waiting_review
             .as_ref()
             .is_some_and(|r| r.call_id == *id)
         {
-            server.reviews.waiting = None;
+            server.waiting_review = None;
         }
-        answer(server, &old, false, "A newer plan superseded this review.").await;
         finish(
             parked,
             events,
@@ -160,18 +177,16 @@ pub(super) async fn supersede(
 pub(super) async fn route(
     server: &mut AppServer,
     parked: &mut ParkedCallStore,
-    ctx: RouteCtx<'_>,
+    pending: &HashMap<i64, Pending>,
     events: &mpsc::Sender<HarnessEvent>,
     id: &str,
     result: &str,
 ) {
     if server
-        .reviews
-        .waiting
+        .waiting_review
         .as_ref()
         .is_some_and(|r| r.call_id == id)
-        || ctx
-            .pending
+        || pending
             .values()
             .any(|p| matches!(p, Pending::Review(r) if r.call_id == id))
     {
@@ -189,7 +204,6 @@ pub(super) async fn route(
     };
     let owner = call.context["turnId"].as_str();
     let Some(decision) = decision else {
-        answer(server, &call, false, "Invalid plan decision.").await;
         finish(
             parked,
             events,
@@ -201,17 +215,7 @@ pub(super) async fn route(
         .await;
         return;
     };
-    let continuation = Continuation::new(&call, &decision);
-    let reply = if decision.approved() {
-        "Plan approved. A fresh build turn starts next.".to_owned()
-    } else {
-        plan::decision_message(&decision)
-    };
-    answer(server, &call, decision.approved(), &reply).await;
-    server.reviews.waiting = Some(continuation);
-    if let Some(turn) = ctx.active.as_deref().filter(|turn| Some(*turn) == owner) {
-        interrupt_turn(server, ctx.pending, ctx.interrupt, turn, "plan reviewed").await;
-    }
+    server.waiting_review = Some(Continuation::new(&call, &decision));
 }
 
 pub(super) fn has_receipt(server: &AppServer, id: &str) -> bool {
@@ -223,7 +227,7 @@ pub(super) async fn start(
     pending: &mut HashMap<i64, Pending>,
     events: &mpsc::Sender<HarnessEvent>,
 ) {
-    let Some(review) = server.reviews.waiting.take() else {
+    let Some(review) = server.waiting_review.take() else {
         return;
     };
     match send_turn(server, &review.prompt).await {

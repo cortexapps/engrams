@@ -14,7 +14,9 @@ use engram_harness_sdk::browser_view;
 use engram_harness_sdk::parked::{ParkedCall, ParkedCallKind, ParkedCallStore};
 use engram_harness_sdk::questions::{Answers, Question, QuestionOption};
 use engram_harness_sdk::state::StateDir;
-use engram_harness_sdk::tool_manifest::{manifest_from_env, ToolExecution, ToolManifest};
+use engram_harness_sdk::tool_manifest::{
+    manifest_from_env, ManifestTool, ToolExecution, ToolManifest,
+};
 #[cfg(test)]
 use engram_harness_sdk::tool_manifest::{parse_tool_manifest, with_browser_view};
 use engram_harness_sdk::{emit, Channels, ConnectionConfig, QueuedPrompt};
@@ -27,11 +29,15 @@ const MAX_SUMMARY: usize = 4096;
 const MAX_OAUTH_BUNDLE_BYTES: usize = 256 * 1024;
 const OPENAI_CODEX_PROVIDER: &str = "openai-codex";
 
+fn is_dynamic(tool: &ManifestTool) -> bool {
+    tool.name != review::TOOL && tool.native_bindings.codex.is_none()
+}
+
 fn dynamic_tools(manifest: &ToolManifest) -> Value {
     Value::Array(
         manifest
             .iter()
-            .filter(|tool| tool.native_bindings.codex.is_none())
+            .filter(|tool| is_dynamic(tool))
             .map(|tool| {
                 json!({
                     "name": tool.name,
@@ -164,14 +170,13 @@ struct AppServer {
     /// a repository checked out into the workspace cannot plant a digest
     /// into a non-spec session's prompts.
     spec_session: bool,
-    /// ADR 0107: the session-mode stamp path — read at every turn start so
-    /// per-turn params (sandbox, plan preamble) follow the latch.
     mode_stamp_path: PathBuf,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
     thread_id: String,
-    reviews: review::Reviews,
+    model: String,
+    waiting_review: Option<review::Continuation>,
     persisted_prompts: HashMap<String, PersistedTurn>,
     buffered: VecDeque<Value>,
     stderr_task: Option<tokio::task::JoinHandle<Vec<String>>>,
@@ -371,7 +376,6 @@ enum Pending {
 #[derive(Debug)]
 struct FollowUpCompletion {
     name: String,
-    ok: bool,
     result_summary: String,
 }
 
@@ -605,7 +609,8 @@ impl AppServer {
             lines: BufReader::new(stdout).lines(),
             next_id: 1,
             thread_id: String::new(),
-            reviews: review::Reviews::default(),
+            model: String::new(),
+            waiting_review: None,
             persisted_prompts: HashMap::new(),
             buffered: VecDeque::new(),
             stderr_task: Some(engram_harness_sdk::spawn_stderr_tail(stderr, 64, true)),
@@ -670,6 +675,11 @@ impl AppServer {
             .pointer("/result/thread/id")
             .and_then(Value::as_str)
             .ok_or("thread response missing result.thread.id")?
+            .to_owned();
+        server.model = response
+            .pointer("/result/model")
+            .and_then(Value::as_str)
+            .ok_or("thread response missing model")?
             .to_owned();
         server.persisted_prompts = persisted_prompts(&response);
         persist_thread_id(&cli.thread_id_file(), &server.thread_id).await?;
@@ -910,7 +920,7 @@ async fn drive(
         start_queued(server, queued, &mut pending).await;
     }
     loop {
-        if active.is_none() && server.reviews.waiting.is_some() && !starting(&pending) {
+        if active.is_none() && server.waiting_review.is_some() && !starting(&pending) {
             review::start(server, &mut pending, events).await;
         }
         if let Some(value) = server.buffered.pop_front() {
@@ -965,12 +975,7 @@ async fn drive(
                         text,
                         mode,
                     };
-                    // ADR 0107: a prompt that CHANGES the mode must not be
-                    // steered into the running turn — that turn's sandbox was
-                    // fixed when it started, so a plan-mode prompt injected
-                    // into a full-access turn would run with write access (PR
-                    // #927 review). Interrupt instead; `turn/completed` drains
-                    // the queue and `start_turn` applies the new mode.
+                    // Steering cannot change the active turn’s collaboration mode.
                     let mode_change = prompt.mode.as_deref().is_some_and(|m| {
                         m != engram_harness_sdk::mode_stamp::read_mode_stamp(&server.mode_stamp_path)
                     });
@@ -1023,11 +1028,7 @@ async fn drive(
                     route_tool_result(
                         server,
                         parked,
-                        RouteCtx {
-                            pending: &mut pending,
-                            active: &active,
-                            interrupt: &mut interrupt,
-                        },
+                        &mut pending, &active,
                         events,
                         &call_id,
                         result_json,
@@ -1115,24 +1116,6 @@ async fn drive(
     }
 }
 
-const PLAN_MODE_PREAMBLE: &str =
-    "You are in plan mode. Explore the repository and design an implementation plan. \
-    Do not modify files, run mutating commands, or change external systems through tools. \
-    When your plan is complete, call the \
-    exit_plan_mode tool with the full plan as markdown and wait for the review \
-    decision.";
-
-fn wants_plan(prompt: &QueuedPrompt, stamp: &Path) -> bool {
-    prompt
-        .mode
-        .as_deref()
-        .filter(|m| !m.is_empty())
-        .map_or_else(
-            || engram_harness_sdk::mode_stamp::read_mode_stamp(stamp) == "plan",
-            |mode| mode == "plan",
-        )
-}
-
 fn starting(pending: &HashMap<i64, Pending>) -> bool {
     pending.values().any(|p| {
         matches!(
@@ -1169,38 +1152,32 @@ async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64
 }
 
 async fn send_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64, String> {
-    let plan_mode = wants_plan(prompt, &server.mode_stamp_path);
-    let text = if plan_mode {
-        format!("{PLAN_MODE_PREAMBLE}\n\n{}", prompt.text)
-    } else {
-        prompt.text.clone()
-    };
+    let mode = prompt
+        .mode
+        .clone()
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| {
+            engram_harness_sdk::mode_stamp::read_mode_stamp(&server.mode_stamp_path)
+        });
     // ADR 0114 D9: the spec digest rides the vendor-facing text at the
     // consumption boundary — same SDK seam as every other adapter. The
     // person's bubble comes from the coordinator record, never this string.
     // Gated on the manifest, so only a spec session ever injects.
     let text = if server.spec_session {
-        engram_harness_sdk::turn_context::with_turn_context(&text)
+        engram_harness_sdk::turn_context::with_turn_context(&prompt.text)
     } else {
-        text
+        prompt.text.clone()
     };
-    let sandbox = if plan_mode {
-        // Codex's own OS sandbox enforces read-only inside the VM; network
-        // stays on (the VM egress proxy is the real gate).
-        json!({"type":"readOnly","networkAccess":true})
-    } else {
-        json!({"type":"externalSandbox","networkAccess":"enabled"})
-    };
-    let mut params = json!({
+    let params = json!({
         "threadId":server.thread_id,
         "clientUserMessageId":prompt.prompt_id,
         "input":[{"type":"text","text":text}],
-        "approvalPolicy":"never",
-        "sandboxPolicy":sandbox,
+        "collaborationMode":{"mode":mode,"settings":{
+            "model": server.model,
+            "reasoning_effort": std::env::var("ENGRAM_CODEX_EFFORT").ok(),
+            "developer_instructions": null
+        }},
     });
-    if let Ok(effort) = std::env::var("ENGRAM_CODEX_EFFORT") {
-        params["effort"] = json!(effort);
-    }
     server.send_request("turn/start", params).await
 }
 
@@ -1227,7 +1204,7 @@ async fn handle_dynamic_tool_call(
     };
     let Some(tool) = manifest
         .iter()
-        .find(|tool| tool.name == tool_name && tool.native_bindings.codex.is_none())
+        .find(|tool| tool.name == tool_name && is_dynamic(tool))
     else {
         tracing::error!(%call_id, %tool_name, "Codex requested an undeclared dynamic tool");
         let _ = server
@@ -1244,28 +1221,6 @@ async fn handle_dynamic_tool_call(
             .await;
         return;
     };
-    if tool.name == review::TOOL
-        && engram_harness_sdk::mode_stamp::read_mode_stamp(&server.mode_stamp_path) != "plan"
-    {
-        // ADR 0107: outside plan mode the exit tool is a protocol error, not
-        // a park — nothing is waiting to review a plan.
-        let _ = server
-            .respond(
-                request_id,
-                json!({
-                    "success": false,
-                    "contentItems": [{
-                        "type": "inputText",
-                        "text": "Not in plan mode — no reviewer is waiting for a plan, so this \
-                call did nothing. Tell the user: if they want an approval-gated plan, they can \
-                turn on Plan mode (the plan chip next to the composer, or Shift+Tab) and ask \
-                again. Then continue with the task as normal."
-                    }]
-                }),
-            )
-            .await;
-        return;
-    }
     if tool.name == browser_view::TOOL_NAME {
         let result = params
             .pointer("/arguments/path")
@@ -1306,28 +1261,17 @@ async fn handle_dynamic_tool_call(
         .or(active.as_deref())
         .unwrap_or("")
         .to_owned();
-    let mut context = json!({"execution":execution, "turnId":run_id});
-    if tool_name == review::TOOL {
-        context["plan"] = params["arguments"]["plan"].clone();
-    }
     let call = ParkedCall::new(
         call_id,
         ParkedCallKind::DynamicTool,
         request_id,
         tool_name,
         server.generation,
-        context,
+        json!({"execution":execution, "turnId":run_id}),
     );
     if let Err(error) = parked.record(call) {
         tracing::error!(%error, %call_id, "could not durably park Codex dynamic tool call");
         return;
-    }
-    if tool_name == review::TOOL {
-        review::supersede(server, parked, events, call_id).await;
-        server
-            .reviews
-            .live
-            .insert(call_id.to_owned(), run_id.clone());
     }
     emit(
         events,
@@ -1348,27 +1292,11 @@ async fn handle_dynamic_tool_call(
     }
 }
 
-struct RouteCtx<'a> {
-    pending: &'a mut HashMap<i64, Pending>,
-    active: &'a Option<String>,
-    /// A plan decision interrupts the read-only turn; that interrupt has to
-    /// arm the watchdog like every other one.
-    interrupt: &'a mut InterruptWatchdog,
-}
-
 /// How long codex gets to confirm a `turn/interrupt` before the app-server is
 /// force-killed. "Codex did not confirm" is a real, handled failure mode.
 const INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The `turn/interrupt` watchdog.
-///
-/// Every interrupt MUST arm it: if codex never answers, `active` never clears,
-/// the queue never drains, and the session wedges — holding, say, an approved
-/// plan that will never build. PR #927 shipped three interrupt sites (mode
-/// change, plan approve, plan reject) that recorded the pending request but
-/// left the deadline unarmed, reopening exactly the window the watchdog
-/// exists to close. Hence `interrupt_turn`: the send and the arm are one
-/// operation, so a new call site cannot forget half of it.
+/// A lost interrupt reply must not stall the queue.
 #[derive(Default)]
 struct InterruptWatchdog {
     requested: bool,
@@ -1414,7 +1342,8 @@ async fn interrupt_turn(
 async fn route_tool_result(
     server: &mut AppServer,
     parked: &mut ParkedCallStore,
-    ctx: RouteCtx<'_>,
+    pending: &mut HashMap<i64, Pending>,
+    active: &Option<String>,
     events: &mpsc::Sender<HarnessEvent>,
     call_id: &str,
     result_json: String,
@@ -1424,12 +1353,9 @@ async fn route_tool_result(
         .is_some_and(|call| call.tool_name == review::TOOL)
         || review::has_receipt(server, call_id)
     {
-        review::route(server, parked, ctx, events, call_id, &result_json).await;
+        review::route(server, parked, pending, events, call_id, &result_json).await;
         return;
     }
-    let RouteCtx {
-        pending, active, ..
-    } = ctx;
     let Some(call) = parked.get(call_id).cloned() else {
         tracing::error!(%call_id, "ToolResult has no parked Codex call");
         return;
@@ -1469,7 +1395,6 @@ async fn route_tool_result(
             )
         };
         let completion = FollowUpCompletion {
-            ok: true,
             name: call.tool_name.clone(),
             result_summary: result_json,
         };
@@ -1677,20 +1602,14 @@ async fn handle_message(
     }
     if let Some(id) = value.get("id").and_then(Value::as_i64) {
         if let Some(kind) = pending.remove(&id) {
+            let turn = value
+                .pointer("/result/turn/id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && value.get("error").is_none());
             match kind {
                 Pending::Start(prompt) if value.get("error").is_none() => {
-                    if let Some(turn_id) = value.pointer("/result/turn/id").and_then(Value::as_str)
-                    {
-                        *active = Some(turn_id.to_owned());
-                        emit(
-                            events,
-                            HarnessEvent::RunStarted {
-                                run_id: turn_id.to_owned(),
-                                prompt_summary: None,
-                                prompt_id: Some(prompt.prompt_id),
-                            },
-                        )
-                        .await;
+                    if let Some(id) = turn {
+                        run_started(events, active, id, Some(prompt.prompt_id)).await;
                     }
                 }
                 Pending::Steer(prompt) if value.get("error").is_none() => {
@@ -1714,15 +1633,10 @@ async fn handle_message(
                     queued.push_back(prompt);
                 }
                 Pending::Review(review) => {
-                    let Some(turn) = value
-                        .pointer("/result/turn/id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty() && value.get("error").is_none())
-                    else {
+                    let Some(turn) = turn else {
                         review::report_failure(events).await;
                         return;
                     };
-                    *active = Some(turn.to_owned());
                     server.persisted_prompts.insert(
                         review.prompt.prompt_id,
                         PersistedTurn {
@@ -1743,15 +1657,7 @@ async fn handle_message(
                             }).await;
                         }
                     }
-                    emit(
-                        events,
-                        HarnessEvent::RunStarted {
-                            run_id: turn.into(),
-                            prompt_summary: None,
-                            prompt_id: None,
-                        },
-                    )
-                    .await;
+                    run_started(events, active, turn, None).await;
                     review::accepted(tools.parked, events, &review.call_id, turn, review.approved)
                         .await;
                 }
@@ -1760,18 +1666,8 @@ async fn handle_message(
                     call_id,
                     completion,
                 } if value.get("error").is_none() => {
-                    if let Some(turn_id) = value.pointer("/result/turn/id").and_then(Value::as_str)
-                    {
-                        *active = Some(turn_id.to_owned());
-                        emit(
-                            events,
-                            HarnessEvent::RunStarted {
-                                run_id: turn_id.to_owned(),
-                                prompt_summary: None,
-                                prompt_id: None,
-                            },
-                        )
-                        .await;
+                    if let Some(id) = turn {
+                        run_started(events, active, id, None).await;
                     }
                     if let Err(error) = tools.parked.take(&call_id) {
                         tracing::error!(%error, %call_id, "could not retire Codex follow-up");
@@ -1782,7 +1678,7 @@ async fn handle_message(
                             run_id: active.clone().unwrap_or_default(),
                             tool_call_id: call_id,
                             tool_name: completion.name,
-                            ok: completion.ok,
+                            ok: true,
                             duration_ms: 0,
                             result_summary: Some(engram_harness_sdk::truncate_utf8(
                                 &completion.result_summary,
@@ -1833,18 +1729,8 @@ async fn handle_message(
         }
         "item/completed" => {
             if let Some(item) = params.get("item") {
-                // Codex can close the item before review or after our own completion.
-                // Only the reviewer's decision completes a parked plan.
-                if item["type"] == "dynamicToolCall"
-                    && item["id"].as_str().is_some_and(|id| {
-                        server.reviews.live.remove(id).is_some()
-                            || tools
-                                .parked
-                                .get(id)
-                                .is_some_and(|call| call.tool_name == review::TOOL)
-                            || review::has_receipt(server, id)
-                    })
-                {
+                if item["type"] == "plan" && tools.manifest.iter().any(|t| t.name == review::TOOL) {
+                    review::propose(server, tools.parked, events, &run_id, item).await;
                     return;
                 }
                 emit_item_completed(events, &run_id, item).await;
@@ -1877,7 +1763,6 @@ async fn handle_message(
                 .and_then(Value::as_str)
                 .unwrap_or(&run_id)
                 .to_owned();
-            server.reviews.live.retain(|_, turn| *turn != completed);
             if active.as_deref().is_some_and(|id| id != completed) {
                 usage_acc.remove(&completed);
                 return;
@@ -1951,7 +1836,7 @@ async fn handle_message(
             }
             *active = None;
             emit(events, HarnessEvent::Idle).await;
-            if server.reviews.waiting.is_none() && !starting(pending) {
+            if server.waiting_review.is_none() && !starting(pending) {
                 start_queued(server, queued, pending).await;
             }
         }
@@ -1968,6 +1853,24 @@ async fn handle_message(
         }
         _ => {}
     }
+}
+
+async fn run_started(
+    events: &mpsc::Sender<HarnessEvent>,
+    active: &mut Option<String>,
+    id: &str,
+    prompt_id: Option<String>,
+) {
+    *active = Some(id.into());
+    emit(
+        events,
+        HarnessEvent::RunStarted {
+            run_id: id.into(),
+            prompt_summary: None,
+            prompt_id,
+        },
+    )
+    .await;
 }
 
 async fn emit_item_started(events: &mpsc::Sender<HarnessEvent>, run_id: &str, item: &Value) {
@@ -2339,33 +2242,6 @@ fn external_servers(servers: &[engram_harness_proto::mcp::Server]) -> Result<Str
                 );
             }
         }
-        // With approvalPolicy=never, Codex denies prompt-required calls in the
-        // read-only sandbox and permits them in the external sandbox.
-        let read_only_http = matches!(server.transport, Transport::Http { .. })
-            && server.write_tools.is_empty()
-            && !server.allowed_tools.is_empty();
-        entry.insert(
-            "default_tools_approval_mode".into(),
-            toml::Value::String(if read_only_http { "approve" } else { "prompt" }.into()),
-        );
-        if !read_only_http {
-            // Codex cannot express a glob override. Only exempt known reads.
-            let mut tools = toml::Table::new();
-            for name in &server.allowed_tools {
-                if !name.contains('*') && !server.is_write(name) {
-                    tools.insert(
-                        name.clone(),
-                        toml::Value::Table(toml::Table::from_iter([(
-                            "approval_mode".into(),
-                            toml::Value::String("approve".into()),
-                        )])),
-                    );
-                }
-            }
-            if !tools.is_empty() {
-                entry.insert("tools".into(), toml::Value::Table(tools));
-            }
-        }
         // Codex compares names literally. A partial list would hide the entire glob grant.
         if !server.allowed_tools.is_empty() && server.allowed_tools.iter().all(|p| !p.contains('*'))
         {
@@ -2524,10 +2400,7 @@ mod tests {
         let value: toml::Table = toml::from_str(&config).unwrap();
         assert_eq!(value["model_provider"].as_str(), Some("openrouter"));
         let mcp = &value["mcp_servers"];
-        assert_eq!(
-            mcp["docs"]["default_tools_approval_mode"].as_str(),
-            Some("approve")
-        );
+        assert!(mcp["docs"].get("default_tools_approval_mode").is_none());
         assert_eq!(mcp["docs"]["enabled_tools"][0].as_str(), Some("find"));
         assert_eq!(mcp["local"]["env"]["KEY"].as_str(), Some("placeholder"));
         assert!(mcp["local"].get("enabled_tools").is_none());
@@ -2606,7 +2479,7 @@ while IFS= read -r line; do
       printf '{"id":%s,"result":{}}\n' "$id"
       ;;
     thread/start|thread/resume)
-      printf '{"id":%s,"result":{"thread":{"id":"t1","turns":[]}}}\n' "$id"
+      printf '{"id":%s,"result":{"model":"test-model","thread":{"id":"t1","turns":[]}}}\n' "$id"
       ;;
     turn/interrupt)
       printf '{"id":%s,"result":{}}\n' "$id"
@@ -2653,7 +2526,7 @@ while IFS= read -r line; do
     account/read) printf '{{"id":%s,"result":{{"account":{{"type":"chatgpt","email":"person@example.com","planType":"plus"}}}}}}\n' "$id" ;;
     thread/start)
       if [ -e "$CODEX_HOME/auth.json" ]; then printf '%s\n' 'AUTH_CACHE_LEAKED' >> "$record"; fi
-      printf '{{"id":%s,"result":{{"thread":{{"id":"t1","turns":[]}}}}}}\n' "$id"
+      printf '{{"id":%s,"result":{{"model":"test-model","thread":{{"id":"t1","turns":[]}}}}}}\n' "$id"
       ;;
   esac
 done
@@ -2718,10 +2591,10 @@ while IFS= read -r line; do
       printf '{"id":%s,"result":{}}\n' "$id"
       ;;
     thread/start)
-      printf '{"id":%s,"result":{"thread":{"id":"t1","turns":[]}}}\n' "$id"
+      printf '{"id":%s,"result":{"model":"test-model","thread":{"id":"t1","turns":[]}}}\n' "$id"
       ;;
     thread/resume)
-      printf '{"id":%s,"result":{"thread":{"id":"t1","turns":[{"id":"turn-1","status":"interrupted","items":[]}]}}}\n' "$id"
+      printf '{"id":%s,"result":{"model":"test-model","thread":{"id":"t1","turns":[{"id":"turn-1","status":"interrupted","items":[]}]}}}\n' "$id"
       ;;
     turn/start)
       if [ "$generation" -eq 1 ]; then
@@ -3180,39 +3053,6 @@ done
         engine.abort();
     }
 
-    #[test]
-    fn plan_approvals_exempt_only_known_reads() {
-        let servers: Vec<engram_harness_proto::mcp::Server> = serde_json::from_str(r#"[
-            {"name":"mixed","transport":"http","url":"https://example.test/mcp",
-             "allowedTools":["find.issue","save","edit_issue","edit_*","list_*"],"writeTools":["save","edit_*"]},
-            {"name":"local","transport":"stdio","command":"docs",
-             "allowedTools":["find","save"],"writeTools":["save"]},
-            {"name":"unknown","transport":"stdio","command":"docs","writeTools":["*"]}
-        ]"#).unwrap();
-        let config: toml::Table = toml::from_str(&external_servers(&servers).unwrap()).unwrap();
-        let mcp = &config["mcp_servers"];
-        for server in ["mixed", "local", "unknown"] {
-            assert_eq!(
-                mcp[server]["default_tools_approval_mode"].as_str(),
-                Some("prompt")
-            );
-        }
-        let tools = mcp["mixed"]["tools"].as_table().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(
-            tools["find.issue"]["approval_mode"].as_str(),
-            Some("approve")
-        );
-        assert!(mcp["mixed"].get("enabled_tools").is_none());
-        assert_eq!(
-            mcp["local"]["tools"]["find"]["approval_mode"].as_str(),
-            Some("approve")
-        );
-        assert!(mcp["local"]["tools"].get("save").is_none());
-        assert_eq!(mcp["local"]["enabled_tools"][1].as_str(), Some("save"));
-        assert!(mcp["unknown"].get("tools").is_none());
-    }
-
     #[tokio::test]
     async fn queued_prompts_inherit_plan_until_build_starts() {
         let (script, record) = write_fake_codex(&[]).await;
@@ -3221,12 +3061,12 @@ done
         let mut pending = HashMap::new();
         let mut queue = VecDeque::new();
         for (id, mode, expected) in [
-            ("initial", Some("plan"), "readOnly"),
-            ("followup", None, "readOnly"),
+            ("initial", Some("plan"), "plan"),
+            ("followup", None, "plan"),
             (
                 "approved",
                 Some(engram_harness_sdk::mode_stamp::DEFAULT_MODE),
-                "externalSandbox",
+                "default",
             ),
         ] {
             queue.push_back(QueuedPrompt {
@@ -3241,132 +3081,17 @@ done
             assert_eq!(server.read().await.unwrap().unwrap()["id"], request);
             let requests = recorded_requests(&record).await;
             let params = &requests.last().unwrap()["params"];
-            assert_eq!(params["sandboxPolicy"]["type"], expected);
-            assert_eq!(params["approvalPolicy"], "never");
+            assert_eq!(params["collaborationMode"]["mode"], expected);
+            assert_eq!(
+                params["collaborationMode"]["settings"]["model"],
+                "test-model"
+            );
+            assert_eq!(params["input"][0]["text"], id);
+            assert!(params.get("sandboxPolicy").is_none());
         }
         server.child.kill().await.unwrap();
     }
 
-    /// ADR 0107: a `plan` mode directive makes the turn start read-only
-    /// with the harness-owned preamble — per-turn params, no respawn.
-    #[tokio::test]
-    async fn plan_mode_prompt_starts_a_read_only_turn_with_preamble() {
-        let (script, record) = write_fake_codex(&[]).await;
-        let cli = test_cli(script);
-        let (command_tx, command_rx) = mpsc::channel(8);
-        let (event_tx, mut event_rx) = mpsc::channel(16);
-        let engine = tokio::spawn(run_engine(
-            cli,
-            command_rx,
-            Arc::new(Notify::new()),
-            event_tx,
-        ));
-        command_tx
-            .send(HarnessCommand::Prompt {
-                prompt_id: "prompt-plan".into(),
-                text: "plan the feature".into(),
-                mode: Some("plan".into()),
-            })
-            .await
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                if matches!(event_rx.recv().await, Some(HarnessEvent::RunStarted { .. })) {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("plan turn starts");
-
-        let requests = recorded_requests(&record).await;
-        let turn = requests
-            .iter()
-            .find(|request| request.get("method") == Some(&json!("turn/start")))
-            .expect("turn/start recorded");
-        assert_eq!(
-            turn.pointer("/params/sandboxPolicy/type"),
-            Some(&json!("readOnly")),
-            "plan turns run under codex's read-only sandbox"
-        );
-        assert_eq!(turn["params"]["approvalPolicy"], "never");
-        let text = turn
-            .pointer("/params/input/0/text")
-            .and_then(Value::as_str)
-            .unwrap();
-        assert!(text.starts_with("You are in plan mode"), "preamble: {text}");
-        assert!(text.contains("plan the feature"), "prompt rides: {text}");
-        engine.abort();
-    }
-
-    /// ADR 0107: exit_plan_mode outside plan mode is answered in place as a
-    /// protocol error — never parked, never surfaced as a pending call.
-    #[tokio::test]
-    async fn exit_plan_mode_outside_plan_mode_is_rejected_in_place() {
-        let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-plan","tool":"exit_plan_mode","arguments":{"plan":"draft plan"},"threadId":"t1","turnId":"turn-1"}}"#;
-        let (script, record) = write_fake_codex(&[tool_call]).await;
-        let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(
-            r#"[{"name":"exit_plan_mode","description":"Present the plan","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
-        )
-        .unwrap();
-        let parked_path = cli.parked_calls_file();
-        let (command_tx, command_rx) = mpsc::channel(8);
-        let (event_tx, mut event_rx) = mpsc::channel(16);
-        let engine = tokio::spawn(run_engine(
-            cli,
-            command_rx,
-            Arc::new(Notify::new()),
-            event_tx,
-        ));
-        command_tx
-            .send(HarnessCommand::Prompt {
-                prompt_id: "prompt-1".into(),
-                text: "just build it".into(),
-                mode: None,
-            })
-            .await
-            .unwrap();
-
-        let requested = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match event_rx.recv().await {
-                    Some(HarnessEvent::ToolCallRequested { .. }) => break true,
-                    Some(_) => {}
-                    None => break false,
-                }
-            }
-        })
-        .await;
-        assert!(
-            requested.is_err() || !requested.unwrap(),
-            "a non-plan exit_plan_mode call must not become a pending tool call"
-        );
-        let requests = recorded_requests(&record).await;
-        let response = requests
-            .iter()
-            .find(|request| {
-                request.get("id") == Some(&json!(77)) && request.get("result").is_some()
-            })
-            .expect("in-place JSON-RPC response recorded");
-        assert_eq!(
-            response.pointer("/result/success"),
-            Some(&json!(false)),
-            "rejected as a protocol error"
-        );
-        let parked = ParkedCallStore::open(parked_path).unwrap().all();
-        assert!(parked.is_empty(), "never parked: {parked:?}");
-        engine.abort();
-    }
-
-    /// ADR 0107: a REJECT decision must land
-    /// as a FAILED call carrying the reviewer's feedback — a success-shaped
-    /// response made the model narrate "plan submitted" and end the turn.
-    /// PR #927 review: three interrupt sites recorded the pending request but
-    /// never armed the deadline, so a codex that went quiet after an interrupt
-    /// left `active` set, the queue undrained, and the session wedged holding
-    /// an approved plan. The structural guard is that `interrupt_turn` is the
-    /// only way to interrupt — this pins the state it maintains.
     #[tokio::test]
     async fn interrupt_watchdog_arms_on_request_and_disarms_when_the_turn_ends() {
         let mut watchdog = InterruptWatchdog::default();
@@ -3413,10 +3138,9 @@ done
         let mut parked = ParkedCallStore::open(&path).unwrap();
         let (events, mut rx) = mpsc::channel(16);
         let mut pending = HashMap::new();
-        let mut watchdog = InterruptWatchdog::default();
-        for (id, mode, answer, sandbox) in [
-            ("first", "plan", "approve", "externalSandbox"),
-            ("second", "default", "reject", "readOnly"),
+        for (id, mode, answer, expected) in [
+            ("first", "plan", "approve", "default"),
+            ("second", "default", "reject", "plan"),
         ] {
             parked.record(stored_plan(id)).unwrap();
             write_mode_stamp(&server.mode_stamp_path, mode).unwrap();
@@ -3426,11 +3150,8 @@ done
                 route_tool_result(
                     &mut server,
                     &mut parked,
-                    RouteCtx {
-                        pending: &mut pending,
-                        active: &other,
-                        interrupt: &mut watchdog,
-                    },
+                    &mut pending,
+                    &other,
                     &events,
                     id,
                     result.clone(),
@@ -3447,7 +3168,7 @@ done
             let reply = server.read().await.unwrap().unwrap();
             let received = recorded_requests(&record).await;
             let params = &received.last().unwrap()["params"];
-            assert_eq!(params["sandboxPolicy"]["type"], sandbox);
+            assert_eq!(params["collaborationMode"]["mode"], expected);
             assert!(params["input"][0]["text"]
                 .as_str()
                 .unwrap()
@@ -3466,11 +3187,8 @@ done
                 route_tool_result(
                     &mut server,
                     &mut parked,
-                    RouteCtx {
-                        pending: &mut pending,
-                        active: &None,
-                        interrupt: &mut watchdog,
-                    },
+                    &mut pending,
+                    &None,
                     &events,
                     id,
                     result.clone(),
@@ -3480,7 +3198,7 @@ done
                     matches!(rx.try_recv(),Ok(HarnessEvent::ToolCallCompleted{tool_call_id,ok,..}) if tool_call_id == id && ok == (answer=="approve"))
                 );
                 assert!(parked.get(id).is_none());
-                assert!(server.reviews.waiting.is_none());
+                assert!(server.waiting_review.is_none());
                 assert!(pending.is_empty());
             }
         }
@@ -3496,16 +3214,12 @@ done
         let (events, mut rx) = mpsc::channel(16);
         parked.record(stored_plan("old")).unwrap();
         let mut pending = HashMap::new();
-        let mut watchdog = InterruptWatchdog::default();
         let active = Some("newer".to_string());
         route_tool_result(
             &mut server,
             &mut parked,
-            RouteCtx {
-                pending: &mut pending,
-                active: &active,
-                interrupt: &mut watchdog,
-            },
+            &mut pending,
+            &active,
             &events,
             "old",
             r#"{"decision":"approve"}"#.into(),
@@ -3517,11 +3231,8 @@ done
         route_tool_result(
             &mut server,
             &mut parked,
-            RouteCtx {
-                pending: &mut pending,
-                active: &active,
-                interrupt: &mut watchdog,
-            },
+            &mut pending,
+            &active,
             &events,
             "new",
             r#"{"decision":"invalid"}"#.into(),
@@ -3533,7 +3244,7 @@ done
             );
         }
         assert!(parked.all().is_empty());
-        assert!(server.reviews.waiting.is_none());
+        assert!(server.waiting_review.is_none());
         assert!(pending.is_empty());
         server.child.kill().await.unwrap();
     }
@@ -3542,8 +3253,7 @@ done
     async fn review_outlives_codex_item_and_turn() {
         for approve in [false, true] {
             let (script, record) = write_fake_codex(&[
-                r#"{"id":77,"method":"item/tool/call","params":{"callId":"review","tool":"exit_plan_mode","arguments":{"plan":"draft"},"turnId":"turn-1"}}"#,
-                r#"{"method":"item/completed","params":{"turnId":"turn-1","item":{"type":"dynamicToolCall","id":"review","tool":"exit_plan_mode","success":false}}}"#,
+                r#"{"method":"item/completed","params":{"turnId":"turn-1","item":{"type":"plan","id":"review","text":"draft"}}}"#,
                 r#"{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed"}}}"#,
             ]).await;
             let mut cli = test_cli(script);
@@ -3605,12 +3315,8 @@ done
             assert_eq!(turns.len(), 2);
             let params = &turns[1]["params"];
             assert_eq!(
-                params["sandboxPolicy"]["type"],
-                if approve {
-                    "externalSandbox"
-                } else {
-                    "readOnly"
-                }
+                params["collaborationMode"]["mode"],
+                if approve { "default" } else { "plan" }
             );
             assert!(params["input"][0]["text"]
                 .as_str()
@@ -3620,122 +3326,16 @@ done
                 } else {
                     "include examples"
                 }));
-            assert!(!requests.iter().any(|r| r["id"] == 77));
+            assert!(!requests.iter().any(|r| r["method"] == "turn/interrupt"));
+            assert!(requests
+                .iter()
+                .find(|r| r["method"] == "thread/start")
+                .unwrap()["params"]["dynamicTools"]
+                .as_array()
+                .unwrap()
+                .is_empty());
             engine.abort();
         }
-    }
-
-    #[tokio::test]
-    async fn plan_reject_starts_a_revision_turn_carrying_the_feedback() {
-        let tool_call = r#"{"id":77,"method":"item/tool/call","params":{"callId":"call-plan","tool":"exit_plan_mode","arguments":{"plan":"draft"},"threadId":"t1","turnId":"turn-1"}}"#;
-        let (script, record) = write_fake_codex(&[tool_call]).await;
-        let mut cli = test_cli(script);
-        cli.tool_manifest = parse_tool_manifest(
-            r#"[{"name":"exit_plan_mode","description":"Present the plan","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
-        )
-        .unwrap();
-        // Latch plan mode so the call parks instead of being rejected in place.
-        engram_harness_sdk::mode_stamp::write_mode_stamp(&cli.mode_stamp_file(), "plan").unwrap();
-        let (command_tx, command_rx) = mpsc::channel(8);
-        let (event_tx, mut event_rx) = mpsc::channel(16);
-        let engine = tokio::spawn(run_engine(
-            cli,
-            command_rx,
-            Arc::new(Notify::new()),
-            event_tx,
-        ));
-        command_tx
-            .send(HarnessCommand::Prompt {
-                prompt_id: "prompt-plan".into(),
-                text: "plan it".into(),
-                mode: Some("plan".into()),
-            })
-            .await
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                if matches!(
-                    event_rx.recv().await,
-                    Some(HarnessEvent::ToolCallRequested { ref call_id, .. }) if call_id == "call-plan"
-                ) {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("plan call parks");
-
-        command_tx
-            .send(HarnessCommand::ToolResult {
-                call_id: "call-plan".into(),
-                result_json: r#"{"decision":"reject","feedback":"Update the README.md to say that tests are needed"}"#.into(),
-            })
-            .await
-            .unwrap();
-
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                let requests = recorded_requests(&record).await;
-                if let Some(response) = requests.iter().find(|request| {
-                    request.get("id") == Some(&json!(77)) && request.get("result").is_some()
-                }) {
-                    assert_eq!(
-                        response.pointer("/result/success"),
-                        Some(&json!(false)),
-                        "a rejected plan is a FAILED call: {response}"
-                    );
-                    let text = response
-                        .pointer("/result/contentItems/0/text")
-                        .and_then(Value::as_str)
-                        .unwrap();
-                    assert!(
-                        text.contains("Update the README.md"),
-                        "feedback rides: {text}"
-                    );
-                    assert!(
-                        text.contains("call exit_plan_mode again"),
-                        "revision ask: {text}"
-                    );
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("reject response recorded");
-
-        // ...and the feedback must come back as a fresh read-only turn. The
-        // tool result alone is not a steer: codex reads a failed dynamic call
-        // as "the tool did not work" and ends the turn.
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                let requests = recorded_requests(&record).await;
-                if let Some(revision) = requests.iter().find(|request| {
-                    request.get("method") == Some(&json!("turn/start"))
-                        && request
-                            .pointer("/params/input/0/text")
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| text.contains("Update the README.md"))
-                }) {
-                    assert_eq!(
-                        revision.pointer("/params/sandboxPolicy/type"),
-                        Some(&json!("readOnly")),
-                        "the revision turn stays in plan mode: {revision}"
-                    );
-                    assert!(
-                        requests
-                            .iter()
-                            .any(|r| r.get("method") == Some(&json!("turn/interrupt"))),
-                        "the rejected plan turn is interrupted first"
-                    );
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("revision turn started with the reviewer's feedback");
-        engine.abort();
     }
 
     #[tokio::test]

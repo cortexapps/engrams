@@ -83,7 +83,7 @@ export function ModeChip({
           </TooltipTrigger>
           <TooltipContent side="top">
             {active
-              ? `${only.label} mode on — a read-only design pass`
+              ? `${only.label} mode on`
               : `${only.label} first — the agent explores and proposes before it edits`}
           </TooltipContent>
         </Tooltip>
