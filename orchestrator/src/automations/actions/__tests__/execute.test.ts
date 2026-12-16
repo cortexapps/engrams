@@ -1,6 +1,5 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
-import { invalidateRegistry } from "../../../connectors/registry.ts";
 import type { IntegrationOpRequest, IntegrationOpResult } from "../../../integrations/run-op.ts";
 import { makeGithubReviewPoster } from "../../../reviews/github-review.ts";
 import { actionClientId } from "../client-id.ts";
@@ -53,8 +52,6 @@ async function expectActionError(
   }
   throw new Error("expected the action to fail");
 }
-
-beforeEach(() => invalidateRegistry());
 
 describe("executeIntegrationAction — http", () => {
   test("renders the path with URI-encoded segments and substitutes the body", async () => {

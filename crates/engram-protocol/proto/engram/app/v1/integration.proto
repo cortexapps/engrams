@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package engram.app.v1;
 
+import "engram/app/v1/integration_op.proto";
+
 // ADR 0057 C3: orchestrator-native connector catalog CRUD (Plane B). Connectors
 // live in the orchestrator DB (the `connector` table, C1); the built-ins
 // (github/datadog) are read-only file seeds surfaced alongside custom ones.
@@ -9,11 +11,12 @@ package engram.app.v1;
 // TaskService). Admin-gated; `config_json` is the raw connector JSON, validated
 // by `parseConnector` (the admin-trust boundary) on write.
 service IntegrationService {
+  rpc DiscoverMcpTools(DiscoverMcpToolsRequest) returns (IntegrationServiceDiscoverMcpToolsResponse);
   // Built-in seeds (read-only) ∪ admin-authored connectors. Admin-only; each row
   // carries the derived connected/available `status`.
   rpc ListConnectors(ListConnectorsRequest) returns (ListConnectorsResponse);
   // Create or replace a custom connector. Rejects a built-in provider id and
-  // any config `parseConnector` refuses. Invalidates the registry cache.
+  // any config `parseConnector` refuses.
   rpc UpsertConnector(UpsertConnectorRequest) returns (UpsertConnectorResponse);
   // Delete a custom connector (idempotent). Rejects a built-in provider id.
   rpc DeleteConnector(DeleteConnectorRequest) returns (DeleteConnectorResponse);
@@ -200,6 +203,8 @@ message ListConnectorsResponse {
 }
 
 message UpsertConnectorRequest {
+  // When present, require an unchanged stored connector.
+  string expected_config_json = 2;
   // Raw connector JSON; `provider` is read from it.
   string config_json = 1;
 }
@@ -257,6 +262,8 @@ message CatalogCapability {
   // The connection setting that must have a value for the operation to be
   // usable. Empty when the operation needs none.
   string requires_setting = 7;
+  repeated string surfaces = 8;
+  repeated string personal_surfaces = 9;
 }
 
 message ProviderCatalogEntry {
@@ -275,6 +282,11 @@ message ProviderCatalogEntry {
   // ADR 0115: user-scoped credential support, when the connector declares it.
   // Absent = org-only. Member-safe (no refs/headers).
   UserCredentialSupport user_credential = 8;
+  repeated string surfaces = 9;
+  bool mcp_oauth = 10;
+  map<string,string> mcp_accounts = 11;
+  // HTTP servers need at least one MCP power when the server is visible.
+  bool requires_mcp_tool = 12;
 }
 
 // ADR 0115: which personal-credential modes a connector accepts, plus the
@@ -353,4 +365,17 @@ message SetConnectorSettingsRequest {
 
 message SetConnectorSettingsResponse {
   Connector connector = 1;
+}
+
+message DiscoverMcpToolsRequest {
+  string provider = 1;
+  string config_json = 2;
+  map<string,string> draft_values = 3;
+  map<string,string> draft_settings = 4;
+  string connection_id = 5;
+  bool personal = 6;
+}
+
+message IntegrationServiceDiscoverMcpToolsResponse {
+  repeated DiscoveredMcpTool tools = 1;
 }

@@ -1,6 +1,5 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
-import { invalidateRegistry } from "../../../connectors/registry.ts";
 import type { IntegrationOpRequest, IntegrationOpResult } from "../../../integrations/run-op.ts";
 import { makeIntegrationActionRuntime } from "../../actions/runtime.ts";
 import type { RunSnapshot } from "../context.ts";
@@ -106,8 +105,6 @@ const STATUS_BLOCK: BlockDef = {
     },
   },
 };
-
-beforeEach(() => invalidateRegistry());
 
 describe("integration_action through the engine", () => {
   test("success: Liquid params render and outputs land in steps", async () => {

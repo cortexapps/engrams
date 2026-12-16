@@ -50,6 +50,7 @@ export function ReplaceCredentialSheet({
   const putSecret = usePutOrgSecret();
   const test = useTestConnector();
 
+  const adding = view.status !== "connected" && view.credentialSource === "inject";
   const isMint = view.credentialSource === "mint";
   const row = conns.data?.connectors.find((c) => c.provider === view.provider);
   const cfg = row ? parseConnectorConfig(row.configJson, view.provider) : undefined;
@@ -107,7 +108,7 @@ export function ReplaceCredentialSheet({
             await putSecret.mutateAsync({ name: inj.secretRef, value: v });
         }
       }
-      toast.success(`${view.name} credential replaced — sealed in the org secret store`);
+      toast.success(`${view.name} credential saved — sealed in the org secret store`);
       onReplaced();
     } catch (e) {
       setError(String(e));
@@ -120,11 +121,13 @@ export function ReplaceCredentialSheet({
         <header className="flex items-center gap-3 border-b p-5">
           <ProviderTile {...view.icon} name={view.name} size={38} />
           <div className="min-w-0 flex-1">
-            <div className="text-base font-semibold">Replace {view.name} credential</div>
+            <div className="text-base font-semibold">
+              {adding ? "Add" : "Replace"} {view.name} credential
+            </div>
             <div className="text-xs text-muted-foreground">
               {isMint
                 ? "Rotate the minted credentials"
-                : `Rotate the org secret${injects.length > 1 ? "s" : ""} · ${injects.map((i) => i.secretRef).join(", ")}`}
+                : `${adding ? "Set" : "Rotate"} the org secret${injects.length > 1 ? "s" : ""} · ${injects.map((i) => i.secretRef).join(", ")}`}
             </div>
           </div>
         </header>
@@ -148,7 +151,7 @@ export function ReplaceCredentialSheet({
                     <Text variant="label">{f.label}</Text>
                     {f.fieldKind === MintFieldKind.SEALED_SECRET && (
                       <span className="text-2xs text-muted-foreground">
-                        •••• set · leave blank to keep
+                        {adding ? "Enter each missing value" : "•••• set · leave blank to keep"}
                       </span>
                     )}
                   </span>
@@ -176,7 +179,7 @@ export function ReplaceCredentialSheet({
                       {inj.secretRef}
                     </code>
                     <span className="text-2xs text-muted-foreground">
-                      •••• set · leave blank to keep
+                      {adding ? "Enter each missing value" : "•••• set · leave blank to keep"}
                     </span>
                   </span>
                   <SecretField
@@ -236,7 +239,7 @@ export function ReplaceCredentialSheet({
           </Button>
           <Button onClick={save} disabled={!canSave || pending}>
             <CheckIcon className="size-3.5" />
-            {pending ? "Replacing…" : "Replace credential"}
+            {pending ? "Saving…" : adding ? "Save credential" : "Replace credential"}
           </Button>
         </footer>
       </SheetContent>

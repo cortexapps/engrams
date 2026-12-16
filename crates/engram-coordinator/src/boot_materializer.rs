@@ -396,7 +396,7 @@ mod readiness_tests {
         }
 
         async fn guest_ip(&self, _id: SandboxId) -> Option<std::net::Ipv4Addr> {
-            None
+            Some(std::net::Ipv4Addr::LOCALHOST)
         }
 
         async fn bind_session(
@@ -560,6 +560,33 @@ mod readiness_tests {
             meta.get_session(session.id).await.unwrap().status,
             SessionState::Created
         );
+    }
+
+    #[tokio::test]
+    async fn plain_vm_resume_rebinds_public_mcp_without_a_harness() {
+        let (state, meta, _, mut session, sandbox) = fixture().await;
+        session.mode = engram_core::types::session::SessionMode::DevVm;
+        let mut image = crate::boot_bundle::tests::test_enabled_image(
+            state.services.clock.as_ref(),
+            state.services.entropy.as_ref(),
+            engram_core::types::SnapshotId::from(state.services.entropy.uuid()),
+        );
+        image.image_uri = session.image.clone();
+        meta.with_db_mut(|db| {
+            db.enabled_images.insert(session.image.clone(), (image, None));
+            db.session_integration_policy.insert(session.id, r#"{"gates":[{"hosts":["example.org"],"methods":["POST"],"path_globs":["/mcp"],"mcp_tool":"search"}]}"#.into());
+        });
+        let HarnessPlan::Spawn { agent, policy } =
+            materialize_snapshot_resume(&state, &session, sandbox, 7)
+                .await
+                .unwrap()
+        else {
+            panic!("missing guest registration")
+        };
+        assert!(agent.argv.is_empty());
+        assert_eq!(agent.binding_epoch, 7);
+        assert_eq!(policy.guest_ip, std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(policy.gates[0].mcp_tool, "search");
     }
 
     #[tokio::test]

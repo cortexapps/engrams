@@ -143,6 +143,7 @@ impl OAuthManager {
             obtained_at: self.clock.now_utc(),
             expires_at: grant.expires_at,
             refresh: Some(ConnectorOAuthRefreshSpec {
+                native: None,
                 token_url: spec.token_url.clone(),
                 client_id_ref: spec.client_id_ref.clone(),
                 client_secret_ref: spec.client_secret_ref.clone(),

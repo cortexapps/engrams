@@ -19,10 +19,10 @@ beforeEach(() => {
 });
 
 function typeJson(text: string) {
-  fireEvent.change(screen.getByRole("textbox", { name: "Connector JSON" }), {
+  fireEvent.change(screen.getByRole("textbox", { name: "Integration JSON" }), {
     target: { value: text },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Import connector" }));
+  fireEvent.click(screen.getByRole("button", { name: "Import integration" }));
 }
 
 describe("parseConnectorJson", () => {
@@ -30,7 +30,7 @@ describe("parseConnectorJson", () => {
     expect(parseConnectorJson("{ nope").ok).toBe(false);
     expect(parseConnectorJson("[]")).toEqual({
       ok: false,
-      error: "The JSON must be one connector object.",
+      error: "The JSON must be one integration object.",
     });
     expect(parseConnectorJson('{"hosts": []}').ok).toBe(false);
   });
@@ -75,4 +75,14 @@ describe("ConnectorJsonImport", () => {
       params: { provider: "entra_graph" },
     });
   });
+});
+
+it("requires consent for wildcard tools and resets consent on edit", () => {
+  render(<ConnectorJsonImport onClose={() => {}} />);
+  const json = JSON.stringify({ provider: "docs", operations: [{ match: { mcpTool: "list_*" } }] });
+  typeJson(json);
+  expect(upsert).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("checkbox", { name: /Allow wildcard/ }));
+  typeJson(json.replace("list_", "save_"));
+  expect(upsert).not.toHaveBeenCalled();
 });

@@ -1,3 +1,6 @@
+import { mcpAccountHref } from "../integrations/mcpAccountHref";
+import { accountWarnings } from "./accounts";
+import { useAccessPreview, AccessSummary } from "./AccessSummary";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
@@ -195,9 +198,15 @@ export function TaskComposer({
     .filter((mode) => mode.id !== "default")
     .map((mode) => ({ id: mode.id, label: mode.label || mode.id }));
 
+  const preflight = useAccessPreview(selected?.id, selected?.integrationGrants);
   const policy: DerivedPolicy | null = selected
     ? derivePolicy(
         {
+          destinations: selected.integrationGrants?.length
+            ? preflight.isError
+              ? undefined
+              : preflight.data
+            : [],
           capabilities: defaultCapabilitiesForGrants(selected.integrationGrants ?? [], views),
           network: {
             default: selected.network?.default === "allow" ? "allow" : "deny",
@@ -244,45 +253,19 @@ export function TaskComposer({
         credential.provider === effectiveOAuth &&
         credential.connected,
     );
-  const userScopedProviders = useMemo(() => {
-    if (!selected) return new Set<string>();
-    const byConnection = new Map(
-      views
-        .filter((view) => view.defaultConnectionId !== "")
-        .map((view) => [view.defaultConnectionId, view.provider]),
-    );
-    return new Set(
-      (selected.integrationGrants ?? [])
-        .filter((grant) => grant.credentialScope === "user")
-        .map((grant) => byConnection.get(grant.connectionId))
-        .filter((provider): provider is string => provider !== undefined),
-    );
-  }, [selected, views]);
-  const connectorsMissing = useMemo(() => {
-    if (!selected || credentials === undefined) return [];
-    const byConnection = new Map(
-      views
-        .filter((view) => view.defaultConnectionId !== "")
-        .map((view) => [view.defaultConnectionId, view]),
-    );
-    const required = (selected.integrationGrants ?? [])
-      .filter((grant) => grant.credentialScope === "user")
-      .map((grant) => byConnection.get(grant.connectionId))
-      .filter((view) => view?.userCredential !== undefined);
-    const unique = [...new Map(required.map((view) => [view!.provider, view!])).values()];
-    return unique.filter(
-      (view) =>
-        !credentials.some(
-          (credential) =>
-            credential.kind === "connector" &&
-            credential.provider === view.provider &&
-            credential.connected &&
-            credential.status === "connected",
-        ),
-    );
-  }, [selected, views, credentials]);
-  const credentialMissing = userEnvMissing || oauthMissing;
-  const showCredentialBox = credentialMissing || connectorsMissing.length > 0;
+  const { userScopedProviders, connectorsMissing, missingMcp, blocked } = accountWarnings(
+    preflight.data ?? [],
+    credentials?.flatMap((c) =>
+      c.kind === "connector" && c.connected && c.status === "connected" ? [c.provider] : [],
+    ),
+  );
+  const credentialMissing =
+    userEnvMissing ||
+    oauthMissing ||
+    blocked.length > 0 ||
+    missingMcp.length > 0 ||
+    connectorsMissing.some((a) => a.native);
+  const showCredentialBox = credentialMissing || connectorsMissing.length > 0 || preflight.isError;
   const hasContent = prompt.trim().length > 0 || (uploads?.tokens.length ?? 0) > 0;
   const valid =
     !!selected &&
@@ -290,6 +273,7 @@ export function TaskComposer({
     !pending &&
     !disabled &&
     !(uploads?.busy ?? false) &&
+    !preflight.isLoading &&
     !credentialMissing;
   const state = useMemo<TaskComposerState>(
     () => ({ prompt, profileId: selectedId, harnessOverride, valid }),
@@ -339,45 +323,88 @@ export function TaskComposer({
 
   return (
     <div className="flex flex-col gap-5">
+      {preflight.isLoading && <p role="status">Checking integration accounts…</p>}
+      {preflight.data && <AccessSummary accounts={preflight.data} />}
       {showCredentialBox && (
         <div className="flex flex-col gap-1.5 rounded-lg border border-instrument-caution/40 bg-secondary/60 px-3 py-2.5 text-sm">
-          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-            <span className="flex items-center gap-2">
-              <KeyRound className="size-4 shrink-0 text-instrument-caution" />
-              {userEnvMissing || oauthMissing ? (
-                <>
+          {(userEnvMissing || oauthMissing) && (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <KeyRound className="mr-2 inline size-4 text-instrument-caution" />
                   {oauthMissing ? (
-                    <>OpenAI is not connected</>
+                    "OpenAI is not connected"
                   ) : (
                     <>
-                      No <code className="font-mono">{effectiveUserEnv}</code> saved
+                      No <code>{effectiveUserEnv}</code> saved
                     </>
-                  )}{" "}
-                  — {effectiveHarness?.descriptor?.label || effectiveHarnessName} sessions need it
+                  )}
+                  . {effectiveHarness?.descriptor?.label || effectiveHarnessName} sessions need it
                   to launch.
-                </>
-              ) : (
-                <>
-                  {connectorsMissing.map((view) => view.name).join(", ")}{" "}
-                  {connectorsMissing.length === 1 ? "is" : "are"} turned off for this session — this
-                  profile runs {connectorsMissing.length === 1 ? "it" : "them"} as you, and you
-                  haven&apos;t connected a personal credential.
-                </>
-              )}
-            </span>
-            <Link
-              to="/settings/credentials"
-              className="shrink-0 font-medium underline underline-offset-4"
-            >
-              Add credential
-            </Link>
-          </div>
-          {(userEnvMissing || oauthMissing) && userEnvHint && (
-            <p className="text-muted-foreground">{userEnvHint}</p>
+                </span>
+                <Link
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  to="/settings/credentials"
+                  className="font-medium underline underline-offset-4"
+                >
+                  Add credential
+                </Link>
+              </div>
+              {userEnvHint && <p className="text-muted-foreground">{userEnvHint}</p>}
+            </div>
           )}
-          {!userEnvMissing && !oauthMissing && connectorsMissing[0]?.userCredential?.tokenHint && (
-            <p className="text-muted-foreground">{connectorsMissing[0].userCredential.tokenHint}</p>
+          {preflight.isError && (
+            <p>Could not verify integration accounts. Launch will check them again.</p>
           )}
+          {blocked.map((a) => (
+            <p key={a.id} role="alert">
+              {a.name} ·{" "}
+              {a.blocker === "disabled" && "Ask an administrator to enable this connection."}
+              {a.blocker === "feature" && "MCP is disabled on this deployment."}
+              {a.blocker === "cli" && "Connect your CLI account to use both surfaces."}
+              {a.blocker === "unattended" && "Select an organization MCP account."}
+            </p>
+          ))}
+          {missingMcp.map((a) => (
+            <div key={a.id} className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {a.name} requires {a.personal ? "your" : "an organization"} MCP account before
+                launch.
+              </span>
+              <a
+                target="_blank"
+                rel="noopener noreferrer"
+                href={mcpAccountHref(a.id, a.personal, a.provider)}
+                className="font-medium underline underline-offset-4"
+              >
+                Set up {a.name} MCP in a new tab
+              </a>
+            </div>
+          ))}
+          {connectorsMissing.map((a) => {
+            const tokenHint = views.find((view) => view.provider === a.provider)?.userCredential
+              ?.tokenHint;
+            return (
+              <div key={a.id} className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {a.native
+                    ? a.name + " requires your CLI credential before launch."
+                    : a.name +
+                      " is turned off for this session because your personal credential is missing."}
+                </span>
+                <Link
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  to="/settings/credentials"
+                  className="font-medium underline underline-offset-4"
+                >
+                  Add credential for {a.name}
+                </Link>
+                {tokenHint && <p className="basis-full text-muted-foreground">{tokenHint}</p>}
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -661,7 +688,7 @@ function PolicyReceipt({
               {policy.capCount} {policy.capCount === 1 ? "power" : "powers"}
             </span>
           )}
-          {policy.reachable.length > 0 && (
+          {policy.hostsKnown && policy.reachable.length > 0 && (
             <span className="text-2xs text-muted-foreground">
               {policy.reachable.length} {policy.reachable.length === 1 ? "host" : "hosts"}
             </span>
@@ -702,25 +729,29 @@ function PolicyReceipt({
               ))}
             </div>
           ))}
-          {policy.reachable.length > 0 && (
-            <div
-              className={cn(
-                "flex flex-col gap-1.5",
-                policy.providers.length > 0 && "border-t pt-2.5",
-              )}
-            >
-              <h3 className="text-sm font-semibold">Reaches</h3>
-              <div className="flex flex-wrap gap-1.5">
-                {policy.reachable.map((host) => (
-                  <span
-                    key={host}
-                    className="rounded-sm border bg-secondary px-2 py-px font-mono text-2xs"
-                  >
-                    {host}
-                  </span>
-                ))}
+          {!policy.hostsKnown ? (
+            <p>Integration hosts not confirmed.</p>
+          ) : (
+            policy.reachable.length > 0 && (
+              <div
+                className={cn(
+                  "flex flex-col gap-1.5",
+                  policy.providers.length > 0 && "border-t pt-2.5",
+                )}
+              >
+                <h3 className="text-sm font-semibold">Reaches</h3>
+                <div className="flex flex-wrap gap-1.5">
+                  {policy.reachable.map((host) => (
+                    <span
+                      key={host}
+                      className="rounded-sm border bg-secondary px-2 py-px font-mono text-2xs"
+                    >
+                      {host}
+                    </span>
+                  ))}
+                </div>
               </div>
-            </div>
+            )
           )}
           {imageName && (
             <span className="font-mono text-2xs text-muted-foreground">Boots {imageName}</span>

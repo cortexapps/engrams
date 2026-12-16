@@ -402,6 +402,8 @@ mod tests {
         sandbox_id: SandboxId,
     ) -> engram_core::types::egress::SessionEgressPolicy {
         engram_core::types::egress::SessionEgressPolicy {
+            mcp_injects: vec![],
+            gates: vec![],
             session_id,
             sandbox_id,
             guest_ip: std::net::Ipv4Addr::new(10, 200, 0, 2),

@@ -26,6 +26,11 @@ pub enum OAuthSubjectKind {
 }
 
 impl OAuthSubjectKind {
+    /// Only harness credentials can cross the guest boundary.
+    pub fn for_harness(self) -> bool {
+        matches!(self, Self::User)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
@@ -210,4 +215,22 @@ pub struct OAuthFlow {
     pub error_code: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Stable ordering key for a bounded credential sweep.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OAuthRefreshCursor {
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub subject_id: String,
+    pub provider: String,
+}
+
+impl OAuthRefreshCursor {
+    pub fn from_row(row: &SealedOAuthCredential) -> Option<Self> {
+        Some(Self {
+            expires_at: row.expires_at?,
+            subject_id: row.key.subject_id.clone(),
+            provider: row.key.provider.clone(),
+        })
+    }
 }

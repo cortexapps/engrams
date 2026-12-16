@@ -13,6 +13,7 @@
  * Injectable deps (getSession, store, images) for tests.
  */
 
+import { selectConnections, mcpEnabled, requireAvailable } from "../integrations/selection.ts";
 import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -128,6 +129,7 @@ function toProto(row: ProfileRow, isAdmin: boolean): Profile {
       operation: grant.operation,
       resourceConstraints: grant.resourceConstraints,
       credentialScope: grant.credentialScope ?? "",
+      surface: grant.surface ?? "",
     })),
     // ADR 0057: network + secrets describe access/config (the secret VALUES
     // live in the org store, never here), so they're member-visible like skills.
@@ -277,11 +279,9 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
   const harnessCatalog: HarnessCatalogClient =
     deps?.harnessCatalog ?? defaultHarnessCatalog;
   const mountCatalog: MountCatalogClient = deps?.mountCatalog ?? defaultCatalog();
-  // Lazy default: construct the store (and thus touch getDb()) only when a
-  // handler actually reads connectors, so importing/registering without a DB
-  // (tests) doesn't throw. loadRegistry degrades to built-in seeds if the read
-  // fails.
-  const connectors: CustomConnectorSource = deps?.connectors ?? { list: () => makeConnectorStore(getDb()).list() };
+  const connectors: CustomConnectorSource = deps?.connectors ?? {
+    list: () => makeConnectorStore(getDb()).list(),
+  };
   const connections = deps?.connections ?? makeIntegrationConnectionStore(getDb());
   // Keep the production store lazy. Most requests do not select a router, and
   // tests that inject the other stores must not acquire a database connection
@@ -409,6 +409,7 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
     resolved: ResolvedIntegrationGrant[],
     registry: Map<string, Connector>,
     builtInToolCapabilities: Set<string>,
+    programmaticOnly: boolean,
   ): void {
     // Profile save validates grant SHAPE only. Connection STATE (enabled,
     // endpoint membership) is enforced at session-create — editing a
@@ -434,41 +435,18 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       }
     }
 
-    // ADR 0115: user-scoped credential invariants.
-    //  - user scope requires the connector to declare `userCredential`;
-    //  - one scope per connection (the editor toggles per integration);
-    //  - no user scope when two granted connections share a provider — the
-    //    v1 user credential is keyed per (user, provider), so two identities
-    //    of one provider would resolve the same personal token.
-    const scopeByConnection = new Map<string, "org" | "user">();
-    const userScopedProviders = new Map<string, string>();
-    for (const { grant, connection } of resolved) {
-      const scope = grant.credentialScope ?? "org";
-      const prior = scopeByConnection.get(grant.connectionId);
-      if (prior !== undefined && prior !== scope) {
-        throw new ConnectError(
-          `integration connection "${connection.alias}" mixes credential scopes; ` +
-            `use one scope for all of its grants`,
-          Code.InvalidArgument,
-        );
+    for (const connection of selectConnections(resolved, registry)) {
+      if (programmaticOnly && connection.native && connection.credentialScope === "user")
+        throw new ConnectError("Programmatic profiles require an organization MCP account", Code.InvalidArgument);
+      const authorities = new Map(connection.powers.map(p => [p.grant.operation, p.authority]));
+      for (const { grant } of resolved) {
+        if (grant.connectionId !== connection.connectionId) continue;
+        const authority = authorities.get(grant.operation);
+        if (!authority) continue;
+        if (!grant.authority) requireAvailable(connection);
+        grant.authority = authority;
+        grant.surface = connection.surface;
       }
-      scopeByConnection.set(grant.connectionId, scope);
-      if (scope !== "user") continue;
-      if (registry.get(connection.provider)?.userCredential === undefined) {
-        throw new ConnectError(
-          `connector "${connection.provider}" does not support user-scoped credentials`,
-          Code.InvalidArgument,
-        );
-      }
-      const priorConnection = userScopedProviders.get(connection.provider);
-      if (priorConnection !== undefined && priorConnection !== grant.connectionId) {
-        throw new ConnectError(
-          `user-scoped credentials allow only one "${connection.provider}" connection per ` +
-            `profile (personal credentials are keyed per provider)`,
-          Code.InvalidArgument,
-        );
-      }
-      userScopedProviders.set(connection.provider, grant.connectionId);
     }
   }
 
@@ -478,10 +456,18 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       operation?: string;
       resourceConstraints?: string[];
       credentialScope?: string;
+      surface?: string;
     }>,
+    previous: ProfileIntegrationGrant[] = [],
   ): ProfileIntegrationGrant[] {
-    return grants.map((grant) => {
+    return grants.map((grant): ProfileIntegrationGrant => {
+      const existing=previous.find(g=>g.connectionId===grant.connectionId && g.operation===grant.operation);
+      const prior = previous.find(g=>g.connectionId===grant.connectionId)?.surface;
+      const surface = grant.surface || prior;
+      if (surface !== undefined && surface !== "cli" && surface !== "mcp" && surface !== "both") throw new ConnectError("Invalid integration surface",Code.InvalidArgument);
       const scope = (grant.credentialScope ?? "").trim();
+      if(existing?.authority && (scope||"org")!==(existing.credentialScope??"org") && !mcpEnabled())
+        throw new ConnectError("MCP is unavailable",Code.FailedPrecondition);
       if (scope !== "" && scope !== "org" && scope !== "user") {
         throw new ConnectError(
           `invalid credential scope "${scope}" (expected "org" or "user")`,
@@ -489,6 +475,8 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
         );
       }
       return {
+        ...(surface ? { surface } : {}),
+        ...(existing?.authority && existing.surface===surface ? {authority:existing.authority}:{}),
         connectionId: (grant.connectionId ?? "").trim(),
         operation: (grant.operation ?? "").trim(),
         resourceConstraints: [...new Set(grant.resourceConstraints ?? [])].sort(),
@@ -546,6 +534,7 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
         resolvedGrants,
         await loadRegistry(connectors),
         toolCapabilities(),
+        req.programmaticOnly ?? false,
       );
       const network = normalizeNetwork(req.network);
       const secrets = normalizeSecrets(req.secrets ?? []);
@@ -584,12 +573,14 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       const effort = catalogOptionId(req.effort);
       const harness = await assertHarnessValid(catalogOptionId(req.harness), modelRouter, model, effort);
       await assertSkillsValid(req.skills ?? []);
-      const integrationGrants = normalizeIntegrationGrants(req.integrationGrants ?? []);
+      const previous = await store.get(req.id);
+      const integrationGrants = normalizeIntegrationGrants(req.integrationGrants ?? [], previous?.integrationGrants);
       const resolvedGrants = await resolveIntegrationGrants(integrationGrants, connections);
       assertResolvedGrantsValid(
         resolvedGrants,
         await loadRegistry(connectors),
         toolCapabilities(),
+        req.programmaticOnly ?? previous?.programmaticOnly ?? false,
       );
       const network = normalizeNetwork(req.network);
       const secrets = normalizeSecrets(req.secrets ?? []);

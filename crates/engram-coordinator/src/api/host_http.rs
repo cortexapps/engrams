@@ -1641,6 +1641,7 @@ pub async fn refresh_inject(
             } if !state.providers.integrations.has_local_provider(provider) => Some(connection_id),
             Source::Connection { .. }
             | Source::OauthConnector { .. }
+            | Source::OauthBinding { .. }
             | Source::OauthUser { .. } => None,
         }
     };
@@ -1873,6 +1874,7 @@ mod tests {
             injects: sources
                 .iter()
                 .map(|source| engram_core::types::IntegrationInject {
+                    mcp_tool: String::new(),
                     hosts: vec!["api.example.com".into()],
                     header_name: "Authorization".into(),
                     header_template: "Bearer {}".into(),

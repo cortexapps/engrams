@@ -1,6 +1,6 @@
 import { PR_REVIEW_DEFINITION } from "../automations/builtins/pr-review.ts";
 import { SLACK_BRAIN_DEFINITION } from "../automations/builtins/slack-brain.ts";
-import { beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { Code, ConnectError, createClient, createRouterTransport } from "@connectrpc/connect";
 
 import type { ProfileApp } from "../db/schema.ts";
@@ -26,7 +26,6 @@ import {
   AutomationService,
   WebhookRegistrationService,
 } from "../gen/engram/app/v1/automation_pb.ts";
-import { invalidateRegistry } from "../connectors/registry.ts";
 import {
   registerAutomations,
   triggerSummary,
@@ -486,8 +485,6 @@ function builtinStored(id = "builtin-1"): Stored {
     versions: new Map([[1, { automationId: id, version: 1, trigger: d.trigger, blocks: d.blocks, entrypoints: d.entrypoints ?? [], agent: d.agent ?? null, role: d.role ?? null, promptTemplate: d.promptTemplate ?? null, inputsSchema: d.inputsSchema, settings: d.settings, createdByUserId: null, createdAt: NOW }]]),
   };
 }
-
-beforeEach(() => invalidateRegistry());
 
 // ---------------------------------------------------------------------------
 

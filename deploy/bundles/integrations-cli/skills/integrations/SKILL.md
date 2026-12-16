@@ -14,6 +14,10 @@ credentials**: each tool carries a harmless placeholder token, and the engrams
 egress proxy injects the real, capability-scoped credential on the wire. Do not
 paste, export, or `login` with real API tokens — it's already wired.
 
+If a service lists an MCP server, you can use its native tools or the CLI.
+Follow the service guidance to choose one. Check the result before you
+retry a write through the other interface.
+
 ## See what's enabled (and how to use it)
 
 ```bash

@@ -700,22 +700,34 @@ pub trait MetadataStore: Send + Sync {
         _now: chrono::DateTime<chrono::Utc>,
         _due_before: chrono::DateTime<chrono::Utc>,
         _limit: i64,
+        _after: Option<&crate::types::oauth::OAuthRefreshCursor>,
     ) -> Result<Vec<crate::types::oauth::SealedOAuthCredential>, MetaError> {
         Ok(Vec::new())
     }
 
     /// Advisory cross-replica refresh claim: succeeds iff the credential
-    /// exists, is unrevoked/unbroken, and its claim is absent or lapsed at
+    /// matches the version, is active, and its claim is absent or lapsed at
     /// `now`. Returns whether THIS caller took the claim. The version CAS on
     /// `put_oauth_credential` remains the correctness fence; the claim only
     /// suppresses duplicate provider calls.
     async fn claim_oauth_refresh(
         &self,
         _key: &crate::types::oauth::OAuthCredentialKey,
+        _expected_version: i64,
         _now: chrono::DateTime<chrono::Utc>,
         _until: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, MetaError> {
         Ok(false)
+    }
+
+    /// Only the holder of this version and claim deadline may release it.
+    async fn release_oauth_refresh(
+        &self,
+        _key: &crate::types::oauth::OAuthCredentialKey,
+        _version: i64,
+        _until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, MetaError> {
+        Err(MetaError::NotFound)
     }
 
     /// Version-fenced terminal-failure mark: records that the provider

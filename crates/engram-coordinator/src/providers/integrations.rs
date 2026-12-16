@@ -59,6 +59,22 @@ impl RemoteConnectionBroker {
         ))
     }
 
+    pub(crate) async fn authorizes(
+        &self,
+        key: &engram_core::types::oauth::OAuthCredentialKey,
+    ) -> bool {
+        super::connection_broker_client()
+            .post(format!(
+                "{}/internal/v1/integrations/credentials/authorize",
+                self.base_url
+            ))
+            .bearer_auth(self.bearer())
+            .json(&serde_json::json!({"revision":key.subject_id,"provider":key.provider}))
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
+    }
+
     pub(crate) fn mint_url(&self) -> String {
         format!(
             "{}/internal/v1/integrations/credentials/mint",

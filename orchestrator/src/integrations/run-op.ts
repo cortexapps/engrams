@@ -154,7 +154,7 @@ async function credentialSpec(
   deps?: RunOpDeps,
   host?: string,
 ): Promise<MessageInitShape<typeof CredentialSpecSchema>> {
-  if (c.credential.source === "federated") {
+  if (c.credential.source === "none" || c.credential.source === "federated") {
     throw new Error(`connector "${c.provider}" has no credential the coordinator can resolve`);
   }
   if (c.credential.source === "mint") {

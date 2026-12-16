@@ -56,6 +56,9 @@ const bytea = customType<{ data: Buffer }>({
 
 /** ADR 0113: immutable, non-secret inputs used to launch descendants. */
 export interface TaskLaunchPolicy {
+  mcpServersJson?: string;
+  integrationEnv?: Record<string,string>;
+  surfacedCapabilities?: string[];
   version: 1;
   profileId: string;
   imageUri: string;
@@ -1147,6 +1150,8 @@ export interface ProfileSecret {
 /** ADR 0109: one named-connection grant. The connection fixes the provider
  * identity; the operation and resource constraints stay associated with it. */
 export interface ProfileIntegrationGrant {
+  /** Endpoint credential types selected when the grant was reviewed. */
+  authority?: string;
   connectionId: string;
   operation: string;
   resourceConstraints: string[];
@@ -1156,6 +1161,7 @@ export interface ProfileIntegrationGrant {
    * while programmatic sessions always compile the org credential. Rides the
    * grant array through launch_policy and the task_session snapshot. */
   credentialScope?: "org" | "user";
+  surface?: "cli" | "mcp" | "both";
 }
 
 /** A parsed forge remote — enough to join against the GitHub integration. */
@@ -1175,7 +1181,13 @@ export interface ProfileRepo {
 }
 
 /** Immutable non-secret connection configuration stamped onto a session. */
+export type McpBindingSnapshot = Pick<
+  typeof integrationBinding.$inferSelect, "id" | "revision" | "ownerKind" | "method"
+>;
+
 export interface IntegrationConnectionSnapshot {
+  mcpBinding?: McpBindingSnapshot;
+  mcpPowers?: string[];
   id: string;
   alias: string;
   provider: string;
@@ -1774,6 +1786,75 @@ export const integrationConnection = pgTable(
       .where(sql`is_default`),
   ],
 );
+
+/** Credential material stays in the coordinator. A revision identifies one authorization. */
+// This queue survives deletion of the slot that requested the credential.
+export const mcpRetirement = pgTable("mcp_retirement", {
+  revision: text("revision").primaryKey(),
+  provider: text("provider").notNull(),
+  retireAt: timestamp("retire_at", {withTimezone:true}).notNull(),
+}, t => [index("mcp_retirement_due").on(t.retireAt)]);
+
+export const integrationBinding = pgTable(
+  "integration_binding",
+  {
+    id: text("id").primaryKey(),
+    connectionId: text("connection_id").notNull().references(() => integrationConnection.id, {onDelete: "restrict"}),
+    reservedAt: timestamp("reserved_at",{withTimezone:true}).notNull().defaultNow(),
+    endpoint: text("endpoint", {enum:["api","mcp"]}).notNull(),
+    ownerKind: text("owner_kind", {enum:["org","user"]}).notNull(),
+    ownerId: text("owner_id").notNull(),
+    resource: text("resource").notNull(),
+    targetHash:text("target_hash"),
+    issuer: text("issuer").notNull(),
+    method: text("method", {enum:["authorization_code","client_credentials"]}).notNull(),
+    scopes: jsonb("scopes").$type<string[]>().notNull(),
+    revision: text("revision").notNull().unique(),
+    status: text("status", { enum: ["pending", "active", "revoking"] }).notNull().default("pending"),
+  },
+  (t) => [uniqueIndex("binding_owner").on(t.connectionId, t.endpoint, t.ownerKind, t.ownerId)],
+);
+
+export type McpDestination = Pick<
+  import("../gen/engram/app/v1/oauth_pb.ts").McpDestination,
+  | "resource"
+  | "issuer"
+  | "authorizationEndpoint"
+  | "tokenEndpoint"
+  | "registrationEndpoint"
+  | "revocationEndpoint"
+>;
+
+export const mcpDestination = pgTable("mcp_destination", {
+  fingerprint: text("fingerprint").primaryKey(),
+  destination: jsonb("destination").$type<McpDestination>().notNull(),
+});
+
+export const integrationConsent = pgTable(
+  "integration_consent",
+  {
+    state: text("state").primaryKey(),
+    sessionId: text("session_id").notNull(),
+    userId: text("user_id").notNull(),
+    bindingId: text("binding_id")
+      .notNull()
+      .references(() => integrationBinding.id, { onDelete: "cascade" }),
+    previousRevision: text("previous_revision").notNull(),
+    revision: text("revision").notNull().unique(),
+    targetHash: text("target_hash").notNull(),
+    resource: text("resource").notNull(),
+    destinationHash: text("destination_hash"),
+    sealedFlow: text("sealed_flow").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [index("integration_consent_expiry").on(t.expiresAt)],
+);
+
+export const integrationRegistration=pgTable("integration_registration",{
+  fingerprint:text("fingerprint").primaryKey(),
+  clientId:text("client_id"),
+  claimUntil:timestamp("claim_until",{withTimezone:true}),
+});
 
 /** Inbound provider deliveries, verified and redacted (ADR 0119 D5).
  * One row per delivery; the unique index makes provider retries no-ops.

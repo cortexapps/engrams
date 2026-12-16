@@ -12,7 +12,10 @@ use engram_app_client::Clients;
 use crate::output::{detail, fail, print_json, table, truncate, CliResult};
 
 fn format_integration_grant(g: &ProfileIntegrationGrant) -> String {
-    let operation = format!("{}:{}", g.connection_id, g.operation);
+    let mut operation = format!("{}:{}", g.connection_id, g.operation);
+    if !g.surface.is_empty() {
+        operation.push_str(&format!(" [{}]", g.surface));
+    }
     if g.resource_constraints.is_empty() {
         operation
     } else {
@@ -26,6 +29,8 @@ fn format_integration_grant(g: &ProfileIntegrationGrant) -> String {
 
 #[derive(Serialize)]
 struct GrantJson {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    surface: String,
     connection_id: String,
     operation: String,
     resource_constraints: Vec<String>,
@@ -66,6 +71,7 @@ fn profile_json(p: Profile) -> ProfileJson {
             .integration_grants
             .into_iter()
             .map(|g| GrantJson {
+                surface: g.surface,
                 connection_id: g.connection_id,
                 operation: g.operation,
                 resource_constraints: g.resource_constraints,

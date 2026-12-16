@@ -8,6 +8,7 @@
  * their service module.
  */
 
+import { requestIdentity, type ExecutionIdentity } from "../auth/execution.ts";
 import type { GetSession } from "../auth/types.ts";
 import { Code, ConnectError } from "@connectrpc/connect";
 import type { HandlerContext } from "@connectrpc/connect";
@@ -23,6 +24,7 @@ export interface RpcUser {
   /** A global API key resolves to its service-account owner (ADR 0086) —
    * a PROGRAMMATIC principal with no per-user harness token. */
   serviceAccount: boolean;
+  execution: ExecutionIdentity;
 }
 
 /** Any authenticated user. Throws Unauthenticated when absent. */
@@ -32,10 +34,12 @@ export async function requireUser(
 ): Promise<RpcUser> {
   const session = await getSession(ctx.requestHeader);
   if (!session) throw new ConnectError("unauthenticated", Code.Unauthenticated);
+  const serviceAccount = isServiceAccountEmail(session.user.email ?? "");
   return {
     id: session.user.id,
     role: session.user.role ?? "user",
-    serviceAccount: isServiceAccountEmail(session.user.email ?? ""),
+    serviceAccount,
+    execution: requestIdentity(ctx.requestHeader, session.user.id, serviceAccount),
   };
 }
 

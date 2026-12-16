@@ -53,10 +53,8 @@ fn stage_fake_bundles(skills: &Path, browser: &Path, harness: &Path) {
     )
     .unwrap();
 
-    write_exec(
-        &harness.join("harness"),
-        "#!/bin/sh\npwd > harness-pwd\ntouch harness-ran\n",
-    );
+    std::fs::create_dir_all(harness).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", harness.join("harness")).unwrap();
 }
 
 #[tokio::test]
@@ -151,7 +149,11 @@ async fn generated_session_has_skills_and_browser_tooling() {
     // activation gate must look for it.
     let agent = AgentSpec {
         binding_epoch: 1,
-        argv: vec!["/opt/engram/dyn/0/harness".into()],
+        argv: vec![
+            "/opt/engram/dyn/0/harness".into(),
+            "-c".into(),
+            "pwd > harness-pwd && : > harness-ran".into(),
+        ],
         env: HashMap::from_iter([
             ("ENGRAM_USER_EMAIL".into(), "ada@example.com".into()),
             ("ENGRAM_HARNESS_CWD".into(), "/workspace".into()),

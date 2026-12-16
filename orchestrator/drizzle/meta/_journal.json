@@ -722,6 +722,41 @@
       "when": 1796672044322,
       "tag": "0102_generic_oidc_issuer",
       "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1797285800000,
+      "tag": "0103_integration_binding",
+      "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1797285900000,
+      "tag": "0104_integration_consent",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1797286000000,
+      "tag": "0105_mcp_retirement",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1797286100000,
+      "tag": "0106_mcp_registration_claim",
+      "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "7",
+      "when": 1797286200000,
+      "tag": "0107_mcp_destination",
+      "breakpoints": true
     }
   ]
 }

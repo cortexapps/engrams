@@ -13,6 +13,13 @@ credentials), **ADR 0127** (generic federated credentials), and **ADR 0128**
 
 ## Summary
 
+This decision defines MCP operations, tool grants, transport enforcement
+and harness configuration. [ADR 0130](0130-integration-identity-and-native-mcp-authorization.md)
+defines identity selection, endpoint credentials, OAuth discovery and
+registration, consent, machine access, refresh and revocation. Apply both
+decisions to the same connection. Selecting a surface cannot change the
+upstream identity.
+
 Engrams will support Model Context Protocol (MCP) servers as a first-class
 surface inside the existing connector and integration-power model. Both remote
 Streamable HTTP MCP servers (authenticated or public no-auth) and local stdio
@@ -115,18 +122,15 @@ Engrams already has the right primitives:
   egress proxy.
 - **Non-admin custom connector authoring.** Creating or editing custom MCP
   connectors stays admin-only (`upsertConnector`), matching all other custom
-  connectors. Non-admin members continue to supply personal credentials under
-  `Settings -> Credentials` (ADR 0115) for connectors declaring
-  `userCredential`.
+  connectors. Members can authorize their own accounts under ADR 0130.
 - **MCP resources, prompts, sampling, and elicitation in v1.** The egress proxy
   denies `resources/*`, `prompts/*`, `logging/*`, and unknown JSON-RPC methods
   fail-closed in v1. The match-shape design leaves room to add `mcpResource` or
   `mcpPrompt` later.
 - **Legacy HTTP+SSE (2024-11-05) transport.** Remote HTTP MCP targets MCP
   Streamable HTTP (single endpoint path).
-- **MCP dynamic client registration (RFC 7591 / RFC 9728).** OAuth-protected
-  MCP servers use the existing `oauth` facet (ADR 0106 / ADR 0115). Automatic
-  metadata discovery and DCR are a future extension of `OauthFacet`.
+- **Guest OAuth flows.** The control plane handles remote authorization
+  under ADR 0130. The guest needs only the server descriptor.
 - **Interactive per-tool write approval gates.** Integrations enforce authority
   through profile power grants, matching REST, GraphQL, and CLI integrations.
 
@@ -150,12 +154,12 @@ export type Credential =
   | NoneCredential;
 ```
 
-- `connectorStatus()` returns `"connected"` as soon as required `settings` are
-  complete (no secret or OAuth row is needed).
-- A `source: "none"` connector cannot declare `oauth` or `userCredential`.
-- At policy compile time, `source: "none"` opens its effective `hosts` in
-  `policy.network.allow_hosts` and emits entries in `policy.gates` (§3), never
-  in `policy.injects`.
+- A public endpoint requires its settings and no credential binding.
+  Reject credential material for that endpoint. Keep authenticated API
+  endpoints on the same connector separate.
+- Compile public HTTP MCP operations into `policy.gates` (§3). The proxy
+  intercepts these hosts directly. The compiler must not also open them
+  through the general network allowlist. Local stdio alone needs no gate.
 
 #### B. Third `Operation.match` shape: `McpToolMatch`
 
@@ -210,7 +214,7 @@ export type McpFacet =
       command: string;
       args?: string[];
       /** Binary provenance, reusing ADR 0058. */
-      binSource: "bundled" | "uploaded" | "image" | "npx";
+      binSource: "bundled" | "uploaded" | "image";
       /** Required when binSource === "uploaded" (mount_catalog bundle name). */
       bundle?: string;
       /** Harmless placeholder env values satisfying local auth gates; proxy overwrites on egress. */
@@ -234,7 +238,7 @@ Parse invariants in `parseConnector()` (admin-trust boundary):
   only if `binSource === "uploaded"`, and rejects `dummyEnv`/`env` keys that
   collide with reserved harness environment variables (`ENGRAM_*`, `CODEX_*`,
   `ANTHROPIC_*`, `OPENAI_*`).
-- A `transport: "stdio"` connector with `credential.source !== "none"` must
+- A stdio connector that requires authenticated outbound access must
   declare at least one HTTP/GraphQL operation (its outbound HTTPS calls are
   what the egress proxy authenticates and gates). A `source: "none"` stdio
   connector may declare `hosts: []` and one or more symbolic powers (or
@@ -242,42 +246,33 @@ Parse invariants in `parseConnector()` (admin-trust boundary):
 
 ### 2. Profile surface selection and `integrations` skill mounting
 
-Extend `ProfileIntegrationGrant` in `orchestrator/src/db/schema.ts` (stored in
-JSONB — **zero database migration**, riding `task.launch_policy`,
-`task_session`, and `integrationSnapshotHash` identically to `credentialScope`
-in ADR 0115):
-
-```ts
-export interface ProfileIntegrationGrant {
-  connectionId: string;
-  operation: string;
-  resourceConstraints: string[];
-  credentialScope?: "org" | "user";
-  /** Agent surface when a connector supports both CLI/HTTP and MCP. */
-  surface?: "cli" | "mcp" | "both";
-}
-```
+Store `surface?: "cli" | "mcp" | "both"` on each profile integration
+grant in JSONB. Carry the selection through the launch policy, session
+and snapshot hash. ADR 0130 defines the separate identity selection and
+the interpretation of legacy `credentialScope` values.
 
 #### Validation and defaults
 
 - All grants for one connection in a profile must carry the same `surface`.
 - `"mcp"` or `"both"` requires `connector.mcp` to be defined.
-- `"cli"` or `"both"` requires the connector to declare REST/GraphQL operations
-  or `connector.cli`.
-- When `surface` is omitted:
-  - Connectors that declare only `mcp` (no `cli`, no REST/GraphQL ops) default
-    to `"mcp"`.
-  - Dual-surface connectors default to `"cli"`. Existing profiles experience
-    zero behavior change.
+- `"cli"` or `"both"` requires a CLI surface. Outbound API operations
+  for a stdio server alone do not establish a CLI surface.
+- Default to MCP when it is the only surface. Default to CLI for a
+  dual-surface connection. Reject powers unavailable on the selection.
 
 #### Compilation and `integrations-cli` skill interaction
 
+Resolve each connection once using ADR 0130. Select operations by their
+declared surfaces and target endpoints. Derive all columns below from
+that plan. CLI-backed MCP operations still require tool enforcement even
+when the harness receives no native MCP server.
+
 | Effective surface | Egress policy compiled | `ENGRAM_CLI_INTEGRATIONS` & `integrations` skill | `ENGRAM_MCP_SERVERS` |
 | --- | --- | --- | --- |
-| `"cli"` | REST + GraphQL ops only | Included (mounts `integrations-cli` if `cli` facet exists) | Omitted |
+| `"cli"` | CLI operations, including explicitly declared MCP tools | Included (mounts `integrations-cli` if `cli` facet exists) | Omitted |
 | `"mcp"` (HTTP) | `mcpTool` ops + MCP host/endpoint only (raw API stays closed) | Omitted (`integrations-cli` bundle and `integrations` skill do **not** mount) | Included |
 | `"mcp"` (stdio) | Connector REST/GraphQL ops (for the stdio subprocess's outbound HTTPS) | Omitted (`integrations` skill stays un-wired even if a `bundled` stdio binary mounts `integrations-cli`, because `mount.json` gates the skill on `requires_env: "ENGRAM_CLI_INTEGRATIONS"`) | Included (+ `dummyEnv` + bundle) |
-| `"both"` | REST + GraphQL + `mcpTool` ops | Included, annotated with `mcpServer` (and `mcpDoc`) | Included |
+| `"both"` | Union of selected CLI and MCP operations | Included, annotated with `mcpServer` (and `mcpDoc`) | Included |
 
 When a provider is compiled in `"both"` mode, its `ENGRAM_CLI_INTEGRATIONS`
 entry carries `mcpServer: "<provider>"` (and optional `mcpDoc`). The
@@ -350,9 +345,9 @@ pub struct EgressGateEntry {
   gating and MCP protocol gating work in every ADR 0128 build profile including
   `--no-default-features`.
 - Direct API callers using per-session `session_value` headers can also set
-  `mcp_tool` on an `IntegrationInject` to gate a session-scoped MCP server
+  `mcp_tool` on an `IntegrationInject` in `mcp_injects` to gate a session-scoped MCP server
   without creating an org connector.
-- Conflict rule: `compileIntegrationPolicy()` and proxy evaluation reject a
+- Conflict rule: `projectPolicy()` and proxy evaluation reject a
   host+path combination that mixes a `gate` entry with an `inject` entry, so a
   no-auth gate can never silently bypass credential injection on an
   authenticated endpoint.
@@ -424,8 +419,8 @@ An endpoint is MCP-gated (`is_mcp_endpoint`) when any matching `inject`,
 
 ### 4. Harness delivery (`ENGRAM_MCP_SERVERS`)
 
-`compileMcpIntegrations()` in `orchestrator/src/connectors/registry.ts` (peer
-of `compileCliIntegrations()`) produces:
+`projectSession()` in `orchestrator/src/connectors/plan.ts` projects the same
+resolved grants into policy, CLI and MCP configuration. Its `projectMcp()` step produces
 
 - `servers`: enabled MCP server descriptors, serialized into one `harness_env`
   variable `ENGRAM_MCP_SERVERS` (zero secrets, zero `CreateSessionRequest`
@@ -501,8 +496,7 @@ same stable JSON schema and needs no coordinator change.
 
 - **Admin-only custom connector authoring (`CustomConnectorModal` + `upsertConnector`)**:
   - Form mode and JSON Import gain:
-    - Credential mode `No auth` (`credential: { source: "none" }`) alongside
-      bearer/header secrets, OAuth, and user-scoped PAT/OAuth.
+    - Endpoint authentication options from ADR 0130, including public access.
     - An **MCP** section (`HTTP` endpoint URL, or `stdio` command/args,
       `binSource`, inline binary upload for `uploaded`, and `dummyEnv`).
     - Operation row kind `MCP tool` alongside `REST` and `GraphQL`, supporting
@@ -525,7 +519,7 @@ same stable JSON schema and needs no coordinator change.
   - MCP-only connectors display their powers identically to every other
     connector.
   - Dual-surface connectors display a `Surface: CLI | MCP | Both` control
-    beside `Credential scope: Org | User`.
+    beside the identity options defined in ADR 0130.
   - Session Overview reuses the existing integration provenance surface to list
     active MCP connections and granted powers.
 
@@ -543,18 +537,14 @@ and are explicit:
 
 Additional security notes:
 
-- **No OAuth discovery hijack on proxy-authenticated HTTP MCP**: because the
-  egress proxy injects `Authorization` before the request reaches upstream, a
-  connected server responds `200 OK` and never triggers interactive MCP OAuth
-  discovery inside the guest. If a credential expires or is revoked, the proxy
-  refreshes it host-side or returns `503 CredentialUnavailable`, and Settings ->
-  Integrations surfaces `needs_reconnect`.
+- **Guest metadata probes** can occur even when authentication succeeds.
+  Keep discovery URLs outside the MCP tool grant. If the host cannot
+  obtain the required credential, return `503 CredentialUnavailable`.
+  Never send an unauthenticated request as a fallback.
 - **Glob trust boundary**: `*`-globs on `mcpTool` are an explicit admin opt-in.
   Built-in connectors and **Discover tools** pin exact tool names.
-- **`binSource: "npx"`**: runtime package fetch inside the guest succeeds only
-  if the profile's network allowlist permits the package registry; under
-  default-deny networking it fails closed. Prefer `bundled`, `uploaded`, or
-  `image` for locked-down profiles.
+- **Stdio provenance** is limited to the image, a bundle or an approved
+  upload. Runtime package installation is unavailable.
 
 ## Alternatives Considered
 
@@ -609,9 +599,26 @@ connectors and integration powers.
 
 ## Rolling-Deploy and Rollback Safety
 
-- **Zero database migrations** in Phase 1–3 (`ProfileIntegrationGrant.surface`
-  lives in JSONB; `Connector` configs live in JSONB; `IntegrationPolicy` lives
-  in JSON).
+- **Deploy enforcement before writers.** Wire v41 (retained by v42) appends `mcp_injects`
+  and `gates` to the session policy. Both the stored and wire policies keep
+  MCP credentials in `mcp_injects` only. An older reader skips this collection.
+  Putting an MCP matcher in ordinary `injects` would let that reader authorize
+  any POST to the endpoint. Reject that shape. Resolve all headers for an
+  MCP endpoint or fail the boot. Never derive git credentials from MCP grants.
+- **An older reader can still discard a public gate.** An independent host
+  permission can then permit unfiltered traffic. Verify that the rollback
+  release enforces the policy and reads stored connector definitions and
+  profile selections before enabling writes. A switch that stops new writes
+  cannot protect a stored policy on resume. Keep compatible readers while
+  any stored sessions or profiles need them.
+- **Intermediate builds refuse gated policies.** Check create, live apply,
+  warm capture and replay before changing any bindings or registrations.
+  Remove the temporary refusal only when both HTTP paths enforce the rules
+  and the host verifies the daemon protocol.
+
+- The surface and tool fields fit in existing JSON. ADR 0130 requires
+  additive storage for identity bindings and client registrations.
+  Its reader and rollback requirements also apply to combined launches.
 - **JSON forward/backward compatibility**: every new field on
   `IntegrationPolicy`, `IntegrationInject`, and `IntegrationObserve`
   (`gates`, `mcp_tool`, `success_no_mcp_error`) carries `#[serde(default)]` and
@@ -620,7 +627,7 @@ connectors and integration powers.
   (pinned by a previous-shape deserialization test mirroring
   `the_previous_inject_shape_reads_a_new_policy`).
 - **Positional bincode wire compatibility**: `mcp_tool`, `success_no_mcp_error`,
-  and `SessionEgressPolicy.gates` are strictly **trailing** fields, bumping
+  and `SessionEgressPolicy.{mcp_injects,gates}` are strictly **trailing** fields, bumping
   `WIRE_VERSION` and updating `engram-protocol/tests/wire_golden.rs`. Host and
   coordinator roll in lockstep per the existing wire-version contract.
 - **No behavior change for existing profiles**: omitted `surface` defaults to
@@ -628,6 +635,16 @@ connectors and integration powers.
   when a session has at least one active MCP server.
 
 ## Phasing
+
+Keep the harness probe, policy contracts and proxy enforcement as the
+first three changes. Introduce ADR 0130 before the connector rewrite.
+Then deliver endpoint and surface definitions, binding storage and the
+shared launch resolver in that order. Rebase the harness consumers on
+the resolved descriptors. Add OAuth metadata and client registration,
+then consent and machine access, before publishing the authoring UI.
+Extend the shared VM tests before activating built-in connectors.
+The phases below group the work by responsibility.
+
 
 ### Phase 0 — Harness spike (pre-code gate)
 
@@ -656,9 +673,9 @@ Record spike findings in this ADR before starting Phase 2.
   observation, HTTP/1.1 + HTTP/2 tests). Verify `cargo check` and tests with
   both default features and `--no-default-features` (ADR 0128).
 - **Orchestrator**: add `NoneCredential`, `McpToolMatch`, `McpFacet`,
-  `ProfileIntegrationGrant.surface`, `compileIntegrationPolicy` (`gates` +
+  `ProfileIntegrationGrant.surface`, `projectPolicy` (`gates` +
   `mcp_tool` + surface filtering + conflict check), and
-  `compileMcpIntegrations`. Update `compileCliIntegrations` to skip `"mcp"`
+  `projectMcp`. Update `projectCli` to skip `"mcp"`
   connectors and annotate `"both"` connectors.
 
 ### Phase 2 — Harness consumers and Firecracker / VZ e2e
@@ -684,7 +701,13 @@ Record spike findings in this ADR before starting Phase 2.
   tools button) and profile editor (`Surface: CLI | MCP | Both` control).
 - Adopt the `mcp` facet on a split-coverage built-in connector (Datadog
   `profiling:read` alongside `pup` via `"both"`) and one dual-surface
-  connector (for example, Linear), then flip this ADR to `Accepted`.
+  connector (for example, Linear). Record the rollout checks below before
+  accepting this decision. Track identity acceptance separately in ADR 0130.
+
+## Implementation evidence before the identity rewrite
+
+The following results describe the initial implementation. Repeat affected
+checks after the shared resolver replaces the original compiler.
 
 ### Phase 0 results — pinned client probe
 
@@ -701,9 +724,202 @@ fixture returned 404 for an expired HTTP session.
 - Codex accepts the TOML entries next to a custom Responses provider.
   Its app-server inventory included only the first page in this probe.
   `enabled_tools = ["echo"]` selected the tool. `["ech*"]` selected none.
-  Use exact stdio names with Codex. Reject unsupported filtered patterns
-  before launch. No relay is required for exact names.
+  Use exact stdio names for native filtering. No relay is required for exact names.
 - Codex probed OAuth metadata even on a server that accepted requests.
   Deny unrelated paths and allow the MCP client to continue. Neither
   client required interactive login. The probe does not exercise real
   host injection, provider accounts, or the production VM network.
+
+### Host enforcement
+
+The proxy resolves gated hosts through the DNS policy, so an MCP-only
+grant needs no independent network permission. The host checks daemon
+protocol v2 on the same connection it uses for gated apply and replay.
+A daemon restart therefore cannot redirect a policy to an older reader.
+The coordinator accepts new gated sessions only with
+`ENGRAM_MCP_ENABLED=1`. Stored sessions keep their policy when the switch
+is off. Capture requests cannot carry integration gates.
+
+### Connector compilation
+
+A remote MCP grant uses only the exact endpoint host. The compiler puts
+authenticated rules in `mcp_injects` and public rules in `gates`. Neither
+collection needs a separate network allow entry. An MCP operation can explicitly
+include the CLI in its `surfaces` list. The compiler emits
+no native server in CLI mode.
+
+The profile stores the surface on each connection grant. Older update
+requests retain an existing selection. The launch snapshot carries
+`mcpServersJson` only when the session has native servers. Children use
+the saved descriptors, bundles and policy. The input compiler reserves
+`ENGRAM_MCP_SERVERS` across profile and trigger environment merges.
+
+Stdio binaries can come from the image, the integrations bundle or an
+administrator upload. Runtime package installation remains unavailable,
+as it does for the CLI facet. The admin who configures an uploaded server
+must own its catalog bundle.
+
+### Harness integration
+
+Both adapters reject invalid descriptors and duplicate names. Claude
+combines external servers with the internal bridge in strict mode. Only
+the bridge sets `alwaysLoad`. The hook checks external grants and denies
+write patterns in plan mode.
+
+Codex writes its provider and server tables to one private file. It sends
+`enabled_tools` only for exact selections. If any pattern contains a star,
+the pinned client cannot express that selection. HTTP still has the host
+gate. A stdio server with a wildcard selection can show all its tools in
+Codex. Use exact names for that model guardrail. No relay runs in the guest.
+
+### VM validation
+
+The existing Firecracker proxy test and VZ egress test use one TLS fixture.
+The fixture checks public and authenticated lists, direct denials, allowed
+calls and a local stdio process with and without an outbound API call.
+It repeats the checks after a checkpoint in the same boot. The stdio
+process is a shell fixture. The pinned client probe tests real harness
+protocol behavior separately.
+
+The live VZ egress test passed locally with the staged test image. The
+Linux Firecracker test passed cross-target Clippy. The KVM run remains
+a release requirement. Both targets already run in the VM lanes.
+
+### Discovery and authoring
+
+Only administrators can start discovery. A draft must supply its own
+header values. Save the connector before using a managed credential.
+A profile identity cannot be used for sessionless discovery. The coordinator
+pins one public IPv4 address and prohibits redirects. The exchange has
+a 20 second deadline, a 2 MiB total response budget, a 16 page limit,
+and a 1024 tool limit. The editor treats only an explicit read-only hint
+as read access. An administrator reviews the proposed powers before save.
+
+Session Overview uses the task launch snapshot. It receives names and
+powers without server URLs, arguments, or environment values.
+
+### Built-in connectors and activation
+
+Datadog uses twelve exact names from the
+[profiling tool list](https://docs.datadoghq.com/mcp_server/tools/).
+The CLI uses the same rules as the native server. A REST grant alone
+does not open the profiling host. There is no generic POST rule.
+
+Linear uses the [Streamable HTTP endpoint](https://linear.app/docs/mcp).
+The connector maps a subset of the [published tool inventory](https://www.speakeasy.com/product/mcp-gateway/catalog/linear)
+to existing powers. The default CLI keeps GraphQL on the API host.
+MCP uses separate consent at the [MCP issuer](https://mcp.linear.app/.well-known/oauth-authorization-server).
+Verify both harnesses with that account before release.
+
+1. Deploy the readers and the enforcing proxy first. Check wire v42 and
+   daemon v2 across the fleet. Keep an MCP-aware rollback build.
+2. Enable the coordinator switch before the orchestrator switch. Limit
+   authoring to a controlled deployment for the canary. The switch is
+   process-wide. Test allowed and denied calls, list filtering, renewal,
+   restore and child sessions. Check both clients against both vendors.
+3. Deploy the new Datadog seed only after coordinator admission is on.
+   Otherwise a profile with profiling access fails admission, even in
+   CLI mode. For rollback, revert the seed release before stopping writes.
+   Keep enforcement for active and stored sessions.
+4. Check denial, credential, filtering, discovery and startup errors.
+   Exclude credentials, arguments and bodies. Remove the write switch
+   only after the rollback window closes.
+
+Implementation chain through authoring: `cab98247f`, `09dadecbf`,
+`7774b7715`, `253dadb87`, `169464065`, `31954c18d`, `b30e4edb6`,
+`ed6664dd8`, `ae2408efc`, `9804f3972`, `c10d33c4a`. The authorization
+changes are recorded in ADR 0130. Record the built-in release commit
+and canary evidence before acceptance.
+
+## Restore and provider checks
+
+The Linear rules landed in `793eeb846`. A personal Linear grant returned
+95 tools during administrator discovery. The mapped names were present.
+A VZ guest with only issue read access saw `get_issue`, `list_comments`
+and `list_issues`. A read succeeded. A direct `list_teams` call returned
+403. The same checks passed after idle eviction and restore.
+
+The first restore lost DNS access. A plain VM skipped the frame that
+registers its policy on the destination host. Commit `c5b6d7de8` sends
+a readiness frame for a plain VM with a policy and shares one secret
+resolution between the guest and the proxy. Commit `6bb5c1f93` limits
+early renewal to the final 30 seconds of a five-minute binding lease.
+Commit `9f646366a` records the visible powers with the selected account.
+
+The live check used a plain VM. It does not cover the complete harness
+and provider matrix. Keep the activation switch until the canary and
+rollback checks pass.
+
+The VZ check also passed after a supervised proxy restart with the VM
+active. A separate slow start exposed a race. A daemon that missed the
+readiness deadline could bind the port after the supervisor started its
+replacement. The next VM launch failed closed. Commit `b8d640cdc` reaps
+an unconfirmed child before retry. The regression test uses a zero
+deadline and checks that the child has exited.
+
+### Activation boundary and child sessions
+
+The Datadog profiling seed is a separate release after reader deployment.
+Enable coordinator admission, then the orchestrator writer, before deploying
+that release. The writer checks the generated rules even when no server is
+visible to the model. Keep the seed release out of deployments with writes
+disabled. Restore the compatible seed release before disabling new writes.
+Do not downgrade a running host or its policy reader.
+
+The launch snapshot stores the generated CLI environment, native descriptors,
+selected bundles, published capabilities and original egress authority.
+A child checks the original credential owners and uses these saved values.
+Only historical CLI snapshots without the generated environment use the
+legacy CLI projection. Retire this read path when those snapshots expire.
+
+The separate Datadog activation commit is `2a733e052`.
+
+## Enforcement and session behavior
+
+Each session reports its own frozen MCP powers and account type. Launch,
+profile validation and account preflight use the same connection resolver.
+An MCP write operation takes precedence over a read label on its power.
+
+Codex uses command overrides when a user configuration file exists. An
+initial, queued or live plan prompt cannot start if the session exposes MCP
+write tools. The filesystem sandbox cannot restrict remote writes. Claude
+checks the requested tool in its plan hook. Neither harness uses a stdio
+relay.
+
+Restricted endpoints reject stream resumption with a cursor. The proxy
+cannot associate the cursor with the original list request. An ordinary
+GET is still available. A filtered list preserves the upstream error status
+and authentication challenge and discards the error body.
+
+The two VM tests destroy the source sandbox, restore into a new one and
+register the policy for its egress identity. They exercise transport and
+authorization. The fixture supplies the registration directly. It does not
+exercise the coordinator or a live model. VZ can use its disk fallback.
+
+### Connector reads and streaming lists
+
+Only built-in definitions are cached across operations. A fresh launch
+reads custom definitions from the database. A failed read stops planning.
+Restored sessions retain their recorded policy.
+
+The proxy inspects restricted tool lists for up to 30 seconds. HTTP/1.1
+and HTTP/2 use one decoder. A complete matching SSE reply ends the list
+even when the server keeps the stream open. The byte limit still applies
+to the full list, including events that precede the reply.
+
+The profile editor shows CLI and MCP account status separately. A new
+grant defaults to MCP when the provider uses native consent and the CLI
+account is absent. Existing grants retain their surface. The catalog
+identifies HTTP servers that need a tool grant when Both is selected.
+
+### Admission and replay checks
+
+Profile save resolves surfaces and credential requirements without acquiring
+credentials. Preflight and launch assess the same connections and project the
+same policy. The feature switch applies to the operations, including MCP
+operations used by a CLI. Server names cannot end in an underscore because
+the harness uses two underscores to separate the server from the tool.
+
+On bulk replay, the daemon removes any stale registration for an invalid
+gated policy, logs the rejection, and processes valid peers. An individual
+apply still rejects an invalid policy before replacing a registration.

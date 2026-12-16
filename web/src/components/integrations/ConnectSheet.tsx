@@ -205,7 +205,9 @@ export function ConnectSheet({
           });
         }
       }
-      toast.success(`${view.name} connected — ${view.capabilities.length} powers now grantable`);
+      toast.success(
+        `${view.name} connected — ${view.capabilities.length} ${view.capabilities.length === 1 ? "power" : "powers"} now grantable`,
+      );
       onConnected(view.provider);
     } catch (e) {
       setError(String(e));

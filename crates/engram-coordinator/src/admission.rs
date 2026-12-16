@@ -11,6 +11,10 @@ use engram_core::{
     SessionState,
 };
 
+pub(crate) fn mcp_enabled() -> bool {
+    std::env::var("ENGRAM_MCP_ENABLED").as_deref() == Ok("1")
+}
+
 pub(crate) const FLEET: engram_protocol::heartbeat::FleetCapabilities =
     engram_protocol::heartbeat::FleetCapabilities {
         durability: Lifecycle::DURABLE,
@@ -20,10 +24,12 @@ pub(crate) const FLEET: engram_protocol::heartbeat::FleetCapabilities =
 
 fn validate_policy(policy: Option<&IntegrationPolicy>) -> Result<(), ApiError> {
     let Some(policy) = policy else { return Ok(()) };
+    policy
+        .validate_mcp()
+        .map_err(|e| ApiError::BadRequest(e.into()))?;
     if !FLEET.integrations
         && (policy
-            .injects
-            .iter()
+            .all_injects()
             .any(|entry| entry.mint_source.is_some() || entry.session_value.is_none())
             || !policy.secrets.is_empty()
             || !policy.tunnels.is_empty()
@@ -41,6 +47,15 @@ pub(crate) fn validate_create(
     req: &CreateSessionRequest,
     has_agent_env: bool,
 ) -> Result<(), ApiError> {
+    if req
+        .oauth_credential
+        .as_ref()
+        .is_some_and(|key| !key.subject_kind.for_harness())
+    {
+        return Err(ApiError::BadRequest(
+            "Only a user harness credential can enter a session".into(),
+        ));
+    }
     if !FLEET.harness
         && (!req.mode.is_dev_vm()
             || req.selected_harness.is_some()
@@ -57,6 +72,17 @@ pub(crate) fn validate_create(
         return Err(ApiError::BadRequest(
             "credential providers are unavailable".into(),
         ));
+    }
+    if !crate::admission::mcp_enabled()
+        && req.integration_policy.as_ref().is_some_and(|p| {
+            !p.gates.is_empty()
+                || !p.mcp_injects.is_empty()
+                || p.observes
+                    .iter()
+                    .any(|o| !o.mcp_tool.is_empty() || o.success_no_mcp_error)
+        })
+    {
+        return Err(ApiError::BadRequest("MCP policies are unavailable".into()));
     }
     validate_policy(req.integration_policy.as_ref())
 }
@@ -116,6 +142,25 @@ pub(crate) async fn check_stored(state: &SharedState) -> Result<(), ApiError> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn guest_credentials_exclude_integration_accounts() {
+    use engram_core::types::oauth::{OAuthCredentialKey, OAuthSubjectKind::*};
+    for subject_kind in [Mcp, Connector, UserConnector] {
+        let mut req: CreateSessionRequest =
+            serde_json::from_value(serde_json::json!({"image":"example:v1","mode":"dev_vm"}))
+                .unwrap();
+        req.oauth_credential = Some(OAuthCredentialKey {
+            subject_kind,
+            subject_id: "subject".into(),
+            provider: "docs".into(),
+        });
+        assert!(matches!(
+            validate_create(&req, false),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
 }
 
 #[cfg(all(test, not(feature = "integrations")))]

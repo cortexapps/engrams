@@ -5461,6 +5461,7 @@ impl MetadataStore for SimMetadataStore {
         now: chrono::DateTime<chrono::Utc>,
         due_before: chrono::DateTime<chrono::Utc>,
         limit: i64,
+        after: Option<&engram_core::types::oauth::OAuthRefreshCursor>,
     ) -> Result<Vec<engram_core::types::oauth::SealedOAuthCredential>, MetaError> {
         self.gate()?;
         let db = self.db.lock();
@@ -5488,6 +5489,12 @@ impl MetadataStore for SimMetadataStore {
                 &b.key.provider,
             ))
         });
+        if let Some(cursor) = after {
+            due.retain(|row| {
+                engram_core::types::oauth::OAuthRefreshCursor::from_row(row)
+                    .is_some_and(|key| &key > cursor)
+            });
+        }
         due.truncate(usize::try_from(limit).unwrap_or(0));
         Ok(due)
     }
@@ -5495,13 +5502,15 @@ impl MetadataStore for SimMetadataStore {
     async fn claim_oauth_refresh(
         &self,
         key: &engram_core::types::oauth::OAuthCredentialKey,
+        expected_version: i64,
         now: chrono::DateTime<chrono::Utc>,
         until: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, MetaError> {
         self.gate()?;
         let mut db = self.db.lock();
         let claimable = db.oauth_credentials.get(key).is_some_and(|row| {
-            row.revoked_at.is_none()
+            row.version == expected_version
+                && row.revoked_at.is_none()
                 && row.broken_at.is_none()
                 && db
                     .oauth_refresh_claims
@@ -5512,6 +5521,27 @@ impl MetadataStore for SimMetadataStore {
             db.oauth_refresh_claims.insert(key.clone(), until);
         }
         Ok(claimable)
+    }
+
+    /// Only the holder of this version and claim deadline may release it.
+    async fn release_oauth_refresh(
+        &self,
+        key: &engram_core::types::oauth::OAuthCredentialKey,
+        version: i64,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, MetaError> {
+        self.gate()?;
+        let mut db = self.db.lock();
+        if db
+            .oauth_credentials
+            .get(key)
+            .is_some_and(|r| r.version == version)
+            && db.oauth_refresh_claims.get(key) == Some(&until)
+        {
+            db.oauth_refresh_claims.remove(key);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn mark_oauth_credential_broken(
@@ -5547,10 +5577,15 @@ impl MetadataStore for SimMetadataStore {
         self.gate()?;
         let now = self.now();
         let mut db = self.db.lock();
+        let refreshing = key.subject_kind == engram_core::types::oauth::OAuthSubjectKind::Mcp
+            && db
+                .oauth_refresh_claims
+                .get(key)
+                .is_some_and(|until| *until >= now);
         let Some(row) = db.oauth_credentials.get_mut(key) else {
             return Err(MetaError::NotFound);
         };
-        if row.version != expected_version || row.revoked_at.is_some() {
+        if refreshing || row.version != expected_version || row.revoked_at.is_some() {
             return Err(MetaError::Conflict("OAuth credential CAS rejected".into()));
         }
         row.version += 1;

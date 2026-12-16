@@ -1,3 +1,4 @@
+import { requestIdentity } from "../auth/execution.ts";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -225,6 +226,7 @@ export function makeSpecsRoute(deps: SpecsRouteDeps): Hono {
       result = await deps.create({
         orgId: deps.orgId,
         ownerUserId: actor.id,
+        execution: requestIdentity(c.req.raw.headers, actor.id, ownerIsServiceAccount),
         ...(actor.role === "admin" ? { ownerIsAdmin: true } : {}),
         ...(ownerIsServiceAccount ? { ownerIsServiceAccount: true } : {}),
         ...createSpecInput(body),

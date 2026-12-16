@@ -5,9 +5,8 @@
  * own-ts templates) over a fake transport, so the manifest and the writer
  * are exercised together. */
 
-import { beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
-import { invalidateRegistry } from "../../../connectors/registry.ts";
 import type { BuiltinActionDeps } from "../builtin.ts";
 import { IntegrationActionError } from "../errors.ts";
 import { makeIntegrationActionRuntime } from "../runtime.ts";
@@ -91,8 +90,6 @@ const BASE = {
   automationId: "auto-1",
   instanceId: "ai_one",
 };
-
-beforeEach(() => invalidateRegistry());
 
 describe("makeIntegrationActionRuntime handle writes (ADR 0120)", () => {
   test("a threaded reply writes the thread handle AND its own ts (redundant handles)", async () => {

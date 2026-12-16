@@ -286,7 +286,7 @@ async fn sweep_signs_a_new_assertion() {
     fx.clock.advance(std::time::Duration::from_secs(2400));
     assert_eq!(
         fx.manager
-            .run_connector_refresh_once()
+            .run_connector_refresh_once(None)
             .await
             .unwrap()
             .refreshed,

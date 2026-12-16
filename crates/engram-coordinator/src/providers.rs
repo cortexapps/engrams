@@ -3,6 +3,8 @@ pub mod integration_ops;
 pub mod integrations;
 pub mod oauth;
 pub mod oauth_client_credentials;
+pub(crate) mod oauth_consent;
+pub(crate) mod oauth_metadata;
 pub mod oauth_redirect;
 pub mod oauth_refresh;
 pub mod oauth_service_account;
@@ -32,7 +34,11 @@ impl CredentialProviders {
 
     pub(crate) fn start_workers(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
         oauth::spawn_cleanup(self.oauth.clone(), shutdown.clone());
-        oauth_refresh::spawn_connector_refresh(self.oauth.clone(), shutdown);
+        oauth_refresh::spawn_connector_refresh(
+            self.oauth.clone(),
+            self.integrations.remote().cloned(),
+            shutdown,
+        );
     }
 }
 
@@ -70,6 +76,7 @@ pub(crate) fn git_twins(
             continue;
         };
         let twin = engram_core::types::IntegrationInject {
+            mcp_tool: String::new(),
             hosts: vec![git.host.to_string()],
             header_name: "Authorization".into(),
             header_template: engram_core::types::header_template::basic_template(git.basic_user),
@@ -126,8 +133,7 @@ pub(crate) fn policy_holds_source(
             .any(|twin| twin.mint_source.as_ref() == Some(source));
     }
     stored
-        .injects
-        .iter()
+        .all_injects()
         .filter_map(|inj| inj.mint_source.as_ref())
         .chain(stored.tunnels.iter().filter_map(|t| t.mint_source.as_ref()))
         .any(|held| held == source)
@@ -166,6 +172,39 @@ pub(crate) async fn mint_inject_header(
             connection_id,
             provider,
         } => (connection_id, provider),
+        CredentialMintSource::OauthBinding {
+            revision,
+            provider,
+            endpoint,
+        } => {
+            if *purpose != CredentialPurpose::api() {
+                return Err("Invalid OAuth purpose".into());
+            }
+            let lease = state.services.clock.now_utc() + chrono::Duration::minutes(5);
+            let oauth = &state.providers.oauth;
+            let token = oauth
+                .bound_token(
+                    state.providers.integrations.remote(),
+                    provider,
+                    revision,
+                    endpoint,
+                )
+                .await
+                .map_err(|_| "MCP authorization unavailable".to_string())?;
+            let now = state.services.clock.now_utc();
+
+            let until = token.expires_at.map_or(lease, |expires| expires.min(lease));
+            if until <= now {
+                return Err("MCP authorization expired".into());
+            }
+            return Ok((
+                engram_core::traits::InjectHeader {
+                    name: String::new(),
+                    value: token.secret,
+                },
+                until,
+            ));
+        }
         // ADR 0106 addendum: connector OAuth — resolve the sealed, refreshed
         // access token. The raw token is the inject value; the entry's own
         // header template renders around it.
@@ -496,8 +535,8 @@ pub(crate) async fn prepare_injections<'a>(
     session_id: SessionId,
     policy: Option<&engram_core::types::IntegrationPolicy>,
 ) -> Result<(Vec<engram_core::types::IntegrationInject>, MintBatch<'a>), ApiError> {
-    let stored = policy.map_or(&[][..], |p| p.injects.as_slice());
-    let batch = MintBatch::new(state, session_id, stored).await?;
+    let needs_mint = policy.is_some_and(|p| p.all_injects().any(|i| i.mint_source.is_some()));
+    let batch = MintBatch::new(state, session_id, needs_mint).await?;
     let derived = git_twins(&state.providers.integrations, policy);
     Ok((derived, batch))
 }
@@ -513,11 +552,11 @@ impl<'a> MintBatch<'a> {
     async fn new(
         state: &'a SharedState,
         session_id: SessionId,
-        stored: &[engram_core::types::IntegrationInject],
+        needs_mint: bool,
     ) -> Result<Self, ApiError> {
         // ADR 0056 amendment: mint entries scope their token to the session's bound
         // capabilities. Fetch them once, only when a mint entry is actually present.
-        let caps = if stored.iter().any(|i| i.mint_source.is_some()) {
+        let caps = if needs_mint {
             state
                 .services
                 .meta
@@ -584,6 +623,7 @@ impl<'a> MintBatch<'a> {
             }
             CredentialMintSource::Connection { .. }
             | CredentialMintSource::OauthConnector { .. }
+            | CredentialMintSource::OauthBinding { .. }
             | CredentialMintSource::OauthUser { .. }
             | CredentialMintSource::Federated { .. } => {
                 (inj.header_name.clone(), inj.header_template.clone())

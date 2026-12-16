@@ -580,7 +580,7 @@ async fn scanner_refreshes_ahead_of_expiry_and_adopts_rotation() {
     fx.clock.advance(std::time::Duration::from_secs(3600));
     let idle = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(idle.examined, 0, "23h of validity left; nothing due");
@@ -595,7 +595,7 @@ async fn scanner_refreshes_ahead_of_expiry_and_adopts_rotation() {
     fx.clock.advance(std::time::Duration::from_secs(18 * 3600));
     let sweep = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(sweep.refreshed, 1, "{sweep:?}");
@@ -616,7 +616,7 @@ async fn scanner_refreshes_ahead_of_expiry_and_adopts_rotation() {
     // The mirrored column moved with the bundle, so the next sweep is idle.
     let again = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(again.examined, 0, "{again:?}");
@@ -704,7 +704,7 @@ async fn invalid_grant_breaks_the_credential_and_reconnect_repairs_it() {
     fx.clock.advance(std::time::Duration::from_secs(19 * 3600));
     let sweep = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(sweep.broke, 1, "{sweep:?}");
@@ -726,7 +726,7 @@ async fn invalid_grant_breaks_the_credential_and_reconnect_repairs_it() {
     // Broken rows leave the sweep entirely.
     let idle = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(idle.examined, 0);
@@ -765,7 +765,7 @@ async fn non_refreshable_expiring_token_breaks_at_expiry_not_before() {
     fx.clock.advance(std::time::Duration::from_secs(19 * 3600));
     let sweep = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!((sweep.skipped, sweep.broke), (1, 0), "{sweep:?}");
@@ -782,7 +782,7 @@ async fn non_refreshable_expiring_token_breaks_at_expiry_not_before() {
     fx.clock.advance(std::time::Duration::from_secs(6 * 3600));
     let sweep = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(sweep.broke, 1, "{sweep:?}");
@@ -800,7 +800,7 @@ async fn non_refreshable_expiring_token_breaks_at_expiry_not_before() {
         .is_err());
     let idle = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("sweep");
     assert_eq!(idle.examined, 0, "broken rows leave the due set: {idle:?}");
@@ -853,7 +853,7 @@ async fn an_unsealable_row_does_not_abort_the_sweep() {
     fx.clock.advance(std::time::Duration::from_secs(19 * 3600));
     let sweep = fx
         .manager
-        .run_connector_refresh_once()
+        .run_connector_refresh_once(None)
         .await
         .expect("one bad row must not abort the batch");
     assert_eq!((sweep.skipped, sweep.refreshed), (1, 1), "{sweep:?}");

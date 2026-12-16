@@ -19,6 +19,7 @@ import {
   setMintCredential,
   uploadConnectorLogo,
   testConnector,
+  discoverMcpTools,
   setConnectorSettings,
   listConnections,
   createConnection,
@@ -70,7 +71,8 @@ function useInvalidateCatalog() {
 /** Create or replace a custom connector (validated coordinator-side at load + server-side here). */
 export function useUpsertConnector() {
   const invalidate = useInvalidateConnectors();
-  return useMutation(upsertConnector, { onSuccess: invalidate });
+  const catalog = useInvalidateCatalog();
+  return useMutation(upsertConnector, { onSuccess: () => Promise.all([invalidate(), catalog()]) });
 }
 
 /** Delete a custom connector (idempotent; built-ins are rejected server-side). */
@@ -120,6 +122,10 @@ export function useSetConnectorSettings() {
 /** Test a connector's credential (admin). Draft values test an about-to-be-saved
  * credential before sealing; empty tests the stored one. A federated connector
  * with the "profile" subject scope also needs `profileId`. Returns {ok, message}. */
+export function useDiscoverMcpTools() {
+  return useMutation(discoverMcpTools, { gcTime: 0, retry: false });
+}
+
 export function useTestConnector() {
   return useMutation(testConnector);
 }
@@ -162,14 +168,19 @@ export function useIntegrationConnections() {
 
 function useInvalidateConnections() {
   const qc = useQueryClient();
+  const catalog = useInvalidateCatalog();
   return () =>
-    qc.invalidateQueries({
-      queryKey: createConnectQueryKey({
-        schema: listConnections,
-        input: {},
-        cardinality: "finite",
+    Promise.all([
+      catalog(),
+      qc.invalidateQueries({
+        queryKey: createConnectQueryKey({
+          schema: listConnections,
+          input: {},
+          cardinality: "finite",
+        }),
       }),
-    });
+      qc.invalidateQueries({ queryKey: ["profile-accounts"] }),
+    ]);
 }
 
 export function useCreateConnection() {
