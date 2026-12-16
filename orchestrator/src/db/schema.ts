@@ -1524,6 +1524,55 @@ export const automationVersion = pgTable(
   (t) => [primaryKey({ columns: [t.automationId, t.version] })],
 );
 
+export const legacyDecisionGrant = pgTable(
+  "legacy_decision_grant",
+  {
+    automationId: text("automation_id").notNull(),
+    version: integer("version").notNull(),
+    definitionHash: text("definition_hash").notNull(),
+    blockId: text("block_id").notNull(),
+    purpose: text("purpose", { enum: ["decision", "slack_routing"] }).notNull(),
+    routerId: text("router_id", { enum: ["openrouter"] }).notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+    selectionKind: text("selection_kind", {
+      enum: ["omitted", "literal", "template", "reference"],
+    }).notNull(),
+    modelId: text("model_id"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.automationId, t.version, t.definitionHash, t.blockId] }),
+    foreignKey({
+      columns: [t.automationId, t.version],
+      foreignColumns: [automationVersion.automationId, automationVersion.version],
+    }).onDelete("cascade"),
+    check("legacy_decision_grant_version", sql`${t.version} > 0`),
+    check("legacy_decision_grant_hash", sql`${t.definitionHash} ~ '^sha256:[0-9a-f]{64}$'`),
+    check("legacy_decision_grant_purpose", sql`${t.purpose} IN ('decision', 'slack_routing')`),
+    check("legacy_decision_grant_router", sql`${t.routerId} = 'openrouter'`),
+    check(
+      "legacy_decision_grant_selection",
+      sql`(${t.selectionKind} IN ('omitted', 'literal') AND ${t.modelId} IS NOT NULL) OR
+          (${t.selectionKind} IN ('template', 'reference') AND ${t.modelId} IS NULL)`,
+    ),
+    check(
+      "legacy_decision_grant_automation",
+      sql`${t.automationId} <> '' AND ${t.automationId} = btrim(${t.automationId}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_block",
+      sql`${t.blockId} <> '' AND ${t.blockId} = btrim(${t.blockId}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_configuration",
+      sql`${t.configurationRevision} <> '' AND ${t.configurationRevision} = btrim(${t.configurationRevision}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_model",
+      sql`${t.modelId} <> '' AND ${t.modelId} = btrim(${t.modelId}, ${identifierPadding})`,
+    ),
+  ],
+);
+
 export const automationRun = pgTable(
   "automation_run",
   {
