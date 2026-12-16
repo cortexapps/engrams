@@ -10,7 +10,7 @@ import type { RouterModelRow } from "../db/model-routers.ts";
 import { HarnessCatalogService } from "../gen/engram/app/v1/harness_pb.ts";
 import { ImageService } from "../gen/engram/app/v1/image_pb.ts";
 import { SessionService } from "../gen/engram/app/v1/session_pb.ts";
-import type { SessionCompileDeps } from "../rpc/task-create.ts";
+import type { SessionCompileDeps, SessionCompileOpts, SessionCreateInput } from "../rpc/task-create.ts";
 
 const overrides = {
   ENGRAM_MODEL_ROUTER_BASE_URL: "fixture",
@@ -44,7 +44,34 @@ const nativeFixture = z.strictObject({
   apps: z.tuple([]),
 });
 
-function checkNative(env: Record<string, string> | undefined) {
+function checkRouted(input: SessionCreateInput, harness: string, model: string, host: string) {
+  expect(input.harness).toBe(harness);
+  expect(input.modelRouter).toBe("openrouter");
+  expect(input.model).toBe(model);
+  expect(input.oauthCredential).toBeUndefined();
+  const env = input.harnessEnv;
+  expect(env?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe("https://" + host + (harness === "claude" ? "/api" : "/api/v1"));
+  expect(env?.ENGRAM_MODEL_ROUTER_ID).toBe("openrouter");
+  expect(env?.ENGRAM_MODEL_ROUTER_MODEL).toBe(model);
+  expect(env?.ENGRAM_MODEL_ROUTER_PROTOCOL).toBe(harness === "claude" ? "anthropic_messages" : "openai_responses");
+  expect(env?.ENGRAM_MODEL_ROUTER_PRICING).toBeUndefined();
+  expect(env?.ENGRAM_MODEL_ROUTER_API_KEY === undefined).toBe(true);
+  expect(JSON.parse(input.integrationPolicyJson ?? "{}").secrets).toEqual([{
+    secret_ref: "openrouter.api_key", env_var: "ENGRAM_MODEL_ROUTER_API_KEY", mode: "broker",
+    allow_hosts: [host], allow_host_patterns: [],
+  }]);
+}
+
+function checkNative(input: SessionCreateInput) {
+  expect(input.harness).toBe("codex");
+  expect(input.model).toBe("sol");
+  expect(input.modelRouter).toBeUndefined();
+  expect(input.oauthCredential).toBeUndefined();
+  expect(JSON.parse(input.integrationPolicyJson ?? "{}").secrets).toEqual([{
+    secret_ref: "CODEX_API_KEY", env_var: "CODEX_API_KEY", mode: "literal",
+    allow_hosts: [], allow_host_patterns: [],
+  }]);
+  const env = input.harnessEnv;
   for (const key of Object.keys(overrides)) expect(env?.[key] === undefined).toBe(true);
   expect(env?.ENGRAM_CODEX_MODEL).toBe("gpt-6.1-sol");
 }
@@ -104,7 +131,7 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
     huggingFaceId: null, upstream: {}, available: true, enabled: true, userEnabled: false, updatedAt: epoch,
   };
   const unused = async (): Promise<never> => { throw new Error("Unexpected launch dependency"); };
-  const deps: SessionCompileDeps = {
+  const deps = {
     images,
     harnessCatalog: createClient(HarnessCatalogService, transport),
     connectors: { list: async () => [] },
@@ -123,7 +150,41 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
       getModel: async (router, id) => router === row.routerId && id === row.modelId ? row : null,
       listModels: unused, replaceCatalog: unused, updatePolicy: unused, getSyncState: unused, recordFailure: unused,
     },
+  } satisfies SessionCompileDeps;
+
+  // Both catalogs list the same ID. Only the old writers move it to a different route.
+  let lookups = 0;
+  const acceptsAlias: SessionCompileDeps = {
+    ...deps,
+    modelRouters: {
+      ...deps.modelRouters,
+      getModel: async (router, id) => {
+        lookups++;
+        return router === "openrouter" && id === "sol" ? { ...row, modelId: id, canonicalSlug: id } : null;
+      },
+    },
   };
+  const selection = await compileSessionCreateInput(
+    { ...profile, model: "sol" }, acceptsAlias, { programmatic: true, modelRouter: "openrouter" },
+  ).then(input => ({ input }), (error: unknown) => ({ error }));
+  if (phase === "upgrade") {
+    if ("input" in selection) throw new Error("Accepted a router change without an explicit model");
+    expect(selection.error).toMatchObject({ code: Code.InvalidArgument });
+    expect(lookups).toBe(0);
+  } else {
+    if ("error" in selection) throw selection.error;
+    checkRouted(selection.input, "codex", "sol", host);
+    expect(lookups).toBe(1);
+  }
+
+  const routed = { ...profile, modelRouter: "openrouter", model: "a/model" };
+  const modelOnly = await compileSessionCreateInput(routed, acceptsAlias, { programmatic: true, model: "sol" });
+  checkRouted(modelOnly, "codex", "sol", host);
+  const routerOnly = await compileSessionCreateInput(routed, deps, { programmatic: true, modelRouter: "openrouter" });
+  checkRouted(routerOnly, "codex", "a/model", host);
+  const native = await compileSessionCreateInput(routed, deps, { programmatic: true, modelRouter: "", model: "sol" });
+  checkNative(native);
+  expect(creates).toBe(0);
 
   if (phase !== "seed") {
     const from = phase === "upgrade" ? "seed" : "upgrade";
@@ -136,12 +197,9 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
       effort: snapshot.effort ?? null, envVars: snapshot.envVars,
       network: { ...profile.network, allowHosts: ["reader.example.test"] },
     }, deps, { programmatic: true, snapshot });
-    expect(child.harness).toBe("codex");
-    expect(child.model).toBe("sol");
-    expect(child.modelRouter).toBeUndefined();
     expect(child.harnessEnv?.KEEP).toBe(from);
     expect(child.integrationPolicyJson === snapshot.integrationPolicyJson).toBe(true);
-    checkNative(child.harnessEnv);
+    checkNative(child);
     expect(creates).toBe(0);
   }
   if (phase === "rollback") {
@@ -149,24 +207,19 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
     return;
   }
 
-  const launch = async (harness: string, modelRouter: string, model: string, source = profile) => {
+  const launch = async (
+    harness: string,
+    choice: Pick<SessionCompileOpts, "modelRouter" | "model">,
+    source = profile,
+  ) => {
     const input = await compileSessionCreateInput(source, deps, {
-      programmatic: true, harness, modelRouter, model, extraHarnessEnv,
+      programmatic: true, harness, ...choice, extraHarnessEnv,
     });
-    expect(input.harness).toBe(harness);
-    expect(input.model).toBe(model);
-    expect(input.oauthCredential).toBeUndefined();
     expect(input.harnessEnv?.KEEP).toBe(phase);
-    if (modelRouter) {
-      const env = input.harnessEnv;
-      expect(env?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe("https://" + host + (harness === "claude" ? "/api" : "/api/v1"));
-      expect(env?.ENGRAM_MODEL_ROUTER_ID).toBe("openrouter");
-      expect(env?.ENGRAM_MODEL_ROUTER_MODEL).toBe("a/model");
-      expect(env?.ENGRAM_MODEL_ROUTER_PROTOCOL).toBe(harness === "claude" ? "anthropic_messages" : "openai_responses");
-      expect(env?.ENGRAM_MODEL_ROUTER_PRICING).toBeUndefined();
-      expect(env?.ENGRAM_MODEL_ROUTER_API_KEY === undefined).toBe(true);
+    if (choice.modelRouter !== "") {
+      checkRouted(input, harness, "a/model", host);
     } else {
-      checkNative(input.harnessEnv);
+      checkNative(input);
       const snapshot = buildLaunchPolicy(source, input);
       expect(snapshot.integrationPolicyJson === input.integrationPolicyJson).toBe(true);
       await writeFile(join(snapshots, phase + ".json"), JSON.stringify(snapshot), { flag: "wx" });
@@ -177,14 +230,15 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
   };
 
   const created = [
-    await launch("claude", "openrouter", "a/model"),
-    await launch("codex", "openrouter", "a/model"),
-    await launch("codex", "", "sol"),
+    await launch("claude", { model: "a/model" }, { ...profile, modelRouter: "openrouter" }),
+    await launch("codex", { modelRouter: "openrouter" }, routed),
+    await launch("codex", { modelRouter: "", model: "sol" }),
   ];
   expect(new Set([...ids, ...created]).size).toBe(ids.length + 3);
+  const explicit = { modelRouter: "openrouter", model: "a/model" };
   // Await the RPCs before matching errors. Bun can stall on pending HTTP/2 reads inside a matcher.
   if (phase === "upgrade") {
-    const conflict = await launch("codex", "openrouter", "a/model", {
+    const conflict = await launch("codex", explicit, {
       ...profile,
       secrets: [{
         ref: "openrouter.api_key", envVar: "ENGRAM_MODEL_ROUTER_API_KEY",
@@ -197,11 +251,11 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
     });
   }
   row.enabled = false;
-  const denied = await launch("codex", "openrouter", "a/model").then(() => null, (error: unknown) => error);
+  const denied = await launch("codex", explicit).then(() => null, (error: unknown) => error);
   expect(denied).toMatchObject({ code: Code.PermissionDenied });
   row.enabled = true;
   row.available = false;
-  const unavailable = await launch("claude", "openrouter", "a/model").then(() => null, (error: unknown) => error);
+  const unavailable = await launch("claude", explicit).then(() => null, (error: unknown) => error);
   expect(unavailable).toMatchObject({ code: Code.FailedPrecondition });
   expect(creates).toBe(3);
   await Bun.write(result, JSON.stringify({ phase, ids: created }));

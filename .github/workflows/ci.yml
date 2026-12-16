@@ -607,7 +607,10 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           driver=orchestrator/src/__tests__/router-session-writer.test.ts
           (cd orchestrator && bun install --frozen-lockfile)
-          for base in 38c0b98bf70b53dd1a7db60b19ca6603e16b36f8 b23f2fcf969bfb1dcfc932c185d9b4040bf32802; do
+          for base in \
+            38c0b98bf70b53dd1a7db60b19ca6603e16b36f8 \
+            b23f2fcf969bfb1dcfc932c185d9b4040bf32802 \
+            dc3670a918061cce5ef2b772a77cd4ca9319230f; do
             echo "Checking saved sessions from $base"
             if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
               git fetch --no-tags --depth=1 origin "$base"
