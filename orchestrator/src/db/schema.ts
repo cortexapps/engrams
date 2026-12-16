@@ -155,7 +155,7 @@ export const taskSession = pgTable(
       .notNull()
       .references(() => task.id, { onDelete: "cascade" }),
     sessionId: text("session_id").notNull(), // control-plane session id
-    role: text("role"), // nullable until multi-session types exist
+    role: text("role"),
     // ADR 0053: which profile started this session. Real intra-DB FK (§2).
     // Nullable for pre-feature / out-of-band sessions. Profiles are only ever
     // soft-deleted, so the target always exists; ON DELETE is moot.
@@ -183,6 +183,7 @@ export const taskSession = pgTable(
     // `engrams_profile_snapshot` OIDC claim, so Google-side audit logs join
     // back to THIS row. Null means a pre-hash row.
     integrationSnapshotHash: text("integration_snapshot_hash"),
+    sessionRoute: jsonb("session_route"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [
