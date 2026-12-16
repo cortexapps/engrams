@@ -938,6 +938,12 @@ jobs:
           export ROUTER_BASE_REV=2514146e5544711de3c9cc979727faefaa7e47a6
           git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
           ROUTER_INVENTORY_ROLLOUT=1 bun run src/__tests__/router-rollout-runner.ts
+      - name: Test session route upgrade and rollback
+        run: |
+          set -euo pipefail
+          export SESSION_ROUTE_BASE_REV=39b548702723f75e82805374db14ab8be9fb1e5b
+          git cat-file -e "$SESSION_ROUTE_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$SESSION_ROUTE_BASE_REV"
+          bun run src/__tests__/session-route-rollout.ts
       - name: Test OpenRouter upgrade and rollback
         run: |
           export ROUTER_BASE_REV=14b076fa10b3394222d16903150d85bb75c494e4
