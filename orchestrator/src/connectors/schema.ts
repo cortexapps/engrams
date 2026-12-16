@@ -1,5 +1,6 @@
 import { type McpBindingSnapshot } from "../db/schema.ts";
 import { type FederatedSpec } from "../integrations/federated-exchange.ts";
+import type { IntegrationPolicyJson } from "./compiled-policy.ts";
 import { connectorExtension, type ExtensionGrant } from "./extensions.ts";
 import {
   checkFederatedTemplates,
@@ -582,137 +583,17 @@ export type FederatedConnector = Connector & { credential: FederatedCredential }
 // Compiled policy (the wire artifact — mirrors engram_core::types::IntegrationPolicy)
 // ---------------------------------------------------------------------------
 
-/** One Plane-B injection, snake_case to match the Rust serde shape. */
-/** Externally-tagged to match the Rust serde shape — the enum also crosses
- * the coord ↔ host bincode wire, which cannot decode a `kind`-tagged form. */
-/** The brokered-source union, snake_case + externally tagged to match the Rust
- * serde shape (`CredentialMintSource`, wire v24). */
-export type CredentialMintSourceJson =
-  | { oauth_binding: { revision: string; provider: string; endpoint: string } }
-  | {
-      connection: {
-        connection_id: string;
-        provider: string;
-      };
-    }
-  | {
-      /** ADR 0106 addendum: a connector OAuth token resolved from the sealed
-       * credential store (subject = the connection id), refreshed there. */
-      oauth_connector: {
-        connection_id: string;
-        provider: string;
-      };
-    }
-  | {
-      /** ADR 0115: a USER-scoped connector credential (OAuth or static token)
-       * resolved from the sealed store; the launching user's id is stamped at
-       * compile time and the coordinator stays principal-agnostic (wire v28).
-       * `connection_id` rides for future per-connection user credentials. */
-      oauth_user: {
-        user_id: string;
-        connection_id: string;
-        provider: string;
-      };
-    }
-  | {
-      /** A token the orchestrator's connection broker gets in exchange for a
-       * signed assertion (wire v39). The entry keeps its header template. */
-      federated: {
-        connection_id: string;
-        provider: string;
-      };
-    };
-
-export interface IntegrationInjectJson {
-  mcp_tool?: string;
-  hosts: string[];
-  header_name: string;
-  header_template: string;
-  /** Static-secret source (inject connectors). Empty for a mint entry. */
-  secret_ref: string;
-  /** Host-side mint authority. `null` means a static `secret_ref` inject. */
-  mint_source: CredentialMintSourceJson | null;
-  methods: string[];
-  path_globs: string[];
-  /** ADR 0059: GraphQL operation type for body-parsed gating ("query" |
-   * "mutation" | "subscription"); empty = a REST inject. Paired with `graphql_field`. */
-  graphql_operation: string;
-  /** ADR 0059: GraphQL top-level field this inject authorizes; empty = REST. */
-  graphql_field: string;
-}
-/** One response-observation spec, snake_case to match the Rust serde shape. */
-export interface IntegrationObserveJson {
-  mcp_tool?: string;
-  success_no_mcp_error?: boolean;
-  hosts: string[];
-  methods: string[];
-  path_globs: string[];
-  provider: string;
-  asset_kind: string;
-  surface: string;
-  success_status_class: string | null;
-  /** ADR 0059: GraphQL success rule — emit only when the response has no
-   * top-level `errors` (plus HTTP 2xx). Takes precedence over `success_status_class`. */
-  success_no_graphql_errors: boolean;
-  /** ADR 0059: GraphQL operation type for body-parsed firing; empty = a REST observe. */
-  graphql_operation: string;
-  /** ADR 0059: GraphQL top-level field this observe fires on; empty = REST. */
-  graphql_field: string;
-  /** `[field, extractorPath]` pairs (serde `Vec<(String, String)>`). Paths may
-   * read the response (`$.resp.*`) or the GraphQL request variables (`$.vars.*`). */
-  data: [string, string][];
-  fetchable: string | null;
-  /** URL-derived fallback fields (serde `Option<ObserveUrlFallback>`) — see
-   * {@link AssetUrlFallback}. */
-  url_fallback: { pattern: string; fields: [string, string][] } | null;
-}
-/** ADR 0057: the profile's egress network allow-list (snake_case wire shape). */
-export interface IntegrationNetworkJson {
-  default: "deny" | "allow";
-  allow_hosts: string[];
-  allow_host_patterns: string[];
-}
-/** ADR 0057: one profile-defined secret (snake_case wire shape). Value-free. */
-export interface IntegrationSecretJson {
-  secret_ref: string;
-  env_var: string;
-  mode: "literal" | "broker";
-  allow_hosts: string[];
-  allow_host_patterns: string[];
-}
-export type IntegrationGateJson = Pick<
+export type {
+  CredentialMintSourceJson,
+  IntegrationGateJson,
   IntegrationInjectJson,
-  "hosts" | "methods" | "path_globs" | "graphql_operation" | "graphql_field" | "mcp_tool"
->;
-export interface IntegrationPolicyJson {
-  gates?: IntegrationGateJson[];
-  mcp_injects?: IntegrationInjectJson[];
-  injects: IntegrationInjectJson[];
-  observes: IntegrationObserveJson[];
-  // ADR 0057: the policy is now the full session policy — it also carries the
-  // profile's network + secrets (the coordinator sources the egress policy from
-  // these). Mirrors engram_core::types::IntegrationPolicy.
-  network: IntegrationNetworkJson;
-  secrets: IntegrationSecretJson[];
-  /** Compatibility services mounted on the session-scoped guest gateway. */
-  guest_services: GuestService[];
-  /** Host-side byte-stream tunnels. These can contain authority, never tokens. */
-  tunnels: SessionTunnelJson[];
-}
-
-export interface SessionTunnelJson {
-  /** Stable session-local policy name, not a destination. */
-  id: string;
-  /** Registered host connector kind. */
-  connector: string;
-  /** Connector-owned JSON that the host validates strictly. */
-  config_json: string;
-  /** Optional broker authority for connectors that need a short-lived credential. */
-  mint_source: CredentialMintSourceJson | null;
-}
-
-/** Registered host compatibility-service kind. */
-export type GuestService = string;
+  IntegrationObserveJson,
+  IntegrationNetworkJson,
+  IntegrationSecretJson,
+  GuestService,
+  SessionTunnelJson,
+  IntegrationPolicyJson,
+} from "./compiled-policy.ts";
 
 /** Profile-side inputs compiled into the policy's network + secrets (ADR 0057). */
 export interface SessionPolicyInputs {
