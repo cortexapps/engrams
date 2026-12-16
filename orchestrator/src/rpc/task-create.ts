@@ -376,9 +376,7 @@ export async function compileSessionCreateInput(
     opts.taskType,
   );
   if (toolManifest.length > 0) harness.ENGRAM_TOOLS = JSON.stringify(toolManifest);
-  if (!opts.dropProfileSecretsAndEnv) {
-    for (const [k, v] of Object.entries(profile.envVars)) harness[k] = v;
-  }
+  for (const [k, v] of Object.entries(profile.envVars)) harness[k] = v;
   // Native credential names are principal-authoritative, so erase anything
   // carried by user tokens, CLI dummy env, or profile env before descriptor
   // options run. A model may deliberately restore org_env as "" to disable the
@@ -630,15 +628,28 @@ export function buildLaunchPolicy(
   };
 }
 
+/** Apply worker limits before compiling the session and building its launch policy. */
+export function effectiveSessionProfile(
+  profile: ProfileRow,
+  limits: Pick<CreateSessionForExistingTaskParams, "networkOverride" | "dropProfileSecretsAndEnv">,
+): ProfileRow {
+  return {
+    ...profile,
+    network: limits.networkOverride ?? profile.network,
+    ...(limits.dropProfileSecretsAndEnv ? { secrets: [], envVars: {} } : {}),
+  };
+}
+
 /** Attach a worker session to an existing task. Listener registration is optional. */
 export async function createSessionForExistingTask(
   deps: CreateSessionForExistingTaskDeps,
   params: CreateSessionForExistingTaskParams,
 ): Promise<{ sessionId: string }> {
-  const profile = await deps.profiles.getActive(params.profileId);
-  if (!profile) {
+  const activeProfile = await deps.profiles.getActive(params.profileId);
+  if (!activeProfile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
   }
+  const profile = effectiveSessionProfile(activeProfile, params);
   const integrationPrincipalId = params.ownerUserId ?? params.integrationPrincipalId;
 
   let owner: { name: string; email: string } | undefined;
@@ -711,10 +722,6 @@ export async function createSessionForExistingTask(
       ...(params.capabilityOverride !== undefined
         ? { capabilityOverride: params.capabilityOverride }
         : {}),
-      ...(params.networkOverride !== undefined ? { networkOverride: params.networkOverride } : {}),
-      ...(params.dropProfileSecretsAndEnv !== undefined
-        ? { dropProfileSecretsAndEnv: params.dropProfileSecretsAndEnv }
-        : {}),
       ...(params.appendSystemPrompt
         ? { extraHarnessEnv: { ENGRAM_APPEND_SYSTEM_PROMPT: params.appendSystemPrompt } }
         : {}),
@@ -727,10 +734,7 @@ export async function createSessionForExistingTask(
   const sessionId = deps.newSessionId?.() ?? crypto.randomUUID();
   sessionInput.requestedSessionId = sessionId;
   await deps.db.transaction(async (tx) => {
-    // The task pre-exists here (automation/review paths), so it never got a
-    // launch-policy snapshot at task create. Stamp one from THIS session's
-    // compile if none exists yet — that is what lets an automation-owned
-    // session spawn children (the child inherits the frozen policy).
+    // The first worker sets the task's launch policy for child sessions.
     await tx
       .update(taskTable)
       .set({ launchPolicy: buildLaunchPolicy(profile, sessionInput) })
