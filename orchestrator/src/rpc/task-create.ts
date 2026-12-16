@@ -13,6 +13,7 @@ import { makeUserIdentityStore, type UserIdentityStore } from "../db/users.ts";
 import {
   checkWorkerSecrets,
   workerEffort,
+  workerFields,
   workerSession,
   type ChildOverrides,
   type Worker,
@@ -330,9 +331,6 @@ async function compileSession(
     deps,
   );
   const { modelId } = binding;
-  // A new harness cannot fill a saved null with its default model.
-  if (worker && opts.model === undefined && modelId !== profile.model)
-    throw savedRouteUnavailable();
   const modelOption = router ? undefined : descriptor.models.find((m) => m.id === modelId);
   const effortId = worker
     ? workerEffort(profile.effort, opts.effort, descriptor.effort, router?.supportsEffort ?? true)
@@ -361,14 +359,19 @@ async function compileSession(
   const userEnv = descriptor.auth?.userEnv;
   const userOauth = descriptor.auth?.userOauth;
   const orgEnv = descriptor.auth?.orgEnv;
-  // Check the worker's grants before retrieving login credentials.
-  if (worker) checkWorkerSecrets(worker, userEnv, orgEnv);
+  const nativeHuman = isHuman && !router;
+  // A native model can set org_env to an empty string to disable the credential.
+  const orgLogin =
+    !isHuman && !router && orgEnv && !Object.hasOwn(modelOption?.env ?? {}, orgEnv)
+      ? orgEnv
+      : undefined;
+  if (worker) checkWorkerSecrets(worker, descriptor.auth, nativeHuman ? userEnv : orgLogin);
   const projection = worker
     ? { integrations: await restoreWorkerIntegrations(worker, deps) }
     : { profile: source.profile };
   let humanUserToken: string | undefined;
   let oauthCredential: SessionCreateInput["oauthCredential"];
-  if (isHuman && !router) {
+  if (nativeHuman) {
     if (userEnv) {
       checkCredentialDestination(userEnv);
       const userToken = await deps.resolveUserToken(userEnv);
@@ -402,7 +405,9 @@ async function compileSession(
     // The profile toggle additionally carries the user's OTHER saved tokens
     // (credentials for other harnesses / tools) into the sandbox.
     if (profile.includeUserTokens) {
-      for (const [k, v] of Object.entries(await deps.resolveAllUserTokens())) harness[k] = v;
+      for (const [name, token] of Object.entries(await deps.resolveAllUserTokens())) {
+        if (!worker || !workerFields.has(name)) harness[name] = token;
+      }
     }
   }
   const integrations =
@@ -466,8 +471,7 @@ async function compileSession(
   else delete harness.ENGRAM_BROWSER_VIEW_ENABLED;
 
   // Only the principal can supply the native user credential.
-  if (isHuman && !router && userEnv && humanUserToken !== undefined)
-    harness[userEnv] = humanUserToken;
+  if (userEnv && humanUserToken !== undefined) harness[userEnv] = humanUserToken;
   // A saved environment cannot publish hidden tools or restore human interaction.
   if (worker) {
     if (tools) harness.ENGRAM_TOOLS = tools;
@@ -484,12 +488,11 @@ async function compileSession(
     for (const secret of policy.secrets) checkCredentialDestination(secret.env_var);
     if (router) {
       policy.secrets.push(router.grant);
-    } else if (!isHuman && orgEnv && !Object.hasOwn(modelOption?.env ?? {}, orgEnv)) {
-      // A native model can set org_env to an empty string to disable the credential.
-      checkCredentialDestination(orgEnv);
+    } else if (orgLogin) {
+      checkCredentialDestination(orgLogin);
       policy.secrets.push({
-        secret_ref: orgEnv,
-        env_var: orgEnv,
+        secret_ref: orgLogin,
+        env_var: orgLogin,
         mode: "literal",
         allow_hosts: [],
         allow_host_patterns: [],

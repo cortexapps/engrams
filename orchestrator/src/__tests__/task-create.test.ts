@@ -2429,9 +2429,29 @@ describe("session route fields", () => {
         },
       );
 
-      test("a saved secret cannot replace the selected harness login", async () => {
+      const workerFields = [
+        "ENGRAM_USER_NAME",
+        "ENGRAM_USER_EMAIL",
+        "ENGRAM_TOOLS",
+        "ENGRAM_MCP_SERVERS",
+        "ENGRAM_APPEND_SYSTEM_PROMPT",
+        "ENGRAM_BROWSER_VIEW_ENABLED",
+      ];
+
+      test("other saved tokens cannot enter the worker's configuration", async () => {
+        const saved = await worker(native, "human");
         const config = childDeps();
-        for (const env_var of [USER_ENV, ORG_ENV]) {
+        const tokens = Object.fromEntries(workerFields.map((name) => [name, "other-token"]));
+        config.resolveAllUserTokens.mockResolvedValue({ ...tokens, EXTRA: "allowed" });
+        const { input } = await compileWorkerChild(saved, config, {});
+        expect(input.harnessEnv?.EXTRA).toBe("allowed");
+        expect(input.harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toBe(BASE_SYSTEM_PROMPT);
+        expect(JSON.stringify(input.harnessEnv)).not.toContain("other-token");
+      });
+
+      test("a saved secret cannot replace a login or a worker field", async () => {
+        const config = childDeps();
+        for (const env_var of [USER_ENV, ORG_ENV, ...workerFields]) {
           const saved = await worker(native, "human", {
             secrets: [
               {
@@ -2446,6 +2466,60 @@ describe("session route fields", () => {
           await expect(compileWorkerChild(saved, config, {})).rejects.toMatchObject(mismatch);
         }
         expect(config.resolveUserToken).not.toHaveBeenCalled();
+      });
+
+      async function childCatalog(config: SessionCompileDeps) {
+        const catalog = await config.harnessCatalog.listHarnesses({});
+        config.harnessCatalog.listHarnesses = async () => catalog;
+        return catalog.harnesses;
+      }
+
+      test.each(["human", "programmatic"] as const)(
+        "an active %s login cannot target a worker field",
+        async (audience) => {
+          const saved = await worker(
+            { ...native, policyRevision: `session:v1:${audience}` },
+            audience,
+          );
+          const config = childDeps();
+          const [claude] = await childCatalog(config);
+          const auth = claude!.descriptor!.auth!;
+          for (const name of workerFields) {
+            if (audience === "human") auth.userEnv = name;
+            else auth.orgEnv = name;
+            await expect(compileWorkerChild(saved, config, {})).rejects.toMatchObject(mismatch);
+          }
+          expect(config.resolveUserToken).not.toHaveBeenCalled();
+          expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+          expect(config.listUserConnectorCredentials).not.toHaveBeenCalled();
+        },
+      );
+
+      test("a disabled or unused login does not block a worker", async () => {
+        const config = childDeps();
+        const [claude] = await childCatalog(config);
+        const descriptor = claude!.descriptor!;
+        descriptor.auth = { userEnv: "ENGRAM_USER_EMAIL", orgEnv: "ENGRAM_TOOLS" };
+        descriptor.models[0]!.env.ENGRAM_TOOLS = "";
+        const saved = await worker(
+          { ...native, policyRevision: "session:v1:programmatic" },
+          "programmatic",
+        );
+        const child = await compileWorkerChild(saved, config, {});
+        expect(JSON.parse(child.input.integrationPolicyJson!).secrets).toEqual([]);
+        expect(JSON.parse(child.input.harnessEnv!.ENGRAM_TOOLS)).toEqual([
+          expect.objectContaining({ name: "read" }),
+        ]);
+
+        const remote = await worker({ ...routed, policyRevision: "session:v1:human" }, "human");
+        const other = await compileWorkerChild(remote, config, { harness: "claude" });
+        expect(JSON.parse(other.input.integrationPolicyJson!).secrets).toEqual([broker]);
+        expect(config.resolveUserToken).not.toHaveBeenCalled();
+        expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+
+        descriptor.auth.userEnv = "ENGRAM_CUSTOM_TOKEN";
+        const human = await compileWorkerChild(await worker(native, "human"), config, {});
+        expect(human.input.harnessEnv?.ENGRAM_CUSTOM_TOKEN).toBe("current");
       });
 
       test("a second worker keeps the same routed model across compatible harnesses", async () => {
@@ -2566,6 +2640,27 @@ describe("session route fields", () => {
         ).rejects.toMatchObject({ code: Code.FailedPrecondition });
         const removed = await worker(native, "human", { effort: "low" });
         await expect(compileWorkerChild(removed, config, {})).rejects.toMatchObject(mismatch);
+        expect(config.resolveUserToken).not.toHaveBeenCalled();
+      });
+
+      test("a different native harness requires an explicit model even for a shared alias", async () => {
+        const saved = await worker(native, "human");
+        const config = childDeps();
+        const [, codex] = await childCatalog(config);
+        codex!.descriptor!.models.push({ id: "opus", default: true, env: {} });
+        await expect(compileWorkerChild(saved, config, { harness: "codex" })).rejects.toMatchObject(
+          mismatch,
+        );
+        expect(config.hasOAuthCredential).not.toHaveBeenCalled();
+        expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+
+        const child = await compileWorkerChild(saved, config, { harness: "codex", model: "opus" });
+        expect(child.route).toEqual({ ...native, harness: "codex" });
+        expect(child.input.oauthCredential).toEqual({ subject, provider: "openai-codex" });
+        expect(JSON.parse(child.input.integrationPolicyJson!).network.allow_hosts).toEqual([
+          "worker.example.test",
+          "api.openai.com",
+        ]);
         expect(config.resolveUserToken).not.toHaveBeenCalled();
       });
 

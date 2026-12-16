@@ -4,7 +4,11 @@ import { z } from "zod";
 import type { readWorkerLaunch } from "../db/session-routes.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import { savedRouteUnavailable } from "../model-routers/session.ts";
-import type { SessionCompileDeps, SessionCompileOpts } from "./task-create.ts";
+import type {
+  HarnessDescriptorView,
+  SessionCompileDeps,
+  SessionCompileOpts,
+} from "./task-create.ts";
 
 export type Worker = NonNullable<Awaited<ReturnType<typeof readWorkerLaunch>>>;
 export type ChildOverrides = Pick<SessionCompileOpts, "harness" | "model" | "effort" | "owner">;
@@ -33,8 +37,10 @@ export function workerSession(
   const parsed = childOverrides.safeParse(overrides);
   if (!parsed.success) throw savedRouteUnavailable();
   const { harness, model, effort, owner } = parsed.data;
-  const inherited =
-    (harness ?? route.harness) === route.harness && (model ?? route.modelId) === route.modelId;
+  const sameHarness = (harness ?? route.harness) === route.harness;
+  // Each native harness owns its model aliases. A router owns them across harnesses.
+  if (route.kind === "native" && !sameHarness && model === undefined) throw savedRouteUnavailable();
+  const inherited = sameHarness && (model ?? route.modelId) === route.modelId;
   return {
     worker,
     profile: {
@@ -58,18 +64,25 @@ export function workerSession(
   };
 }
 
-/** Host-side secrets must not replace the child's login, identity or published tools. */
-export function checkWorkerSecrets(worker: Worker, userEnv?: string, orgEnv?: string) {
-  const reserved = new Set([
-    userEnv,
-    orgEnv,
-    "ENGRAM_USER_NAME",
-    "ENGRAM_USER_EMAIL",
-    "ENGRAM_TOOLS",
-    "ENGRAM_MCP_SERVERS",
-  ]);
-  if (worker.launch.policy.secrets.some(({ env_var }) => reserved.has(env_var))) {
-    throw savedRouteUnavailable();
+export const workerFields: ReadonlySet<string> = new Set([
+  "ENGRAM_USER_NAME",
+  "ENGRAM_USER_EMAIL",
+  "ENGRAM_TOOLS",
+  "ENGRAM_MCP_SERVERS",
+  "ENGRAM_APPEND_SYSTEM_PROMPT",
+  "ENGRAM_BROWSER_VIEW_ENABLED",
+]);
+
+/** A saved secret cannot enable an inactive login or replace an active one. */
+export function checkWorkerSecrets(
+  worker: Worker,
+  auth: HarnessDescriptorView["auth"],
+  activeLogin: string | undefined,
+) {
+  if (activeLogin && workerFields.has(activeLogin)) throw savedRouteUnavailable();
+  for (const { env_var } of worker.launch.policy.secrets) {
+    if (workerFields.has(env_var) || env_var === auth?.userEnv || env_var === auth?.orgEnv)
+      throw savedRouteUnavailable();
   }
 }
 
