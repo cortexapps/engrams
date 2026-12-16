@@ -22,6 +22,7 @@ use engram_sim::{ManualClock, SimEntropy};
 use std::{
     collections::BTreeSet,
     net::Ipv4Addr,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -50,6 +51,7 @@ struct Receipt {
 async fn writer(
     state: &SharedState,
     dir: &Path,
+    snapshots: &Path,
     phase: &str,
     host: &str,
     saved: &[SessionId],
@@ -71,6 +73,7 @@ async fn writer(
         .env("ROUTER_SESSION_PHASE", phase)
         .env("ROUTER_SESSION_HOST", host)
         .env("ROUTER_SESSION_RESULT", &result)
+        .env("ROUTER_SESSION_SNAPSHOTS", snapshots)
         .args(["test", "--no-env-file", DRIVER]);
     if !saved.is_empty() {
         child.env(
@@ -158,15 +161,19 @@ async fn router_session_upgrade_and_rollback() {
         native: "test-native-next",
         router: Some("test-router-next"),
     };
+    let snapshots = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let first = restart(original);
     seed_fleet(&first).await;
-    let seed = writer(&first, &base, "seed", US, &[]).await;
+    let seed = writer(&first, &base, snapshots.path(), "seed", US, &[]).await;
     check(&first, &seed, US, original).await;
     drop(first);
 
     let next = restart(rotated);
     check(&next, &seed, US, rotated).await;
-    let upgraded = writer(&next, &candidate, "upgrade", EU, &seed).await;
+    let upgraded = writer(&next, &candidate, snapshots.path(), "upgrade", EU, &seed).await;
     check(&next, &upgraded, EU, rotated).await;
     drop(next);
 
@@ -194,7 +201,7 @@ async fn router_session_upgrade_and_rollback() {
 
     let rollback = restart(rotated);
     let all = [seed.as_slice(), upgraded.as_slice()].concat();
-    writer(&rollback, &base, "rollback", US, &all).await;
+    writer(&rollback, &base, snapshots.path(), "rollback", US, &all).await;
     check(&rollback, &seed, US, rotated).await;
     check(&rollback, &upgraded, EU, rotated).await;
 }
@@ -347,6 +354,7 @@ async fn check(state: &SharedState, ids: &[SessionId], host: &str, keys: Keys) {
         assert_eq!(env["ENGRAM_SESSION_ID"], id.to_string());
         let descriptor = builtin(name).unwrap().descriptor().unwrap();
         let mut network = if let Some((protocol, path)) = route {
+            assert!(!env.contains_key("ENGRAM_MODEL_ROUTER_PRICING"));
             assert_eq!(env["ENGRAM_MODEL_ROUTER_ID"], "openrouter");
             assert_eq!(env["ENGRAM_MODEL_ROUTER_MODEL"], "a/model");
             assert_eq!(env["ENGRAM_MODEL_ROUTER_PROTOCOL"], protocol);

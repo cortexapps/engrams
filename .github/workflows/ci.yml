@@ -603,22 +603,25 @@ jobs:
       - name: Check saved sessions across orchestrator upgrade and rollback
         run: |
           set -euo pipefail
-          base=38c0b98bf70b53dd1a7db60b19ca6603e16b36f8
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$base"
-          fi
-          git archive "$base" orchestrator crates/engram-egress-proxy/policy/google-credential-denylist.json |
-            tar -x -C "$tmp"
           driver=orchestrator/src/__tests__/router-session-writer.test.ts
-          cp "$driver" "$tmp/$driver"
-          (cd "$tmp/orchestrator" && bun install --frozen-lockfile)
           (cd orchestrator && bun install --frozen-lockfile)
-          ENGRAM_TEST_ROUTER_BASE="$tmp/orchestrator" \
-          ENGRAM_TEST_ROUTER_CANDIDATE="$PWD/orchestrator" \
-            cargo nextest run -p engram-coordinator --lib --run-ignored ignored-only \
-              --no-tests fail router_session_upgrade_and_rollback
+          for base in 38c0b98bf70b53dd1a7db60b19ca6603e16b36f8 b23f2fcf969bfb1dcfc932c185d9b4040bf32802; do
+            echo "Checking saved sessions from $base"
+            if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$base"
+            fi
+            mkdir "$tmp/$base"
+            git archive "$base" orchestrator crates/engram-egress-proxy/policy/google-credential-denylist.json |
+              tar -x -C "$tmp/$base"
+            cp "$driver" "$tmp/$base/$driver"
+            (cd "$tmp/$base/orchestrator" && bun install --frozen-lockfile)
+            ENGRAM_TEST_ROUTER_BASE="$tmp/$base/orchestrator" \
+            ENGRAM_TEST_ROUTER_CANDIDATE="$PWD/orchestrator" \
+              cargo nextest run -p engram-coordinator --lib --run-ignored ignored-only \
+                --no-tests fail router_session_upgrade_and_rollback
+          done
 
       # ADR 0098 D4: the SimMetadataStore conformance suite's live-PG
       # half. Every scenario runs against BOTH the in-memory sim store
