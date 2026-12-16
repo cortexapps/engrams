@@ -111,7 +111,7 @@ jobs:
     needs: [plan, build]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment: release
     permissions:
       packages: read
@@ -122,14 +122,16 @@ jobs:
       DRY_RUN: ${{ inputs.dry_run || 'false' }}
       REPO: ${{ github.repository }}
       SHA: ${{ github.sha }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # The release planner checks the dependency graph against each image build.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
 
       - uses: actions/download-artifact@v8
         with:
@@ -150,11 +152,23 @@ jobs:
             exit 1
           fi
 
-      - name: Package the charts with verified image tags
+      - name: Wait for matching image builds
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/release-plan.py --images-only \
-            --repo "$REPO" --sha "$SHA" --out cli/images.tsv
+          for attempt in {1..6}; do
+            rc=0
+            python3 .github/scripts/release-plan.py --images-only \
+              --repo "$REPO" --sha "$SHA" --out cli/images.tsv || rc=$?
+            if (( rc == 0 )); then break; fi
+            if (( rc != 75 || attempt == 6 )); then exit "$rc"; fi
+            sleep 60
+          done
+
+      - name: Package the charts with verified image digests
+        run: |
+          set -euo pipefail
           bash deploy/helm/package-nightly.sh "$VERSION" cli/images.tsv cli
           cd cli
           sha256sum engrams-* engram-*.tgz images.tsv > SHA256SUMS
@@ -168,11 +182,13 @@ jobs:
             echo
             echo "Install it with \`ENGRAMS_CHANNEL=nightly\` on the installer, or \`brew install cortexapps/tap/engrams-nightly\`."
             echo
-            echo "Use both Helm packages together. They pin the builds in images.tsv. Remove image tag overrides before installation."
+            echo "Use both Helm packages together. They pin the digests in images.tsv. Use this tag for CRDs and deployment examples. Remove image tag overrides before installation."
           } > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create the GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
         if: ${{ env.DRY_RUN != 'true' }}
         run: |
           set -euo pipefail
@@ -187,5 +203,6 @@ jobs:
       - name: Update the Homebrew formula
         if: ${{ env.DRY_RUN != 'true' }}
         env:
+          GH_TOKEN: ${{ github.token }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: scripts/homebrew-tap.sh publish engrams-nightly "$VERSION"

@@ -196,10 +196,20 @@ images with no tag in your values.
 
 For a nightly test, download both `.tgz` charts, `images.tsv`, and
 `SHA256SUMS` from the same [prerelease](https://github.com/cortexapps/engrams/releases).
-Verify the downloads with `sha256sum --check --ignore-missing SHA256SUMS`.
-Use the packages in place of the chart directories below. Remove image
-tag overrides from your values. The packages pin all six images to the
-builds in `images.tsv`. The source checkout retains the stable defaults.
+Set `version` to the RC number without the leading `v`. Verify all three
+downloads from the directory that contains the files.
+
+```sh
+for file in "engram-$version.tgz" "engram-host-fleet-$version.tgz" images.tsv; do
+  awk -v file="$file" '$2 == file' SHA256SUMS | sha256sum --check - || exit 1
+done
+```
+
+Check out `v$version` for the matching Terraform files, examples, and
+CRDs. Use the two packages in place of the chart directories for Helm.
+Remove image tag overrides from your values. Each row of `images.tsv`
+lists the image, build commit, and manifest digest. The packages pin
+these six images by digest. The source charts retain the stable defaults.
 
 Every push to `main` also publishes each image it rebuilds under the
 full commit SHA. For a manual test, set the six tags
