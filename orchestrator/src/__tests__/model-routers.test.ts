@@ -1,14 +1,19 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient, createRouterTransport } from "@connectrpc/connect";
 
+import { orgSecret } from "../control-plane/client.ts";
 import type { ModelRouterStore, RouterModelInput } from "../db/model-routers.ts";
-import { refreshRouterCatalog } from "../model-routers/catalog.ts";
+import { ModelRouterCatalogRefresher, refreshRouterCatalog } from "../model-routers/catalog.ts";
+import { isRouterConnected } from "../model-routers/connected.ts";
 import { parseOpenRouterCatalog } from "../model-routers/openrouter.ts";
+import { getModelRouterDefinition } from "../model-routers/registry.ts";
 import { registerModelRouters } from "../rpc/model-routers.ts";
 import {
   ModelRouterService,
   RouterModelAudience,
 } from "../gen/engram/app/v1/model_router_pb.ts";
+import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts";
 
 const response = (data: unknown, truncated = false) => ({
   status: 200,
@@ -48,6 +53,81 @@ function store() {
   };
   return { value, calls };
 }
+
+describe("OpenRouter readiness", () => {
+  const router = getModelRouterDefinition("openrouter");
+  if (!router) throw new Error("OpenRouter definition is missing");
+  const lookupError = new Error("Secret metadata unavailable");
+
+  test("checks exact names again on every call", async () => {
+    let names = ["openrouter.api_key.old"];
+    let reads = 0;
+    const client = {
+      listSecrets: async () => {
+        reads++;
+        return { secrets: names.map((name) => ({ name })) };
+      },
+    };
+
+    expect(await router.checkReadiness(client)).toBe(false);
+    names = ["openrouter.api_key"];
+    expect(await router.checkReadiness(client)).toBe(true);
+    names = [];
+    expect(await router.checkReadiness(client)).toBe(false);
+    expect(reads).toBe(3);
+    expect(await isRouterConnected("unknown", client)).toBe(false);
+    expect(reads).toBe(3);
+  });
+
+  test("separates lookup failure from a missing key", async () => {
+    const failing = {
+      listSecrets: async () => {
+        throw lookupError;
+      },
+    };
+
+    await expect(router.checkReadiness(failing)).rejects.toBe(lookupError);
+    expect(await isRouterConnected("openrouter", failing)).toBe(false);
+  });
+
+  test("scheduled refresh skips removal and failure then recovers", async () => {
+    const fake = store();
+    const fetchCounts: number[] = [];
+    let fetches = 0;
+    const refresher = new ModelRouterCatalogRefresher({
+      store: fake.value,
+      fetch: async () => {
+        fetches++;
+        return response({ data: [model("a/model")] });
+      },
+    });
+
+    const present = create(ListSecretsResponseSchema, { secrets: [{ name: "openrouter.api_key" }] });
+    const absent = create(ListSecretsResponseSchema, { secrets: [] });
+    const check = spyOn(router, "checkReadiness");
+    const listSecrets = spyOn(orgSecret, "listSecrets");
+    try {
+      listSecrets
+        .mockResolvedValue(absent)
+        .mockResolvedValueOnce(present)
+        .mockResolvedValueOnce(absent)
+        .mockRejectedValueOnce(lookupError)
+        .mockResolvedValueOnce(present);
+      for (let run = 0; run < 4; run++) {
+        await refresher.runOnce();
+        fetchCounts.push(fetches);
+      }
+
+      expect(fetchCounts).toEqual([1, 1, 1, 2]);
+      expect(check).toHaveBeenCalledTimes(4);
+      expect(fake.calls.replacements).toHaveLength(2);
+      expect(fake.calls.failures).toEqual([]);
+    } finally {
+      listSecrets.mockRestore();
+      check.mockRestore();
+    }
+  });
+});
 
 describe("OpenRouter model catalog", () => {
   test("keeps every text tool model and excludes batch or incompatible entries", () => {

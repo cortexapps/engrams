@@ -1,11 +1,16 @@
 export const ROUTER_PROTOCOLS = ["anthropic_messages", "openai_responses"] as const;
 export type RouterProtocol = (typeof ROUTER_PROTOCOLS)[number];
 
+export interface SecretNameClient {
+  listSecrets(req: Record<string, never>): Promise<{ secrets: Array<{ name: string }> }>;
+}
+
 export interface ModelRouterDefinition {
   id: string;
   label: string;
   description: string;
   credentialSecret: string;
+  checkReadiness(client: SecretNameClient): Promise<boolean>;
   protocols: Readonly<Record<RouterProtocol, { basePath: string }>>;
   defaultModel: string;
   catalog: {
@@ -20,6 +25,10 @@ const OPENROUTER: ModelRouterDefinition = {
   label: "OpenRouter",
   description: "Shared access to tool-capable models through OpenRouter.",
   credentialSecret: "openrouter.api_key",
+  async checkReadiness(client) {
+    const { secrets } = await client.listSecrets({});
+    return secrets.some((secret) => secret.name === this.credentialSecret);
+  },
   protocols: {
     anthropic_messages: { basePath: "/api" },
     openai_responses: { basePath: "/api/v1" },
