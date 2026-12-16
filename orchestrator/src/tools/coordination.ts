@@ -16,16 +16,15 @@ import { sessionStatusToTaskStatus } from "../control-plane/session-status.ts";
 import { getDb } from "../db/client.ts";
 import { makeConnectorStore } from "../db/connectors.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
-import { resolveSpawn, spawnParent, startChild } from "../db/spawn-session.ts";
+import {
+  recheckSpawn,
+  resolveSpawn,
+  spawnParent,
+  type CommittedSpawn,
+} from "../db/spawn-session.ts";
 import { makeUserSecretStore } from "../db/user-secrets.ts";
 import { makeUserIdentityStore } from "../db/users.ts";
-import {
-  coordinationOperation,
-  sessionListener as sessionListenerTable,
-  task,
-  taskSession,
-  type TaskLaunchPolicy,
-} from "../db/schema.ts";
+import { coordinationOperation, task, taskSession, type TaskLaunchPolicy } from "../db/schema.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import { integrationSnapshotHash, snapshotConnectionStore } from "../integrations/grants.ts";
 import { isServiceAccountEmail } from "../rpc/api-key.ts";
@@ -310,12 +309,14 @@ async function liveChild(sessionId: string) {
   }
 }
 
-async function createChild(input: SessionCreateInput, sessionId: string) {
+async function createChild(input: SessionCreateInput, spawn: CommittedSpawn) {
+  const { sessionId } = spawn.ids;
   let response;
   try {
     response = await sessions.createSession(input);
   } catch (error) {
     // A lost reply can hide a successful create.
+    if (await recheckSpawn(spawn)) return;
     await liveChild(sessionId).catch(() => {
       throw error;
     });
@@ -333,22 +334,20 @@ async function recompileWorker(worker: Worker) {
   return compileWorkerChild(worker, deps, { owner });
 }
 
-type Decision = Awaited<ReturnType<typeof resolveSpawn>>;
-
-async function resumeChild(
-  { ids, child }: Extract<Decision, { kind: "saved" }>,
-  creator: string | null,
-) {
+async function resumeChild(spawn: CommittedSpawn) {
+  const { ids, child, reservation } = spawn;
   try {
     await liveChild(ids.sessionId);
     return;
   } catch (error) {
     if (!(error instanceof ConnectError && error.code === Code.NotFound)) throw error;
   }
+  if (await recheckSpawn(spawn)) return;
   const { input } = child.worker
     ? await recompileWorker(child.worker)
-    : await compileLegacyInput(child.launchPolicy, creator, {});
-  await createChild({ ...input, requestedSessionId: ids.sessionId }, ids.sessionId);
+    : await compileLegacyInput(child.launchPolicy, reservation.parent.createdByUserId, {});
+  if (await recheckSpawn(spawn)) return;
+  await createChild({ ...input, requestedSessionId: ids.sessionId }, spawn);
 }
 
 async function spawnSession(ctx: ToolContext, args: SpawnArgs) {
@@ -359,19 +358,20 @@ async function spawnSession(ctx: ToolContext, args: SpawnArgs) {
     promptId: crypto.randomUUID(),
   });
   try {
-    let decision = await resolveSpawn(parent, operation, args.task_name);
+    const reservation = { parent, operation, localTaskName: args.task_name };
+    let decision = await resolveSpawn(reservation);
     if (decision.kind === "prepare") {
       const prepared = await prepareChild(parent, args, decision.ids);
-      decision = await resolveSpawn(parent, operation, args.task_name, prepared);
-      if (decision.kind === "created") await createChild(prepared.input, decision.ids.sessionId);
+      decision = await resolveSpawn(reservation, prepared);
+      if (decision.kind === "created") await createChild(prepared.input, decision);
     }
     if (decision.kind === "complete") return decision.result;
     if (decision.kind === "prepare") throw new Error("Child reservation was not committed");
-    if (decision.kind === "saved") await resumeChild(decision, parent.createdByUserId);
+    if (decision.kind === "saved") await resumeChild(decision);
 
-    const { taskId, sessionId, promptId } = decision.ids;
+    const { sessionId, promptId } = decision.ids;
     // The coordinator must know the session before the listener probes it.
-    await getDb().insert(sessionListenerTable).values({ sessionId }).onConflictDoNothing();
+    if (await recheckSpawn(decision, "listen")) return decision.result;
     if (args.file_paths?.length) {
       await sessions.copyFiles({
         sourceSessionId: ctx.sessionId,
@@ -379,7 +379,7 @@ async function spawnSession(ctx: ToolContext, args: SpawnArgs) {
         paths: args.file_paths,
       });
     }
-    await startChild(taskId, parent.id, ctx.sessionId);
+    if (await recheckSpawn(decision, "prompt")) return decision.result;
     await sessions.sendPrompt({ sessionId, text: args.message, promptId });
     await finish(ctx, "spawn_session", args.idempotency_key, decision.result);
     return decision.result;

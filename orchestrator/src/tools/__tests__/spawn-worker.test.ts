@@ -625,6 +625,77 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
     );
   });
 
+  test.each(["missing probe", "live probe", "authorization", "create"])(
+    "cancellation during %s stops the next external call",
+    async (stage) => {
+      async function cancel() {
+        const { taskId } = await reservation();
+        await getDb().update(task).set({ status: "cancelled" }).where(eq(task.id, taskId));
+      }
+      if (stage === "create") {
+        api.create.mockImplementationOnce(async ({ requestedSessionId }) => {
+          await cancel();
+          return create(CreateSessionResponseSchema, { sessionId: requestedSessionId });
+        });
+      } else {
+        api.create.mockRejectedValueOnce(failure);
+        await expect(spawn()).rejects.toThrow();
+        if (stage === "authorization") {
+          api.harness.mockImplementationOnce(async () => {
+            await cancel();
+            return catalog;
+          });
+        } else {
+          api.get.mockImplementationOnce(async ({ sessionId }) => {
+            await cancel();
+            if (stage === "missing probe") throw absent;
+            return live(sessionId!);
+          });
+        }
+      }
+      await expect(spawn()).rejects.toThrow();
+      expect(api.create).toHaveBeenCalledTimes(1);
+      expect(api.harness).toHaveBeenCalledTimes(stage === "authorization" ? 2 : 1);
+      expect(api.copy).not.toHaveBeenCalled();
+      expect(api.prompt).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each(["caller", "child", "reservation"])(
+    "a changed %s during copy prevents the prompt",
+    async (target) => {
+      const db = getDb();
+      await db.insert(task).values({ id: member, type: "chat" });
+      api.copy.mockImplementationOnce(async ({ sourceSessionId, targetSessionId }) => {
+        if (target === "reservation") {
+          await db.update(coordinationOperation).set({ promptId: crypto.randomUUID() }).where(key);
+        } else {
+          const id = target === "caller" ? sourceSessionId : targetSessionId;
+          await db
+            .update(taskSession)
+            .set({ taskId: member })
+            .where(eq(taskSession.sessionId, id!));
+        }
+        return create(CopyFilesResponseSchema);
+      });
+      await expect(spawn()).rejects.toThrow();
+      expect(api.copy).toHaveBeenCalledTimes(1);
+      expect(api.prompt).not.toHaveBeenCalled();
+    },
+  );
+
+  test("completion during copy prevents a second prompt", async () => {
+    api.copy.mockImplementationOnce(async () => {
+      const { sessionId } = await reservation();
+      api.get.mockResolvedValueOnce(live(sessionId));
+      await spawn();
+      return create(CopyFilesResponseSchema);
+    });
+    expect(await spawn()).toEqual((await reservation()).row.result);
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.prompt).toHaveBeenCalledTimes(1);
+  });
+
   test("cancellation during file copy cannot restart the child or send a prompt", async () => {
     api.copy.mockImplementationOnce(async () => {
       const { taskId } = await reservation();

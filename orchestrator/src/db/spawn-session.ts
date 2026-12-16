@@ -2,7 +2,7 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { Code, ConnectError } from "@connectrpc/connect";
-import { and, eq, ne, notInArray } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 
 import { config } from "../config.ts";
@@ -10,6 +10,7 @@ import { getDb } from "./client.ts";
 import {
   automationSession,
   coordinationOperation,
+  sessionListener,
   task,
   taskSession,
   type TaskLaunchPolicy,
@@ -37,7 +38,8 @@ export async function spawnParent(ctx: Caller, db = getDb()) {
     .from(taskSession)
     .innerJoin(task, eq(taskSession.taskId, task.id))
     .where(eq(taskSession.sessionId, ctx.sessionId))
-    .limit(2);
+    .limit(2)
+    .for("share");
   const parent = rows[0];
   if (!ctx.taskId || rows.length !== 1 || parent?.id !== ctx.taskId) {
     throw new Error("Cannot identify the task for this session");
@@ -97,30 +99,14 @@ interface Lineage {
 
 const terminalTasks = ["cancelled", "done", "failed"];
 
-/** Termination can finish while the coordinator copies the files. */
-export async function startChild(taskId: string, parentTaskId: string, spawningSessionId: string) {
-  const [active] = await getDb()
-    .update(task)
-    .set({ status: "working" })
-    .where(
-      and(
-        eq(task.id, taskId),
-        eq(task.parentTaskId, parentTaskId),
-        eq(task.spawningSessionId, spawningSessionId),
-        notInArray(task.status, terminalTasks),
-      ),
-    )
-    .returning({ id: task.id });
-  if (!active) invalid();
-}
-
 async function savedChild(tx: Transaction, taskId: string, sessionId: string, lineage: Lineage) {
-  const [child] = await tx.select().from(task).where(eq(task.id, taskId));
+  const [child] = await tx.select().from(task).where(eq(task.id, taskId)).for("update");
   const rows = await tx
     .select({ taskId: taskSession.taskId, role: taskSession.role })
     .from(taskSession)
     .where(eq(taskSession.sessionId, sessionId))
-    .limit(2);
+    .limit(2)
+    .for("share");
   if (!child && !rows.length) return null;
   if (
     !child ||
@@ -194,13 +180,13 @@ async function insertChild(
   }
 }
 
-/** The first pass checks for a committed child. Preparation runs outside the tree lock. */
-export async function resolveSpawn(
-  parent: Parent,
-  operation: Operation,
-  localTaskName: string,
-  prepared?: PreparedChild,
-) {
+interface Reservation {
+  parent: Parent;
+  operation: Operation;
+  localTaskName: string;
+}
+
+async function inspectSpawn(tx: Transaction, { parent, operation, localTaskName }: Reservation) {
   const lineage = {
     parentTaskId: parent.id,
     rootTaskId: parent.rootTaskId ?? parent.id,
@@ -210,39 +196,79 @@ export async function resolveSpawn(
       ? parent.canonicalTaskName + "/" + localTaskName
       : localTaskName,
   };
+  const [root] = await tx
+    .select({ id: task.id })
+    .from(task)
+    .where(eq(task.id, lineage.rootTaskId))
+    .for("update");
+  if (!root) invalid();
+  const caller = await spawnParent({ taskId: parent.id, sessionId: lineage.spawningSessionId }, tx);
+  if (!isDeepStrictEqual(caller, parent)) invalid();
+  const { taskId, sessionId, promptId, current } = await checkOperation(tx, operation);
+  const result = { session_id: sessionId, canonical_task_name: lineage.canonicalTaskName };
+  const child = await savedChild(tx, taskId, sessionId, lineage);
+  if (child && Boolean(child.worker) !== Boolean(parent.worker)) invalid();
+  if (current.status === "complete") {
+    // A historical legacy result can outlive the child rows.
+    if ((!child && parent.worker) || !isDeepStrictEqual(current.result, result)) invalid();
+    return { kind: "complete", result } as const;
+  }
+  if (current.status !== "reserved" && current.status !== "failed") invalid();
+  if (child && terminalTasks.includes(child.status)) invalid();
+  return {
+    kind: "reserved",
+    ids: { taskId, sessionId, promptId },
+    child,
+    lineage,
+    result,
+  } as const;
+}
+
+/** The first pass checks for a committed child. Preparation runs outside the tree lock. */
+export async function resolveSpawn(reservation: Reservation, prepared?: PreparedChild) {
   return getDb().transaction(async (tx) => {
-    const [root] = await tx
-      .select({ id: task.id })
-      .from(task)
-      .where(eq(task.id, lineage.rootTaskId))
-      .for("update");
-    if (!root) invalid();
-    const caller = await spawnParent(
-      { taskId: parent.id, sessionId: lineage.spawningSessionId },
-      tx,
-    );
-    if (!isDeepStrictEqual(caller, parent)) invalid();
-    const { taskId, sessionId, promptId, current } = await checkOperation(tx, operation);
-    const result = { session_id: sessionId, canonical_task_name: lineage.canonicalTaskName };
-    const child = await savedChild(tx, taskId, sessionId, lineage);
-    if (child && Boolean(child.worker) !== Boolean(parent.worker)) invalid();
-    if (current.status === "complete") {
-      // A historical legacy result can outlive the child rows.
-      if ((!child && parent.worker) || !isDeepStrictEqual(current.result, result)) invalid();
-      return { kind: "complete", result } as const;
-    }
-    if (current.status !== "reserved" && current.status !== "failed") invalid();
-    const ids = { taskId, sessionId, promptId };
-    if (child) {
-      if (terminalTasks.includes(child.status)) invalid();
-      return { kind: "saved", ids, child, result } as const;
-    }
+    const state = await inspectSpawn(tx, reservation);
+    if (state.kind === "complete") return state;
+    const { ids, child, lineage, result } = state;
+    if (child) return { kind: "saved", reservation, ids, child, result } as const;
     if (lineage.canonicalTaskName.split("/").length > config.subSessionMaxDepth) {
       throw new Error(`sub-session depth exceeds ${config.subSessionMaxDepth}`);
     }
     if (!prepared) return { kind: "prepare", ids } as const;
-    if (prepared.session.taskId !== taskId || prepared.session.sessionId !== sessionId) invalid();
-    await insertChild(tx, lineage, parent.createdByUserId, prepared);
-    return { kind: "created", ids, result } as const;
+    if (prepared.session.taskId !== ids.taskId || prepared.session.sessionId !== ids.sessionId)
+      invalid();
+    await insertChild(tx, lineage, reservation.parent.createdByUserId, prepared);
+    const inserted = await savedChild(tx, ids.taskId, ids.sessionId, lineage);
+    if (!inserted) invalid();
+    return { kind: "created", reservation, ids, child: inserted, result } as const;
+  });
+}
+
+export type CommittedSpawn = Extract<
+  Awaited<ReturnType<typeof resolveSpawn>>,
+  { kind: "created" | "saved" }
+>;
+
+/** External calls can outlast cancellation, reassignment or another attempt. */
+export async function recheckSpawn(
+  spawn: CommittedSpawn,
+  next: "verify" | "listen" | "prompt" = "verify",
+) {
+  return getDb().transaction(async (tx) => {
+    const state = await inspectSpawn(tx, spawn.reservation);
+    if (state.kind === "complete") return state.result;
+    const { child, ids } = state;
+    if (
+      !child ||
+      !isDeepStrictEqual(child.worker, spawn.child.worker) ||
+      !isDeepStrictEqual(child.launchPolicy, spawn.child.launchPolicy)
+    )
+      invalid();
+    if (next === "listen") {
+      await tx.insert(sessionListener).values({ sessionId: ids.sessionId }).onConflictDoNothing();
+    } else if (next === "prompt") {
+      await tx.update(task).set({ status: "working" }).where(eq(task.id, ids.taskId));
+    }
+    return null;
   });
 }
