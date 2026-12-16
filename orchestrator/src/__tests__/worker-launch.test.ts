@@ -171,7 +171,7 @@ test("an unattended human can use a personal API credential beside organization 
     id: "docs", alias: "docs", provider: "docs", displayName: "Docs", config: {},
     genericOidcIssuer: true,
     federated: {
-      exchange: "client_assertion", tokenUrl: "https://auth.example.org/token",
+      exchange: "client_assertion", tokenUrl: "https://AUTH.example.org:443/token",
       clientId: "client name", audience: "project name", subjectScope: "session", scopes: [],
     },
   });
@@ -179,6 +179,7 @@ test("an unattended human can use a personal API credential beside organization 
     authority.integrationGrants.push({ connectionId: "docs", operation, resourceConstraints: [] });
     authority.capabilities.push(`docs:${operation}`);
   }
+  authority.integrationGrants[2].credentialScope = "org";
   launch.policy.tunnels.push({
     id: "docs", connector: "stream", config_json: "{}",
     mint_source: { federated: { provider: "docs", connection_id: "docs" } },
@@ -247,6 +248,16 @@ const malformed: Record<string, (a: WorkerAuthority, l: WorkerLaunch) => void> =
     l.execution = "unattended";
   },
   "unattended personal MCP": (_, l) => { l.execution = "unattended"; },
+  "personal MCP client credentials": (a) => {
+    a.integrationConnections[0].mcpBinding!.method = "client_credentials";
+  },
+  "conflicting personal and default scopes": (a) => {
+    a.integrationGrants.push({ connectionId: "issues", operation: "list", resourceConstraints: [] });
+    a.capabilities.push("linear:list");
+  },
+  "conflicting explicit scopes": (a) => {
+    a.integrationGrants.unshift({ ...a.integrationGrants[0], credentialScope: "org" });
+  },
   "wrong scope": (a) => { a.integrationGrants[0].credentialScope = "org"; },
   "malformed operation": (a, l) => {
     a.integrationGrants[0].operation = "marker!";
@@ -258,6 +269,12 @@ const malformed: Record<string, (a: WorkerAuthority, l: WorkerLaunch) => void> =
   "missing connection": (a) => { a.integrationConnections = []; },
   "extra connection": (a) => {
     a.integrationConnections.push({ ...a.integrationConnections[0], id: "extra" });
+  },
+  "credentials in a federated token URL": (a) => {
+    a.integrationConnections[0].federated = {
+      exchange: "token_exchange", tokenUrl: "https://user:marker@auth.example.org/token",
+      audience: "docs", subjectScope: "profile", scopes: [],
+    };
   },
   "missing exchange scopes": (a) => {
     a.integrationConnections[0].federated = {
@@ -290,6 +307,15 @@ const malformed: Record<string, (a: WorkerAuthority, l: WorkerLaunch) => void> =
   },
   "missing policy field": (_, l) => { Reflect.deleteProperty(l.policy, "injects"); },
   "unrecorded MCP provider": (a) => { delete a.integrationConnections[0].mcpPowers; },
+  "missing published server": (_, l) => { l.mcpServers = []; },
+  "duplicate MCP power": (a) => { a.integrationConnections[0].mcpPowers = ["org:read", "org:read"]; },
+  "two connections publishing one server": (a) => {
+    a.integrationGrants.push({ ...a.integrationGrants[0], connectionId: "other" });
+    a.integrationConnections.push({
+      id: "other", alias: "other", provider: "linear", displayName: "Other", config: {},
+      mcpPowers: ["org:read"],
+    });
+  },
   "ungranted MCP power": (a) => { a.integrationConnections[0].mcpPowers = ["other:write"]; },
   "hidden MCP power": (_, l) => { l.surfacedCapabilities = []; },
   "CLI-only MCP power": (a) => { a.integrationGrants[0].surface = "cli"; },

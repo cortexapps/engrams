@@ -15,6 +15,7 @@ import {
   snapshotConnectionStore,
   validateExtensionGrants,
 } from "./grants.ts";
+import { assertGuardedUrl } from "./guarded-https.ts";
 import { SUBJECT_SCOPES } from "./oidc.ts";
 
 type Session = typeof taskSession.$inferSelect;
@@ -46,7 +47,10 @@ const grant = z.strictObject({
 
 // These strings include the values of the connection settings at launch.
 const exchange = {
-  tokenUrl: z.url({ protocol: /^https$/ }),
+  tokenUrl: z.string().transform((raw) => {
+    assertGuardedUrl(raw);
+    return raw;
+  }),
   audience: z.string().min(1),
   scopes: z.array(identifier),
   subjectScope: z.enum(SUBJECT_SCOPES),
@@ -153,16 +157,16 @@ async function checkGrants(authority: WorkerAuthority, launch: WorkerLaunch) {
     operations.set(connectionId, powers);
   }
   check(operations.size === integrationConnections.length);
-  const published = new Set<string>();
+  const servers = new Set(launch.mcpServers.map(({ name }) => name));
   for (const { id, provider, mcpPowers } of integrationConnections) {
     const eligible = operations.get(id);
     check(eligible !== undefined);
     operations.delete(id);
     if (!mcpPowers) continue;
-    check(mcpPowers.every((power) => eligible.has(power)));
-    published.add(provider);
+    check(servers.delete(provider));
+    for (const power of mcpPowers) check(eligible.delete(power));
   }
-  check(launch.mcpServers.every(({ name }) => published.has(name)));
+  check(servers.size === 0);
 }
 
 function checkCredentials(authority: WorkerAuthority, launch: WorkerLaunch) {
@@ -170,16 +174,20 @@ function checkCredentials(authority: WorkerAuthority, launch: WorkerLaunch) {
   const { audience, execution, policy } = launch;
   const human = audience === "human";
   check(human ? integrationPrincipalId !== null : execution === "unattended");
-  const personal = new Set(
-    integrationGrants.filter((g) => g.credentialScope === "user").map((g) => g.connectionId),
-  );
+  const scopes = new Map<string, "org" | "user">();
+  for (const { connectionId, credentialScope = "org" } of integrationGrants) {
+    const prior = scopes.get(connectionId);
+    check(prior === undefined || prior === credentialScope);
+    scopes.set(connectionId, credentialScope);
+  }
   const providers = new Map<string, string>();
   const revisions = new Map<string, string>();
   for (const { id, provider, mcpBinding } of integrationConnections) {
     providers.set(id, provider);
     if (!mcpBinding) continue;
     if (mcpBinding.ownerKind === "user") {
-      check(execution === "interactive" && personal.has(id));
+      check(execution === "interactive" && scopes.get(id) === "user");
+      check(mcpBinding.method === "authorization_code");
     }
     check(!revisions.has(mcpBinding.revision));
     revisions.set(mcpBinding.revision, provider);
@@ -202,7 +210,8 @@ function checkCredentials(authority: WorkerAuthority, launch: WorkerLaunch) {
       source.oauth_user;
     check(providers.get(identity.connection_id) === identity.provider);
     if ("user_id" in identity) {
-      check(human && identity.user_id === integrationPrincipalId && personal.has(identity.connection_id));
+      check(human && identity.user_id === integrationPrincipalId);
+      check(scopes.get(identity.connection_id) === "user");
     }
   }
 }
