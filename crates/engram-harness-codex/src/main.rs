@@ -2609,7 +2609,7 @@ mod tests {
         assert!(with_browser_view(Vec::new(), false).is_empty());
     }
 
-    async fn write_fake_codex(scripted_after_turn_start: &[&str]) -> (PathBuf, PathBuf) {
+    async fn write_fake_codex(first_turn_events: &[&str]) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
 
         let base = std::env::temp_dir().join(format!("fake-codex-{}", uuid::Uuid::new_v4()));
@@ -2619,7 +2619,8 @@ mod tests {
         let mut body = String::from("#!/bin/sh\n");
         body.push_str(&format!("record='{}'\n", record.display()));
         body.push_str(
-            r#"while IFS= read -r line; do
+            r#"turn=0
+while IFS= read -r line; do
   printf '%s\n' "$line" >> "$record"
   id=$(printf '%s\n' "$line" | jq -r '.id // empty')
   method=$(printf '%s\n' "$line" | jq -r '.method // empty')
@@ -2632,13 +2633,15 @@ mod tests {
       ;;
     turn/interrupt)
       printf '{"id":%s,"result":{}}\n' "$id"
-      printf '{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"turn-1","status":"completed"}}}\n'
+      printf '{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"turn-%s","status":"completed"}}}\n' "$turn"
       ;;
     turn/start)
-      printf '{"id":%s,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}\n' "$id"
+      turn=$((turn + 1))
+      printf '{"id":%s,"result":{"turn":{"id":"turn-%s","status":"inProgress"}}}\n' "$id" "$turn"
+      [ "$turn" -eq 1 ] || continue
 "#,
         );
-        for line in scripted_after_turn_start {
+        for line in first_turn_events {
             body.push_str(&format!("      printf '%s\\n' '{line}'\n"));
         }
         body.push_str(
@@ -3456,9 +3459,13 @@ done
                 .unwrap();
                 loop {
                     if let HarnessEvent::ToolCallCompleted {
-                        tool_call_id, ok, ..
+                        run_id,
+                        tool_call_id,
+                        ok,
+                        ..
                     } = replies.recv().await.unwrap()
                     {
+                        assert_eq!(run_id, "turn-2");
                         assert_eq!(tool_call_id, "review");
                         assert_eq!(ok, approve);
                         break;
