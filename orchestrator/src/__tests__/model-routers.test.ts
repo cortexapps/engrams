@@ -218,6 +218,10 @@ describe("ModelRouterService policy audiences", () => {
         getSession: async () => ({ user: { id: "u1", role } }),
         store: fake,
         orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+        integration: {
+          connectors: { list: async () => [] },
+          settingsFor: async () => ({ api_host: "eu.openrouter.ai" }),
+        },
       }),
     );
     return { api: createClient(ModelRouterService, transport), audiences };
@@ -240,6 +244,21 @@ describe("ModelRouterService policy audiences", () => {
         audience: RouterModelAudience.PROGRAMMATIC,
       }),
     ).rejects.toMatchObject({ code: Code.PermissionDenied });
+  });
+
+  test("regional API settings preserve public model links and setup privacy", async () => {
+    const { api } = client("user");
+    const catalog = { routerId: "openrouter", audience: RouterModelAudience.USER };
+
+    expect((await api.listModelRouters({})).routers[0]).toMatchObject({
+      egressHosts: ["eu.openrouter.ai"],
+      credentialConfigured: true,
+      credentialSecret: "",
+      defaultModel: "deepseek/deepseek-v4-pro-0813",
+      protocols: ["anthropic_messages", "openai_responses"],
+    });
+    expect((await api.listRouterModels(catalog)).models[0].upstreamUrl)
+      .toBe("https://openrouter.ai/deepseek/deepseek-v4-pro-0813");
   });
 
   test("admin policy rejects user-enabled without programmatic enablement", async () => {
