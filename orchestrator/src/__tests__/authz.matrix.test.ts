@@ -207,11 +207,11 @@ function completeToolCallTransport(
   registerBuiltinTools(registry);
   const upstream = createRouterTransport((router: ConnectRouter) => {
     router.service(SessionService, {
-      completeToolCall: (req: { sessionId: string }) => {
+      completeToolCall: (req: { sessionId: string; resultJson: string }) => {
         upstreamCallCount.value++;
         return create(CompleteToolCallResponseSchema, {
           sessionId: req.sessionId,
-          note: "queued",
+          note: req.resultJson,
         });
       },
     } as never);
@@ -302,6 +302,20 @@ describe("authz.matrix — member accessing own session", () => {
     } finally {
       await orch.close();
     }
+  });
+
+  test("plan decisions reach the coordinator in their validated form", async () => {
+    const orch = completeToolCallTransport(
+      makeGetSession(MEMBER_A, "user"),
+      fakePendingCalls([{ ...pendingRow("review", "session"), toolName: "exit_plan_mode" }]),
+    );
+    const client = createClient(SessionService, orch.transport);
+    const result = await client.completeToolCall({
+      sessionId: SESSION_OF_A,
+      toolCallId: "review",
+      resultJson: '{"decision":"approve","decision":"reject","extra":true}',
+    });
+    expect(result.note).toBe('{"decision":"reject"}');
   });
 
   test("member A completes a session-handled call on their own session → allowed", async () => {

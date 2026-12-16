@@ -1,3 +1,4 @@
+mod review;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
@@ -170,7 +171,7 @@ struct AppServer {
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
     thread_id: String,
-    plan_items: HashSet<String>,
+    reviews: review::Reviews,
     persisted_prompts: HashMap<String, PersistedTurn>,
     buffered: VecDeque<Value>,
     stderr_task: Option<tokio::task::JoinHandle<Vec<String>>>,
@@ -358,6 +359,7 @@ struct PersistedTurn {
 #[derive(Debug)]
 enum Pending {
     Start(QueuedPrompt),
+    Review(review::Continuation),
     Steer(QueuedPrompt),
     Interrupt,
     FollowUp {
@@ -603,7 +605,7 @@ impl AppServer {
             lines: BufReader::new(stdout).lines(),
             next_id: 1,
             thread_id: String::new(),
-            plan_items: HashSet::new(),
+            reviews: review::Reviews::default(),
             persisted_prompts: HashMap::new(),
             buffered: VecDeque::new(),
             stderr_task: Some(engram_harness_sdk::spawn_stderr_tail(stderr, 64, true)),
@@ -908,6 +910,9 @@ async fn drive(
         start_queued(server, queued, &mut pending).await;
     }
     loop {
+        if active.is_none() && server.reviews.waiting.is_some() && !starting(&pending) {
+            review::start(server, &mut pending, events).await;
+        }
         if let Some(value) = server.buffered.pop_front() {
             let completed = value.get("method").and_then(Value::as_str) == Some("turn/completed");
             handle_message(
@@ -921,7 +926,7 @@ async fn drive(
                 ToolContext { parked, manifest },
             )
             .await;
-            if completed {
+            if completed && active.is_none() {
                 interrupt.disarm();
             }
             continue;
@@ -991,12 +996,9 @@ async fn drive(
                             }
                         }
                     } else {
-                        match start_turn(server, &prompt).await {
-                            Ok(id) => { pending.insert(id, Pending::Start(prompt)); },
-                            Err(_) => {
-                                emit(events, HarnessEvent::PromptQueued { prompt_id: prompt.prompt_id.clone(), summary: Some(engram_harness_sdk::truncate_utf8(&prompt.text, 1024)) }).await;
-                                queued.push_back(prompt);
-                            }
+                        queued.push_back(prompt);
+                        if !starting(&pending) {
+                            start_queued(server, queued, &mut pending).await;
                         }
                     }
                 }
@@ -1024,7 +1026,6 @@ async fn drive(
                         RouteCtx {
                             pending: &mut pending,
                             active: &active,
-                            queued,
                             interrupt: &mut interrupt,
                         },
                         events,
@@ -1072,7 +1073,7 @@ async fn drive(
                         &mut usage_acc,
                         ToolContext { parked, manifest },
                     ).await;
-                    if completed {
+                    if completed && active.is_none() {
                         interrupt.disarm();
                     }
                 },
@@ -1080,7 +1081,7 @@ async fn drive(
                     for request in pending.drain().map(|(_, request)| request) {
                         match request {
                             Pending::Start(prompt) | Pending::Steer(prompt) => queued.push_back(prompt),
-                            Pending::Interrupt | Pending::FollowUp { .. } => {}
+                            Pending::Interrupt | Pending::Review(_) | Pending::FollowUp { .. } => {}
                         }
                     }
                     if let Some(run_id) = active.take() {
@@ -1121,20 +1122,6 @@ const PLAN_MODE_PREAMBLE: &str =
     exit_plan_mode tool with the full plan as markdown and wait for the review \
     decision.";
 
-/// ADR 0107: the synthesized build turn after an approval (the plan turn is
-/// interrupted; this fresh turn starts under the flipped, full-access stamp).
-const PLAN_APPROVED_MESSAGE: &str =
-    "Your plan was approved. Implement it now, following the plan you presented.";
-
-/// ADR 0107: a rejection is delivered the same way an approval is — as a
-/// fresh user turn, not as a tool result. Answering the parked call is not
-/// sufficient: codex reads a failed dynamic-tool result as "the tool did not
-/// work", narrates a summary, and ends the turn, even with `success: false`
-/// plus the reviewer's words in `contentItems`.
-/// The stamp stays `plan`, so the revision turn is still read-only. The text
-/// itself is shared with the claude adapter's deny + fallback paths.
-use engram_harness_sdk::plan::changes_requested_message as plan_changes_requested_message;
-
 fn wants_plan(prompt: &QueuedPrompt, stamp: &Path) -> bool {
     prompt
         .mode
@@ -1144,6 +1131,15 @@ fn wants_plan(prompt: &QueuedPrompt, stamp: &Path) -> bool {
             || engram_harness_sdk::mode_stamp::read_mode_stamp(stamp) == "plan",
             |mode| mode == "plan",
         )
+}
+
+fn starting(pending: &HashMap<i64, Pending>) -> bool {
+    pending.values().any(|p| {
+        matches!(
+            p,
+            Pending::Start(_) | Pending::Review(_) | Pending::FollowUp { .. }
+        )
+    })
 }
 
 async fn start_queued(
@@ -1162,7 +1158,6 @@ async fn start_queued(
 }
 
 async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64, String> {
-    let plan_mode = wants_plan(prompt, &server.mode_stamp_path);
     if let Some(mode) = prompt.mode.as_deref().filter(|m| !m.is_empty()) {
         if let Err(error) =
             engram_harness_sdk::mode_stamp::write_mode_stamp(&server.mode_stamp_path, mode)
@@ -1170,6 +1165,11 @@ async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64
             tracing::warn!(%error, %mode, "mode stamp write failed");
         }
     }
+    send_turn(server, prompt).await
+}
+
+async fn send_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64, String> {
+    let plan_mode = wants_plan(prompt, &server.mode_stamp_path);
     let text = if plan_mode {
         format!("{PLAN_MODE_PREAMBLE}\n\n{}", prompt.text)
     } else {
@@ -1244,7 +1244,7 @@ async fn handle_dynamic_tool_call(
             .await;
         return;
     };
-    if tool.name == "exit_plan_mode"
+    if tool.name == review::TOOL
         && engram_harness_sdk::mode_stamp::read_mode_stamp(&server.mode_stamp_path) != "plan"
     {
         // ADR 0107: outside plan mode the exit tool is a protocol error, not
@@ -1306,20 +1306,28 @@ async fn handle_dynamic_tool_call(
         .or(active.as_deref())
         .unwrap_or("")
         .to_owned();
+    let mut context = json!({"execution":execution, "turnId":run_id});
+    if tool_name == review::TOOL {
+        context["plan"] = params["arguments"]["plan"].clone();
+    }
     let call = ParkedCall::new(
         call_id,
         ParkedCallKind::DynamicTool,
         request_id,
         tool_name,
         server.generation,
-        json!({"execution":execution, "turnId":run_id}),
+        context,
     );
     if let Err(error) = parked.record(call) {
         tracing::error!(%error, %call_id, "could not durably park Codex dynamic tool call");
         return;
     }
-    if tool_name == "exit_plan_mode" {
-        server.plan_items.insert(call_id.to_owned());
+    if tool_name == review::TOOL {
+        review::supersede(server, parked, events, call_id).await;
+        server
+            .reviews
+            .live
+            .insert(call_id.to_owned(), run_id.clone());
     }
     emit(
         events,
@@ -1340,13 +1348,9 @@ async fn handle_dynamic_tool_call(
     }
 }
 
-/// The drive-loop state `route_tool_result` mutates — bundled (like
-/// `ToolContext`) so the signature stays within clippy's argument budget as
-/// the plan-mode routing grew it.
 struct RouteCtx<'a> {
     pending: &'a mut HashMap<i64, Pending>,
     active: &'a Option<String>,
-    queued: &'a mut VecDeque<QueuedPrompt>,
     /// A plan decision interrupts the read-only turn; that interrupt has to
     /// arm the watchdog like every other one.
     interrupt: &'a mut InterruptWatchdog,
@@ -1415,11 +1419,16 @@ async fn route_tool_result(
     call_id: &str,
     result_json: String,
 ) {
+    if parked
+        .get(call_id)
+        .is_some_and(|call| call.tool_name == review::TOOL)
+        || review::has_receipt(server, call_id)
+    {
+        review::route(server, parked, ctx, events, call_id, &result_json).await;
+        return;
+    }
     let RouteCtx {
-        pending,
-        active,
-        queued,
-        interrupt,
+        pending, active, ..
     } = ctx;
     let Some(call) = parked.get(call_id).cloned() else {
         tracing::error!(%call_id, "ToolResult has no parked Codex call");
@@ -1433,92 +1442,6 @@ async fn route_tool_result(
         .values()
         .any(|p| matches!(p, Pending::FollowUp {call_id: id, ..} if id == call_id))
     {
-        return;
-    }
-    if let Some(decision) = (call.tool_name == "exit_plan_mode")
-        .then(|| engram_harness_sdk::plan::parse_plan_decision(&result_json))
-        .flatten()
-    {
-        let approved = decision.approved();
-        // Both continuations start a new turn, which reads the mode stamp.
-        let (text, summary) = if approved {
-            if let Err(error) = engram_harness_sdk::mode_stamp::write_mode_stamp(
-                &server.mode_stamp_path,
-                engram_harness_sdk::mode_stamp::DEFAULT_MODE,
-            ) {
-                tracing::error!(%error, %call_id, "could not persist plan approval");
-                return;
-            }
-            (PLAN_APPROVED_MESSAGE.to_owned(), "approved")
-        } else {
-            (
-                plan_changes_requested_message(&decision),
-                "changes requested",
-            )
-        };
-        let Some(turn_id) = active.as_deref() else {
-            // No turn/completed remains to drain the prompt queue. Wait for the
-            // new turn's acknowledgement before retiring the durable call.
-            let completion = FollowUpCompletion {
-                name: call.tool_name,
-                ok: approved,
-                result_summary: summary.to_owned(),
-            };
-            if let Err(error) =
-                send_follow_up(server, active, pending, call_id, text, completion).await
-            {
-                tracing::error!(%error, %call_id, "could not deliver late plan decision");
-            }
-            return;
-        };
-        let owns_turn = call.context["turnId"].as_str() == Some(turn_id);
-        if owns_turn
-            && call.request_generation == server.generation
-            && !call.request_id.is_null()
-            && server.plan_items.contains(call_id)
-        {
-            let reply = if approved {
-                "Plan approved. A fresh build turn starts next."
-            } else {
-                &text
-            };
-            if let Err(error) = server
-                .respond(
-                    call.request_id,
-                    json!({
-                        "success": approved,
-                        "contentItems": [{"type": "inputText", "text": reply}]
-                    }),
-                )
-                .await
-            {
-                tracing::error!(%error, %call_id, "could not answer exit_plan_mode");
-                return;
-            }
-        }
-        if let Err(error) = parked.take(call_id) {
-            tracing::error!(%error, %call_id, "could not retire plan call");
-        }
-        emit(
-            events,
-            HarnessEvent::ToolCallCompleted {
-                run_id: turn_id.to_owned(),
-                tool_call_id: call_id.to_owned(),
-                tool_name: call.tool_name,
-                ok: approved,
-                duration_ms: 0,
-                result_summary: Some(summary.to_owned()),
-            },
-        )
-        .await;
-        if owns_turn {
-            interrupt_turn(server, pending, interrupt, turn_id, summary).await;
-        }
-        queued.push_back(QueuedPrompt {
-            prompt_id: format!("plan-review-{}", uuid::Uuid::new_v4()),
-            text,
-            mode: None,
-        });
         return;
     }
     let native_question =
@@ -1790,6 +1713,48 @@ async fn handle_message(
                     .await;
                     queued.push_back(prompt);
                 }
+                Pending::Review(review) => {
+                    let Some(turn) = value
+                        .pointer("/result/turn/id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty() && value.get("error").is_none())
+                    else {
+                        review::report_failure(events).await;
+                        return;
+                    };
+                    *active = Some(turn.to_owned());
+                    server.persisted_prompts.insert(
+                        review.prompt.prompt_id,
+                        PersistedTurn {
+                            turn_id: turn.into(),
+                            status: "inProgress".into(),
+                            steered: false,
+                        },
+                    );
+                    if let Some(mode) = review.prompt.mode {
+                        if let Err(error) = engram_harness_sdk::mode_stamp::write_mode_stamp(
+                            &server.mode_stamp_path,
+                            &mode,
+                        ) {
+                            tracing::error!(%error, "could not save reviewed turn mode");
+                            emit(events, HarnessEvent::AgentMessage {
+                                run_id: turn.into(), message_id: uuid::Uuid::new_v4().to_string(), role: AgentRole::System,
+                                text: "Codex started the reviewed turn but could not save its mode. Select the mode explicitly for your next prompt.".into(),
+                            }).await;
+                        }
+                    }
+                    emit(
+                        events,
+                        HarnessEvent::RunStarted {
+                            run_id: turn.into(),
+                            prompt_summary: None,
+                            prompt_id: None,
+                        },
+                    )
+                    .await;
+                    review::accepted(tools.parked, events, &review.call_id, turn, review.approved)
+                        .await;
+                }
                 Pending::Interrupt => {}
                 Pending::FollowUp {
                     call_id,
@@ -1871,9 +1836,14 @@ async fn handle_message(
                 // Codex can close the item before review or after our own completion.
                 // Only the reviewer's decision completes a parked plan.
                 if item["type"] == "dynamicToolCall"
-                    && item["id"]
-                        .as_str()
-                        .is_some_and(|id| server.plan_items.remove(id))
+                    && item["id"].as_str().is_some_and(|id| {
+                        server.reviews.live.remove(id).is_some()
+                            || tools
+                                .parked
+                                .get(id)
+                                .is_some_and(|call| call.tool_name == review::TOOL)
+                            || review::has_receipt(server, id)
+                    })
                 {
                     return;
                 }
@@ -1907,6 +1877,11 @@ async fn handle_message(
                 .and_then(Value::as_str)
                 .unwrap_or(&run_id)
                 .to_owned();
+            server.reviews.live.retain(|_, turn| *turn != completed);
+            if active.as_deref().is_some_and(|id| id != completed) {
+                usage_acc.remove(&completed);
+                return;
+            }
             // Telemetry: one per-turn Generation, emitted before the
             // RunCompleted/RunInterrupted that closes the run. Accumulators
             // for turn ids that never complete in this process (resume
@@ -1976,7 +1951,9 @@ async fn handle_message(
             }
             *active = None;
             emit(events, HarnessEvent::Idle).await;
-            start_queued(server, queued, pending).await;
+            if server.reviews.waiting.is_none() && !starting(pending) {
+                start_queued(server, queued, pending).await;
+            }
         }
         "thread/name/updated" => {
             if let Some(title) = params.get("threadName").and_then(Value::as_str) {
@@ -3415,6 +3392,152 @@ done
         assert!(watchdog.deadline.is_none());
     }
 
+    fn stored_plan(id: &str) -> ParkedCall {
+        ParkedCall::new(
+            id,
+            ParkedCallKind::DynamicTool,
+            Value::Null,
+            review::TOOL,
+            0,
+            json!({"turnId":"original","plan":"Only update the handbook."}),
+        )
+    }
+
+    #[tokio::test]
+    async fn review_waits_for_its_own_turn_and_survives_lost_ack() {
+        use engram_harness_sdk::mode_stamp::{read_mode_stamp, write_mode_stamp};
+        let (script, record) = write_fake_codex(&[]).await;
+        let cli = test_cli(script);
+        let path = cli.parked_calls_file();
+        let mut server = AppServer::spawn(&cli, 1).await.unwrap();
+        let mut parked = ParkedCallStore::open(&path).unwrap();
+        let (events, mut rx) = mpsc::channel(16);
+        let mut pending = HashMap::new();
+        let mut watchdog = InterruptWatchdog::default();
+        for (id, mode, answer, sandbox) in [
+            ("first", "plan", "approve", "externalSandbox"),
+            ("second", "default", "reject", "readOnly"),
+        ] {
+            parked.record(stored_plan(id)).unwrap();
+            write_mode_stamp(&server.mode_stamp_path, mode).unwrap();
+            let result = json!({"decision":answer}).to_string();
+            let other = Some("unrelated".to_owned());
+            for _ in 0..2 {
+                route_tool_result(
+                    &mut server,
+                    &mut parked,
+                    RouteCtx {
+                        pending: &mut pending,
+                        active: &other,
+                        interrupt: &mut watchdog,
+                    },
+                    &events,
+                    id,
+                    result.clone(),
+                )
+                .await;
+            }
+            assert_eq!(read_mode_stamp(&server.mode_stamp_path), mode);
+            assert!(pending.is_empty());
+            assert!(rx.try_recv().is_err());
+            assert!(ParkedCallStore::open(&path).unwrap().get(id).is_some());
+
+            // The unrelated turn ends. Codex accepts the review but the reply is lost.
+            review::start(&mut server, &mut pending, &events).await;
+            let reply = server.read().await.unwrap().unwrap();
+            let received = recorded_requests(&record).await;
+            let params = &received.last().unwrap()["params"];
+            assert_eq!(params["sandboxPolicy"]["type"], sandbox);
+            assert!(params["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Only update the handbook."));
+            assert!(parked.get(id).is_some());
+            assert!(rx.try_recv().is_err());
+            pending.clear();
+            parked = ParkedCallStore::open(&path).unwrap();
+            let restored = json!({"result":{"thread":{"turns":[{
+                "id":reply["result"]["turn"]["id"], "status":"completed",
+                "items":[{"type":"userMessage","clientId":params["clientUserMessageId"]}]
+            }]}}});
+            server.persisted_prompts = persisted_prompts(&restored);
+            // Redelivery after either a lost start reply or lost completion re-acks only.
+            for _ in 0..2 {
+                route_tool_result(
+                    &mut server,
+                    &mut parked,
+                    RouteCtx {
+                        pending: &mut pending,
+                        active: &None,
+                        interrupt: &mut watchdog,
+                    },
+                    &events,
+                    id,
+                    result.clone(),
+                )
+                .await;
+                assert!(
+                    matches!(rx.try_recv(),Ok(HarnessEvent::ToolCallCompleted{tool_call_id,ok,..}) if tool_call_id == id && ok == (answer=="approve"))
+                );
+                assert!(parked.get(id).is_none());
+                assert!(server.reviews.waiting.is_none());
+                assert!(pending.is_empty());
+            }
+        }
+        server.child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn superseded_and_invalid_decisions_never_start_a_build() {
+        let (script, _) = write_fake_codex(&[]).await;
+        let cli = test_cli(script);
+        let mut server = AppServer::spawn(&cli, 1).await.unwrap();
+        let mut parked = ParkedCallStore::open(cli.parked_calls_file()).unwrap();
+        let (events, mut rx) = mpsc::channel(16);
+        parked.record(stored_plan("old")).unwrap();
+        let mut pending = HashMap::new();
+        let mut watchdog = InterruptWatchdog::default();
+        let active = Some("newer".to_string());
+        route_tool_result(
+            &mut server,
+            &mut parked,
+            RouteCtx {
+                pending: &mut pending,
+                active: &active,
+                interrupt: &mut watchdog,
+            },
+            &events,
+            "old",
+            r#"{"decision":"approve"}"#.into(),
+        )
+        .await;
+        parked.record(stored_plan("new")).unwrap();
+        review::supersede(&mut server, &mut parked, &events, "new").await;
+        assert!(parked.get("new").is_some());
+        route_tool_result(
+            &mut server,
+            &mut parked,
+            RouteCtx {
+                pending: &mut pending,
+                active: &active,
+                interrupt: &mut watchdog,
+            },
+            &events,
+            "new",
+            r#"{"decision":"invalid"}"#.into(),
+        )
+        .await;
+        for id in ["old", "new"] {
+            assert!(
+                matches!(rx.try_recv(),Ok(HarnessEvent::ToolCallCompleted{tool_call_id,ok:false,..}) if tool_call_id==id)
+            );
+        }
+        assert!(parked.all().is_empty());
+        assert!(server.reviews.waiting.is_none());
+        assert!(pending.is_empty());
+        server.child.kill().await.unwrap();
+    }
+
     #[tokio::test]
     async fn review_outlives_codex_item_and_turn() {
         for approve in [false, true] {
@@ -3493,7 +3616,7 @@ done
                 .as_str()
                 .unwrap()
                 .contains(if approve {
-                    PLAN_APPROVED_MESSAGE
+                    engram_harness_sdk::plan::APPROVED_MESSAGE
                 } else {
                     "include examples"
                 }));
