@@ -95,7 +95,7 @@ function RouterCard({ router }: { router: ModelRouter }) {
             </Button>
           </div>
 
-          <div className="mt-4 grid gap-3 lg:grid-cols-[minmax(0,1fr)_auto]">
+          <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_auto]">
             {keyName && (
               <KeyForm
                 key={keyName}
@@ -117,7 +117,7 @@ function RouterCard({ router }: { router: ModelRouter }) {
               </a>
             )}
             {(router.protocols.length > 0 || router.egressHosts.length > 0) && (
-              <div className="flex items-center gap-1 rounded-md border bg-background/80 px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1 rounded-md border bg-background/80 px-3 py-2 text-xs">
                 {router.protocols.map((protocol, index) => (
                   <span key={protocol} className="contents">
                     {index > 0 && <span className="text-muted-foreground">+</span>}
@@ -129,7 +129,7 @@ function RouterCard({ router }: { router: ModelRouter }) {
                 {router.protocols.length > 0 && router.egressHosts.length > 0 && (
                   <span className="mx-1 text-muted-foreground">→</span>
                 )}
-                <span className="font-mono">{router.egressHosts.join(", ")}</span>
+                <span className="wrap-anywhere font-mono">{router.egressHosts.join(", ")}</span>
               </div>
             )}
           </div>
@@ -239,7 +239,7 @@ function KeyForm({
   };
   return (
     <div>
-      <div className="flex items-center gap-2 rounded-md border bg-background/80 p-2">
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2 rounded-md border bg-background/80 p-2 sm:flex">
         <KeyRound className="ml-1 size-4 text-muted-foreground" />
         <Input
           type="password"
@@ -252,6 +252,7 @@ function KeyForm({
         />
         <Button
           size="sm"
+          className="col-span-2"
           disabled={!secret || putSecret.isPending}
           onClick={() => void saveSecret()}
         >
