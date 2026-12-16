@@ -4,6 +4,8 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Client } from "pg";
 
 import * as schema from "../db/schema.ts";
+import { integrationSnapshotHash } from "../integrations/grants.ts";
+import type { WorkerAuthority, WorkerLaunch } from "../integrations/worker-launch.ts";
 
 const { task, taskSession } = schema;
 const { SESSION_ROUTE_PHASE: phase, SESSION_ROUTE_SCHEMA: namespace, ORCHESTRATOR_DATABASE_URL } = process.env;
@@ -12,17 +14,25 @@ const primary = "s-1";
 const worker = "s-2";
 const third = "s-3";
 
-function session(sessionId: string, role: string) {
+function snapshot(sessionId: string) {
   const connectionId = `connection-${sessionId}`;
-  return {
-    taskId, sessionId, role,
+  const access = {
+    profileId: `profile-${sessionId}`,
     integrationGrants: [{ connectionId, operation: "read", resourceConstraints: [sessionId] }],
     integrationConnections: [{
       id: connectionId, alias: connectionId, provider: "test", displayName: connectionId, config: {},
     }],
-    integrationPrincipalId: `principal-${sessionId}`,
-    integrationSnapshotHash: `hash-${sessionId}`,
   };
+  return {
+    taskId, sessionId, ...access,
+    capabilities: [`test:read@${sessionId}`],
+    integrationPrincipalId: `principal-${sessionId}`,
+    integrationSnapshotHash: integrationSnapshotHash(access),
+  };
+}
+
+function session(sessionId: string, role: string) {
+  return { ...snapshot(sessionId), role };
 }
 
 const native = {
@@ -48,6 +58,7 @@ test.skipIf(phase === undefined && namespace === undefined)("session route rollb
   const candidate = phase === "upgrade" || phase === "recover";
   const columns = Object.values(getTableColumns(taskSession));
   expect(columns.some((column) => column.name === "session_route")).toBe(candidate);
+  expect(columns.some((column) => column.name === "worker_launch")).toBe(candidate);
   expect(await Bun.file(new URL("../db/session-routes.ts", import.meta.url)).exists()).toBe(candidate);
 
   const client = new Client({ connectionString: ORCHESTRATOR_DATABASE_URL });
@@ -75,7 +86,7 @@ test.skipIf(phase === undefined && namespace === undefined)("session route rollb
       case "seed": {
         const column = await client.query(`
           SELECT column_name FROM information_schema.columns
-          WHERE table_schema = current_schema AND table_name = 'task_session' AND column_name = 'session_route'
+          WHERE table_schema = current_schema AND table_name = 'task_session' AND column_name IN ('session_route', 'worker_launch')
         `);
         expect(column.rows).toEqual([]);
         await db.insert(task).values({ id: taskId, type: "chat" });
@@ -94,24 +105,42 @@ test.skipIf(phase === undefined && namespace === undefined)("session route rollb
         break;
       case "upgrade":
       case "recover": {
-        const { readSessionRoute } = await import("../db/session-routes.ts");
+        const { readSessionRoute, readWorkerLaunch } = await import("../db/session-routes.ts");
+        const { workerLaunchDigest } = await import("../integrations/worker-launch.ts");
+        const { policyFor } = await import("./projections.ts");
         if (phase === "upgrade") {
-          const migration = Bun.file(new URL("../../drizzle/0109_task_session_route.sql", import.meta.url));
-          await client.query(await migration.text());
+          const routes = Bun.file(new URL("../../drizzle/0109_task_session_route.sql", import.meta.url));
+          await client.query(await routes.text());
           expect(await readSessionRoute(taskId, primary, db)).toBeNull();
           expect(await readSessionRoute(taskId, worker, db)).toBeNull();
-          for (const [id, route] of [[primary, native], [worker, routed]]) {
-            await client.query(
-              "UPDATE task_session SET session_route = $1 WHERE task_id = $2 AND session_id = $3",
-              [route, taskId, id],
-            );
-          }
+          // PostgreSQL reports an undefined column until the second migration runs.
+          await expect(readWorkerLaunch(taskId, worker, db)).rejects.toMatchObject({ cause: { code: "42703" } });
+          const launches = Bun.file(new URL("../../drizzle/0110_task_session_worker_launch.sql", import.meta.url));
+          await client.query(await launches.text());
         } else {
           await checkSessions("edited", "rolled-back", "third");
           expect(await readSessionRoute(taskId, third, db)).toBeNull();
+          expect(await readWorkerLaunch(taskId, third, db)).toBeNull();
         }
-        expect(await readSessionRoute(taskId, primary, db)).toEqual(native);
-        expect(await readSessionRoute(taskId, worker, db)).toEqual(routed);
+        for (const [id, route] of [[primary, native], [worker, routed]] as const) {
+          const authority: WorkerAuthority = { ...snapshot(id), route };
+          const launch: WorkerLaunch = {
+            version: 1, audience: "human", execution: "interactive",
+            imageUri: `image:${id}`, effort: null, includeUserTokens: false,
+            envVars: {}, skills: [id], integrationEnv: {}, surfacedCapabilities: [],
+            mcpServers: [], profileNetwork: schema.DEFAULT_PROFILE_NETWORK, policy: policyFor([]),
+          };
+          if (phase === "upgrade") {
+            expect(await readWorkerLaunch(taskId, id, db)).toBeNull();
+            const saved = { ...launch, digest: workerLaunchDigest(authority, launch) };
+            await client.query(
+              "UPDATE task_session SET session_route = $1, worker_launch = $2 WHERE task_id = $3 AND session_id = $4",
+              [route, saved, taskId, id],
+            );
+          }
+          expect(await readSessionRoute(taskId, id, db)).toEqual(route);
+          expect(await readWorkerLaunch(taskId, id, db)).toStrictEqual({ authority, launch });
+        }
         break;
       }
     }

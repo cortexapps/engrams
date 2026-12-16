@@ -756,6 +756,7 @@ function listSessionRef(
     integrationPrincipalId: null,
     integrationSnapshotHash: null,
     sessionRoute: null,
+    workerLaunch: null,
     createdAt: new Date(createdAt),
   };
 }
@@ -1086,7 +1087,10 @@ describe("TaskService — ListTasks ADR 0087", () => {
       tasks: [listTaskRow(REVIEW_TASK, ADMIN_ID, "2026-06-01T00:00:00.000Z")],
       sessionRefs: [
         listSessionRef(REVIEW_TASK, "review-finder", "finder", "2026-06-01T00:00:00.000Z"),
-        listSessionRef(REVIEW_TASK, "review-verifier", "verifier", "2026-06-02T00:00:00.000Z"),
+        {
+          ...listSessionRef(REVIEW_TASK, "review-verifier", "verifier", "2026-06-02T00:00:00.000Z"),
+          workerLaunch: { imageUri: "internal-image" },
+        },
       ],
     };
     // The finder is gone; only the verifier is still running.
@@ -1104,6 +1108,7 @@ describe("TaskService — ListTasks ADR 0087", () => {
       expect(task.sessions[0]?.sessionId).toBe("review-verifier");
       expect(task.sessions[0]?.session?.status).toBe("active");
       expect(task.sessions[0]).not.toHaveProperty("sessionRoute");
+      expect(task.sessions[0]).not.toHaveProperty("workerLaunch");
       // Both refs survive — only the order changed.
       expect(task.sessions.map((ref) => ref.sessionId)).toEqual([
         "review-verifier",

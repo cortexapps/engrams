@@ -184,6 +184,7 @@ export const taskSession = pgTable(
     // back to THIS row. Null means a pre-hash row.
     integrationSnapshotHash: text("integration_snapshot_hash"),
     sessionRoute: jsonb("session_route"),
+    workerLaunch: jsonb("worker_launch"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [

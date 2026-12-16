@@ -31,6 +31,7 @@ async function runPhases(client: Client, baseline: string) {
       CREATE TABLE ${namespace}.task_session (LIKE public.task_session INCLUDING ALL);
       ALTER TABLE ${namespace}.task_session
         DROP COLUMN session_route,
+        DROP COLUMN worker_launch,
         ADD FOREIGN KEY (task_id) REFERENCES ${namespace}.task (id) ON DELETE CASCADE;
     `);
 
