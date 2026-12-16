@@ -166,7 +166,6 @@ struct AppServer {
     /// ADR 0107: the session-mode stamp path — read at every turn start so
     /// per-turn params (sandbox, plan preamble) follow the latch.
     mode_stamp_path: PathBuf,
-    has_mcp_writes: bool,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
@@ -600,7 +599,6 @@ impl AppServer {
                 .iter()
                 .any(|tool| tool.name == "spec_read"),
             mode_stamp_path: cli.mode_stamp_file(),
-            has_mcp_writes: servers.iter().any(|s| !s.write_tools.is_empty()),
             stdin,
             lines: BufReader::new(stdout).lines(),
             next_id: 1,
@@ -906,7 +904,7 @@ async fn drive(
         }
     }
     if active.is_none() {
-        start_queued(server, queued, &mut pending, events).await;
+        start_queued(server, queued, &mut pending).await;
     }
     loop {
         if let Some(value) = server.buffered.pop_front() {
@@ -961,10 +959,6 @@ async fn drive(
                         text,
                         mode,
                     };
-                    if active.is_some() && server.has_mcp_writes && wants_plan(&prompt, &server.mode_stamp_path) {
-                        reject_plan(events, prompt.prompt_id).await;
-                        continue;
-                    }
                     // ADR 0107: a prompt that CHANGES the mode must not be
                     // steered into the running turn — that turn's sandbox was
                     // fixed when it started, so a plan-mode prompt injected
@@ -997,11 +991,7 @@ async fn drive(
                         }
                     } else {
                         match start_turn(server, &prompt).await {
-                            Ok(Some(id)) => { pending.insert(id, Pending::Start(prompt)); },
-                            Ok(None) => {
-                                reject_plan(events, prompt.prompt_id).await;
-                                emit(events, HarnessEvent::Idle).await;
-                            }
+                            Ok(id) => { pending.insert(id, Pending::Start(prompt)); },
                             Err(_) => {
                                 emit(events, HarnessEvent::PromptQueued { prompt_id: prompt.prompt_id.clone(), summary: Some(engram_harness_sdk::truncate_utf8(&prompt.text, 1024)) }).await;
                                 queued.push_back(prompt);
@@ -1123,12 +1113,10 @@ async fn drive(
     }
 }
 
-/// ADR 0107: the harness-owned plan-turn preamble. Codex has no native plan
-/// permission mode; the read-only turn sandbox is the enforcement and this
-/// contract tells the model how the pass ends.
-const PLAN_MODE_PREAMBLE: &str = "You are in plan mode: a read-only design pass. \
-    Explore the repository and design an implementation plan. Do not modify files \
-    and do not run mutating commands. When your plan is complete, call the \
+const PLAN_MODE_PREAMBLE: &str =
+    "You are in plan mode. Explore the repository and design an implementation plan. \
+    Do not modify files, run mutating commands, or change external systems through tools. \
+    When your plan is complete, call the \
     exit_plan_mode tool with the full plan as markdown and wait for the review \
     decision.";
 
@@ -1157,62 +1145,23 @@ fn wants_plan(prompt: &QueuedPrompt, stamp: &Path) -> bool {
         )
 }
 
-const PLAN_DENIED: &str = "Codex plan mode requires a profile without MCP write tools.";
-
-async fn reject_plan(events: &mpsc::Sender<HarnessEvent>, prompt_id: String) {
-    let run_id = uuid::Uuid::new_v4().to_string();
-    emit(
-        events,
-        HarnessEvent::RunStarted {
-            run_id: run_id.clone(),
-            prompt_id: Some(prompt_id),
-            prompt_summary: None,
-        },
-    )
-    .await;
-    emit(
-        events,
-        HarnessEvent::AgentMessage {
-            run_id: run_id.clone(),
-            message_id: uuid::Uuid::new_v4().to_string(),
-            role: AgentRole::System,
-            text: PLAN_DENIED.into(),
-        },
-    )
-    .await;
-    emit(events, HarnessEvent::RunCompleted { run_id, ok: false }).await;
-}
-
 async fn start_queued(
     server: &mut AppServer,
     queued: &mut VecDeque<QueuedPrompt>,
     pending: &mut HashMap<i64, Pending>,
-    events: &mpsc::Sender<HarnessEvent>,
 ) {
-    while let Some(prompt) = queued.pop_front() {
+    if let Some(prompt) = queued.pop_front() {
         match start_turn(server, &prompt).await {
-            Ok(Some(id)) => {
+            Ok(id) => {
                 pending.insert(id, Pending::Start(prompt));
-            }
-            Ok(None) => {
-                reject_plan(events, prompt.prompt_id).await;
-                emit(events, HarnessEvent::Idle).await;
-                continue;
             }
             Err(_) => queued.push_front(prompt),
         }
-        break;
     }
 }
 
-/// None is a policy refusal. Only transport errors can be queued for retry.
-async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<Option<i64>, String> {
-    // The filesystem sandbox cannot disable MCP writes. Check inherited mode
-    // here too, since a late tool result can start a turn without a prompt.
+async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<i64, String> {
     let plan_mode = wants_plan(prompt, &server.mode_stamp_path);
-    if plan_mode && server.has_mcp_writes {
-        return Ok(None);
-    }
     if let Some(mode) = prompt.mode.as_deref().filter(|m| !m.is_empty()) {
         if let Err(error) =
             engram_harness_sdk::mode_stamp::write_mode_stamp(&server.mode_stamp_path, mode)
@@ -1251,7 +1200,7 @@ async fn start_turn(server: &mut AppServer, prompt: &QueuedPrompt) -> Result<Opt
     if let Ok(effort) = std::env::var("ENGRAM_CODEX_EFFORT") {
         params["effort"] = json!(effort);
     }
-    server.send_request("turn/start", params).await.map(Some)
+    server.send_request("turn/start", params).await
 }
 
 async fn handle_dynamic_tool_call(
@@ -1748,7 +1697,6 @@ async fn send_follow_up(
             },
         )
         .await?
-        .ok_or(PLAN_DENIED)?
     };
     pending.insert(
         request_id,
@@ -2078,7 +2026,7 @@ async fn handle_message(
             }
             *active = None;
             emit(events, HarnessEvent::Idle).await;
-            start_queued(server, queued, pending, events).await;
+            start_queued(server, queued, pending).await;
         }
         "thread/name/updated" => {
             if let Some(title) = params.get("threadName").and_then(Value::as_str) {
@@ -2464,6 +2412,33 @@ fn external_servers(servers: &[engram_harness_proto::mcp::Server]) -> Result<Str
                 );
             }
         }
+        // With approvalPolicy=never, Codex denies prompt-required calls in the
+        // read-only sandbox and permits them in the external sandbox.
+        let read_only_http = matches!(server.transport, Transport::Http { .. })
+            && server.write_tools.is_empty()
+            && !server.allowed_tools.is_empty();
+        entry.insert(
+            "default_tools_approval_mode".into(),
+            toml::Value::String(if read_only_http { "approve" } else { "prompt" }.into()),
+        );
+        if !read_only_http {
+            // Codex cannot express a glob override. Only exempt known reads.
+            let mut tools = toml::Table::new();
+            for name in &server.allowed_tools {
+                if !name.contains('*') && !server.is_write(name) {
+                    tools.insert(
+                        name.clone(),
+                        toml::Value::Table(toml::Table::from_iter([(
+                            "approval_mode".into(),
+                            toml::Value::String("approve".into()),
+                        )])),
+                    );
+                }
+            }
+            if !tools.is_empty() {
+                entry.insert("tools".into(), toml::Value::Table(tools));
+            }
+        }
         // Codex compares names literally. A partial list would hide the entire glob grant.
         if !server.allowed_tools.is_empty() && server.allowed_tools.iter().all(|p| !p.contains('*'))
         {
@@ -2622,6 +2597,10 @@ mod tests {
         let value: toml::Table = toml::from_str(&config).unwrap();
         assert_eq!(value["model_provider"].as_str(), Some("openrouter"));
         let mcp = &value["mcp_servers"];
+        assert_eq!(
+            mcp["docs"]["default_tools_approval_mode"].as_str(),
+            Some("approve")
+        );
         assert_eq!(mcp["docs"]["enabled_tools"][0].as_str(), Some("find"));
         assert_eq!(mcp["local"]["env"]["KEY"].as_str(), Some("placeholder"));
         assert!(mcp["local"].get("enabled_tools").is_none());
@@ -3271,40 +3250,70 @@ done
         engine.abort();
     }
 
+    #[test]
+    fn plan_approvals_exempt_only_known_reads() {
+        let servers: Vec<engram_harness_proto::mcp::Server> = serde_json::from_str(r#"[
+            {"name":"mixed","transport":"http","url":"https://example.test/mcp",
+             "allowedTools":["find.issue","save","edit_issue","edit_*","list_*"],"writeTools":["save","edit_*"]},
+            {"name":"local","transport":"stdio","command":"docs",
+             "allowedTools":["find","save"],"writeTools":["save"]},
+            {"name":"unknown","transport":"stdio","command":"docs","writeTools":["*"]}
+        ]"#).unwrap();
+        let config: toml::Table = toml::from_str(&external_servers(&servers).unwrap()).unwrap();
+        let mcp = &config["mcp_servers"];
+        for server in ["mixed", "local", "unknown"] {
+            assert_eq!(
+                mcp[server]["default_tools_approval_mode"].as_str(),
+                Some("prompt")
+            );
+        }
+        let tools = mcp["mixed"]["tools"].as_table().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools["find.issue"]["approval_mode"].as_str(),
+            Some("approve")
+        );
+        assert!(mcp["mixed"].get("enabled_tools").is_none());
+        assert_eq!(
+            mcp["local"]["tools"]["find"]["approval_mode"].as_str(),
+            Some("approve")
+        );
+        assert!(mcp["local"]["tools"].get("save").is_none());
+        assert_eq!(mcp["local"]["enabled_tools"][1].as_str(), Some("save"));
+        assert!(mcp["unknown"].get("tools").is_none());
+    }
+
     #[tokio::test]
-    async fn queued_plan_with_mcp_writes_is_consumed_without_starting_a_turn() {
+    async fn queued_prompts_inherit_plan_until_build_starts() {
         let (script, record) = write_fake_codex(&[]).await;
         let cli = test_cli(script);
         let mut server = AppServer::spawn(&cli, 1).await.unwrap();
-        server.has_mcp_writes = true;
-        let mut queue = VecDeque::from([QueuedPrompt {
-            prompt_id: "initial".into(),
-            text: "plan".into(),
-            mode: Some("plan".into()),
-        }]);
-        let (events, mut replies) = mpsc::channel(8);
         let mut pending = HashMap::new();
-        start_queued(&mut server, &mut queue, &mut pending, &events).await;
-        assert!(queue.is_empty() && pending.is_empty());
-        assert!(matches!(
-            replies.recv().await,
-            Some(HarnessEvent::RunStarted { .. })
-        ));
-        assert!(matches!(
-            replies.recv().await,
-            Some(HarnessEvent::AgentMessage {
-                role: AgentRole::System,
-                ..
-            })
-        ));
-        assert!(matches!(
-            replies.recv().await,
-            Some(HarnessEvent::RunCompleted { ok: false, .. })
-        ));
-        assert!(!recorded_requests(&record)
-            .await
-            .iter()
-            .any(|r| r["method"] == "turn/start"));
+        let mut queue = VecDeque::new();
+        for (id, mode, expected) in [
+            ("initial", Some("plan"), "readOnly"),
+            ("followup", None, "readOnly"),
+            (
+                "approved",
+                Some(engram_harness_sdk::mode_stamp::DEFAULT_MODE),
+                "externalSandbox",
+            ),
+        ] {
+            queue.push_back(QueuedPrompt {
+                prompt_id: id.into(),
+                text: id.into(),
+                mode: mode.map(String::from),
+            });
+            start_queued(&mut server, &mut queue, &mut pending).await;
+            assert!(queue.is_empty());
+            let (request, prompt) = pending.drain().next().unwrap();
+            assert!(matches!(prompt, Pending::Start(_)));
+            assert_eq!(server.read().await.unwrap().unwrap()["id"], request);
+            let requests = recorded_requests(&record).await;
+            let params = &requests.last().unwrap()["params"];
+            assert_eq!(params["sandboxPolicy"]["type"], expected);
+            assert_eq!(params["approvalPolicy"], "never");
+        }
         server.child.kill().await.unwrap();
     }
 
@@ -3350,6 +3359,7 @@ done
             Some(&json!("readOnly")),
             "plan turns run under codex's read-only sandbox"
         );
+        assert_eq!(turn["params"]["approvalPolicy"], "never");
         let text = turn
             .pointer("/params/input/0/text")
             .and_then(Value::as_str)

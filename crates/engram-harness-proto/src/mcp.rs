@@ -123,6 +123,14 @@ fn matches(pattern: &str, name: &str) -> bool {
     rest.is_empty()
 }
 
+impl Server {
+    pub fn is_write(&self, tool: &str) -> bool {
+        self.write_tools
+            .iter()
+            .any(|pattern| matches(pattern, tool))
+    }
+}
+
 pub fn permits(servers: &[Server], qualified: &str, plan: bool) -> bool {
     let Some((name, tool)) = qualified
         .strip_prefix("mcp__")
@@ -134,7 +142,7 @@ pub fn permits(servers: &[Server], qualified: &str, plan: bool) -> bool {
         s.name == name
             && !tool.is_empty()
             && (s.allowed_tools.is_empty() || s.allowed_tools.iter().any(|p| matches(p, tool)))
-            && !(plan && s.write_tools.iter().any(|p| matches(p, tool)))
+            && !(plan && s.is_write(tool))
     })
 }
 
