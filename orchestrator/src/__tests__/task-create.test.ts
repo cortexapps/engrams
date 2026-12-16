@@ -2233,6 +2233,18 @@ describe("session route fields", () => {
       }
     });
 
+    test("a saved native route with no model keeps the request model and router unset", async () => {
+      const config = deps();
+      const catalog = await config.harnessCatalog.listHarnesses({});
+      catalog.harnesses[0]!.descriptor!.models = [];
+      config.harnessCatalog.listHarnesses = async () => catalog;
+      const result = await compileSessionCreateInput(profile(), config, {
+        expectedRoute: { ...native, modelId: null },
+      });
+      expect(Object.hasOwn(result, "model")).toBe(false);
+      expect(result.modelRouter).toBeUndefined();
+    });
+
     test("a native default must still match before the compiler reads a token", async () => {
       const config = deps();
       const token = spyOn(config, "resolveUserToken");
