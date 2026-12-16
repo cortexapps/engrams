@@ -125,12 +125,13 @@ async function defaultSettingsFor(provider: string): Promise<Record<string, stri
   return storedSettingsOf(row?.config);
 }
 
-/** A request to issue against an integration's host (the credential is added
- * coordinator-side from the connector). */
+/** A request to the connector's configured host. */
 export interface IntegrationOpRequest {
   method: string;
   /** Path + optional query, e.g. "/api/chat.postMessage". */
   path: string;
+  /** The configured host must match this value before the request can run. */
+  expectedHost?: string;
   /** Optional body; strings are UTF-8 encoded. */
   body?: Uint8Array | string;
   /** Defaults to "application/json" when a body is present. */
@@ -210,10 +211,7 @@ export async function resolveIntegrationHost(provider: string, deps?: RunOpDeps)
   return connectorHost(await resolveConnector(provider, deps), deps);
 }
 
-/**
- * Mode A — issue one authenticated request against the connector's host. The
- * coordinator resolves the credential and makes the call; the secret stays sealed.
- */
+/** Issue one authenticated request to the connector's configured host. */
 export async function runIntegrationOp(
   provider: string,
   req: IntegrationOpRequest,
@@ -224,6 +222,9 @@ export async function runIntegrationOp(
   // One read: the host and the exchange come from the same setting values.
   const stored = await storedSettings(c, deps);
   const host = hostOf(c, stored);
+  if (req.expectedHost !== undefined && req.expectedHost !== host) {
+    throw new Error(`connector "${provider}" host changed`);
+  }
   if (c.credential.source === "federated") {
     // Without the slash, the path would extend the hostname.
     if (!req.path.startsWith("/")) throw new Error('the request path must start with "/"');
