@@ -170,6 +170,7 @@ struct AppServer {
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
     thread_id: String,
+    plan_items: HashSet<String>,
     persisted_prompts: HashMap<String, PersistedTurn>,
     buffered: VecDeque<Value>,
     stderr_task: Option<tokio::task::JoinHandle<Vec<String>>>,
@@ -366,11 +367,10 @@ enum Pending {
 }
 
 #[derive(Debug)]
-enum FollowUpCompletion {
-    Tool {
-        name: String,
-        result_summary: String,
-    },
+struct FollowUpCompletion {
+    name: String,
+    ok: bool,
+    result_summary: String,
 }
 
 struct ToolContext<'a> {
@@ -603,6 +603,7 @@ impl AppServer {
             lines: BufReader::new(stdout).lines(),
             next_id: 1,
             thread_id: String::new(),
+            plan_items: HashSet::new(),
             persisted_prompts: HashMap::new(),
             buffered: VecDeque::new(),
             stderr_task: Some(engram_harness_sdk::spawn_stderr_tail(stderr, 64, true)),
@@ -1299,24 +1300,27 @@ async fn handle_dynamic_tool_call(
         ToolExecution::Sync => "sync",
         ToolExecution::Deferred => "deferred",
     };
-    let call = ParkedCall::new(
-        call_id,
-        ParkedCallKind::DynamicTool,
-        request_id,
-        tool_name,
-        server.generation,
-        json!({"execution":execution}),
-    );
-    if let Err(error) = parked.record(call) {
-        tracing::error!(%error, %call_id, "could not durably park Codex dynamic tool call");
-        return;
-    }
     let run_id = params
         .get("turnId")
         .and_then(Value::as_str)
         .or(active.as_deref())
         .unwrap_or("")
         .to_owned();
+    let call = ParkedCall::new(
+        call_id,
+        ParkedCallKind::DynamicTool,
+        request_id,
+        tool_name,
+        server.generation,
+        json!({"execution":execution, "turnId":run_id}),
+    );
+    if let Err(error) = parked.record(call) {
+        tracing::error!(%error, %call_id, "could not durably park Codex dynamic tool call");
+        return;
+    }
+    if tool_name == "exit_plan_mode" {
+        server.plan_items.insert(call_id.to_owned());
+    }
     emit(
         events,
         HarnessEvent::ToolCallRequested {
@@ -1425,153 +1429,96 @@ async fn route_tool_result(
         tracing::error!(%call_id, kind = ?call.kind, "ToolResult does not match a dynamic tool call");
         return;
     }
-    // ADR 0107: an approved plan flips the stamp FIRST, so every turn that
-    // starts after this point (the live build turn below, or the
-    // stale-generation follow-up) reads full access. A reject leaves the plan
-    // stamp in place, so its revision turn stays read-only.
-    let plan_decision = (call.tool_name == "exit_plan_mode")
-        .then(|| engram_harness_sdk::plan::parse_plan_decision(&result_json))
-        .flatten();
-    // ADR 0107: a REJECT ends the plan turn and starts a new one carrying the
-    // reviewer's words — the only channel codex reliably acts on. A tool
-    // result alone, `success: true` with the raw decision JSON or
-    // `success: false` with the feedback in `contentItems`, makes the model
-    // narrate "plan submitted" and stop.
-    if let Some(decision) = plan_decision.as_ref().filter(|d| !d.approved()) {
-        let text = plan_changes_requested_message(decision);
-        if call.request_generation == server.generation && !call.request_id.is_null() {
-            // Answer the parked call so the app-server is not left waiting,
-            // then interrupt and queue the revision turn.
-            if let Err(error) = server
-                .respond(
-                    call.request_id.clone(),
-                    json!({
-                        "success": false,
-                        "contentItems": [{"type": "inputText", "text": text}]
-                    }),
-                )
-                .await
-            {
-                tracing::error!(%error, %call_id, "could not answer rejected exit_plan_mode");
-                return;
-            }
-            if let Err(error) = parked.take(call_id) {
-                tracing::error!(%error, %call_id, "could not retire rejected plan call");
-            }
-            // Own the completion rather than wait for codex's own item update:
-            // the interrupt below can land first and drop it.
-            emit(
-                events,
-                HarnessEvent::ToolCallCompleted {
-                    run_id: active.clone().unwrap_or_default(),
-                    tool_call_id: call_id.to_owned(),
-                    tool_name: call.tool_name.clone(),
-                    ok: false,
-                    duration_ms: 0,
-                    result_summary: Some("changes requested".to_string()),
-                },
-            )
-            .await;
-            if let Some(turn_id) = active.clone() {
-                interrupt_turn(server, pending, interrupt, &turn_id, "plan rejected").await;
-            }
-            queued.push_back(QueuedPrompt {
-                prompt_id: format!("plan-changes-{}", uuid::Uuid::new_v4()),
-                text,
-                // Inherit: the stamp is still `plan`, so the revision turn
-                // stays read-only.
-                mode: None,
-            });
-            return;
-        }
-        // Stale generation: deliver the revision ask as a follow-up user turn
-        // (the stamp is still `plan`, so it starts read-only).
-        let completion = FollowUpCompletion::Tool {
-            name: call.tool_name.clone(),
-            result_summary: result_json,
-        };
-        if let Err(error) = send_follow_up(server, active, pending, call_id, text, completion).await
-        {
-            tracing::error!(%error, %call_id, "could not deliver plan rejection as user message");
-        }
+    if pending
+        .values()
+        .any(|p| matches!(p, Pending::FollowUp {call_id: id, ..} if id == call_id))
+    {
         return;
     }
-    let plan_approval = plan_decision.filter(|decision| decision.approved());
-    if plan_approval.is_some() {
-        if let Err(error) = engram_harness_sdk::mode_stamp::write_mode_stamp(
-            &server.mode_stamp_path,
-            engram_harness_sdk::mode_stamp::DEFAULT_MODE,
-        ) {
-            tracing::error!(%error, %call_id, "mode stamp flip on plan approval failed");
-        }
-    }
-    if let Some(decision) = plan_approval {
-        if call.request_generation == server.generation && !call.request_id.is_null() {
-            // Live parked call: acknowledge it, interrupt the read-only plan
-            // turn, and queue the build turn — turn/completed consumes the
-            // queue, and start_turn reads the flipped stamp (full access).
-            let _ = decision;
+    if let Some(decision) = (call.tool_name == "exit_plan_mode")
+        .then(|| engram_harness_sdk::plan::parse_plan_decision(&result_json))
+        .flatten()
+    {
+        let approved = decision.approved();
+        // Both continuations start a new turn, which reads the mode stamp.
+        let (text, summary) = if approved {
+            if let Err(error) = engram_harness_sdk::mode_stamp::write_mode_stamp(
+                &server.mode_stamp_path,
+                engram_harness_sdk::mode_stamp::DEFAULT_MODE,
+            ) {
+                tracing::error!(%error, %call_id, "could not persist plan approval");
+                return;
+            }
+            (PLAN_APPROVED_MESSAGE.to_owned(), "approved")
+        } else {
+            (
+                plan_changes_requested_message(&decision),
+                "changes requested",
+            )
+        };
+        let Some(turn_id) = active.as_deref() else {
+            // No turn/completed remains to drain the prompt queue. Wait for the
+            // new turn's acknowledgement before retiring the durable call.
+            let completion = FollowUpCompletion {
+                name: call.tool_name,
+                ok: approved,
+                result_summary: summary.to_owned(),
+            };
+            if let Err(error) =
+                send_follow_up(server, active, pending, call_id, text, completion).await
+            {
+                tracing::error!(%error, %call_id, "could not deliver late plan decision");
+            }
+            return;
+        };
+        let owns_turn = call.context["turnId"].as_str() == Some(turn_id);
+        if owns_turn
+            && call.request_generation == server.generation
+            && !call.request_id.is_null()
+            && server.plan_items.contains(call_id)
+        {
+            let reply = if approved {
+                "Plan approved. A fresh build turn starts next."
+            } else {
+                &text
+            };
             if let Err(error) = server
                 .respond(
-                    call.request_id.clone(),
+                    call.request_id,
                     json!({
-                        "success": true,
-                        "contentItems": [{
-                            "type": "inputText",
-                            "text": "Plan approved. A fresh build turn starts next."
-                        }]
+                        "success": approved,
+                        "contentItems": [{"type": "inputText", "text": reply}]
                     }),
                 )
                 .await
             {
-                tracing::error!(%error, %call_id, "could not answer approved exit_plan_mode");
+                tracing::error!(%error, %call_id, "could not answer exit_plan_mode");
+                return;
             }
-            if let Err(error) = parked.take(call_id) {
-                tracing::error!(%error, %call_id, "could not retire approved plan call");
-            }
-            emit(
-                events,
-                HarnessEvent::ToolCallCompleted {
-                    run_id: active.clone().unwrap_or_default(),
-                    tool_call_id: call_id.to_owned(),
-                    tool_name: call.tool_name.clone(),
-                    ok: true,
-                    duration_ms: 0,
-                    result_summary: Some("approved".to_string()),
-                },
-            )
-            .await;
-            if let Some(turn_id) = active.clone() {
-                interrupt_turn(server, pending, interrupt, &turn_id, "plan approved").await;
-            }
-            queued.push_back(QueuedPrompt {
-                prompt_id: format!("plan-approved-{}", uuid::Uuid::new_v4()),
-                text: PLAN_APPROVED_MESSAGE.to_string(),
-                // Inherit: the approve handler already flipped the stamp to
-                // the default, so the build turn starts full-access.
-                mode: None,
-            });
-            return;
         }
-        // Stale generation (harness respawned since the park): the follow-up
-        // machinery delivers the approval as a fresh user turn — which now
-        // starts full-access because the stamp already flipped.
-        let completion = FollowUpCompletion::Tool {
-            name: call.tool_name.clone(),
-            result_summary: result_json,
-        };
-        if let Err(error) = send_follow_up(
-            server,
-            active,
-            pending,
-            call_id,
-            PLAN_APPROVED_MESSAGE.to_string(),
-            completion,
+        if let Err(error) = parked.take(call_id) {
+            tracing::error!(%error, %call_id, "could not retire plan call");
+        }
+        emit(
+            events,
+            HarnessEvent::ToolCallCompleted {
+                run_id: turn_id.to_owned(),
+                tool_call_id: call_id.to_owned(),
+                tool_name: call.tool_name,
+                ok: approved,
+                duration_ms: 0,
+                result_summary: Some(summary.to_owned()),
+            },
         )
-        .await
-        {
-            tracing::error!(%error, %call_id, "could not deliver plan approval as user message");
+        .await;
+        if owns_turn {
+            interrupt_turn(server, pending, interrupt, turn_id, summary).await;
         }
+        queued.push_back(QueuedPrompt {
+            prompt_id: format!("plan-review-{}", uuid::Uuid::new_v4()),
+            text,
+            mode: None,
+        });
         return;
     }
     let native_question =
@@ -1598,7 +1545,8 @@ async fn route_tool_result(
                 call.tool_name
             )
         };
-        let completion = FollowUpCompletion::Tool {
+        let completion = FollowUpCompletion {
+            ok: true,
             name: call.tool_name.clone(),
             result_summary: result_json,
         };
@@ -1861,33 +1809,26 @@ async fn handle_message(
                         .await;
                     }
                     if let Err(error) = tools.parked.take(&call_id) {
-                        tracing::error!(%error, %call_id, "could not retire crash-degraded Codex call");
+                        tracing::error!(%error, %call_id, "could not retire Codex follow-up");
                     }
-                    match completion {
-                        FollowUpCompletion::Tool {
-                            name,
-                            result_summary,
-                        } => {
-                            emit(
-                                events,
-                                HarnessEvent::ToolCallCompleted {
-                                    run_id: active.clone().unwrap_or_default(),
-                                    tool_call_id: call_id,
-                                    tool_name: name,
-                                    ok: true,
-                                    duration_ms: 0,
-                                    result_summary: Some(engram_harness_sdk::truncate_utf8(
-                                        &result_summary,
-                                        MAX_SUMMARY,
-                                    )),
-                                },
-                            )
-                            .await;
-                        }
-                    }
+                    emit(
+                        events,
+                        HarnessEvent::ToolCallCompleted {
+                            run_id: active.clone().unwrap_or_default(),
+                            tool_call_id: call_id,
+                            tool_name: completion.name,
+                            ok: completion.ok,
+                            duration_ms: 0,
+                            result_summary: Some(engram_harness_sdk::truncate_utf8(
+                                &completion.result_summary,
+                                MAX_SUMMARY,
+                            )),
+                        },
+                    )
+                    .await;
                 }
                 Pending::FollowUp { call_id, .. } => {
-                    tracing::error!(%call_id, error = ?value.get("error"), "Codex rejected crash-degrade follow-up");
+                    tracing::error!(%call_id, error = ?value.get("error"), "Codex rejected follow-up");
                 }
             }
         }
@@ -1927,6 +1868,15 @@ async fn handle_message(
         }
         "item/completed" => {
             if let Some(item) = params.get("item") {
+                // Codex can close the item before review or after our own completion.
+                // Only the reviewer's decision completes a parked plan.
+                if item["type"] == "dynamicToolCall"
+                    && item["id"]
+                        .as_str()
+                        .is_some_and(|id| server.plan_items.remove(id))
+                {
+                    return;
+                }
                 emit_item_completed(events, &run_id, item).await;
             }
         }
@@ -3460,6 +3410,89 @@ done
         watchdog.disarm();
         assert!(!watchdog.requested);
         assert!(watchdog.deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn review_outlives_codex_item_and_turn() {
+        for approve in [false, true] {
+            let (script, record) = write_fake_codex(&[
+                r#"{"id":77,"method":"item/tool/call","params":{"callId":"review","tool":"exit_plan_mode","arguments":{"plan":"draft"},"turnId":"turn-1"}}"#,
+                r#"{"method":"item/completed","params":{"turnId":"turn-1","item":{"type":"dynamicToolCall","id":"review","tool":"exit_plan_mode","success":false}}}"#,
+                r#"{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed"}}}"#,
+            ]).await;
+            let mut cli = test_cli(script);
+            cli.tool_manifest = parse_tool_manifest(
+                r#"[{"name":"exit_plan_mode","description":"Plan","inputSchema":{"type":"object"},"execution":"deferred","nativeBindings":{}}]"#,
+            ).unwrap();
+            let (tx, rx) = mpsc::channel(8);
+            let (events, mut replies) = mpsc::channel(32);
+            let engine = tokio::spawn(run_engine(cli, rx, Arc::new(Notify::new()), events));
+            tx.send(HarnessCommand::Prompt {
+                prompt_id: "p".into(),
+                text: "plan".into(),
+                mode: Some("plan".into()),
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut parked = false;
+                loop {
+                    match replies.recv().await.unwrap() {
+                        HarnessEvent::Parked => parked = true,
+                        HarnessEvent::ToolCallCompleted { .. } => {
+                            panic!("vendor completion acknowledged an unanswered review")
+                        }
+                        HarnessEvent::RunCompleted { .. } if parked => break,
+                        _ => {}
+                    }
+                }
+                let decision = if approve { "approve" } else { "reject" };
+                tx.send(HarnessCommand::ToolResult {
+                    call_id: "review".into(),
+                    result_json: json!({"decision": decision, "feedback": "include examples"})
+                        .to_string(),
+                })
+                .await
+                .unwrap();
+                loop {
+                    if let HarnessEvent::ToolCallCompleted {
+                        tool_call_id, ok, ..
+                    } = replies.recv().await.unwrap()
+                    {
+                        assert_eq!(tool_call_id, "review");
+                        assert_eq!(ok, approve);
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("late review must start a new turn");
+            let requests = recorded_requests(&record).await;
+            let turns: Vec<_> = requests
+                .iter()
+                .filter(|r| r["method"] == "turn/start")
+                .collect();
+            assert_eq!(turns.len(), 2);
+            let params = &turns[1]["params"];
+            assert_eq!(
+                params["sandboxPolicy"]["type"],
+                if approve {
+                    "externalSandbox"
+                } else {
+                    "readOnly"
+                }
+            );
+            assert!(params["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(if approve {
+                    PLAN_APPROVED_MESSAGE
+                } else {
+                    "include examples"
+                }));
+            assert!(!requests.iter().any(|r| r["id"] == 77));
+            engine.abort();
+        }
     }
 
     #[tokio::test]
