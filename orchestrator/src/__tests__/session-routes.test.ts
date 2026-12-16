@@ -73,6 +73,9 @@ describe.skipIf(!process.env["ORCHESTRATOR_DATABASE_URL"])("saved session routes
     "a JSON string that contains a route": JSON.stringify(native),
     "an empty object": {},
     "an unknown version": { ...native, version: 2 },
+    "a version that JavaScript rounds to 1": sql`
+      ${JSON.stringify(native)}::jsonb || '{"version": 1.00000000000000001}'::jsonb
+    `,
     "an unknown kind": { ...native, kind: "other" },
     "an unknown protocol": { ...routed, protocol: "other" },
     "a different operation": { ...routed, operation: "generate_text" },

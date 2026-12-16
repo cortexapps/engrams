@@ -44,6 +44,8 @@ export async function readSessionRoute(
       // pg decodes JSONB once. Drizzle's column decoder parses JSON strings a second time.
       route: sql<unknown>`${taskSession.sessionRoute}`,
       legacy: isNull(taskSession.sessionRoute),
+      // PostgreSQL preserves decimal precision that JavaScript can lose.
+      validVersion: sql<boolean | null>`(${taskSession.sessionRoute} -> 'version') = '1'::jsonb`,
     })
     .from(taskSession)
     .where(and(eq(taskSession.taskId, taskId), eq(taskSession.sessionId, sessionId)));
@@ -53,6 +55,8 @@ export async function readSessionRoute(
   const parsed = binding.safeParse(row.route);
   // Zod skips the __proto__ key even on a strict object.
   const hasPrototypeKey = row.route != null && Object.hasOwn(row.route, "__proto__");
-  if (!parsed.success || hasPrototypeKey) throw new Error("Saved session route is invalid");
+  if (row.validVersion !== true || !parsed.success || hasPrototypeKey) {
+    throw new Error("Saved session route is invalid");
+  }
   return parsed.data;
 }
