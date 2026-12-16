@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   compileSessionCreateInput,
   buildLaunchPolicy,
+  effectiveSessionProfile,
   droppedIntegrationsPrompt,
   createSessionForExistingTask,
   createTaskWithSession,
@@ -19,6 +20,7 @@ import {
   type Db,
 } from "../rpc/task-create.ts";
 import type { ProfileRow, ProfileStore } from "../db/profiles.ts";
+import type { TaskLaunchPolicy } from "../db/schema.ts";
 import type {
   SessionAppStore,
   SessionAppSpec,
@@ -1550,38 +1552,40 @@ describe("compileSessionCreateInput", () => {
       handler: async () => ({ ok: true }),
     });
 
+    const current = profile({
+      integrationGrants: [defaultGrant("github:pulls:write")],
+      network: {
+        default: "allow",
+        allowHosts: ["profile.example.com"],
+        allowHostPatterns: ["*.profile.example.com"],
+      },
+      secrets: [
+        {
+          ref: "PROFILE_PAT",
+          envVar: "PROFILE_PAT",
+          mode: "literal",
+          allowHosts: ["github.com"],
+          allowHostPatterns: [],
+        },
+      ],
+      envVars: {
+        PROFILE_ONLY: "must-drop",
+        ANTHROPIC_MODEL: "stale-profile-model",
+      },
+    });
     const inp = await compileSessionCreateInput(
-      profile({
-        integrationGrants: [defaultGrant("github:pulls:write")],
-        network: {
-          default: "allow",
-          allowHosts: ["profile.example.com"],
-          allowHostPatterns: ["*.profile.example.com"],
-        },
-        secrets: [
-          {
-            ref: "PROFILE_PAT",
-            envVar: "PROFILE_PAT",
-            mode: "literal",
-            allowHosts: ["github.com"],
-            allowHostPatterns: [],
-          },
-        ],
-        envVars: {
-          PROFILE_ONLY: "must-drop",
-          ANTHROPIC_MODEL: "stale-profile-model",
-        },
-      }),
-      { ...deps(), toolRegistry },
-      {
-        capabilityOverride: [reviewCapability, cloneCapability],
-        extraCapabilities: ["github:issues:write"],
+      effectiveSessionProfile(current, {
         networkOverride: {
           default: "deny",
           allowHosts: ["github.com", "codeload.github.com", "api.github.com"],
           allowHostPatterns: [],
         },
         dropProfileSecretsAndEnv: true,
+      }),
+      { ...deps(), toolRegistry },
+      {
+        capabilityOverride: [reviewCapability, cloneCapability],
+        extraCapabilities: ["github:issues:write"],
         extraHarnessEnv: { TRIGGER_ONLY: "kept" },
       },
     );
@@ -1680,14 +1684,14 @@ function fakeSessions(
   };
 }
 
-/** A fake DB that records each `.values()` payload in insert order and each
- * deleted table name, or throws from the transaction / a selected insert / the
- * deletes to exercise compensation paths. */
+type TaskUpdate = { launchPolicy?: TaskLaunchPolicy };
+
+/** Record inserts, task updates and deletes. Inject failures to test compensation. */
 function recordingDb(
   records: Record<string, unknown>[],
   throwOnTx = false,
   failInsertAt?: number,
-  opts: { deletes?: string[]; failOnDelete?: boolean; updates?: Record<string, unknown>[] } = {},
+  opts: { deletes?: string[]; failOnDelete?: boolean; updates?: TaskUpdate[] } = {},
 ): Db {
   let insertCount = 0;
   return {
@@ -1702,7 +1706,7 @@ function recordingDb(
           },
         }),
         update: () => ({
-          set: (v: Record<string, unknown>) => ({
+          set: (v: TaskUpdate) => ({
             where: async () => {
               opts.updates?.push(v);
             },
@@ -1795,6 +1799,66 @@ describe("session route fields", () => {
       orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
     };
   }
+
+  const restrictedNetwork: ProfileRow["network"] = {
+    default: "deny",
+    allowHosts: ["worker.example.test"],
+    allowHostPatterns: [],
+  };
+  test.each([
+    { networkOverride: restrictedNetwork },
+    { dropProfileSecretsAndEnv: true },
+    { networkOverride: restrictedNetwork, dropProfileSecretsAndEnv: true },
+    { dropProfileSecretsAndEnv: false },
+    {},
+  ])("worker limits are independent and do not change the shared profile (%#)", async (limits) => {
+    const original = profile({
+      envVars: { PROFILE_ONLY: "example" },
+      network: { default: "allow", allowHosts: ["example.test"], allowHostPatterns: ["*.example.test"] },
+      secrets: [{ ref: "other", envVar: "OTHER", mode: "literal", allowHosts: [], allowHostPatterns: [] }],
+    });
+    const before = structuredClone(original);
+    const sessions = fakeSessions();
+    const updates: TaskUpdate[] = [];
+    const model = routedModel();
+    const route = { modelRouter: model.routerId, model: model.modelId };
+    await createSessionForExistingTask({
+      ...createDeps(sessions, recordingDb([], false, undefined, { updates })),
+      ...routerDeps(model),
+      profiles: { getActive: async () => original },
+    }, {
+      taskId: "task-existing",
+      profileId: original.id,
+      role: "finder",
+      appendSystemPrompt: "Worker instructions",
+      ...route,
+      ...limits,
+    });
+
+    expect(original).toEqual(before);
+    const request = sessions.createReqs[0]!;
+    const network = limits.networkOverride ?? before.network;
+    const drop = limits.dropProfileSecretsAndEnv;
+    expect(request).toMatchObject(route);
+    expect(request.harnessEnv?.PROFILE_ONLY).toBe(drop ? undefined : "example");
+    expect(request.harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toContain("Worker instructions");
+    const policy = JSON.parse(request.integrationPolicyJson!);
+    expect(policy.network).toEqual({
+      default: network.default,
+      allow_hosts: [...network.allowHosts, "eu.openrouter.ai"],
+      allow_host_patterns: network.allowHostPatterns,
+    });
+    expect(policy.secrets).toEqual([
+      ...(drop ? [] : [{ secret_ref: "other", env_var: "OTHER", mode: "literal", allow_hosts: [], allow_host_patterns: [] }]),
+      { secret_ref: "openrouter.api_key", env_var: "ENGRAM_MODEL_ROUTER_API_KEY", mode: "broker", allow_hosts: ["eu.openrouter.ai"], allow_host_patterns: [] },
+    ]);
+    const saved = updates[0]?.launchPolicy;
+    expect(saved).toMatchObject(route);
+    expect(saved?.envVars).toEqual(drop ? {} : { PROFILE_ONLY: "example" });
+    expect(saved?.network).toEqual(network);
+    expect(saved?.secrets).toEqual(drop ? [] : before.secrets);
+    expect(saved?.integrationPolicyJson).toBe(request.integrationPolicyJson ?? "");
+  });
 
   test.each([
     ["openrouter", "a/first", undefined, "a/Mixed:2", "openrouter", "a/Mixed:2"],
@@ -1985,7 +2049,10 @@ describe("session route fields", () => {
       secrets: [{ ref: "other", envVar: "ENGRAM_MODEL_ROUTER_ID", mode: "literal", allowHosts: [], allowHostPatterns: [] }],
     });
     await expect(compileSessionCreateInput(current, deps())).rejects.toMatchObject(conflict);
-    const restricted = await compileSessionCreateInput(current, deps(), { dropProfileSecretsAndEnv: true });
+    const restricted = await compileSessionCreateInput(
+      effectiveSessionProfile(current, { dropProfileSecretsAndEnv: true }),
+      deps(),
+    );
     expect(restricted.integrationPolicyJson).toBeUndefined();
   });
 
@@ -2718,7 +2785,7 @@ describe("createSessionForExistingTask", () => {
   test("stamps a launch-policy snapshot on the pre-existing task (spawn precondition)", async () => {
     const sessions = fakeSessions();
     const records: Record<string, unknown>[] = [];
-    const updates: Record<string, unknown>[] = [];
+    const updates: TaskUpdate[] = [];
     await createSessionForExistingTask(
       createDeps(sessions, recordingDb(records, false, undefined, { updates })),
       {
@@ -2728,12 +2795,7 @@ describe("createSessionForExistingTask", () => {
         integrationPrincipalId: "automation:nightly",
       },
     );
-    // The task pre-exists (never went through createTaskWithSession), so the
-    // session compile stamps the frozen launch policy — this is what lets an
-    // automation-owned session spawn children.
-    const policy = updates[0]?.["launchPolicy"] as
-      | { version: number; profileId: string; imageUri: string }
-      | undefined;
+    const policy = updates[0]?.launchPolicy;
     expect(policy).toBeDefined();
     expect(policy).toMatchObject({ version: 1, profileId: "p1" });
   });
@@ -2830,8 +2892,9 @@ describe("createSessionForExistingTask", () => {
   test("threads policy clamps into the existing-task session compiler", async () => {
     const sessions = fakeSessions();
     const records: Record<string, unknown>[] = [];
+    const updates: TaskUpdate[] = [];
     await createSessionForExistingTask(
-      createDeps(sessions, recordingDb(records), {
+      createDeps(sessions, recordingDb(records, false, undefined, { updates }), {
         profileOver: {
           integrationGrants: [defaultGrant("github:pulls:write")],
           envVars: { PROFILE_PAT: "must-drop" },
@@ -2889,6 +2952,22 @@ describe("createSessionForExistingTask", () => {
         resourceConstraints: ["openai/engrams"],
       },
     ]);
+    const saved = updates[0]?.launchPolicy;
+    expect(saved?.envVars).toEqual({});
+    expect(saved?.integrationEnv).toEqual(request.integrationEnv);
+    expect(saved?.secrets).toEqual([]);
+    expect(saved?.network).toEqual({
+      default: "deny",
+      allowHosts: ["github.com", "codeload.github.com", "api.github.com"],
+      allowHostPatterns: [],
+    });
+    expect(saved).toMatchObject({
+      version: 1,
+      capabilities: request.capabilities,
+      integrationGrants: request.integrationGrants,
+      integrationConnections: request.integrationConnections,
+      integrationPolicyJson: request.integrationPolicyJson,
+    });
   });
 
   test("an automation's harness/model/effort override beats the profile default", async () => {
