@@ -2178,7 +2178,6 @@ jobs:
 
       - name: Bring up prod-shape stack (tilt)
         env:
-          ENGRAM_MCP_ENABLED: "1"
           ENGRAM_INTEG_BIN_DIR: ./target/release
           ENGRAM_SKIP_WEB: "1"
           # Per-session egress proxy. The local dev path defaults to

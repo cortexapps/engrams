@@ -1,11 +1,7 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { connectionSettings, type Connector } from "../connectors/schema.ts";
-import { resolveConnections, type ResolvedConnection } from "../connectors/resolve.ts";
+import { resolveConnections } from "../connectors/resolve.ts";
 import type { ResolvedIntegrationGrant } from "./grants.ts";
-
-export function mcpEnabled() {
-  return process.env.ENGRAM_MCP_ENABLED === "1";
-}
 
 export function selectConnections(
   grants: readonly (ResolvedIntegrationGrant & { visible?: boolean })[],
@@ -33,14 +29,9 @@ export function selectConnections(
 
 export class IntegrationBlocker extends ConnectError {
   constructor(
-    readonly reason: "disabled" | "feature" | "account" | "cli" | "unattended",
+    readonly reason: "disabled" | "account" | "cli" | "unattended",
     message: string,
   ) {
     super(message, Code.FailedPrecondition);
   }
-}
-
-export function requireAvailable(item: ResolvedConnection) {
-  if (!mcpEnabled() && item.powers.some((p) => p.authority))
-    throw new IntegrationBlocker("feature", "MCP is unavailable");
 }

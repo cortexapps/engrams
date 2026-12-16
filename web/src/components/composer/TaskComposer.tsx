@@ -361,7 +361,6 @@ export function TaskComposer({
             <p key={a.id} role="alert">
               {a.name} ·{" "}
               {a.blocker === "disabled" && "Ask an administrator to enable this connection."}
-              {a.blocker === "feature" && "MCP is disabled on this deployment."}
               {a.blocker === "cli" && "Connect your CLI account to use both surfaces."}
               {a.blocker === "unattended" && "Select an organization MCP account."}
             </p>

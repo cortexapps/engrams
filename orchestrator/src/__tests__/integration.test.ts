@@ -1737,7 +1737,6 @@ import { create } from "@bufbuild/protobuf";
 import { DiscoverMcpToolsResponseSchema } from "../gen/engram/app/v1/integration_op_pb.ts";
 
 test("MCP discovery requires an admin and never sends stored secrets to a draft", async () => {
-  const old = process.env.ENGRAM_MCP_ENABLED;
   const configJson = JSON.stringify({
     provider: "docs",
     protocol: "http",
@@ -1747,56 +1746,50 @@ test("MCP discovery requires an admin and never sends stored secrets to a draft"
     operations: [{ grants: ["docs:read"], match: { mcpTool: "find" } }],
   });
   let calls = 0;
-  try {
-    process.env.ENGRAM_MCP_ENABLED = "1";
-    for (const admin of [false, true]) {
-      const s = await spawn({
-        getSession: makeGetSession("a", admin ? "admin" : "user"),
-        connectors: fakeStore().store,
-        connections: fakeConnectionStore(),
-        discovery: {
-          async discoverMcpTools(req) {
-            calls++;
-            expect(req.host).toBe("docs.example.test");
-            expect(req.credential?.injects?.[0]).toMatchObject({ secretRef: "", draftSecret: "sample" });
-            if (calls === 2) throw new ConnectError("sensitive upstream message", Code.PermissionDenied);
-            if (calls === 3) throw new ConnectError("private upstream message", Code.Internal);
-            return create(DiscoverMcpToolsResponseSchema, {
-              tools: [{ name: "find", readOnlyHint: true, inputSchemaJson: '{"type":"object"}' }],
-            });
-          },
-        },
-      });
-      try {
-        const req = { provider: "docs", configJson };
-        await expectErr(s.client.discoverMcpTools(req), admin ? Code.InvalidArgument : Code.PermissionDenied);
-        if (admin) {
-          for (const headers of [
-            new Headers({ "x-api-key": "engk_example" }),
-            new Headers({ authorization: "Bearer engk_example" }),
-          ]) {
-            await expectErr(
-              s.client.discoverMcpTools({ provider: "linear", personal: true }, { headers }),
-              Code.PermissionDenied,
-            );
-          }
-          const result = await s.client.discoverMcpTools({
-            ...req,
-            draftValues: { KEY: "sample" },
+  for (const admin of [false, true]) {
+    const s = await spawn({
+      getSession: makeGetSession("a", admin ? "admin" : "user"),
+      connectors: fakeStore().store,
+      connections: fakeConnectionStore(),
+      discovery: {
+        async discoverMcpTools(req) {
+          calls++;
+          expect(req.host).toBe("docs.example.test");
+          expect(req.credential?.injects?.[0]).toMatchObject({ secretRef: "", draftSecret: "sample" });
+          if (calls === 2) throw new ConnectError("sensitive upstream message", Code.PermissionDenied);
+          if (calls === 3) throw new ConnectError("private upstream message", Code.Internal);
+          return create(DiscoverMcpToolsResponseSchema, {
+            tools: [{ name: "find", readOnlyHint: true, inputSchemaJson: '{"type":"object"}' }],
           });
-          expect(result.tools[0]?.name).toBe("find");
-          expect(result.tools[0]?.inputSchemaJson).toBe('{"type":"object"}');
-          const retry = () => s.client.discoverMcpTools({ ...req, draftValues: { KEY: "sample" } });
-          await expect(retry()).rejects.toThrow("The server denied access");
-          await expect(retry()).rejects.toThrow("MCP discovery failed. Check the endpoint and credentials.");
+        },
+      },
+    });
+    try {
+      const req = { provider: "docs", configJson };
+      await expectErr(s.client.discoverMcpTools(req), admin ? Code.InvalidArgument : Code.PermissionDenied);
+      if (admin) {
+        for (const headers of [
+          new Headers({ "x-api-key": "engk_example" }),
+          new Headers({ authorization: "Bearer engk_example" }),
+        ]) {
+          await expectErr(
+            s.client.discoverMcpTools({ provider: "linear", personal: true }, { headers }),
+            Code.PermissionDenied,
+          );
         }
-      } finally {
-        await s.close();
+        const result = await s.client.discoverMcpTools({
+          ...req,
+          draftValues: { KEY: "sample" },
+        });
+        expect(result.tools[0]?.name).toBe("find");
+        expect(result.tools[0]?.inputSchemaJson).toBe('{"type":"object"}');
+        const retry = () => s.client.discoverMcpTools({ ...req, draftValues: { KEY: "sample" } });
+        await expect(retry()).rejects.toThrow("The server denied access");
+        await expect(retry()).rejects.toThrow("MCP discovery failed. Check the endpoint and credentials.");
       }
+    } finally {
+      await s.close();
     }
-    expect(calls).toBe(3);
-  } finally {
-    if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
-    else process.env.ENGRAM_MCP_ENABLED = old;
   }
+  expect(calls).toBe(3);
 });

@@ -12,7 +12,7 @@ export interface ProfileAccount {
   native: boolean;
   legacy: boolean;
   connected: boolean;
-  blocker?: "disabled" | "feature" | "account" | "cli" | "unattended";
+  blocker?: "disabled" | "account" | "cli" | "unattended";
 }
 
 export function accountWarnings(accounts: ProfileAccount[], legacyProviders?: string[]) {
@@ -24,11 +24,7 @@ export function accountWarnings(accounts: ProfileAccount[], legacyProviders?: st
     userScopedProviders: new Set(personal.map((account) => account.provider)),
     connectorsMissing,
     blocked: accounts.filter(
-      (a) =>
-        a.blocker === "disabled" ||
-        a.blocker === "feature" ||
-        a.blocker === "unattended" ||
-        a.blocker === "cli",
+      (a) => a.blocker === "disabled" || a.blocker === "unattended" || a.blocker === "cli",
     ),
     missingMcp: accounts.filter(
       (a) => a.native && !a.connected && (!a.blocker || a.blocker === "account"),

@@ -316,90 +316,73 @@ describe("compileSessionCreateInput — user-scoped integrations (ADR 0115)", ()
     }
   });
 
-  test("the write switch also blocks CLI powers with no published server",async()=>{
-    const prior=process.env.ENGRAM_MCP_ENABLED;
-    process.env.ENGRAM_MCP_ENABLED="0";
+  test("CLI powers enforce exact MCP tools without publishing a server",async()=>{
     const connector={...acmeConnector,cli:{bins:["acme"],doc:"Use acme"},mcp:{transport:"http",endpoint:"/mcp"},
       operations:[{grants:["issues:write"],surfaces:["cli","mcp"],match:{mcpTool:"create"}}]};
-    try{
-      await expect(compileSessionCreateInput(userScopedProfile(),{
-        ...userDeps([{provider:"acme",status:"connected"}]),
-        connectors:{list:async()=>[{provider:"acme",config:connector}]},
-      })).rejects.toThrow("MCP is unavailable");
-    } finally {
-      if(prior===undefined) delete process.env.ENGRAM_MCP_ENABLED;
-      else process.env.ENGRAM_MCP_ENABLED=prior;
-    }
+    const input = await compileSessionCreateInput(userScopedProfile(),{
+      ...userDeps([{provider:"acme",status:"connected"}]),
+      connectors:{list:async()=>[{provider:"acme",config:connector}]},
+    });
+    expect(input.harnessEnv?.ENGRAM_MCP_SERVERS).toBeUndefined();
+    const policy = JSON.parse(input.integrationPolicyJson!);
+    expect(policy.mcp_injects.map((rule: { mcp_tool: string }) => rule.mcp_tool)).toEqual(["create"]);
+    expect(policy.injects).toEqual([]);
   });
 
   test("child sessions keep both discovery surfaces after a connector edit", async () => {
-    const previous = process.env.ENGRAM_MCP_ENABLED;
-    process.env.ENGRAM_MCP_ENABLED = "1";
-    try {
-      const current = userScopedProfile();
-      current.integrationGrants[0]!.surface = "both";
-      const connector = {...acmeConnector,
-        cli: { bins: ["acme"], doc: "CLI usage" },
-        mcp: { transport:"http", endpoint:"/mcp", doc:"Remote usage" },
-        operations:[...acmeConnector.operations,{grants:["issues:write"],match:{mcpTool:"create"}}],
-      };
-      const sources = userDeps([{provider:"acme",status:"connected"}]);
-      const parent = await compileSessionCreateInput(current, {
-        ...sources, connectors:{list:async()=>[{provider:"acme",config:connector}]},
-      });
-      const snapshot = buildLaunchPolicy(current,parent);
-      const child = await compileSessionCreateInput(current, sources, {snapshot});
-      expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toBe(parent.harnessEnv?.ENGRAM_MCP_SERVERS);
-      expect(JSON.parse(child.harnessEnv!.ENGRAM_CLI_INTEGRATIONS)[0]).toMatchObject({
-        mcpServer:"acme", mcpDoc:"Remote usage",
-      });
-    } finally {
-      if(previous === undefined) delete process.env.ENGRAM_MCP_ENABLED;
-      else process.env.ENGRAM_MCP_ENABLED = previous;
-    }
+    const current = userScopedProfile();
+    current.integrationGrants[0]!.surface = "both";
+    const connector = {...acmeConnector,
+      cli: { bins: ["acme"], doc: "CLI usage" },
+      mcp: { transport:"http", endpoint:"/mcp", doc:"Remote usage" },
+      operations:[...acmeConnector.operations,{grants:["issues:write"],match:{mcpTool:"create"}}],
+    };
+    const sources = userDeps([{provider:"acme",status:"connected"}]);
+    const parent = await compileSessionCreateInput(current, {
+      ...sources, connectors:{list:async()=>[{provider:"acme",config:connector}]},
+    });
+    const snapshot = buildLaunchPolicy(current,parent);
+    const child = await compileSessionCreateInput(current, sources, {snapshot});
+    expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toBe(parent.harnessEnv?.ENGRAM_MCP_SERVERS);
+    expect(JSON.parse(child.harnessEnv!.ENGRAM_CLI_INTEGRATIONS)[0]).toMatchObject({
+      mcpServer:"acme", mcpDoc:"Remote usage",
+    });
   });
 
   test("freeze the generated MCP descriptor without guest credentials or trigger overrides", async () => {
-    const old = process.env.ENGRAM_MCP_ENABLED;
-    process.env.ENGRAM_MCP_ENABLED = "1";
-    try {
-      const current = userScopedProfile();
-      current.envVars.ENGRAM_MCP_SERVERS = "profile override";
-      const connector = {
-        ...acmeConnector,
-        mcp: { transport: "http", endpoint: "/mcp" },
-        operations: [{ grants: ["issues:write"], match: { mcpTool: "create" } }],
-      };
-      const input = await compileSessionCreateInput(current, {
+    const current = userScopedProfile();
+    current.envVars.ENGRAM_MCP_SERVERS = "profile override";
+    const connector = {
+      ...acmeConnector,
+      mcp: { transport: "http", endpoint: "/mcp" },
+      operations: [{ grants: ["issues:write"], match: { mcpTool: "create" } }],
+    };
+    const input = await compileSessionCreateInput(current, {
+      ...userDeps([{ provider: "acme", status: "connected" }]),
+      connectors: { list: async () => [{ provider: "acme", config: connector }] },
+    }, { extraHarnessEnv: { ENGRAM_MCP_SERVERS: "trigger override" } });
+    const expected = [{ name:"acme", transport:"http", url:"https://api.acme.test/mcp", allowedTools:["create"], writeTools:["create"] }];
+    const snapshot = buildLaunchPolicy(current, input);
+    expect(JSON.parse(snapshot.mcpServersJson!)).toEqual(expected);
+    const child = await compileSessionCreateInput(
+      current,
+      {
         ...userDeps([{ provider: "acme", status: "connected" }]),
-        connectors: { list: async () => [{ provider: "acme", config: connector }] },
-      }, { extraHarnessEnv: { ENGRAM_MCP_SERVERS: "trigger override" } });
-      const expected = [{ name:"acme", transport:"http", url:"https://api.acme.test/mcp", allowedTools:["create"], writeTools:["create"] }];
-      const snapshot = buildLaunchPolicy(current, input);
-      expect(JSON.parse(snapshot.mcpServersJson!)).toEqual(expected);
-      const child = await compileSessionCreateInput(
-        current,
-        {
-          ...userDeps([{ provider: "acme", status: "connected" }]),
-          connectors: {
-            list: async () => {
-              throw new Error("No live registry for a child");
-            },
+        connectors: {
+          list: async () => {
+            throw new Error("No live registry for a child");
           },
         },
-        { snapshot },
-      );
-      expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
-      expect(child.integrationPolicyJson).toEqual(input.integrationPolicyJson);
-      expect(snapshot.integrationConnections[0]?.mcpPowers).toEqual(["issues:write"]);
-      expect(input.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
-      expect(input.harnessEnv?.ENGRAM_CLI_INTEGRATIONS).toBeUndefined();
-      expect(input.selectedSkills ?? []).not.toContain("integrations-cli");
-      expect(JSON.parse(input.integrationPolicyJson!).mcp_injects[0].mint_source.oauth_user.user_id).toBe("user-7");
-    } finally {
-      if (old === undefined) delete process.env.ENGRAM_MCP_ENABLED;
-      else process.env.ENGRAM_MCP_ENABLED = old;
-    }
+      },
+      { snapshot },
+    );
+    expect(child.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
+    expect(child.integrationPolicyJson).toEqual(input.integrationPolicyJson);
+    expect(snapshot.integrationConnections[0]?.mcpPowers).toEqual(["issues:write"]);
+    expect(input.harnessEnv?.ENGRAM_MCP_SERVERS).toEqual(snapshot.mcpServersJson);
+    expect(input.harnessEnv?.ENGRAM_CLI_INTEGRATIONS).toBeUndefined();
+    expect(input.selectedSkills ?? []).not.toContain("integrations-cli");
+    expect(JSON.parse(input.integrationPolicyJson!).mcp_injects[0].mint_source.oauth_user.user_id).toBe("user-7");
   });
 
   test("a human run with the credential connected stamps oauth_user", async () => {

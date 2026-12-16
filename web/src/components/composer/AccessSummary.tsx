@@ -48,7 +48,6 @@ export function AccessSummary({
           </strong>{" "}
           · {identity(a, automation)}
           {a.blocker === "disabled" && " · Connection disabled"}
-          {a.blocker === "feature" && " · MCP disabled"}
           {a.blocker === "cli" && " · CLI account required"}
           {a.native &&
             !a.connected &&

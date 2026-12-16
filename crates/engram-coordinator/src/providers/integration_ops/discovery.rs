@@ -16,9 +16,6 @@ pub(crate) async fn discover(
     state: &SharedState,
     req: app::IntegrationOpServiceDiscoverMcpToolsRequest,
 ) -> Result<app::DiscoverMcpToolsResponse, tonic::Code> {
-    if !crate::admission::mcp_enabled() {
-        return Err(tonic::Code::Unimplemented);
-    }
     tokio::time::timeout(Duration::from_secs(20), async {
         let (http, base, needles) = prepare(state, req)
             .await
