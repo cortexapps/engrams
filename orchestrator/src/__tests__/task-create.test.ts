@@ -12,6 +12,7 @@ import {
   createTaskWithSession,
   truncatePrompt,
   type SessionCompileDeps,
+  type SessionCreateInput,
   type CreateTaskDeps,
   type TaskSessionsClient,
   type HarnessCatalogClient,
@@ -696,12 +697,13 @@ describe("session router authorization", () => {
     try {
       compiler.mockImplementation((input) => {
         const result = original(input);
-        Object.assign(result.harnessEnv, { [ORG_ENV]: "unexpected" });
+        Object.assign(result.harnessEnv, { [ORG_ENV]: "unexpected", ENGRAM_MODEL_ROUTER_API_KEY: "fixture" });
         return result;
       });
       const input = await compile();
       expect(compiler).toHaveBeenCalledTimes(1);
       expect(input.harnessEnv?.[ORG_ENV]).toBeUndefined();
+      expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY === undefined).toBe(true);
     } finally {
       compiler.mockRestore();
     }
@@ -850,10 +852,7 @@ describe("compileSessionCreateInput", () => {
     expect((policy.secrets ?? []).some((s) => s.env_var === ORG_ENV)).toBe(false);
   });
 
-  test("a task from a SERVICE-ACCOUNT principal rides org_env (the CI smoke regression)", async () => {
-    // A `ci-<repo>` API key has no per-user harness token — the programmatic
-    // flag must pick the org-credential path or the harness boots
-    // credential-less ("not logged in", session 47723225).
+  test("a service account uses the native organization credential", async () => {
     const inp = await compileSessionCreateInput(
       profile({
         includeUserTokens: true,
@@ -1661,8 +1660,8 @@ function fakeSessionApps(order: string[] = []): SessionAppStore & {
 
 function fakeSessions(
   order: string[] = [],
-): TaskSessionsClient & { createReqs: unknown[]; deletedIds: string[] } {
-  const createReqs: unknown[] = [];
+): TaskSessionsClient & { createReqs: SessionCreateInput[]; deletedIds: string[] } {
+  const createReqs: SessionCreateInput[] = [];
   const deletedIds: string[] = [];
   return {
     createReqs,
@@ -1766,6 +1765,216 @@ const createDeps = (
   ...(opts.previewBaseDomain ? { previewBaseDomain: opts.previewBaseDomain } : {}),
 });
 
+describe("session route fields", () => {
+  const reserved = {
+    ENGRAM_MODEL_ROUTER_ID: "fixture",
+    ENGRAM_MODEL_ROUTER_PROTOCOL: "fixture",
+    ENGRAM_MODEL_ROUTER_MODEL: "fixture",
+    ENGRAM_MODEL_ROUTER_BASE_URL: "fixture",
+    ENGRAM_MODEL_ROUTER_PRICING: "fixture",
+    ENGRAM_MODEL_ROUTER_API_KEY: "fixture",
+  };
+  const chat = { type: "chat", ownerUserId: "u", profileId: "p1" } as const;
+  const conflict = {
+    code: Code.FailedPrecondition,
+    rawMessage: "A credential uses a reserved model router environment variable.",
+  };
+
+  function routerDeps(model = routedModel({ modelId: "a/model" })) {
+    const connections = fakeConnections();
+    const get = connections.get;
+    connections.get = async (id) => id === "default-openrouter"
+      ? { ...(await get(id))!, config: { settings: { api_host: "eu.openrouter.ai" } } }
+      : get(id);
+    return {
+      connections,
+      modelRouters: fakeModelRouters(model),
+      harnessCatalog: providerHarnessCatalog(),
+      orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+    };
+  }
+
+  test("a native launch clears profile and integration fields from the request and snapshot", async () => {
+    const current = profile({
+      envVars: { ...reserved, KEEP: "yes" },
+      integrationGrants: [defaultGrant("acme:issues:read")],
+    });
+    const connector = {
+      provider: "acme", protocol: "http", hosts: ["api.acme.test"],
+      credential: { source: "none" },
+      operations: [{ grants: ["issues:read"], match: { method: "GET", path: "/issues" } }],
+      cli: { bins: ["acme"], doc: "CLI usage", dummyEnv: { ...reserved, CLI_KEEP: "yes" } },
+    };
+    const sessions = fakeSessions();
+    const records: Record<string, unknown>[] = [];
+    await createTaskWithSession({
+      ...createDeps(sessions, recordingDb(records), { profileOver: current }),
+      connectors: { list: async () => [{ provider: "acme", config: connector }] },
+    }, chat);
+    const native = sessions.createReqs[0]!;
+    const snapshot = records[0]!.launchPolicy as ReturnType<typeof buildLaunchPolicy>;
+    for (const name of Object.keys(reserved)) {
+      expect(native.harnessEnv?.[name] === undefined).toBe(true);
+      expect(native.integrationEnv?.[name] === undefined).toBe(true);
+      expect(snapshot.integrationEnv?.[name] === undefined).toBe(true);
+    }
+    expect(native.harnessEnv?.CLI_KEEP).toBe("yes");
+    expect(snapshot.integrationEnv?.CLI_KEEP).toBe("yes");
+    expect(snapshot.integrationEnv).not.toBe(native.integrationEnv);
+    const saved = { ...snapshot, integrationEnv: { ...reserved, CLI_KEEP: "yes" } };
+    const child = await compileSessionCreateInput(current, deps(), { snapshot: saved });
+    expect(child.harnessEnv?.ENGRAM_MODEL_ROUTER_PROTOCOL).toBeUndefined();
+    expect(child.integrationPolicyJson).toBe(snapshot.integrationPolicyJson);
+    expect(saved.integrationEnv).toEqual({ ...reserved, CLI_KEEP: "yes" });
+    expect(snapshot.envVars).toEqual({ KEEP: "yes" });
+    expect(current.envVars).toEqual({ ...reserved, KEEP: "yes" });
+    expect(connector.cli.dummyEnv).toEqual({ ...reserved, CLI_KEEP: "yes" });
+  });
+
+  test("native login keeps ordinary tokens and removes fields from tokens, options and triggers", async () => {
+    const catalog = await fakeHarnessCatalog().listHarnesses({});
+    const descriptor = catalog.harnesses[0]!.descriptor!;
+    descriptor.models[0]!.env.ENGRAM_MODEL_ROUTER_MODEL = "fixture";
+    descriptor.effort[0]!.env.ENGRAM_MODEL_ROUTER_PROTOCOL = "fixture";
+    const native = await compileSessionCreateInput(profile({ includeUserTokens: true }), {
+      ...deps(undefined, undefined, { ENGRAM_MODEL_ROUTER_API_KEY: "fixture", OTHER: "kept" }),
+      harnessCatalog: { listHarnesses: async () => catalog },
+    }, { extraHarnessEnv: { ENGRAM_MODEL_ROUTER_ID: "fixture" } });
+    expect(native.harnessEnv?.OTHER).toBe("kept");
+    expect(native.harnessEnv?.MAX_THINKING_TOKENS).toBe("32000");
+    for (const name of Object.keys(reserved)) expect(native.harnessEnv?.[name] === undefined).toBe(true);
+  });
+
+  test.each([true, false])("rejects only active native credential destinations (%#)", async (programmatic) => {
+    const catalog = await fakeHarnessCatalog().listHarnesses({});
+    const descriptor = catalog.harnesses[0]!.descriptor!;
+    const sources = { ...deps(), harnessCatalog: { listHarnesses: async () => catalog } };
+    const name = "ENGRAM_MODEL_ROUTER_MODEL";
+    descriptor.auth = { userEnv: name, orgEnv: name };
+    await expect(compileSessionCreateInput(profile(), sources, { programmatic })).rejects.toMatchObject(conflict);
+    descriptor.auth = programmatic ? { userEnv: name, orgEnv: ORG_ENV } : { userEnv: USER_ENV, orgEnv: name };
+    const native = await compileSessionCreateInput(profile(), sources, { programmatic });
+    expect(native.harnessEnv?.[name]).toBeUndefined();
+  });
+
+  test("a restricted launch ignores a conflicting secret that a native profile would deliver", async () => {
+    const current = profile({
+      secrets: [{ ref: "other", envVar: "ENGRAM_MODEL_ROUTER_ID", mode: "literal", allowHosts: [], allowHostPatterns: [] }],
+    });
+    await expect(compileSessionCreateInput(current, deps())).rejects.toMatchObject(conflict);
+    const restricted = await compileSessionCreateInput(current, deps(), { dropProfileSecretsAndEnv: true });
+    expect(restricted.integrationPolicyJson).toBeUndefined();
+  });
+
+  test("a routed launch ignores saved tokens and trigger fields and keeps independent grants", async () => {
+    const sessions = fakeSessions();
+    const current = profile({
+      harness: "codex", modelRouter: "openrouter", model: "a/model", includeUserTokens: true,
+      integrationGrants: [defaultGrant("openrouter:chat:write")],
+      network: { default: "deny", allowHosts: ["example.test"], allowHostPatterns: ["*.example.test"] },
+      secrets: [
+        { ref: "other", envVar: "OTHER", mode: "literal", allowHosts: [], allowHostPatterns: [] },
+        { ref: "openrouter.api_key", envVar: "CHAT", mode: "broker", allowHosts: ["eu.openrouter.ai"], allowHostPatterns: [] },
+      ],
+    });
+    await createTaskWithSession({
+      ...createDeps(sessions, recordingDb([]), { profileOver: current }),
+      ...routerDeps(),
+      secrets: { get: async () => null, getAll: async () => reserved },
+    }, { ...chat, extraHarnessEnv: reserved });
+    const sent = sessions.createReqs[0]!;
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe("https://eu.openrouter.ai/api/v1");
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_ID).toBe("openrouter");
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_MODEL).toBe("a/model");
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_PROTOCOL).toBe("openai_responses");
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_PRICING).toBeUndefined();
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY === undefined).toBe(true);
+    expect(sent.integrationGrants).toEqual(current.integrationGrants);
+    const policy = JSON.parse(sent.integrationPolicyJson!);
+    expect(policy.network.allow_hosts).toEqual(["example.test", "eu.openrouter.ai"]);
+    expect(policy.network.allow_host_patterns).toEqual(["*.example.test"]);
+    expect(policy.injects).toContainEqual(expect.objectContaining({ secret_ref: "openrouter.api_key" }));
+    expect(policy.secrets).toEqual([
+      { secret_ref: "other", env_var: "OTHER", mode: "literal", allow_hosts: [], allow_host_patterns: [] },
+      { secret_ref: "openrouter.api_key", env_var: "CHAT", mode: "broker", allow_hosts: ["eu.openrouter.ai"], allow_host_patterns: [] },
+      { secret_ref: "openrouter.api_key", env_var: "ENGRAM_MODEL_ROUTER_API_KEY", mode: "broker", allow_hosts: ["eu.openrouter.ai"], allow_host_patterns: [] },
+    ]);
+    const snapshot = buildLaunchPolicy(current, sent);
+    snapshot.integrationPolicyJson = JSON.stringify(policy, null, 2);
+    const child = await compileSessionCreateInput(current, { ...deps(), ...routerDeps() }, { snapshot });
+    expect(child.integrationPolicyJson).toBe(snapshot.integrationPolicyJson);
+  });
+
+  test("a child rebuilds an absent policy but preserves an explicit empty policy", async () => {
+    const current = profile();
+    const options = { programmatic: true };
+    const parent = await compileSessionCreateInput(current, deps(), options);
+    const snapshot = buildLaunchPolicy(current, parent);
+    snapshot.integrationPolicyJson = "";
+    const empty = await compileSessionCreateInput(current, deps(), { ...options, snapshot });
+    expect(empty.integrationPolicyJson).toBe("");
+    Reflect.deleteProperty(snapshot, "integrationPolicyJson");
+    const legacy = await compileSessionCreateInput(current, deps(), { ...options, snapshot });
+    expect(JSON.parse(legacy.integrationPolicyJson!)).toEqual({
+      network: { default: "deny", allow_hosts: [], allow_host_patterns: [] },
+      injects: [],
+      observes: [],
+      secrets: [{ secret_ref: ORG_ENV, env_var: ORG_ENV, mode: "literal", allow_hosts: [], allow_host_patterns: [] }],
+    });
+  });
+
+  test("app addresses expand in ordinary settings and leave the route and MCP JSON intact", async () => {
+    const sessions = fakeSessions();
+    const modelId = "a/${WEB_INGRESS_HOST}";
+    const pricing = { prompt: "0.01", completion: "${WEB_INGRESS_URL}" };
+    const connector = {
+      provider: "acme", protocol: "http", hosts: ["api.acme.test"],
+      credential: { source: "none" },
+      operations: [{ grants: ["issues:read"], match: { mcpTool: "read_${WEB_INGRESS_HOST}" } }],
+      mcp: { transport: "http", endpoint: "/mcp" },
+    };
+    await createTaskWithSession({
+      ...createDeps(sessions, recordingDb([]), {
+        profileOver: {
+          modelRouter: "openrouter", model: modelId,
+          integrationGrants: [defaultGrant("acme:issues:read")],
+          apps: [{ name: "web", port: 3000 }],
+          envVars: { CORS_ALLOWED_ORIGINS: "${WEB_INGRESS_URL}", ENGRAM_MODEL_ROUTER_INGRESS_URL: "${WEB_INGRESS_URL}" },
+        },
+        sessionApps: fakeSessionApps(),
+        previewBaseDomain: "preview.example.com",
+      }),
+      ...routerDeps(routedModel({ modelId, upstream: { pricing } })),
+      connectors: { list: async () => [{ provider: "acme", config: connector }] },
+    }, { ...chat, extraHarnessEnv: { ENGRAM_MODEL_ROUTER_PRICING: "override" } });
+    const env = sessions.createReqs[0]!.harnessEnv!;
+    expect(env.ENGRAM_MODEL_ROUTER_MODEL).toBe(modelId);
+    expect(env.ENGRAM_MODEL_ROUTER_PROTOCOL).toBe("anthropic_messages");
+    expect(env.ENGRAM_MODEL_ROUTER_PRICING).toBe(JSON.stringify(pricing));
+    expect(env.ENGRAM_MCP_SERVERS).toContain("read_${WEB_INGRESS_HOST}");
+    expect(env.WEB_INGRESS_URL).toBe("https://web-tidy-swift-otters.preview.example.com");
+    expect(env.CORS_ALLOWED_ORIGINS).toBe(env.WEB_INGRESS_URL);
+    expect(env.ENGRAM_MODEL_ROUTER_INGRESS_URL).toBe(env.WEB_INGRESS_URL);
+  });
+
+  test.each(["literal", "broker"] as const)("rejects %s secrets with a reserved destination before create", async (mode) => {
+    for (const envVar of Object.keys(reserved)) {
+      const sessions = fakeSessions();
+      const launch = createTaskWithSession({
+        ...createDeps(sessions, recordingDb([]), {
+          profileOver: {
+            modelRouter: "openrouter", model: "a/model",
+            secrets: [{ ref: "openrouter.api_key", envVar, mode, allowHosts: ["eu.openrouter.ai"], allowHostPatterns: [] }],
+          },
+        }),
+        ...routerDeps(),
+      }, chat);
+      await expect(launch).rejects.toMatchObject(conflict);
+      expect(sessions.createReqs).toHaveLength(0);
+    }
+  });
+});
+
 describe("createTaskWithSession", () => {
   for (const type of ["chat", "spec", "automation_draft"]) {
     test(`rejects a human ${type} launch before any session or task write`, async () => {
@@ -1814,10 +2023,9 @@ describe("createTaskWithSession", () => {
 
     expect(out.sessionId).toBe("sess-1");
     expect(typeof out.taskId).toBe("string");
-    expect(
-      (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv
-        ?.ENGRAM_APPEND_SYSTEM_PROMPT,
-    ).toBe(`be concise\n\n${BASE_SYSTEM_PROMPT}`);
+    expect(sessions.createReqs[0]!.harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toBe(
+      `be concise\n\n${BASE_SYSTEM_PROMPT}`,
+    );
     // records[0] = task, records[1] = primary task_session.
     expect(records[0]).toMatchObject({
       type: "slack_thread",
@@ -1860,7 +2068,7 @@ describe("createTaskWithSession", () => {
       deferInitialPrompt: true,
     });
     expect(records[0]!.title).toBe("Review the uploaded design");
-    const request = sessions.createReqs[0] as { prompt?: string; harnessMode?: string };
+    const request = sessions.createReqs[0]!;
     expect(request.prompt).toBeUndefined();
     expect(request.harnessMode).toBeUndefined();
   });
@@ -2017,7 +2225,7 @@ describe("createTaskWithSession", () => {
       { type: "chat", ownerUserId: "u", profileId: "p1" },
     );
 
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(env).toMatchObject({
       WEB_INGRESS_HOST: "web-tidy-swift-otters.preview.example.com",
       WEB_INGRESS_URL: "https://web-tidy-swift-otters.preview.example.com",
@@ -2049,7 +2257,7 @@ describe("createTaskWithSession", () => {
       { type: "chat", ownerUserId: "u", profileId: "p1" },
     );
 
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(env?.CORS_ALLOWED_ORIGINS).toBe("https://web-tidy-swift-otters.preview.example.com");
     expect(env?.API_BASE_URL).toBe("https://api-tidy-swift-otters.preview.example.com");
     // An unknown reference is left verbatim, never blanked.
@@ -2083,7 +2291,7 @@ describe("createTaskWithSession", () => {
       { type: "chat", ownerUserId: "u", profileId: "p1" },
     );
     expect(apps.calls).toHaveLength(0);
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(Object.keys(env ?? {}).some((k) => k.endsWith("_INGRESS_URL"))).toBe(false);
   });
 
@@ -2100,9 +2308,7 @@ describe("createTaskWithSession", () => {
       }),
       { type: "chat", ownerUserId: "user-1", profileId: "p1" },
     );
-    expect(
-      (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv,
-    ).toMatchObject({
+    expect(sessions.createReqs[0]!.harnessEnv).toMatchObject({
       ENGRAM_USER_NAME: "Ada",
       ENGRAM_USER_EMAIL: "ada@example.com",
     });
@@ -2116,7 +2322,7 @@ describe("createTaskWithSession", () => {
       }),
       { type: "chat", ownerUserId: "svc-1", profileId: "p1" },
     );
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(env?.ENGRAM_USER_EMAIL).toBeUndefined();
     expect(env?.ENGRAM_USER_NAME).toBeUndefined();
   });
@@ -2132,7 +2338,7 @@ describe("createTaskWithSession", () => {
       { type: "chat", ownerUserId: "user-1", profileId: "p1" },
     );
     expect(out.sessionId).toBe("sess-1");
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(env?.ENGRAM_USER_EMAIL).toBeUndefined();
   });
 
@@ -2229,11 +2435,7 @@ describe("createSessionForExistingTask", () => {
         integrationSnapshotHash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
       },
     ]);
-    const request = sessions.createReqs[0] as {
-      prompt?: string;
-      capabilities?: string[];
-      harnessEnv?: Record<string, string>;
-    };
+    const request = sessions.createReqs[0]!;
     expect(request.prompt).toBeUndefined();
     expect(request.capabilities).toEqual(["github:contents:read@openai/engrams"]);
     expect(request.harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toBe(
@@ -2304,11 +2506,7 @@ describe("createSessionForExistingTask", () => {
       },
     );
 
-    const request = sessions.createReqs[0] as {
-      capabilities?: string[];
-      harnessEnv?: Record<string, string>;
-      integrationPolicyJson?: string;
-    };
+    const request = sessions.createReqs[0]!;
     expect(request.capabilities).toEqual([
       "engram:pr_review",
       "github:contents:read@openai/engrams",
@@ -2348,10 +2546,7 @@ describe("createSessionForExistingTask", () => {
       },
     );
 
-    const request = sessions.createReqs[0] as {
-      harness?: string;
-      harnessEnv?: Record<string, string>;
-    };
+    const request = sessions.createReqs[0]!;
     expect(request.harness).toBe("claude");
     expect(request.harnessEnv?.ANTHROPIC_MODEL).toBe("claude-sonnet-4-6");
     expect(request.harnessEnv?.MAX_THINKING_TOKENS).toBe("32000");

@@ -57,6 +57,29 @@ export interface CompiledSessionRoute {
   grant: IntegrationSecretJson;
 }
 
+const routerKeyEnv = "ENGRAM_MODEL_ROUTER_API_KEY";
+const routerOutputs = [
+  "ENGRAM_MODEL_ROUTER_ID",
+  "ENGRAM_MODEL_ROUTER_PROTOCOL",
+  "ENGRAM_MODEL_ROUTER_MODEL",
+  "ENGRAM_MODEL_ROUTER_BASE_URL",
+  "ENGRAM_MODEL_ROUTER_PRICING",
+] as const satisfies readonly (keyof CompiledSessionRoute["harnessEnv"])[];
+
+export function isRouterEnv(name: string): boolean {
+  return name === routerKeyEnv || routerOutputs.some((output) => output === name);
+}
+
+/** Only the coordinator can set the broker placeholder. Native login has no route fields. */
+export function applySessionRoute(harness: Record<string, string>, route: CompiledSessionRoute | null): void {
+  delete harness[routerKeyEnv];
+  for (const name of routerOutputs) {
+    const value = route?.harnessEnv[name];
+    if (value === undefined) delete harness[name];
+    else harness[name] = value;
+  }
+}
+
 function inconsistentRoute(): ConnectError {
   return new ConnectError("model router returned an inconsistent session configuration", Code.FailedPrecondition);
 }
@@ -119,7 +142,7 @@ export async function resolveSessionRoute(
     env.ENGRAM_MODEL_ROUTER_BASE_URL !== `https://${host}${basePath}` ||
     !isDeepStrictEqual(route.grant, {
       secret_ref: credentialSecret,
-      env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
+      env_var: routerKeyEnv,
       mode: "broker",
       allow_hosts: [host],
       allow_host_patterns: [],
