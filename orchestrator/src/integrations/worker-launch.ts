@@ -1,0 +1,232 @@
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+
+import { decodeCompiledPolicy } from "../connectors/compiled-policy.ts";
+import { compiledMcpServers } from "../connectors/mcp.ts";
+import type { ProfileNetwork, taskSession } from "../db/schema.ts";
+import { sessionRouteBinding, type SessionRouteBinding } from "../db/session-route-binding.ts";
+import { isSessionIdentifier } from "../model-routers/registry.ts";
+import { isRouterEnv } from "../model-routers/session.ts";
+import {
+  canonicalHash,
+  grantsToCapabilities,
+  integrationSnapshotHash,
+  resolveIntegrationGrants,
+  snapshotConnectionStore,
+  validateExtensionGrants,
+} from "./grants.ts";
+import { SUBJECT_SCOPES } from "./oidc.ts";
+
+type Session = typeof taskSession.$inferSelect;
+type RequiredField =
+  | "taskId"
+  | "sessionId"
+  | "profileId"
+  | "capabilities"
+  | "integrationGrants"
+  | "integrationConnections"
+  | "integrationSnapshotHash";
+
+export type WorkerAuthority = {
+  [K in RequiredField]: NonNullable<Session[K]>;
+} & {
+  integrationPrincipalId: Session["integrationPrincipalId"];
+  route: SessionRouteBinding;
+};
+
+const identifier = z.string().refine(isSessionIdentifier);
+const grant = z.strictObject({
+  connectionId: identifier,
+  operation: identifier,
+  resourceConstraints: z.array(z.string()),
+  authority: identifier.exactOptional(),
+  credentialScope: z.enum(["org", "user"]).exactOptional(),
+  surface: z.enum(["cli", "mcp", "both"]).exactOptional(),
+});
+
+// These strings include the values of the connection settings at launch.
+const exchange = {
+  tokenUrl: z.url({ protocol: /^https$/ }),
+  audience: z.string().min(1),
+  scopes: z.array(identifier),
+  subjectScope: z.enum(SUBJECT_SCOPES),
+};
+const federated = z.discriminatedUnion("exchange", [
+  z.strictObject({
+    ...exchange,
+    exchange: z.literal("client_assertion"),
+    clientId: z.string().min(1),
+  }),
+  z.strictObject({
+    ...exchange,
+    exchange: z.literal("token_exchange"),
+    requestedTokenType: identifier.exactOptional(),
+  }),
+]);
+
+const binding = z.strictObject({
+  id: identifier,
+  revision: identifier,
+  ownerKind: z.enum(["org", "user"]),
+  method: z.enum(["authorization_code", "client_credentials"]),
+});
+const connection = z.strictObject({
+  id: identifier,
+  alias: identifier,
+  provider: identifier,
+  displayName: z.string(),
+  config: z.record(z.string(), z.json()),
+  genericOidcIssuer: z.boolean().exactOptional(),
+  federated: federated.exactOptional(),
+  mcpBinding: binding.exactOptional(),
+  mcpPowers: z.array(identifier).min(1).exactOptional(),
+});
+const authoritySchema: z.ZodType<WorkerAuthority> = z.strictObject({
+  taskId: identifier,
+  sessionId: identifier,
+  profileId: identifier,
+  capabilities: z.array(z.string()),
+  integrationGrants: z.array(grant),
+  integrationConnections: z.array(connection),
+  integrationPrincipalId: identifier.nullable(),
+  integrationSnapshotHash: identifier,
+  route: sessionRouteBinding,
+});
+
+const environment = z.record(
+  z.string().refine((name) => name !== "ENGRAM_MCP_SERVERS" && !isRouterEnv(name)),
+  z.string(),
+);
+const profileNetwork: z.ZodType<ProfileNetwork> = z.strictObject({
+  default: z.enum(["deny", "allow"]),
+  allowHosts: z.array(z.string()),
+  allowHostPatterns: z.array(z.string()),
+});
+const savedLaunch = z.strictObject({
+  version: z.literal(1),
+  audience: z.enum(["human", "programmatic"]),
+  execution: z.enum(["interactive", "unattended"]),
+  profileNetwork,
+  imageUri: identifier,
+  effort: z.string().nullable(),
+  includeUserTokens: z.boolean(),
+  envVars: environment,
+  skills: z.array(z.string()),
+  integrationEnv: environment,
+  surfacedCapabilities: z.array(z.string()),
+  mcpServers: compiledMcpServers,
+  policy: z.transform(decodeCompiledPolicy),
+  digest: identifier,
+});
+export type WorkerLaunch = Omit<z.infer<typeof savedLaunch>, "digest">;
+
+/** Detect inconsistent fields. The caller must check current permissions before use. */
+export function workerLaunchDigest(authority: WorkerAuthority, launch: WorkerLaunch): string {
+  return canonicalHash({ authority, launch });
+}
+
+function check(valid: boolean): asserts valid {
+  if (!valid) throw new Error();
+}
+
+async function checkGrants(authority: WorkerAuthority, launch: WorkerLaunch) {
+  const { integrationGrants, integrationConnections, capabilities } = authority;
+  const operations = new Map<string, Set<string>>();
+  for (const { connectionId, operation } of integrationGrants) {
+    const granted = operations.get(connectionId) ?? new Set<string>();
+    operations.set(connectionId, granted.add(operation));
+  }
+  check(operations.size === integrationConnections.length);
+  const published = new Set<string>();
+  for (const { id, provider, mcpPowers } of integrationConnections) {
+    const granted = operations.get(id);
+    check(granted !== undefined);
+    operations.delete(id);
+    if (!mcpPowers) continue;
+    check(mcpPowers.every((power) => granted.has(power)));
+    published.add(provider);
+  }
+  check(launch.mcpServers.every(({ name }) => published.has(name)));
+  const resolved = await resolveIntegrationGrants(
+    integrationGrants,
+    snapshotConnectionStore(authority),
+  );
+  validateExtensionGrants(resolved);
+  check(isDeepStrictEqual(grantsToCapabilities(resolved), capabilities));
+  const granted = new Set(capabilities);
+  const { surfacedCapabilities } = launch;
+  check(new Set(surfacedCapabilities).size === surfacedCapabilities.length);
+  check(surfacedCapabilities.every((name) => granted.has(name)));
+}
+
+function checkCredentials(authority: WorkerAuthority, launch: WorkerLaunch) {
+  const { integrationPrincipalId, integrationConnections, integrationGrants } = authority;
+  const { audience, execution, policy } = launch;
+  const human = audience === "human";
+  check(human ? integrationPrincipalId !== null : execution === "unattended");
+  const personal = new Set(
+    integrationGrants.filter((g) => g.credentialScope === "user").map((g) => g.connectionId),
+  );
+  const providers = new Map<string, string>();
+  const revisions = new Map<string, string>();
+  for (const { id, provider, mcpBinding } of integrationConnections) {
+    providers.set(id, provider);
+    if (!mcpBinding) continue;
+    if (mcpBinding.ownerKind === "user") {
+      check(execution === "interactive" && personal.has(id));
+    }
+    check(!revisions.has(mcpBinding.revision));
+    revisions.set(mcpBinding.revision, provider);
+  }
+  for (const { mint_source: source } of [
+    ...policy.injects,
+    ...(policy.mcp_injects ?? []),
+    ...policy.tunnels,
+  ]) {
+    if (!source) continue;
+    if ("oauth_binding" in source) {
+      const { revision, provider } = source.oauth_binding;
+      check(revisions.get(revision) === provider);
+      continue;
+    }
+    const identity =
+      "connection" in source ? source.connection :
+      "oauth_connector" in source ? source.oauth_connector :
+      "federated" in source ? source.federated :
+      source.oauth_user;
+    check(providers.get(identity.connection_id) === identity.provider);
+    if ("user_id" in identity) {
+      check(human && identity.user_id === integrationPrincipalId && personal.has(identity.connection_id));
+    }
+  }
+}
+
+function checkNetwork({ profileNetwork, policy }: WorkerLaunch) {
+  const { network } = policy;
+  check(profileNetwork.default === network.default);
+  check(isDeepStrictEqual(profileNetwork.allowHostPatterns, network.allow_host_patterns));
+  // The compiler adds connector hosts after the unique profile hosts.
+  check([...new Set(profileNetwork.allowHosts)].every((host, i) => host === network.allow_hosts[i]));
+}
+
+export async function decodeWorkerLaunch(
+  input: unknown,
+  saved: unknown,
+): Promise<{ authority: WorkerAuthority; launch: WorkerLaunch }> {
+  try {
+    const authority = authoritySchema.parse(input);
+    const parsed = savedLaunch.parse(saved);
+    // Strict objects can still drop an own __proto__ key from JSON.
+    check(isDeepStrictEqual(input, authority) && isDeepStrictEqual(saved, parsed));
+    const { digest, ...launch } = parsed;
+    check(integrationSnapshotHash(authority) === authority.integrationSnapshotHash);
+    check(workerLaunchDigest(authority, launch) === digest);
+    check(!launch.policy.secrets.some(({ env_var }) => isRouterEnv(env_var)));
+    checkNetwork(launch);
+    await checkGrants(authority, launch);
+    checkCredentials(authority, launch);
+    return { authority, launch };
+  } catch {
+    throw new Error("Saved worker launch is invalid");
+  }
+}

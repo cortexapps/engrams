@@ -15,10 +15,6 @@ import {
 } from "../control-plane/client.ts";
 import { getDb } from "../db/client.ts";
 import { makeConnectorStore } from "../db/connectors.ts";
-import type {
-  IntegrationConnectionRow,
-  IntegrationConnectionStore,
-} from "../db/integration-connections.ts";
 import { makeUserSecretStore } from "../db/user-secrets.ts";
 import { makeUserIdentityStore } from "../db/users.ts";
 import {
@@ -30,7 +26,7 @@ import {
   type TaskLaunchPolicy,
 } from "../db/schema.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
-import { integrationSnapshotHash } from "../integrations/grants.ts";
+import { integrationSnapshotHash, snapshotConnectionStore } from "../integrations/grants.ts";
 import {
   compileSessionCreateInput,
   type SessionCreateInput,
@@ -183,38 +179,6 @@ async function descendants(ctx: ToolContext): Promise<Array<TaskRow & { sessionI
   );
 }
 
-/** A read-only connection store over the connections a parent launched with. */
-export function snapshotConnectionStore(
-  policy: Pick<TaskLaunchPolicy, "integrationConnections">,
-): IntegrationConnectionStore {
-  const rows: IntegrationConnectionRow[] = policy.integrationConnections.map((connection) => ({
-    ...connection,
-    genericOidcIssuer: connection.genericOidcIssuer ?? false,
-    isDefault: false,
-    enabled: true,
-    testedAt: null,
-    createdAt: new Date(0),
-    updatedAt: new Date(0),
-  }));
-  const byId = new Map(rows.map((row) => [row.id, row]));
-  const unsupported = async (): Promise<never> => {
-    throw new Error("launch snapshot connection store is read-only");
-  };
-  return {
-    list: async () => rows,
-    get: async (id) => byId.get(id) ?? null,
-    getMany: async (ids) => ids.flatMap((id) => byId.get(id) ?? []),
-    getDefault: async (provider) => rows.find((row) => row.provider === provider) ?? null,
-    create: unsupported,
-    update: unsupported,
-    delete: unsupported,
-    markTested: unsupported,
-    setEnabled: unsupported,
-    setConfig: unsupported,
-    ensureDefault: unsupported,
-  };
-}
-
 async function compileChildInput(
   parent: TaskRow,
   args: z.output<typeof SpawnInput>,
@@ -223,11 +187,8 @@ async function compileChildInput(
   const policy = parent.launchPolicy;
   if (!policy)
     throw new Error("tasks created before launch-policy snapshots cannot spawn children");
-  // An automation-owned parent has no human owner; its children compile the
-  // programmatic (org-credential) path — ADR 0119's invariant that
-  // unattended sessions never carry human credentials extends to spawns.
-  // The frozen policy already stamped org authority for such a parent (no
-  // oauth_user mint sources), so no user seam below would fire anyway.
+  // A human API key can own an unattended session. Only a parent with
+  // no owner selects the programmatic path here.
   const ownerId = parent.createdByUserId;
   const db = getDb();
   const secrets = makeUserSecretStore(db);

@@ -56,7 +56,7 @@ function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
+      Object.entries(value)
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([key, entry]) => [key, canonicalize(entry)]),
     );
@@ -64,22 +64,50 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
-/**
- * Content-hash of a session's compiled authorization snapshot (ADR 0109).
- * Persisted on `task_session` at create and emitted by the broker as the
- * `engrams_profile_snapshot` OIDC claim, so an external audit log entry
- * identifies the EXACT immutable authority that produced the credential.
- * Deterministic across the JSONB round-trip (canonical key order).
- */
-export function integrationSnapshotHash(snapshot: IntegrationSnapshot): string {
-  const digest = createHash("sha256")
-    .update(JSON.stringify(canonicalize({
-      profileId: snapshot.profileId,
-      integrationGrants: snapshot.integrationGrants,
-      integrationConnections: snapshot.integrationConnections,
-    })))
-    .digest("hex");
+export function canonicalHash(value: unknown): string {
+  const digest = createHash("sha256").update(JSON.stringify(canonicalize(value))).digest("hex");
   return `sha256:${digest}`;
+}
+
+/** The broker publishes this hash as the engrams_profile_snapshot OIDC claim. */
+export function integrationSnapshotHash(snapshot: IntegrationSnapshot): string {
+  return canonicalHash({
+    profileId: snapshot.profileId,
+    integrationGrants: snapshot.integrationGrants,
+    integrationConnections: snapshot.integrationConnections,
+  });
+}
+
+/** A read-only view of the connections saved at launch. */
+export function snapshotConnectionStore(
+  policy: Pick<IntegrationSnapshot, "integrationConnections">,
+): IntegrationConnectionStore {
+  const rows: IntegrationConnectionRow[] = policy.integrationConnections.map((connection) => ({
+    ...connection,
+    genericOidcIssuer: connection.genericOidcIssuer ?? false,
+    isDefault: false,
+    enabled: true,
+    testedAt: null,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  }));
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const unsupported = async (): Promise<never> => {
+    throw new Error("launch snapshot connection store is read-only");
+  };
+  return {
+    list: async () => rows,
+    get: async (id) => byId.get(id) ?? null,
+    getMany: async (ids) => ids.flatMap((id) => byId.get(id) ?? []),
+    getDefault: async (provider) => rows.find((row) => row.provider === provider) ?? null,
+    create: unsupported,
+    update: unsupported,
+    delete: unsupported,
+    markTested: unsupported,
+    setEnabled: unsupported,
+    setConfig: unsupported,
+    ensureDefault: unsupported,
+  };
 }
 
 /**
