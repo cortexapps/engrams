@@ -1035,9 +1035,6 @@ export const reviewEvent = pgTable(
   (t) => [index("review_event_review_idx").on(t.reviewId, t.createdAt)],
 );
 
-/** Per-repository PR-review enrollment. The text fields are constrained by
- * ReviewService to triggerMode: auto|manual and autofix: auto|manual|off. */
-
 // ---------------------------------------------------------------------------
 // Stream-fed session listeners (ingest v2)
 // ---------------------------------------------------------------------------
@@ -1088,7 +1085,6 @@ export const dbosVersionHeartbeats = pgTable(
   (t) => [primaryKey({ columns: [t.applicationVersion, t.podName] })],
 );
 
-/** Durable per-workflow sweep history and operator-control flags. */
 // ---------------------------------------------------------------------------
 // Org settings: one row per setting key, the value a JSON document the
 // owning module validates (db/org-settings.ts). Policies an admin chooses
@@ -1102,6 +1098,7 @@ export const orgSetting = pgTable("org_setting", {
   updatedByUserId: text("updated_by_user_id"),
 });
 
+/** Durable per-workflow sweep history and operator-control flags. */
 export const dbosSweepLedger = pgTable("dbos_sweep_ledger", {
   workflowUuid: text("workflow_uuid").primaryKey(),
   workflowName: text("workflow_name").notNull(),
