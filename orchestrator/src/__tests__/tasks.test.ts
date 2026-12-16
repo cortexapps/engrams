@@ -755,6 +755,7 @@ function listSessionRef(
     integrationConnections: null,
     integrationPrincipalId: null,
     integrationSnapshotHash: null,
+    sessionRoute: null,
     createdAt: new Date(createdAt),
   };
 }
@@ -1102,6 +1103,7 @@ describe("TaskService — ListTasks ADR 0087", () => {
       const task = resp.tasks.find((t) => t.id === REVIEW_TASK)!;
       expect(task.sessions[0]?.sessionId).toBe("review-verifier");
       expect(task.sessions[0]?.session?.status).toBe("active");
+      expect(task.sessions[0]).not.toHaveProperty("sessionRoute");
       // Both refs survive — only the order changed.
       expect(task.sessions.map((ref) => ref.sessionId)).toEqual([
         "review-verifier",
