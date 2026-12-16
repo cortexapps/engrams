@@ -1901,6 +1901,9 @@ describe("session route fields", () => {
     ]);
     const snapshot = buildLaunchPolicy(current, sent);
     snapshot.integrationPolicyJson = JSON.stringify(policy, null, 2);
+    current.secrets.push({
+      ref: "other", envVar: "ENGRAM_MODEL_ROUTER_API_KEY", mode: "literal", allowHosts: [], allowHostPatterns: [],
+    });
     const child = await compileSessionCreateInput(current, { ...deps(), ...routerDeps() }, { snapshot });
     expect(child.integrationPolicyJson).toBe(snapshot.integrationPolicyJson);
   });

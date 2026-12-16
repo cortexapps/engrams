@@ -134,6 +134,7 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
     const child = await compileSessionCreateInput({
       ...profile, harness: snapshot.harness, model: snapshot.model ?? null,
       effort: snapshot.effort ?? null, envVars: snapshot.envVars,
+      network: { ...profile.network, allowHosts: ["reader.example.test"] },
     }, deps, { programmatic: true, snapshot });
     expect(child.harness).toBe("codex");
     expect(child.model).toBe("sol");
