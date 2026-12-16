@@ -1,20 +1,15 @@
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import { isSessionIdentifier } from "../model-routers/registry.ts";
+import { backgroundIdentifier } from "../model-routers/background.ts";
 import { getDb } from "./client.ts";
 import { backgroundModelGrant as grant } from "./schema.ts";
 
-// PostgreSQL text cannot contain NUL. UTF-8 encoding replaces lone surrogates with U+FFFD.
-const identifier = z
-  .string()
-  .refine(isSessionIdentifier)
-  .refine((value) => !/[\0\p{Surrogate}]/u.test(value));
 const grantKey = z.object({
   purpose: z.enum(grant.purpose.enumValues),
-  routerId: identifier,
-  modelId: identifier,
-  configurationRevision: identifier,
+  routerId: backgroundIdentifier,
+  modelId: backgroundIdentifier,
+  configurationRevision: backgroundIdentifier,
 });
 const grantState = z.enum(grant.state.enumValues);
 const revision = z.int32().positive().nullable();
