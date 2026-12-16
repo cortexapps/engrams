@@ -19,6 +19,8 @@ import { refreshRouterCatalog, type RouterCatalogDeps } from "../model-routers/c
 import {
   getModelRouterDefinition,
   listModelRouterDefinitions,
+  ROUTER_PROTOCOLS,
+  routerKeyName,
   type SecretNameClient,
   type ModelRouterDefinition,
 } from "../model-routers/registry.ts";
@@ -33,7 +35,8 @@ export interface ModelRouterServiceDeps {
 }
 
 function setupFor(definition: ModelRouterDefinition): ModelRouterCapabilities["setup"] {
-  if (definition.credentialSecret) return { case: "apiKeySecret", value: definition.credentialSecret };
+  const keyName = routerKeyName(definition);
+  if (keyName) return { case: "apiKeySecret", value: keyName };
   if (definition.setupUrl) return { case: "setupUrl", value: definition.setupUrl };
   return { case: undefined };
 }
@@ -89,13 +92,13 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
             id: definition.id,
             label: definition.label,
             description: definition.description,
-            protocols: Object.keys(definition.protocols),
+            protocols: ROUTER_PROTOCOLS.filter((protocol) => definition.protocols[protocol]),
             credentialSecret: setup?.case === "apiKeySecret" ? setup.value : "",
             capabilities: { operations: [...definition.operations], setup },
             egressHosts: [host],
             credentialConfigured,
             lastSuccessfulSyncAt: state?.lastSuccessfulSyncAt?.toISOString(),
-            lastSyncError: state?.lastError ?? undefined,
+            lastSyncError: isAdmin ? state?.lastError ?? undefined : undefined,
             modelCount: models.length,
             availableModelCount: models.filter((model) => model.available).length,
             enabledModelCount: models.filter((model) => model.enabled).length,
@@ -145,7 +148,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
       }
       if (!(await definition.checkReadiness(secrets))) {
         throw new ConnectError(
-          definition.credentialSecret
+          routerKeyName(definition)
             ? `save the ${definition.label} key first — the catalog cannot be fetched without it`
             : `configure ${definition.label} before refreshing the catalog`,
           Code.FailedPrecondition,

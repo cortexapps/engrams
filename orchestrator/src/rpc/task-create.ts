@@ -369,7 +369,7 @@ export async function compileSessionCreateInput(
     }
     if (!availableSecrets.has(router.credentialSecret)) {
       throw new ConnectError(
-        `${router.label} is not connected — an admin must save the ${router.credentialSecret} key under Settings before routed launches work`,
+        `${router.label} is not connected. Ask an administrator to configure it in Settings.`,
         Code.FailedPrecondition,
       );
     }

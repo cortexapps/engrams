@@ -58,15 +58,22 @@ export function getModelRouterDefinition(id: string): ModelRouterDefinition | nu
   return REGISTRY.get(id) ?? null;
 }
 
+// The coordinator trims names on write. A padded binding would target a different secret.
+export function routerKeyName(router: ModelRouterDefinition): string | undefined {
+  const name = router.credentialSecret;
+  return name && name === name.trim() ? name : undefined;
+}
+
 export function selectRouterProtocol(
   router: ModelRouterDefinition,
   harnessProtocols: readonly string[],
 ): { protocol: RouterProtocol; basePath: string; credentialSecret: string } | null {
-  if (!router.operations.includes("session") || !router.credentialSecret) return null;
+  const credentialSecret = routerKeyName(router);
+  if (!router.operations.includes("session") || !credentialSecret) return null;
   for (const protocol of ROUTER_PROTOCOLS) {
     const adapter = router.protocols[protocol];
     if (adapter && harnessProtocols.includes(protocol)) {
-      return { protocol, basePath: adapter.basePath, credentialSecret: router.credentialSecret };
+      return { protocol, basePath: adapter.basePath, credentialSecret };
     }
   }
   return null;

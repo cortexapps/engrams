@@ -118,9 +118,9 @@ describe("ModelRoutersPanel", () => {
     expect(screen.getByText("Sessions")).toBeTruthy();
     expect(screen.getByText("Decisions")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Open DeepSeek V4 Pro 0813 on Example" })).toBeTruthy();
-    await userEvent.type(screen.getByLabelText("Replacement Example key"), "fixture-two");
+    await userEvent.type(screen.getByLabelText("Replacement Example key"), " fixture-two ");
     await userEvent.click(screen.getByRole("button", { name: "Replace key" }));
-    expect(putSecret).toHaveBeenCalledWith({ name: "example.key", value: "fixture-two" });
+    expect(putSecret).toHaveBeenCalledWith({ name: "example.key", value: " fixture-two " });
   });
 
   test("explicit empty setup ignores a stale legacy key", () => {
@@ -176,26 +176,30 @@ describe("ModelRoutersPanel", () => {
     expect(screen.queryByRole("button", { name: /key/i })).toBeNull();
   });
 
-  test.each(["legacy", "declared", "unknown"])(
-    "%s setup without a usable action hides key controls",
-    (kind) => {
-      if (kind === "legacy") router.credentialSecret = "  ";
-      if (kind === "declared")
-        router.capabilities = create(ModelRouterCapabilitiesSchema, {
-          setup: { case: "apiKeySecret", value: "  " },
-        });
-      // Field 4 is unknown to this version of the panel.
-      if (kind === "unknown")
-        router.capabilities = fromBinary(
-          ModelRouterCapabilitiesSchema,
-          new Uint8Array([0x22, 1, 65]),
-        );
-      model.upstreamUrl = "";
-      render(<ModelRoutersPanel />);
-      expect(screen.queryByRole("link")).toBeNull();
-      expect(screen.queryByRole("button", { name: /key/i })).toBeNull();
-    },
-  );
+  describe.each(["legacy", "declared"])("%s key setup", (kind) => {
+    test.each(["", "  ", " example.key", "example.key "])(
+      "hides key controls for a blank or padded name (%#)",
+      (value) => {
+        if (kind === "legacy") router.credentialSecret = value;
+        else
+          router.capabilities = create(ModelRouterCapabilitiesSchema, {
+            setup: { case: "apiKeySecret", value },
+          });
+        render(<ModelRoutersPanel />);
+        expect(screen.queryByLabelText(/key/i)).toBeNull();
+        expect(screen.queryByRole("button", { name: /key/i })).toBeNull();
+      },
+    );
+  });
+
+  test("an unknown setup hides key controls and links", () => {
+    // Field 4 is unknown to this version of the panel.
+    router.capabilities = fromBinary(ModelRouterCapabilitiesSchema, new Uint8Array([0x22, 1, 65]));
+    model.upstreamUrl = "";
+    render(<ModelRoutersPanel />);
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.queryByRole("button", { name: /key/i })).toBeNull();
+  });
 
   test.each(["router", "key"])("clears unsaved input when the %s changes", async (change) => {
     const { rerender } = render(<ModelRoutersPanel />);

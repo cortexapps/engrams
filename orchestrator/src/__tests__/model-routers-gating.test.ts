@@ -69,17 +69,24 @@ describe("router connection gating", () => {
 
   test("describes operations but restricts setup to administrators", async () => {
     const names = ["openrouter.api_key"];
-    const [admin] = (await client("admin", names).listModelRouters({})).routers;
-    const [member] = (await client("user", names).listModelRouters({})).routers;
+    const lastError = 'org secret "openrouter.api_key" is not set';
+    const store = fakeStore();
+    store.getSyncState = async () => ({
+      routerId: "openrouter", lastSuccessfulSyncAt: null, lastAttemptAt: null, lastError,
+    });
+    const [admin] = (await client("admin", names, undefined, { store }).listModelRouters({})).routers;
+    const [member] = (await client("user", names, undefined, { store }).listModelRouters({})).routers;
     const operations = ["session", "generate_text", "decide"];
     expect(admin.capabilities).toMatchObject({
       operations, setup: { case: "apiKeySecret", value: "openrouter.api_key" },
     });
     expect(admin.credentialSecret).toBe("openrouter.api_key");
+    expect(admin.lastSyncError).toBe(lastError);
     expect(member.capabilities?.operations).toEqual(operations);
     expect(member.credentialSecret).toBe("");
     expect(member.capabilities?.setup.case).toBeUndefined();
     expect(JSON.stringify(member)).not.toContain("openrouter.api_key");
+    expect(member.lastSyncError).toBeUndefined();
   });
 
   test("a connected member cannot refresh or change policy", async () => {

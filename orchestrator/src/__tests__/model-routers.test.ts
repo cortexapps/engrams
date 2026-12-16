@@ -16,6 +16,7 @@ import {
 import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts";
 
 const { getModelRouterDefinition, selectRouterProtocol } = registry;
+const invalidKeyNames = ["", "  ", " example.key", "example.key "];
 
 const response = (data: unknown, truncated = false) => ({
   status: 200,
@@ -71,6 +72,10 @@ describe("OpenRouter readiness", () => {
       .toBe("anthropic_messages");
     expect(selectRouterProtocol({ ...single, operations: ["decide"] }, ["anthropic_messages"])).toBeNull();
     expect(selectRouterProtocol({ ...single, credentialSecret: undefined }, ["anthropic_messages"])).toBeNull();
+  });
+
+  test.each(invalidKeyNames)("rejects blank or padded broker key names (%#)", (credentialSecret) => {
+    expect(selectRouterProtocol({ ...router, credentialSecret }, ["anthropic_messages"])).toBeNull();
   });
 
   test("checks exact names again on every call", async () => {
@@ -188,6 +193,8 @@ describe("OpenRouter model catalog", () => {
 });
 
 describe("ModelRouterService policy audiences", () => {
+  const base = getModelRouterDefinition("openrouter");
+  if (!base) throw new Error("OpenRouter definition is missing");
   const row = {
     routerId: "openrouter",
     modelId: "deepseek/deepseek-v4-pro-0813",
@@ -279,9 +286,33 @@ describe("ModelRouterService policy audiences", () => {
     expect(updated.model?.upstreamUrl).toBe(publicUrl);
   });
 
+  async function listAsAdmin(definitions: registry.ModelRouterDefinition[]) {
+    const list = spyOn(registry, "listModelRouterDefinitions").mockReturnValue(definitions);
+    try {
+      return (await client("admin").api.listModelRouters({})).routers;
+    } finally {
+      list.mockRestore();
+    }
+  }
+
+  test("lists only installed adapters in broker order", async () => {
+    const protocols = { openai_responses: { basePath: "/api/v1" }, anthropic_messages: { basePath: "/api" } };
+    const routers = await listAsAdmin([
+      { ...base, protocols: { ...protocols, anthropic_messages: undefined } },
+      { ...base, id: "fixture", protocols },
+    ]);
+    expect(routers.map((router) => router.protocols)).toEqual([
+      ["openai_responses"], ["anthropic_messages", "openai_responses"],
+    ]);
+  });
+
+  test.each(invalidKeyNames)("omits invalid key setup for both client versions (%#)", async (credentialSecret) => {
+    const [router] = await listAsAdmin([{ ...base, credentialSecret }]);
+    expect(router.capabilities?.setup.case).toBeUndefined();
+    expect(router.credentialSecret).toBe("");
+  });
+
   test("a link setup is private and model links are optional", async () => {
-    const base = getModelRouterDefinition("openrouter");
-    if (!base) throw new Error("OpenRouter definition is missing");
     const fixture = {
       ...base,
       id: "fixture",

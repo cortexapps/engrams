@@ -61,7 +61,10 @@ function RouterCard({ router }: { router: ModelRouter }) {
     capabilities === undefined
       ? { case: "apiKeySecret", value: router.credentialSecret }
       : capabilities.setup;
-  const keyName = setup.case === "apiKeySecret" && setup.value.trim() ? setup.value : undefined;
+  const keyName =
+    setup.case === "apiKeySecret" && setup.value && setup.value === setup.value.trim()
+      ? setup.value
+      : undefined;
   const setupUrl = setup.case === "setupUrl" ? httpsUrl(setup.value) : undefined;
   const status = router.credentialConfigured
     ? "connected"
