@@ -1303,13 +1303,13 @@ async fn e2e_cold_session_codex_harness_is_selectable() {
     let resp = driver
         .exec(
             sid,
-            "test -x /opt/engram/dyn/0/harness && test -x /opt/engram/dyn/0/codex",
+            "cd /opt/engram/dyn/0 && test -x harness && test -x bin/codex && test -x bin/codex-code-mode-host",
         )
         .await;
     assert_eq!(
         resp.exit_status,
         Some(0),
-        "Codex harness mount or CLI sidecar is not executable; stdout=<{}> stderr=<{}>",
+        "Codex harness, CLI or code-mode host is missing or not executable; stdout=<{}> stderr=<{}>",
         resp.stdout,
         resp.stderr,
     );
