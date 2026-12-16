@@ -72,6 +72,7 @@ export async function resolveBinding(
 export async function validateBindingSnapshot(
   { id, mcpBinding }: Pick<IntegrationConnectionSnapshot, "id" | "mcpBinding">,
   member?: string,
+  expected?: ReturnType<typeof authorizationTarget>,
 ) {
   if (!mcpBinding) return;
   const key = bindingKey(id, mcpBinding.ownerKind === "user", member);
@@ -80,7 +81,8 @@ export async function validateBindingSnapshot(
     !row ||
     row.id !== mcpBinding.id ||
     row.revision !== mcpBinding.revision ||
-    row.method !== mcpBinding.method
+    row.method !== mcpBinding.method ||
+    (expected && !matchesTarget(row, expected))
   )
     throw new ConnectError(
       "The original MCP account is no longer available",
