@@ -65,6 +65,8 @@ test("a compiled policy is stable through JSON", () => {
       (i) => i.mcp_tool && i.mint_source && "oauth_binding" in i.mint_source,
     ),
   ).toBe(true);
+  expect(policy.secrets.map((entry) => entry.mode).sort()).toEqual(["broker", "literal"]);
+  expect(policy.network.allow_host_patterns).toContain("*.example.org");
   expect(policy.observes.length).toBeGreaterThan(0);
   checkRoundTrip(policy);
 });
@@ -127,6 +129,30 @@ test("the policy preserves gates, MCP observations, services and tunnel configur
   });
 });
 
+for (const list of ["injects", "mcp_injects"] as const) {
+  const entry = list === "injects" ? { ...inject, mcp_tool: "" } : inject;
+  const policyWithSource = (secret_ref: string, mint_source: IntegrationInjectJson["mint_source"]) => ({
+    ...empty,
+    [list]: [{ ...entry, secret_ref, mint_source }],
+  });
+
+  test(`${list} accepts a static reference or a brokered source`, () => {
+    checkRoundTrip(policyWithSource("api-key", null));
+    checkRoundTrip(policyWithSource("", inject.mint_source));
+  });
+
+  test.each([
+    ["no source", "", null],
+    ["two sources", "api-key", inject.mint_source],
+    ["whitespace in a static reference", "api key", null],
+    ["whitespace beside a brokered source", " ", inject.mint_source],
+  ] as const)(`${list} rejects %s`, (_, secret_ref, mint_source) => {
+    expect(() => decodeCompiledPolicy(policyWithSource(secret_ref, mint_source))).toThrow(
+      /^Saved integration policy is invalid$/,
+    );
+  });
+}
+
 function without(value: object, key: string) {
   return Object.fromEntries(Object.entries(value).filter(([name]) => name !== key));
 }
@@ -183,14 +209,14 @@ const invalid: [string, unknown][] = [
   ],
   ["missing nullable field", { ...empty, observes: [without(observation, "fetchable")] }],
   ["missing selector", { ...empty, gates: [without(gate, "graphql_field")] }],
-  ["missing source", { ...empty, injects: [without(inject, "mint_source")] }],
+  ["missing source", { ...empty, mcp_injects: [without(inject, "mint_source")] }],
   ["extra field", { ...empty, extra: marker }],
   ["resolved value", { ...empty, mcp_injects: [{ ...inject, session_value: marker }] }],
   ["prototype key", { ...empty, ...proto }],
   ["nested prototype key", { ...empty, gates: [{ ...gate, ...proto }] }],
   ...Object.entries(invalidSources).map(([name, mint_source]): [string, unknown] => [
     name,
-    { ...empty, injects: [{ ...inject, mint_source }] },
+    { ...empty, mcp_injects: [{ ...inject, mint_source }] },
   ]),
 ];
 

@@ -35,13 +35,16 @@ const gate = z.strictObject({
   mcp_tool: z.string().exactOptional(),
 });
 
-const inject = gate.extend({
-  header_name: z.string(),
-  header_template: z.string(),
-  // A brokered source uses an empty reference. A static reference requires explicit null.
-  secret_ref: z.string(),
-  mint_source: mintSource.nullable(),
-});
+const inject = gate
+  .extend({
+    header_name: z.string(),
+    header_template: z.string(),
+    secret_ref: z.string(),
+    mint_source: mintSource.nullable(),
+  })
+  .refine(({ secret_ref, mint_source }) =>
+    mint_source === null ? secret_ref.length > 0 && !/\s/.test(secret_ref) : secret_ref === "",
+  );
 
 const fieldPairs = z.array(z.tuple([z.string(), z.string()]));
 const observe = gate.extend({
