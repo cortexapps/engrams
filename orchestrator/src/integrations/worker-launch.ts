@@ -131,22 +131,6 @@ function check(valid: boolean): asserts valid {
 
 async function checkGrants(authority: WorkerAuthority, launch: WorkerLaunch) {
   const { integrationGrants, integrationConnections, capabilities } = authority;
-  const operations = new Map<string, Set<string>>();
-  for (const { connectionId, operation } of integrationGrants) {
-    const granted = operations.get(connectionId) ?? new Set<string>();
-    operations.set(connectionId, granted.add(operation));
-  }
-  check(operations.size === integrationConnections.length);
-  const published = new Set<string>();
-  for (const { id, provider, mcpPowers } of integrationConnections) {
-    const granted = operations.get(id);
-    check(granted !== undefined);
-    operations.delete(id);
-    if (!mcpPowers) continue;
-    check(mcpPowers.every((power) => granted.has(power)));
-    published.add(provider);
-  }
-  check(launch.mcpServers.every(({ name }) => published.has(name)));
   const resolved = await resolveIntegrationGrants(
     integrationGrants,
     snapshotConnectionStore(authority),
@@ -154,9 +138,31 @@ async function checkGrants(authority: WorkerAuthority, launch: WorkerLaunch) {
   validateExtensionGrants(resolved);
   check(isDeepStrictEqual(grantsToCapabilities(resolved), capabilities));
   const granted = new Set(capabilities);
-  const { surfacedCapabilities } = launch;
-  check(new Set(surfacedCapabilities).size === surfacedCapabilities.length);
-  check(surfacedCapabilities.every((name) => granted.has(name)));
+  const surfaced = new Set(launch.surfacedCapabilities);
+  check(surfaced.size === launch.surfacedCapabilities.length);
+  check(launch.surfacedCapabilities.every((name) => granted.has(name)));
+
+  // The compiler publishes a grant with all its resource constraints or hides it.
+  const operations = new Map<string, Set<string>>();
+  for (const entry of resolved) {
+    const { connectionId, operation, surface } = entry.grant;
+    const powers = operations.get(connectionId) ?? new Set<string>();
+    if (surface !== "cli" && grantsToCapabilities([entry]).every((name) => surfaced.has(name))) {
+      powers.add(operation);
+    }
+    operations.set(connectionId, powers);
+  }
+  check(operations.size === integrationConnections.length);
+  const published = new Set<string>();
+  for (const { id, provider, mcpPowers } of integrationConnections) {
+    const eligible = operations.get(id);
+    check(eligible !== undefined);
+    operations.delete(id);
+    if (!mcpPowers) continue;
+    check(mcpPowers.every((power) => eligible.has(power)));
+    published.add(provider);
+  }
+  check(launch.mcpServers.every(({ name }) => published.has(name)));
 }
 
 function checkCredentials(authority: WorkerAuthority, launch: WorkerLaunch) {

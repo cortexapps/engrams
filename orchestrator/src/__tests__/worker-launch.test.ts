@@ -128,6 +128,26 @@ test("a hidden power can use a native binding without a published server", async
   expect(await decodeWorkerLaunch(authority, save(authority, launch))).toEqual({ authority, launch });
 });
 
+test("an MCP power needs one complete visible grant on its own connection", async () => {
+  const { authority, launch } = await worker();
+  const grant = authority.integrationGrants[0];
+  delete grant.surface;
+  grant.resourceConstraints = ["first", "second"];
+  authority.integrationGrants.push({ ...grant, resourceConstraints: ["third"] });
+  authority.capabilities = ["linear:org:read@first", "linear:org:read@second", "linear:org:read@third"];
+  launch.surfacedCapabilities = ["linear:org:read@third"];
+  expect(await decodeWorkerLaunch(authority, save(authority, launch))).toEqual({ authority, launch });
+
+  launch.surfacedCapabilities = ["linear:org:read@first"];
+  await invalid(authority, save(authority, launch));
+  authority.integrationGrants[1].connectionId = "other";
+  authority.integrationConnections.push({
+    id: "other", alias: "other", provider: "linear", displayName: "Other", config: {},
+  });
+  launch.surfacedCapabilities = ["linear:org:read@third"];
+  await invalid(authority, save(authority, launch));
+});
+
 test("a public stdio server has no account binding", async () => {
   const { authority, launch } = await worker();
   const connection = authority.integrationConnections[0];
@@ -271,6 +291,8 @@ const malformed: Record<string, (a: WorkerAuthority, l: WorkerLaunch) => void> =
   "missing policy field": (_, l) => { Reflect.deleteProperty(l.policy, "injects"); },
   "unrecorded MCP provider": (a) => { delete a.integrationConnections[0].mcpPowers; },
   "ungranted MCP power": (a) => { a.integrationConnections[0].mcpPowers = ["other:write"]; },
+  "hidden MCP power": (_, l) => { l.surfacedCapabilities = []; },
+  "CLI-only MCP power": (a) => { a.integrationGrants[0].surface = "cli"; },
   "empty MCP powers": (a) => { a.integrationConnections[0].mcpPowers = []; },
   "unrelated published server": (_, l) => { l.mcpServers[0].name = "other"; },
   "missing tools": (_, l) => { Reflect.deleteProperty(l.mcpServers[0], "allowedTools"); },
