@@ -53,24 +53,18 @@ struct Cli {
     session_id: SessionId,
     #[arg(long, env = "ENGRAM_CODEX_BIN")]
     codex_bin: Option<PathBuf>,
-    /// Root of everything this harness keeps per session: `CODEX_HOME`, the
-    /// resumable thread id, the parked-call table, and the ADR 0107 mode
-    /// stamp (see `engram_harness_sdk::state`). Production takes the fixed
-    /// in-VM default; the dev Process backend points `ENGRAM_STATE_DIR` at its
-    /// own sandbox directory; every test injects a temp directory.
-    ///
-    /// One field, no fallback: a test that redirected only SOME of these still
-    /// wrote the rest into the live directory, which in a dogfooding session
-    /// is the running session's own state.
+    /// Directory for the Codex home, saved thread ID, pending calls and session mode.
     #[arg(
         long,
         env = "ENGRAM_STATE_DIR",
         default_value = engram_harness_sdk::state::DEFAULT_STATE_DIR
     )]
     state_dir: PathBuf,
-    /// `CODEX_HOME` override for dev; defaults inside the state dir.
+    /// Override the default Codex home in the session state directory.
     #[arg(long, env = "ENGRAM_CODEX_HOME")]
     codex_home: Option<PathBuf>,
+    #[arg(skip)]
+    router_config: Option<String>,
     /// Parsed once from ENGRAM_TOOLS by the harness entrypoint.
     #[arg(skip)]
     tool_manifest: ToolManifest,
@@ -122,6 +116,13 @@ async fn main() -> ExitCode {
         )
         .init();
     let mut cli = Cli::parse();
+    cli.router_config = match router_from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::error!("{error}");
+            return ExitCode::from(2);
+        }
+    };
     cli.tool_manifest = manifest_from_env();
     if !((cli.connect.is_some()) ^ (cli.port.is_some())) {
         tracing::error!("provide exactly one of --connect or --port");
@@ -174,10 +175,7 @@ struct AppServer {
     buffered: VecDeque<Value>,
     stderr_task: Option<tokio::task::JoinHandle<Vec<String>>>,
     oauth_watcher: Option<tokio::task::JoinHandle<()>>,
-    /// Shared with the watcher task so a failed turn can also read the
-    /// current version and talk to the coordinator (see
-    /// [`check_credential_health`]). `None` under an org API key, which has
-    /// no refresh lifecycle.
+    /// Only managed ChatGPT sessions share a refreshable credential with the watcher.
     oauth: Option<Arc<Mutex<OAuthSession>>>,
     /// One provider-side refresh per app-server generation. The ChatGPT
     /// refresh token is single-use and rotates, so a retry loop would burn
@@ -533,16 +531,16 @@ fn spawn_oauth_watcher(
 
 impl AppServer {
     async fn spawn(cli: &Cli, generation: u64) -> Result<Self, String> {
-        let routed =
-            std::env::var("ENGRAM_MODEL_ROUTER_PROTOCOL").as_deref() == Ok("openai_responses");
-        let api_key = (!routed)
+        let router = cli.router_config.as_deref();
+        let api_key = router
+            .is_none()
             .then(|| {
                 cli.test_api_key
                     .clone()
                     .or_else(|| std::env::var("CODEX_API_KEY").ok())
             })
             .flatten();
-        let oauth = if api_key.is_none() && !routed {
+        let oauth = if api_key.is_none() && router.is_none() {
             Some(match cli.test_credential_control.clone() {
                 Some(control) => OAuthSession::fetch_from(control).await?,
                 None => OAuthSession::fetch(cli.session_id).await?,
@@ -574,7 +572,7 @@ impl AppServer {
             .map_or(codex_home, |dir| dir.path().to_path_buf());
         ensure_skills_link(&runtime_home).await;
         let servers = engram_harness_proto::mcp::from_env()?;
-        let overrides = write_config(&runtime_home, routed, &servers).await?;
+        let overrides = write_config(&runtime_home, router, &servers).await?;
         let auth_path = runtime_home.join("auth.json");
         if let Some(oauth) = &oauth {
             write_auth_cache(&auth_path, &oauth.last_payload).await?;
@@ -619,17 +617,15 @@ impl AppServer {
             )
             .await?;
         server.notify("initialized", json!({})).await?;
-        if routed {
-            // The custom provider performs command-backed bearer auth. Native
-            // OpenAI account login is intentionally bypassed.
-        } else if let Some(api_key) = api_key {
+        // Routed providers use command authentication and need no native login.
+        if let Some(api_key) = api_key {
             server
                 .request_wait(
                     "account/login/start",
                     json!({"type":"apiKey","apiKey":api_key}),
                 )
                 .await?;
-        } else {
+        } else if oauth.is_some() {
             let response = server
                 .request_wait("account/read", json!({"refreshToken":true}))
                 .await?;
@@ -2362,14 +2358,24 @@ fn thread_params() -> Value {
     params
 }
 
-fn router_from_env() -> Result<String, String> {
+const INVALID_ROUTER_ID: &str = "invalid model router ID";
+
+fn router_from_env() -> Result<Option<String>, String> {
+    if std::env::var("ENGRAM_MODEL_ROUTER_PROTOCOL").as_deref() != Ok("openai_responses") {
+        return Ok(None);
+    }
+    let id = match std::env::var("ENGRAM_MODEL_ROUTER_ID") {
+        Ok(id) => Some(id),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => return Err(INVALID_ROUTER_ID.into()),
+    };
     let model = std::env::var("ENGRAM_MODEL_ROUTER_MODEL")
         .map_err(|_| "routed Codex launch is missing ENGRAM_MODEL_ROUTER_MODEL".to_string())?;
     let base_url = std::env::var("ENGRAM_MODEL_ROUTER_BASE_URL")
         .map_err(|_| "routed Codex launch is missing ENGRAM_MODEL_ROUTER_BASE_URL".to_string())?;
     let helper =
         std::env::current_exe().map_err(|e| format!("resolve router credential helper: {e}"))?;
-    Ok(router_config(&model, &base_url, &helper.to_string_lossy()))
+    router_config(id.as_deref(), &model, &base_url, &helper.to_string_lossy()).map(Some)
 }
 
 fn external_servers(servers: &[engram_harness_proto::mcp::Server]) -> Result<String, String> {
@@ -2463,7 +2469,7 @@ fn external_servers(servers: &[engram_harness_proto::mcp::Server]) -> Result<Str
 
 async fn write_config(
     runtime_home: &Path,
-    routed: bool,
+    router: Option<&str>,
     servers: &[engram_harness_proto::mcp::Server],
 ) -> Result<Vec<String>, String> {
     const MARKER: &str = "# Generated by the session harness.\n";
@@ -2473,7 +2479,7 @@ async fn write_config(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
-    if !routed && servers.is_empty() {
+    if router.is_none() && servers.is_empty() {
         if generated == Some(true) {
             tokio::fs::remove_file(&path)
                 .await
@@ -2482,8 +2488,8 @@ async fn write_config(
         return Ok(vec![]);
     }
     let mut config = String::from(MARKER);
-    if routed {
-        config.push_str(&router_from_env()?);
+    if let Some(router) = router {
+        config.push_str(router);
     }
     if !servers.is_empty() {
         config.push_str(&external_servers(servers)?);
@@ -2505,14 +2511,43 @@ async fn write_config(
     Ok(vec![])
 }
 
-fn router_config(model: &str, base_url: &str, helper: &str) -> String {
-    let quote = |value: &str| serde_json::to_string(value).expect("string JSON cannot fail");
-    format!(
-        "model = {}\nmodel_provider = \"openrouter\"\n\n[model_providers.openrouter]\nname = \"OpenRouter\"\nbase_url = {}\nwire_api = \"responses\"\n\n[model_providers.openrouter.auth]\ncommand = {}\nargs = [\"__model-router-token\"]\ntimeout_ms = 5000\nrefresh_interval_ms = 0\n",
-        quote(model),
-        quote(base_url),
-        quote(helper),
-    )
+fn router_config(
+    id: Option<&str>,
+    model: &str,
+    base_url: &str,
+    helper: &str,
+) -> Result<String, String> {
+    // Saved OpenRouter threads use the original key, even on launches without an ID.
+    let (key, name) = match id {
+        None | Some("openrouter") => (String::from("openrouter"), "OpenRouter"),
+        Some(id) => {
+            let mut bytes = id.bytes();
+            if !matches!(bytes.next(), Some(b'a'..=b'z'))
+                || !bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+            {
+                return Err(INVALID_ROUTER_ID.into());
+            }
+            (format!("engram-{id}"), id)
+        }
+    };
+    toml::to_string(&json!({
+        "model": model,
+        "model_provider": key,
+        "model_providers": {
+            (key): {
+                "name": name,
+                "base_url": base_url,
+                "wire_api": "responses",
+                "auth": {
+                    "command": helper,
+                    "args": ["__model-router-token"],
+                    "timeout_ms": 5000,
+                    "refresh_interval_ms": 0
+                }
+            }
+        }
+    }))
+    .map_err(|_| "Cannot encode model router config".into())
 }
 
 async fn persist_thread_id(path: &Path, id: &str) -> Result<(), String> {
@@ -2563,15 +2598,15 @@ mod tests {
             r#"[{"name":"local","transport":"stdio","command":"docs","writeTools":[]}]"#,
         )
         .unwrap();
-        write_config(dir.path(), false, &servers).await.unwrap();
+        write_config(dir.path(), None, &servers).await.unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        write_config(dir.path(), false, &[]).await.unwrap();
+        write_config(dir.path(), None, &[]).await.unwrap();
         assert!(!path.exists());
         std::fs::write(&path, "# user").unwrap();
-        let args = write_config(dir.path(), false, &servers).await.unwrap();
+        let args = write_config(dir.path(), None, &servers).await.unwrap();
         let parsed: toml::Table = toml::from_str(&args.join("\n")).unwrap();
         assert_eq!(
             parsed["mcp_servers"]["local"]["command"].as_str(),
@@ -2585,17 +2620,32 @@ mod tests {
             .iter()
             .any(|v| v.as_str() == Some("NODE_EXTRA_CA_CERTS")));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# user");
-        write_config(dir.path(), false, &[]).await.unwrap();
+        write_config(dir.path(), None, &[]).await.unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "# user");
     }
 
-    #[test]
-    fn external_tools_compose_with_model_routing() {
-        let servers:Vec<engram_harness_proto::mcp::Server>=serde_json::from_str(r#"[{"name":"docs","transport":"http","url":"https://example.test/mcp","allowedTools":["find"],"writeTools":[]},{"name":"local","transport":"stdio","command":"docs","args":["--project","a b"],"env":{"KEY":"placeholder"},"allowedTools":["search_*"],"writeTools":[]}]"#).unwrap();
-        let config = router_config("model", "https://example.test", "helper")
-            + &external_servers(&servers).unwrap();
-        let value: toml::Table = toml::from_str(&config).unwrap();
-        assert_eq!(value["model_provider"].as_str(), Some("openrouter"));
+    #[tokio::test]
+    async fn external_tools_compose_with_model_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let servers: Vec<engram_harness_proto::mcp::Server> = serde_json::from_str(
+            r#"[
+                {"name":"docs","transport":"http","url":"https://example.test/mcp","allowedTools":["find"],"writeTools":[]},
+                {"name":"local","transport":"stdio","command":"docs","args":["--project","a b"],"env":{"KEY":"placeholder"},"allowedTools":["search_*"],"writeTools":[]}
+            ]"#,
+        ).unwrap();
+        let router =
+            router_config(Some("openai"), "model", "https://example.test", "helper").unwrap();
+        let args = write_config(dir.path(), Some(&router), &servers)
+            .await
+            .unwrap();
+        assert!(args.is_empty());
+        let value: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(value["model_provider"].as_str(), Some("engram-openai"));
+        assert_eq!(
+            value["model_providers"]["engram-openai"]["auth"]["command"].as_str(),
+            Some("helper")
+        );
         let mcp = &value["mcp_servers"];
         assert_eq!(
             mcp["docs"]["default_tools_approval_mode"].as_str(),
@@ -2604,6 +2654,81 @@ mod tests {
         assert_eq!(mcp["docs"]["enabled_tools"][0].as_str(), Some("find"));
         assert_eq!(mcp["local"]["env"]["KEY"].as_str(), Some("placeholder"));
         assert!(mcp["local"].get("enabled_tools").is_none());
+
+        let user = b"# user\nmodel = \"local\"\n";
+        std::fs::write(&path, user).unwrap();
+        let args = write_config(dir.path(), Some(&router), &servers)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), user);
+        let overrides: toml::Table = args.join("\n").parse().unwrap();
+        assert_eq!(overrides, value);
+    }
+
+    #[test]
+    fn routed_provider_identity() {
+        for id in [None, Some("openrouter")] {
+            let table: toml::Table =
+                router_config(id, "a/model", "https://eu.openrouter.ai/api/v1", "helper")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            assert_eq!(table["model_provider"].as_str(), Some("openrouter"));
+            assert_eq!(
+                table["model_providers"]["openrouter"]["name"].as_str(),
+                Some("OpenRouter")
+            );
+        }
+        for id in [
+            "",
+            " openrouter",
+            "openrouter ",
+            "A",
+            "aB",
+            "0a",
+            "-a",
+            "_a",
+            "x.y",
+            "x\n[y]",
+            "x\"y",
+            "é",
+            "aé",
+        ] {
+            assert_eq!(
+                router_config(Some(id), "m", "url", "helper").unwrap_err(),
+                "invalid model router ID"
+            );
+        }
+        for (id, key) in [
+            ("fixture-2", "engram-fixture-2"),
+            ("a_3", "engram-a_3"),
+            ("openai", "engram-openai"),
+        ] {
+            let table: toml::Table = router_config(Some(id), "m", "url", "helper")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(table["model_provider"].as_str(), Some(key));
+            assert_eq!(table["model_providers"].as_table().unwrap().len(), 1);
+            let provider = &table["model_providers"][key];
+            assert_eq!(provider["name"].as_str(), Some(id));
+            assert_eq!(provider["auth"]["command"].as_str(), Some("helper"));
+        }
+    }
+
+    #[test]
+    fn routed_provider_escapes_toml_values() {
+        let model = "model\"\n[extra]";
+        let helper = "/path/to/\"helper\"";
+        let table: toml::Table = router_config(Some("x"), model, "url", helper)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(table["model"].as_str(), Some(model));
+        assert_eq!(
+            table["model_providers"]["engram-x"]["auth"]["command"].as_str(),
+            Some(helper)
+        );
     }
 
     #[test]
@@ -2611,16 +2736,27 @@ mod tests {
         for host in ["openrouter.ai", "us.openrouter.ai", "eu.openrouter.ai"] {
             let base_url = format!("https://{host}/api/v1");
             let config = router_config(
+                Some("openrouter"),
                 "deepseek/deepseek-v4-pro-0813",
                 &base_url,
                 "/sbin/engram-harness-codex",
+            )
+            .unwrap();
+            let table: toml::Table = config.parse().unwrap();
+            assert_eq!(
+                table["model"].as_str(),
+                Some("deepseek/deepseek-v4-pro-0813")
             );
-            assert!(config.contains("model_provider = \"openrouter\""));
-            assert!(config.contains("wire_api = \"responses\""));
-            assert!(config.contains("command = \"/sbin/engram-harness-codex\""));
-            assert!(config.contains("args = [\"__model-router-token\"]"));
-            assert!(!config.contains("router-secret"));
-            assert!(config.contains(&format!("base_url = \"{base_url}\"")));
+            assert_eq!(table["model_provider"].as_str(), Some("openrouter"));
+            let provider = &table["model_providers"]["openrouter"];
+            assert_eq!(provider["base_url"].as_str(), Some(base_url.as_str()));
+            assert_eq!(provider["wire_api"].as_str(), Some("responses"));
+            let auth = &provider["auth"];
+            assert_eq!(auth["command"].as_str(), Some("/sbin/engram-harness-codex"));
+            assert_eq!(auth["args"].as_array().unwrap().len(), 1);
+            assert_eq!(auth["args"][0].as_str(), Some("__model-router-token"));
+            assert_eq!(auth["timeout_ms"].as_integer(), Some(5000));
+            assert_eq!(auth["refresh_interval_ms"].as_integer(), Some(0));
         }
     }
 
@@ -2844,6 +2980,7 @@ done
             codex_bin: Some(codex_bin),
             state_dir,
             codex_home: None,
+            router_config: None,
             tool_manifest: manifest_from_env(),
             test_api_key: Some("test-api-key".into()),
             test_credential_control: None,
@@ -4197,7 +4334,16 @@ done
             .pointer("/config/shell_environment_policy/exclude")
             .and_then(Value::as_array)
             .unwrap();
-        for name in ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_HOME"] {
+        for name in [
+            "CODEX_API_KEY",
+            "OPENAI_API_KEY",
+            "CODEX_HOME",
+            "ENGRAM_MODEL_ROUTER_API_KEY",
+            "ENGRAM_MODEL_ROUTER_BASE_URL",
+            "ENGRAM_MODEL_ROUTER_ID",
+            "ENGRAM_MODEL_ROUTER_MODEL",
+            "ENGRAM_MODEL_ROUTER_PROTOCOL",
+        ] {
             assert!(excluded.iter().any(|value| value == name));
         }
         assert_eq!(params.get("approvalPolicy"), Some(&json!("never")));
@@ -4205,7 +4351,7 @@ done
     }
 
     #[test]
-    fn app_server_child_environment_removes_all_credentials() {
+    fn app_server_child_environment_removes_native_api_keys() {
         let command = codex_app_server_command(Path::new("codex"), Path::new("/tmp/codex-home"));
         for name in ["CODEX_API_KEY", "OPENAI_API_KEY"] {
             assert!(command
