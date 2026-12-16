@@ -54,17 +54,20 @@ function RouterCard({ router }: { router: ModelRouter }) {
   const { data, isLoading, error } = useRouterModels(router.id, search);
   const refresh = useRefreshRouterModels(router.id, search);
   const update = useUpdateRouterModelPolicy(router.id, search);
-  const putSecret = usePutOrgSecret();
   const invalidate = useInvalidateRouter(router.id, search);
-  const [secret, setSecret] = useState("");
   const models = data?.models ?? [];
-
-  const saveSecret = async () => {
-    if (!secret) return;
-    await putSecret.mutateAsync({ name: router.credentialSecret, value: secret });
-    await invalidate();
-    setSecret("");
-  };
+  const { capabilities } = router;
+  const setup =
+    capabilities === undefined
+      ? { case: "apiKeySecret", value: router.credentialSecret }
+      : capabilities.setup;
+  const keyName = setup.case === "apiKeySecret" && setup.value.trim() ? setup.value : undefined;
+  const setupUrl = setup.case === "setupUrl" ? httpsUrl(setup.value) : undefined;
+  const status = router.credentialConfigured
+    ? "connected"
+    : keyName
+      ? "key required"
+      : "not configured";
 
   return (
     <Card className="overflow-hidden">
@@ -76,7 +79,7 @@ function RouterCard({ router }: { router: ModelRouter }) {
                 <Route className="size-4" aria-hidden="true" />
                 <h2 className="text-base font-semibold">{router.label}</h2>
                 <Badge variant={router.credentialConfigured ? "secondary" : "destructive"}>
-                  {router.credentialConfigured ? "connected" : "key required"}
+                  {status}
                 </Badge>
               </div>
               <p className="mt-1 text-sm text-muted-foreground">{router.description}</p>
@@ -93,45 +96,55 @@ function RouterCard({ router }: { router: ModelRouter }) {
           </div>
 
           <div className="mt-4 grid gap-3 lg:grid-cols-[minmax(0,1fr)_auto]">
-            <div className="flex items-center gap-2 rounded-md border bg-background/80 p-2">
-              <KeyRound className="ml-1 size-4 text-muted-foreground" />
-              <Input
-                type="password"
-                value={secret}
-                onChange={(event) => setSecret(event.target.value)}
-                placeholder={
-                  router.credentialConfigured
-                    ? "Paste a replacement key"
-                    : `Set ${router.credentialSecret}`
-                }
-                aria-label={
-                  router.credentialConfigured ? "Replacement OpenRouter key" : "OpenRouter key"
-                }
-                className="border-0 bg-transparent font-mono shadow-none focus-visible:ring-0"
+            {keyName && (
+              <KeyForm
+                key={keyName}
+                name={keyName}
+                label={router.label}
+                configured={router.credentialConfigured}
+                invalidate={invalidate}
               />
-              <Button
-                size="sm"
-                disabled={!secret || putSecret.isPending}
-                onClick={() => void saveSecret()}
+            )}
+            {setupUrl && (
+              <a
+                className="inline-flex items-center gap-2 text-sm underline"
+                href={setupUrl}
+                target="_blank"
+                rel="noreferrer"
               >
-                {router.credentialConfigured ? "Replace key" : "Save key"}
-              </Button>
-            </div>
-            <div className="flex items-center gap-1 rounded-md border bg-background/80 px-3 py-2 text-xs">
-              {router.protocols.map((protocol, index) => (
-                <span key={protocol} className="contents">
-                  {index > 0 && <span className="text-muted-foreground">+</span>}
-                  <Badge variant="outline" className="font-mono font-normal">
-                    {protocol}
-                  </Badge>
-                </span>
-              ))}
-              <span className="mx-1 text-muted-foreground">→</span>
-              <span className="font-mono">{router.egressHosts.join(", ")}</span>
-            </div>
+                Set up {router.label}
+                <ExternalLink className="size-3" />
+              </a>
+            )}
+            {(router.protocols.length > 0 || router.egressHosts.length > 0) && (
+              <div className="flex items-center gap-1 rounded-md border bg-background/80 px-3 py-2 text-xs">
+                {router.protocols.map((protocol, index) => (
+                  <span key={protocol} className="contents">
+                    {index > 0 && <span className="text-muted-foreground">+</span>}
+                    <Badge variant="outline" className="font-mono font-normal">
+                      {protocol}
+                    </Badge>
+                  </span>
+                ))}
+                {router.protocols.length > 0 && router.egressHosts.length > 0 && (
+                  <span className="mx-1 text-muted-foreground">→</span>
+                )}
+                <span className="font-mono">{router.egressHosts.join(", ")}</span>
+              </div>
+            )}
           </div>
 
           <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground">
+            {capabilities?.operations.map((operation) => {
+              const label = operationLabels.get(operation);
+              return (
+                label && (
+                  <Badge key={operation} variant="outline">
+                    {label}
+                  </Badge>
+                )
+              );
+            })}
             <span>{router.availableModelCount.toLocaleString()} available</span>
             <span>{router.enabledModelCount.toLocaleString()} enabled</span>
             <span>{router.modelCount.toLocaleString()} cached</span>
@@ -147,9 +160,9 @@ function RouterCard({ router }: { router: ModelRouter }) {
               Last refresh failed: {router.lastSyncError}
             </EmptyState>
           )}
-          {(putSecret.error || refresh.error) && (
+          {refresh.error && (
             <EmptyState tone="error" inline className="mt-2">
-              {String(putSecret.error ?? refresh.error)}
+              {String(refresh.error)}
             </EmptyState>
           )}
         </div>
@@ -175,6 +188,7 @@ function RouterCard({ router }: { router: ModelRouter }) {
             />
           ) : (
             <ModelTable
+              routerLabel={router.label}
               models={models}
               busy={update.isPending}
               onPolicy={(model, enabled, userEnabled) =>
@@ -188,11 +202,78 @@ function RouterCard({ router }: { router: ModelRouter }) {
   );
 }
 
+const operationLabels = new Map([
+  ["session", "Sessions"],
+  ["generate_text", "Text generation"],
+  ["decide", "Decisions"],
+]);
+
+function httpsUrl(value: string): string | undefined {
+  const url = URL.parse(value);
+  if (url?.protocol === "https:" && !url.username && !url.password) return url.href;
+}
+
+function KeyForm({
+  name,
+  label,
+  configured,
+  invalidate,
+}: {
+  name: string;
+  label: string;
+  configured: boolean;
+  invalidate: () => Promise<void>;
+}) {
+  const putSecret = usePutOrgSecret();
+  const [secret, setSecret] = useState("");
+  const [error, setError] = useState("");
+  const saveSecret = async () => {
+    setError("");
+    try {
+      await putSecret.mutateAsync({ name, value: secret });
+      setSecret("");
+      await invalidate();
+    } catch (cause) {
+      setError(String(cause));
+    }
+  };
+  return (
+    <div>
+      <div className="flex items-center gap-2 rounded-md border bg-background/80 p-2">
+        <KeyRound className="ml-1 size-4 text-muted-foreground" />
+        <Input
+          type="password"
+          disabled={putSecret.isPending}
+          value={secret}
+          onChange={(event) => setSecret(event.target.value)}
+          placeholder={configured ? "Paste a replacement key" : `Set ${name}`}
+          aria-label={configured ? `Replacement ${label} key` : `${label} key`}
+          className="border-0 bg-transparent font-mono shadow-none focus-visible:ring-0"
+        />
+        <Button
+          size="sm"
+          disabled={!secret || putSecret.isPending}
+          onClick={() => void saveSecret()}
+        >
+          {configured ? "Replace key" : "Save key"}
+        </Button>
+      </div>
+      {error && (
+        <EmptyState tone="error" inline className="mt-2">
+          {error}
+        </EmptyState>
+      )}
+    </div>
+  );
+}
+
 function ModelTable({
+  routerLabel,
   models,
   busy,
   onPolicy,
 }: {
+  routerLabel: string;
   models: RouterModel[];
   busy: boolean;
   onPolicy: (model: RouterModel, enabled: boolean, userEnabled: boolean) => void;
@@ -210,73 +291,80 @@ function ModelTable({
         </TableRow>
       </TableHeader>
       <TableBody>
-        {models.map((model) => (
-          <TableRow key={model.id} className={!model.available ? "opacity-55" : undefined}>
-            <TableCell className="min-w-72 whitespace-normal">
-              <div className="flex items-center gap-2">
-                <span className="font-medium">{model.name}</span>
-                {!model.available && <Badge variant="outline">unavailable</Badge>}
-              </div>
-              <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
-                {model.author && <span>{model.author}</span>}
-                <span className="font-mono">{model.id}</span>
-                <a
-                  href={model.upstreamUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label={`Open ${model.name} on OpenRouter`}
-                >
-                  <ExternalLink className="size-3" />
-                </a>
-                {model.huggingFaceId && (
-                  <a
-                    className="underline-offset-2 hover:underline"
-                    href={`https://huggingface.co/${model.huggingFaceId}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    HF
-                  </a>
-                )}
-              </div>
-            </TableCell>
-            <TableCell>
-              <div className="flex max-w-64 flex-wrap gap-1">
-                <Badge variant="secondary">tools</Badge>
-                {model.supportsReasoning && <Badge variant="outline">reasoning</Badge>}
-                {model.inputModalities
-                  .filter((item) => item !== "text")
-                  .map((item) => (
-                    <Badge key={item} variant="outline">
-                      {item}
-                    </Badge>
-                  ))}
-              </div>
-            </TableCell>
-            <TableCell>{formatContext(model.contextLength)}</TableCell>
-            <TableCell className="font-mono text-xs">
-              {formatPrice(model.promptPrice)} / {formatPrice(model.completionPrice)}
-            </TableCell>
-            <TableCell>
-              <Switch
-                checked={model.enabled}
-                disabled={busy}
-                aria-label={`Enable ${model.name}`}
-                onCheckedChange={(enabled) =>
-                  onPolicy(model, enabled, enabled ? model.userEnabled : false)
-                }
-              />
-            </TableCell>
-            <TableCell>
-              <Switch
-                checked={model.userEnabled}
-                disabled={busy || !model.enabled}
-                aria-label={`Make ${model.name} available to users`}
-                onCheckedChange={(userEnabled) => onPolicy(model, true, userEnabled)}
-              />
-            </TableCell>
-          </TableRow>
-        ))}
+        {models.map((model) => {
+          const upstreamUrl = httpsUrl(model.upstreamUrl);
+          return (
+            <TableRow key={model.id} className={!model.available ? "opacity-55" : undefined}>
+              <TableCell className="min-w-72 whitespace-normal">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium">{model.name}</span>
+                  {!model.available && <Badge variant="outline">unavailable</Badge>}
+                </div>
+                <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
+                  {model.author && <span>{model.author}</span>}
+                  <span className="font-mono">{model.id}</span>
+                  {upstreamUrl && (
+                    <a
+                      href={upstreamUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-label={`Open ${model.name} on ${routerLabel}`}
+                    >
+                      <ExternalLink className="size-3" />
+                    </a>
+                  )}
+                  {model.huggingFaceId && (
+                    <a
+                      className="underline-offset-2 hover:underline"
+                      href={`https://huggingface.co/${model.huggingFaceId}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      HF
+                    </a>
+                  )}
+                </div>
+              </TableCell>
+              <TableCell>
+                <div className="flex max-w-64 flex-wrap gap-1">
+                  {model.supportedParameters.includes("tools") && (
+                    <Badge variant="secondary">tools</Badge>
+                  )}
+                  {model.supportsReasoning && <Badge variant="outline">reasoning</Badge>}
+                  {model.inputModalities
+                    .filter((item) => item !== "text")
+                    .map((item) => (
+                      <Badge key={item} variant="outline">
+                        {item}
+                      </Badge>
+                    ))}
+                </div>
+              </TableCell>
+              <TableCell>{formatContext(model.contextLength)}</TableCell>
+              <TableCell className="font-mono text-xs">
+                {formatPrice(model.promptPrice)} / {formatPrice(model.completionPrice)}
+              </TableCell>
+              <TableCell>
+                <Switch
+                  checked={model.enabled}
+                  disabled={busy}
+                  aria-label={`Enable ${model.name}`}
+                  onCheckedChange={(enabled) =>
+                    onPolicy(model, enabled, enabled ? model.userEnabled : false)
+                  }
+                />
+              </TableCell>
+              <TableCell>
+                <Switch
+                  checked={model.userEnabled}
+                  disabled={busy || !model.enabled}
+                  aria-label={`Make ${model.name} available to users`}
+                  onCheckedChange={(userEnabled) => onPolicy(model, true, userEnabled)}
+                />
+              </TableCell>
+            </TableRow>
+          );
+        })}
         {models.length === 0 && (
           <TableRow>
             <TableCell colSpan={6} className="h-28">
