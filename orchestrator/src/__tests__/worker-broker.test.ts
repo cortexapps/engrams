@@ -172,6 +172,27 @@ describe.skipIf(!process.env["ORCHESTRATOR_DATABASE_URL"])("worker credentials",
     expect(route.calls).toHaveLength(7);
   });
 
+  for (const [name, change] of [
+    ["null connection", sql`integration_connections = '[null]'::jsonb`],
+    ["null grant", sql`integration_grants = '[null]'::jsonb`],
+    ["partial connection", sql`integration_connections = integration_connections || '[{}]'::jsonb`],
+    ["partial grant", sql`integration_grants = integration_grants || '[{}]'::jsonb`],
+  ] as const) {
+    test(`the broker denies a legacy snapshot containing a ${name}`, async () => {
+      const db = getDb();
+      const taskId = await newTask("owner");
+      const sessionId = crypto.randomUUID();
+      await db.insert(taskSession).values({ taskId, sessionId, ...snapshot });
+      await db.execute(sql`UPDATE task_session SET ${change} WHERE task_id = ${taskId}`);
+
+      const { calls, mint } = broker();
+      const response = await mint(sessionId);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "forbidden" });
+      expect(calls).toHaveLength(0);
+    });
+  }
+
   test("the broker checks the row before a cached token", async () => {
     const db = getDb();
     const taskId = await newTask("owner");
