@@ -43,6 +43,7 @@ import {
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
+import type { SessionRouteBinding } from "../db/session-routes.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 import type { SecretNameClient } from "../model-routers/registry.ts";
 import {
@@ -50,6 +51,7 @@ import {
   isRouterEnv,
   normalizeSessionSelection,
   resolveSessionRoute,
+  savedRouteUnavailable,
   type SessionRouteDeps,
 } from "../model-routers/session.ts";
 
@@ -212,6 +214,8 @@ export interface SessionCompileOpts extends IntegrationOptions {
    *  direct human interaction tool (ADR 0113). */
   excludeHumanInteractionTools?: boolean;
   snapshot?: schema.TaskLaunchPolicy;
+  /** The saved selection for an inherited launch. */
+  expectedRoute?: SessionRouteBinding;
 }
 
 /** The deployment's fallback harness when neither the session nor the profile
@@ -252,6 +256,9 @@ export async function compileSessionCreateInput(
   deps: SessionCompileDeps,
   opts: SessionCompileOpts = {},
 ): Promise<SessionCreateInput> {
+  // The legacy policy already specifies the broker and host.
+  if (opts.expectedRoute !== undefined && opts.snapshot !== undefined) throw savedRouteUnavailable();
+
   // The catalogs are independent. Read both at once to reduce launch latency.
   const [catalog, { harnesses }] = await Promise.all([
     deps.images.listEnabledImages({}),
@@ -272,25 +279,17 @@ export async function compileSessionCreateInput(
     throw new ConnectError(`harness \`${selectedHarness}\` is not in the catalog`, Code.FailedPrecondition);
   }
   const isHuman = !opts.programmatic;
-  const { routerId, modelId: selectedModel } = normalizeSessionSelection(profile, opts);
-  const router = routerId
-    ? await resolveSessionRoute({
-        routerId,
-        modelId: selectedModel,
-        harness: selectedHarness,
-        protocols: descriptor.routerProtocols ?? [],
-        human: isHuman,
-      }, deps)
-    : null;
-  const modelId =
-    router?.modelId ??
-    selectedModel ??
-    descriptor.models.find((m) => m.default)?.id ??
-    descriptor.models[0]?.id;
+  const selection = normalizeSessionSelection(profile, opts);
+  const { binding, route: router } = await resolveSessionRoute({
+    ...selection,
+    harness: selectedHarness,
+    protocols: descriptor.routerProtocols ?? [],
+    human: isHuman,
+    nativeModels: descriptor.models,
+    expectedRoute: opts.expectedRoute,
+  }, deps);
+  const { modelId } = binding;
   const modelOption = router ? undefined : descriptor.models.find((m) => m.id === modelId);
-  if (!router && modelId && !modelOption) {
-    throw new ConnectError(`model \`${modelId}\` is not valid for harness \`${selectedHarness}\``, Code.InvalidArgument);
-  }
   const effortId = router && !router.supportsEffort
     ? undefined
     : opts.effort ?? profile.effort ?? descriptor.effort.find((e) => e.default)?.id ?? descriptor.effort[0]?.id;

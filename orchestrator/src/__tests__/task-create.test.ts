@@ -33,6 +33,8 @@ import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
+import type { SessionRouteBinding } from "../db/session-routes.ts";
+import { resolveSessionRoute } from "../model-routers/session.ts";
 import * as registry from "../model-routers/registry.ts";
 import type { ModelRouterStore, RouterModelRow } from "../db/model-routers.ts";
 
@@ -1793,6 +1795,217 @@ describe("session route fields", () => {
       orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
     };
   }
+
+  describe("session route bindings", () => {
+    const router = registry.getModelRouterDefinition("openrouter")!;
+    const native = {
+      version: 1, operation: "session", kind: "native", harness: "claude",
+      policyRevision: "session:v1:human", modelId: "opus",
+    } satisfies SessionRouteBinding;
+    const routed = {
+      version: 1, operation: "session", kind: "routed", harness: "codex",
+      policyRevision: "session:v1:programmatic", routerId: "openrouter", modelId: "a/Mixed:2",
+      protocol: "openai_responses", apiOperation: "responses", adapterVersion: "1",
+      configurationRevision: "openrouter:v1:eu.openrouter.ai",
+    } satisfies SessionRouteBinding;
+    const current = profile({ harness: "codex", modelRouter: "openrouter", model: "a/Mixed:2" });
+    const mismatch = {
+      code: Code.FailedPrecondition,
+      rawMessage: "The saved session route is no longer available.",
+    };
+
+    function sources(over: Partial<RouterModelRow> = {}) {
+      return { ...deps(), ...routerDeps(routedModel({ modelId: "a/Mixed:2", ...over })) };
+    }
+
+    test("native selection uses the named model, default, first model or no model", async () => {
+      const models = [{ id: "sonnet", default: false }, { id: "opus", default: true }];
+      const request = { harness: "claude", protocols: [], human: true, nativeModels: models };
+      const first = { binding: { ...native, modelId: "sonnet" }, route: null };
+      expect(await resolveSessionRoute(request, deps())).toStrictEqual({ binding: native, route: null });
+      expect(await resolveSessionRoute({ ...request, modelId: "sonnet" }, deps())).toStrictEqual(first);
+      expect(await resolveSessionRoute({ ...request, nativeModels: models.slice(0, 1) }, deps()))
+        .toStrictEqual(first);
+      expect(await resolveSessionRoute({ ...request, harness: "codex", nativeModels: [] }, deps()))
+        .toStrictEqual({ binding: { ...native, harness: "codex", modelId: null }, route: null });
+    });
+
+    test("the binding identifies the authorized host and protocol for each harness", async () => {
+      const request = {
+        routerId: "openrouter", modelId: "a/Mixed:2", nativeModels: [], human: false,
+      };
+      const codex = await resolveSessionRoute({
+        ...request, harness: "codex", protocols: ["openai_responses"],
+      }, sources());
+      expect(codex.binding).toStrictEqual(routed);
+      const claude = await resolveSessionRoute({
+        ...request, harness: "claude", protocols: ["openai_responses", "anthropic_messages"], human: true,
+      }, sources());
+      expect(claude.binding).toStrictEqual({
+        ...routed, harness: "claude", protocol: "anthropic_messages", apiOperation: "messages",
+        policyRevision: "session:v1:human",
+      });
+    });
+
+    test("a rotated key keeps the route and each launch checks the current settings once", async () => {
+      const config = sources({ userEnabled: false });
+      const host = spyOn(config.connections, "getDefault");
+      const model = spyOn(config.modelRouters, "getModel");
+      const list = spyOn(config.orgSecret, "listSecrets");
+      const token = spyOn(config, "resolveUserToken");
+      const options = { programmatic: true };
+      const fresh = await compileSessionCreateInput(current, config, options);
+      const rotated = { name: "openrouter.api_key", updatedAt: "2026-02-01T00:00:00Z" };
+      list.mockResolvedValue({ secrets: [rotated] });
+      const rechecked = await compileSessionCreateInput(current, config, { ...options, expectedRoute: routed });
+      expect(rechecked).toStrictEqual(fresh);
+      expect(rechecked).not.toHaveProperty("expectedRoute");
+      expect(rechecked).not.toHaveProperty("binding");
+      expect(host.mock.calls).toEqual([["openrouter"], ["openrouter"]]);
+      expect(model.mock.calls).toEqual([["openrouter", "a/Mixed:2"], ["openrouter", "a/Mixed:2"]]);
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(token).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      { configurationRevision: "openrouter:v1:openrouter.ai" },
+      { protocol: "anthropic_messages" },
+      { apiOperation: "messages" },
+      { adapterVersion: "2" },
+      { policyRevision: "session:v2:programmatic" },
+      { policyRevision: "session:v1:human" },
+      { harness: "claude" },
+      { routerId: "other" },
+      { modelId: "a/mixed:2" },
+    ] as const)("rejects a changed route before it runs the adapter (%#)", async (change) => {
+      const compiler = spyOn(router, "compileSession");
+      try {
+        await expect(compileSessionCreateInput(current, sources(), {
+          programmatic: true, expectedRoute: { ...routed, ...change },
+        })).rejects.toMatchObject(mismatch);
+        expect(compiler).not.toHaveBeenCalled();
+      } finally {
+        compiler.mockRestore();
+      }
+    });
+
+    test("an added protocol cannot redirect a saved selection", async () => {
+      const config = sources();
+      const { harnesses } = await config.harnessCatalog.listHarnesses({});
+      const descriptor = harnesses.find((h) => h.name === "codex")!.descriptor!;
+      descriptor.routerProtocols = ["openai_responses", "anthropic_messages"];
+      config.harnessCatalog.listHarnesses = async () => ({ harnesses });
+      const options = { expectedRoute: routed, programmatic: true };
+      await expect(compileSessionCreateInput(current, config, options)).rejects.toMatchObject(mismatch);
+      descriptor.routerProtocols = [];
+      await expect(compileSessionCreateInput(current, config, options)).rejects.toMatchObject({
+        code: Code.FailedPrecondition, rawMessage: expect.stringContaining("no protocol adapter"),
+      });
+    });
+
+    test("a binding requires valid catalog identifiers", async () => {
+      const request = { harness: "codex", protocols: ["openai_responses"], human: true };
+      await expect(resolveSessionRoute({
+        ...request, nativeModels: [{ id: " padded", default: true }],
+      }, deps())).rejects.toMatchObject({ code: Code.InvalidArgument });
+      const revision = spyOn(router.catalog, "configurationRevision");
+      try {
+        revision.mockReturnValue("padded ");
+        await expect(compileSessionCreateInput(current, sources())).rejects.toMatchObject({
+          code: Code.FailedPrecondition,
+        });
+      } finally {
+        revision.mockRestore();
+      }
+    });
+
+    test("a native default must still match before the compiler reads a token", async () => {
+      const config = deps();
+      const token = spyOn(config, "resolveUserToken");
+      for (const modelId of [null, "sonnet"]) {
+        await expect(compileSessionCreateInput(profile(), config, {
+          expectedRoute: { ...native, modelId },
+        })).rejects.toMatchObject(mismatch);
+      }
+      await expect(compileSessionCreateInput(profile(), config, {
+        expectedRoute: native, model: "unknown",
+      })).rejects.toMatchObject({ code: Code.InvalidArgument });
+      expect(token).not.toHaveBeenCalled();
+      const result = await compileSessionCreateInput(profile(), config, { expectedRoute: native });
+      expect(result.model).toBe("opus");
+      expect(result.harnessEnv?.[USER_ENV]).toBe("tok");
+      expect(token).toHaveBeenCalledTimes(1);
+    });
+
+    test("the same model name cannot switch providers", async () => {
+      const config = sources({ modelId: "opus" });
+      const alias = profile({ model: "opus", modelRouter: "openrouter" });
+      const expectedRoute = {
+        ...routed, harness: "claude", modelId: "opus", policyRevision: "session:v1:human",
+        protocol: "anthropic_messages", apiOperation: "messages",
+      } satisfies SessionRouteBinding;
+      await expect(compileSessionCreateInput(alias, config, { expectedRoute: native }))
+        .rejects.toMatchObject(mismatch);
+      await expect(compileSessionCreateInput(profile(), config, { expectedRoute }))
+        .rejects.toMatchObject(mismatch);
+    });
+
+    test("rejects a saved route with a legacy launch policy before any lookup", async () => {
+      const config = sources();
+      const input = await compileSessionCreateInput(current, config, { programmatic: true });
+      const snapshot = buildLaunchPolicy(current, input);
+      const images = spyOn(config.images, "listEnabledImages");
+      const harnesses = spyOn(config.harnessCatalog, "listHarnesses");
+      await expect(compileSessionCreateInput(current, config, {
+        programmatic: true, expectedRoute: routed, snapshot,
+      })).rejects.toMatchObject(mismatch);
+      expect(images).not.toHaveBeenCalled();
+      expect(harnesses).not.toHaveBeenCalled();
+    });
+
+    test("a saved route cannot bypass live authorization or hide a lookup error", async () => {
+      const options = { expectedRoute: routed, programmatic: true };
+      await expect(compileSessionCreateInput(current, sources({ enabled: false }), options))
+        .rejects.toMatchObject({ code: Code.PermissionDenied });
+      await expect(compileSessionCreateInput(current, sources({ userEnabled: false }), {
+        expectedRoute: { ...routed, policyRevision: "session:v1:human" },
+      })).rejects.toMatchObject({ code: Code.PermissionDenied });
+      await expect(compileSessionCreateInput(current, sources({ available: false }), options))
+        .rejects.toMatchObject({ code: Code.FailedPrecondition, rawMessage: expect.stringContaining("unavailable") });
+      const config = sources();
+      config.orgSecret.listSecrets = async () => ({ secrets: [] });
+      await expect(compileSessionCreateInput(current, config, options))
+        .rejects.toMatchObject({ code: Code.FailedPrecondition, rawMessage: expect.stringContaining("not connected") });
+      const failure = new ConnectError("lookup failed", Code.Unavailable);
+      config.orgSecret.listSecrets = async () => { throw failure; };
+      await expect(compileSessionCreateInput(current, config, options)).rejects.toBe(failure);
+    });
+
+    test("a newly registered router needs permission before host, model or key lookup", async () => {
+      const config = sources({ routerId: "fixture" });
+      const host = spyOn(config.connections, "getDefault");
+      const model = spyOn(config.modelRouters, "getModel");
+      const list = spyOn(config.orgSecret, "listSecrets");
+      const fixture = { ...current, modelRouter: "fixture" };
+      await expect(compileSessionCreateInput(fixture, config)).rejects.toMatchObject({
+        code: Code.InvalidArgument, rawMessage: expect.stringContaining("not registered"),
+      });
+      const get = spyOn(registry, "getModelRouterDefinition");
+      try {
+        get.mockReturnValue({ ...router, id: "fixture" });
+        for (const expectedRoute of [undefined, { ...routed, routerId: "fixture" }]) {
+          await expect(compileSessionCreateInput(fixture, config, {
+            programmatic: true, expectedRoute,
+          })).rejects.toMatchObject({ code: Code.PermissionDenied });
+        }
+        expect(host).not.toHaveBeenCalled();
+        expect(model).not.toHaveBeenCalled();
+        expect(list).not.toHaveBeenCalled();
+      } finally {
+        get.mockRestore();
+      }
+    });
+  });
 
   test.each([
     ["openrouter", "a/first", undefined, "a/Mixed:2", "openrouter", "a/Mixed:2"],
