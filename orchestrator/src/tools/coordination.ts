@@ -102,6 +102,17 @@ interface TaskRow {
   launchPolicy: TaskLaunchPolicy | null;
 }
 
+const taskColumns = {
+  id: task.id,
+  type: task.type,
+  status: task.status,
+  parentTaskId: task.parentTaskId,
+  rootTaskId: task.rootTaskId,
+  canonicalTaskName: task.canonicalTaskName,
+  createdByUserId: task.createdByUserId,
+  launchPolicy: task.launchPolicy,
+};
+
 function requestHash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
@@ -109,16 +120,7 @@ function requestHash(value: unknown): string {
 async function callerTask(ctx: ToolContext): Promise<TaskRow> {
   if (!ctx.taskId) throw new Error("caller session has no task");
   const rows = await getDb()
-    .select({
-      id: task.id,
-      type: task.type,
-      status: task.status,
-      parentTaskId: task.parentTaskId,
-      rootTaskId: task.rootTaskId,
-      canonicalTaskName: task.canonicalTaskName,
-      createdByUserId: task.createdByUserId,
-      launchPolicy: task.launchPolicy,
-    })
+    .select(taskColumns)
     .from(task)
     .where(eq(task.id, ctx.taskId))
     .limit(1);
@@ -126,19 +128,24 @@ async function callerTask(ctx: ToolContext): Promise<TaskRow> {
   return rows[0];
 }
 
+async function spawnParent(ctx: ToolContext): Promise<TaskRow> {
+  const rows = await getDb()
+    .select(taskColumns)
+    .from(taskSession)
+    .innerJoin(task, eq(taskSession.taskId, task.id))
+    .where(eq(taskSession.sessionId, ctx.sessionId))
+    .limit(2);
+  const parent = rows[0];
+  if (!ctx.taskId || rows.length !== 1 || parent?.id !== ctx.taskId) {
+    throw new Error("Cannot identify the task for this session");
+  }
+  return parent;
+}
+
 async function descendantForSession(ctx: ToolContext, sessionId: string): Promise<TaskRow> {
   const caller = await callerTask(ctx);
   const rows = await getDb()
-    .select({
-      id: task.id,
-      type: task.type,
-      status: task.status,
-      parentTaskId: task.parentTaskId,
-      rootTaskId: task.rootTaskId,
-      canonicalTaskName: task.canonicalTaskName,
-      createdByUserId: task.createdByUserId,
-      launchPolicy: task.launchPolicy,
-    })
+    .select(taskColumns)
     .from(taskSession)
     .innerJoin(task, eq(taskSession.taskId, task.id))
     .where(eq(taskSession.sessionId, sessionId))
@@ -164,17 +171,7 @@ async function descendants(ctx: ToolContext): Promise<Array<TaskRow & { sessionI
   const rootTaskId = caller.rootTaskId ?? caller.id;
   const prefix = caller.canonicalTaskName == null ? "" : `${caller.canonicalTaskName}/`;
   const rows = await getDb()
-    .select({
-      id: task.id,
-      type: task.type,
-      status: task.status,
-      parentTaskId: task.parentTaskId,
-      rootTaskId: task.rootTaskId,
-      canonicalTaskName: task.canonicalTaskName,
-      createdByUserId: task.createdByUserId,
-      launchPolicy: task.launchPolicy,
-      sessionId: taskSession.sessionId,
-    })
+    .select({ ...taskColumns, sessionId: taskSession.sessionId })
     .from(task)
     .innerJoin(taskSession, eq(taskSession.taskId, task.id))
     .where(and(eq(task.rootTaskId, rootTaskId), ne(task.id, caller.id)));
@@ -488,6 +485,7 @@ export function registerCoordinationTools(registry: ToolRegistry): void {
     handling: "handled",
     execution: "sync",
     handler: async (ctx, args) => {
+      const parent = await spawnParent(ctx);
       const initialIds = {
         taskId: crypto.randomUUID(),
         sessionId: crypto.randomUUID(),
@@ -504,7 +502,6 @@ export function registerCoordinationTools(registry: ToolRegistry): void {
         const taskId = operation.reservedTaskId!;
         const sessionId = operation.reservedSessionId!;
         const promptId = operation.promptId!;
-        const parent = await callerTask(ctx);
         const canonicalName = parent.canonicalTaskName
           ? `${parent.canonicalTaskName}/${args.task_name}`
           : args.task_name;
@@ -599,16 +596,7 @@ export function registerCoordinationTools(registry: ToolRegistry): void {
               }),
             })
             .onConflictDoNothing();
-          // ADR 0120: the automation binding FOLLOWS spawned children. When
-          // the spawning session is automation-owned, the child binds to the
-          // SAME run — so it lives in the same workstream: the pr-link
-          // consumer writes its PRs as workstream handles, adoption can
-          // deliver review feedback to it, and session_status can probe it.
-          // Without this row a spawned child is invisible to the automation
-          // model (the Tenant Inspector ENG-408 gap: tenant-inspector#300
-          // bound no handle and adoption classified the author "foreign").
-          // keep: true — the child's lifecycle belongs to its own task, not
-          // to whichever run's finalize fires next.
+          // A child inherits its parent's automation run. Its task owns its lifetime.
           const spawnerBinding = await tx
             .select({ runId: automationSessionTable.runId })
             .from(automationSessionTable)
@@ -638,16 +626,7 @@ export function registerCoordinationTools(registry: ToolRegistry): void {
             throw error;
           }
         }
-        // Make the child discoverable by the listener scanner. Without this
-        // row NO consumer ever observes a spawned session — its opened PRs
-        // never reach the pr_ref ledger, so review feedback cannot route
-        // back to it (the Tenant Inspector ENG-408 gap). Enrollment happens
-        // AFTER the coordinator session exists, matching every other
-        // creating path: an early row lets the scanner probe a session the
-        // coordinator does not know yet, and that NotFound marks the
-        // listener permanently terminal (review finding on this PR). A
-        // crash inside this window leaves the session unenrolled — the same
-        // narrow exposure the sibling paths accept.
+        // The coordinator must know the session before the listener probes it.
         await getDb()
           .insert(sessionListenerTable)
           .values({ sessionId })
