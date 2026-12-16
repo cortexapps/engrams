@@ -49,7 +49,8 @@ describe.skipIf(!process.env["ORCHESTRATOR_DATABASE_URL"])("router inventory wit
     const key = newKey();
     const revision = { ...key, configurationRevision: "r2" };
     await store.publish(key, [shared], t1);
-    await store.recordFailure(revision, "unavailable", t1);
+    const keyWithExtraFields = { ...revision, targets: [shared], lastSuccessfulSyncAt: t1 };
+    await store.recordFailure(keyWithExtraFields, "unavailable", t1);
     expect(await store.read(revision)).toEqual({
       targets: null, lastSuccessfulSyncAt: null, lastAttemptAt: t1, lastError: "unavailable",
     });
