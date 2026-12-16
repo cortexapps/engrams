@@ -936,6 +936,11 @@ jobs:
           export ROUTER_SETTINGS_BASE_REV=2514146e5544711de3c9cc979727faefaa7e47a6
           git cat-file -e "$ROUTER_SETTINGS_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_SETTINGS_BASE_REV"
           bun run src/__tests__/router-rollout-runner.ts
+      - name: Test OpenRouter discovery across mixed releases and rollback
+        run: |
+          export ROUTER_BASE_REV=38c0b98bf70b53dd1a7db60b19ca6603e16b36f8
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
+          ROUTER_DISCOVERY_ROLLOUT=1 bun run src/__tests__/router-rollout-runner.ts
       - name: bun test
         run: bun test
 

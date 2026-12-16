@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Client } from "pg";
 
 const readinessTest = "./src/__tests__/model-router-rollout.test.ts";
+const discoveryTest = "./src/__tests__/router-discovery-rollout.test.ts";
 const settingsTest = "./src/__tests__/router-settings-rollout.test.ts";
 const panelTest = "web/src/components/settings/ModelRoutersPanel.rollout.test.tsx";
 const installOptions = { stdio: "inherit", timeout: 180_000, killSignal: "SIGKILL" } as const;
@@ -17,6 +18,9 @@ function prepareBaseline(root: string, revision: string, tmp: string, testFile: 
   const archive = join(tmp, "baseline.tar");
   const paths = ["orchestrator/", "crates/engram-egress-proxy/policy/google-credential-denylist.json"];
   const sources = ["orchestrator/src/rpc/model-routers.ts"];
+  if (testFile === discoveryTest) {
+    sources.push("orchestrator/src/model-routers/catalog.ts", "orchestrator/src/db/model-routers.ts");
+  }
   if (testFile === settingsTest) {
     paths.push("web/");
     sources.push("web/src/components/settings/ModelRoutersPanel.tsx");
@@ -55,7 +59,7 @@ async function runPhases(baseline: string, candidate: string, testFile: string, 
     await client.query(`INSERT INTO ${schema}.fixture_key VALUES (0, 'us.openrouter.ai')`);
 
     const settings = testFile === settingsTest;
-    // The readiness service and the settings panel follow the same revision sequence.
+    // The service tests and the settings panel follow the same revision sequence.
     for (const [phase, revision, settingsService] of [
       ["seed", baseline, baseline],
       ["upgrade", candidate, baseline],
@@ -88,11 +92,17 @@ async function runPhases(baseline: string, candidate: string, testFile: string, 
   }
 }
 
-export async function runRollout(base: string, databaseUrl: string, settingsBase = ""): Promise<void> {
+export async function runRollout(
+  base: string,
+  databaseUrl: string,
+  settingsBase = "",
+  discovery = false,
+): Promise<void> {
+  if (discovery && settingsBase) throw new Error("discovery requires the service rollout");
   if (Boolean(base) === Boolean(settingsBase) || !databaseUrl) {
     throw new Error("set ORCHESTRATOR_DATABASE_URL and exactly one of ROUTER_BASE_REV or ROUTER_SETTINGS_BASE_REV");
   }
-  const testFile = settingsBase ? settingsTest : readinessTest;
+  const testFile = settingsBase ? settingsTest : discovery ? discoveryTest : readinessTest;
   const root = git("rev-parse", "--show-toplevel");
   const revision = git("rev-parse", "--verify", "--end-of-options", `${settingsBase || base}^{commit}`);
   const head = git("rev-parse", "HEAD");
@@ -120,5 +130,6 @@ if (import.meta.main) {
     process.env.ROUTER_BASE_REV ?? "",
     process.env.ORCHESTRATOR_DATABASE_URL ?? "",
     process.env.ROUTER_SETTINGS_BASE_REV,
+    process.env.ROUTER_DISCOVERY_ROLLOUT === "1",
   );
 }
