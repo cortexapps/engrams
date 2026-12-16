@@ -1,4 +1,4 @@
-# ADR 0130: Amazon Bedrock for agent sessions and orchestrator inference
+# ADR 0131: Amazon Bedrock for agent sessions and orchestrator inference
 
 Status: Proposed (2026-12-15)
 
