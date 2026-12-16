@@ -5,6 +5,7 @@ import type { IntegrationOpResult } from "../integrations/run-op.ts";
 
 type GetPage = (path: string) => Promise<IntegrationOpResult>;
 const PAGE_SIZE = 100;
+const MAX_PAGES = 64;
 
 const OpenRouterModelSchema = z.object({
   id: z.string().min(1).refine(id => id === id.trim()),
@@ -64,11 +65,12 @@ function modelInput(raw: z.infer<typeof OpenRouterModelSchema>): RouterModelInpu
 export async function discoverOpenRouterModels(get: GetPage): Promise<RouterModelInput[]> {
   const byId = new Map<string, RouterModelInput>();
   let total: number | undefined;
-  for (;;) {
+  for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
     // The next link can point to the public catalog. Keep the user scope on every page.
     const path = `/api/v1/models/user?output_modalities=text&sort=newest&limit=${PAGE_SIZE}&offset=${byId.size}`;
     const page = readPage(await get(path));
     total ??= page.total_count;
+    if (total > MAX_PAGES * PAGE_SIZE) break;
     if (page.total_count !== total) throw new Error("catalog total changed during refresh");
     for (const raw of page.data) {
       if (byId.has(raw.id)) throw new Error("duplicate model ID in catalog");
@@ -81,6 +83,7 @@ export async function discoverOpenRouterModels(get: GetPage): Promise<RouterMode
     if (complete) return [...byId.values()];
     if (!page.data.length) throw new Error("catalog page made no progress");
   }
+  throw new Error(`catalog exceeds the ${MAX_PAGES}-page limit`);
 }
 
 export async function discoverOpenRouterSessions(get: GetPage): Promise<RouterModelInput[]> {

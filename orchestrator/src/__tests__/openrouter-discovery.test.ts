@@ -117,6 +117,43 @@ test("a host change during the key recheck stops publication", async () => {
   expect(calls.failures).toHaveLength(1);
 });
 
+test("a complete catalog can fill all 64 pages", async () => {
+  const calls = catalog();
+  let requests = 0;
+  const result = await refreshRouterCatalog("openrouter", {
+    ...calls,
+    fetch: async (_, request) => {
+      const offset = requests++ * 100;
+      expect(request.path).toBe(`/api/v1/models/user?output_modalities=text&sort=newest&limit=100&offset=${offset}`);
+      const rows = Array.from({ length: 100 }, (_, i) => ({ ...model, id: `a/${offset + i}` }));
+      return page(rows, 6400, requests === 64 ? null : next);
+    },
+  });
+  expect(requests).toBe(64);
+  expect(result.available).toBe(6400);
+  expect(calls.replacements).toHaveLength(1);
+  expect(calls.failures).toEqual([]);
+});
+
+test.each([[65, 64], [6401, 1]])(
+  "a catalog total of %i with one model per page stops after %i requests",
+  async (total, allowedRequests) => {
+    const calls = catalog();
+    const message = "catalog exceeds the 64-page limit";
+    let requests = 0;
+    await expect(refreshRouterCatalog("openrouter", {
+      ...calls,
+      fetch: async () => {
+        if (++requests > allowedRequests) throw new Error("unexpected request");
+        return page([{ ...model, id: `a/${requests}` }], total, next);
+      },
+    })).rejects.toThrow(message);
+    expect(requests).toBe(allowedRequests);
+    expect(calls.failures).toEqual([message]);
+    expect(calls.replacements).toEqual([]);
+  },
+);
+
 const key = {
   name: "openrouter.api_key", keyId: "fixture",
   createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-02-01T00:00:00Z",
