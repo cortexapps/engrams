@@ -607,6 +607,65 @@ describe("automation session selection", () => {
     expect(fake.automations.get(id)!.versions.size).toBe(2);
   });
 
+  test("a settings edit preserves finalize choices that resolve at run time", async () => {
+    const { automations, fake, lookups } = editor();
+    const onFinalize: AutomationDefinition["settings"]["onFinalize"] = [
+      { profileId: { $ref: "inputs.profile" } },
+      { profileId: "${{ inputs.profile }}", model: "a/first" },
+      { harness: { $ref: "inputs.harness" }, model: "a/first" },
+      { harness: "${{ inputs.harness }}", effort: "high" },
+      { model: "a/${{ inputs.model }}" },
+      { modelRouter: { $ref: "inputs.router" }, model: "a/first" },
+      { modelRouter: "${{ inputs.router }}", model: { $ref: "inputs.model" } },
+      { effort: "${{ inputs.effort }}" },
+    ].map((choice, i) => ({ when: ["completed"], block: launch(choice, `cleanup${i}`) }));
+    const settings = { endSessionsOnFinish: false, onFinalize };
+    const inputs = {
+      profile: routed.id, harness: "claude", model: "first", router: "openrouter", effort: "high", mention: "team",
+    };
+    const { id } = await fake.store.create({
+      name: "Triage", description: "", enabled: false, nextFireAt: null,
+      definition: cronDefinition({
+        settings,
+        inputsSchema: Object.entries(inputs).map(([key, value]) => ({ key, label: key, type: "string", default: value })),
+      }),
+    }, "admin-1");
+    const updated = await automations.updateAutomationMeta({
+      id, settingsJson: JSON.stringify({ ...settings, endSessionsOnFinish: true }),
+    });
+    const version: AutomationDefinition = JSON.parse(updated.automation!.version!.definitionJson);
+    expect(version.settings).toEqual({ endSessionsOnFinish: true, onFinalize });
+    expect(lookups).toEqual([]);
+  });
+
+  test("a profile model cannot become a template when the route is pinned", async () => {
+    const { create, lookups, fake } = editor({ ...routed, model: "a/${{ inputs.mention }}" });
+    const block = launch({ modelRouter: "openrouter" });
+    const error = await expectCode(create(cronDefinition({ blocks: [block] })), Code.InvalidArgument);
+    expect(error.rawMessage).toContain("launch.model:");
+    expect(lookups).toEqual([]);
+    expect(fake.automations.size).toBe(0);
+  });
+
+  test("an effort override cannot save a profile harness as a template", async () => {
+    const harness = "${{ inputs.mention }}";
+    const deps = adminDeps({
+      profiles: { getActive: async () => ({ ...profile(), harness }) },
+      harnessCatalog: {
+        listHarnesses: async () => ({
+          harnesses: [{ name: harness, descriptor: { models: [], effort: [{ id: "high", default: true, env: {} }] } }],
+        }),
+      },
+    });
+    const { automations } = clients(deps);
+    const error = await expectCode(automations.createAutomation({
+      name: "Triage",
+      definitionJson: JSON.stringify(cronDefinition({ blocks: [launch({ effort: "high" })] })),
+    }), Code.InvalidArgument);
+    expect(error.rawMessage).toContain("launch.harness:");
+    expect(deps.fake.automations.size).toBe(0);
+  });
+
   for (const row of [null, routerModel("other"), { ...routerModel("opus"), routerId: "other" }]) {
     test(`reject a routed row that is ${row ? `for ${row.routerId}/${row.modelId}` : "missing"}`, async () => {
       const { create, lookups, fake } = editor(routed, () => row);

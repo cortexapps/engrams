@@ -77,6 +77,7 @@ import {
   entrypointsOf,
   entrypointOf,
   instanceSettingsOf,
+  isValueRef,
   MAIN_ENTRYPOINT_ID,
   overrideTargets,
   applyBlockOverrides,
@@ -689,8 +690,10 @@ export function registerAutomations(router: ConnectRouter, deps?: AutomationDeps
 
   /** Save a named route and its model together so the pair survives profile edits. */
   async function validateSessionBlocks(definition: AutomationDefinition): Promise<void> {
+    const dynamic = (value: unknown) =>
+      isValueRef(value) || (typeof value === "string" && value.includes("${{"));
     const literal = (value: unknown): value is string =>
-      typeof value === "string" && !value.includes("${{");
+      typeof value === "string" && !dynamic(value);
 
     async function pin(where: string, config: Record<string, unknown>): Promise<void> {
       function invalid(field: string, code: string, message: string): never {
@@ -709,6 +712,9 @@ export function registerAutomations(router: ConnectRouter, deps?: AutomationDeps
       const harness = typeof requestedHarness === "string" ? requestedHarness : profile?.harness;
       if (harness === undefined) {
         invalid("harness", "harness_required", "Select a harness to override the model, router or effort on a templated profile.");
+      }
+      if (requestedHarness === undefined && !literal(harness)) {
+        invalid("harness", "invalid_harness", "Select a harness without template expressions.");
       }
       const { harnesses } = await harnessCatalog().listHarnesses({});
       const descriptor = harnesses.find((h) => h.name === harness)?.descriptor;
@@ -750,6 +756,9 @@ export function registerAutomations(router: ConnectRouter, deps?: AutomationDeps
         const target = modelId ?? (known ? router.defaultModel : undefined);
         if (known && !target) invalid("model", "invalid_model", "A routed session requires a model.");
         if (target !== undefined) {
+          if (known && !literal(target)) {
+            invalid("model", "invalid_model", "Select a model without template expressions.");
+          }
           const row = await modelRouters().getModel(routerId, target);
           if (!row || row.routerId !== routerId || row.modelId !== target) {
             invalid("model", "unknown_model", `model "${target}" is not in router "${routerId}"`);
@@ -768,8 +777,15 @@ export function registerAutomations(router: ConnectRouter, deps?: AutomationDeps
       if (requestedHarness === undefined) config.harness = harness;
     }
 
+    const hooks = new Set(definition.settings.onFinalize?.map((hook) => hook.block));
     for (const block of overrideTargets(definition)) {
-      if (block.type === "create_session") await pin(block.id, block.config);
+      if (block.type !== "create_session") continue;
+      // The engine resolves dynamic hook choices together. A prompt template does not affect them.
+      if (hooks.has(block)) {
+        const { profileId, harness, model, modelRouter, effort } = block.config;
+        if ([profileId, harness, model, modelRouter, effort].some(dynamic)) continue;
+      }
+      await pin(block.id, block.config);
     }
     if (definition.agent) await pin("__agent__", definition.agent);
   }
