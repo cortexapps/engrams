@@ -199,13 +199,10 @@ test.skipIf(!paired)(`${scenario} ${phase ?? "(paired run only)"}`, async () => 
       default:
         throw new Error("invalid router test phase");
     }
-    expect(requests).toHaveLength({ seed: 1, upgrade: 1, edit: inventory ? 1 : 0, rotate: 2, rollback: 1 }[phase]);
-    for (const request of requests) {
-      expect(request).toEqual({
-        provider: "openrouter", method: "GET",
-        path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
-      });
-    }
+    expect(requests).toEqual(Array({ seed: 1, upgrade: 1, edit: inventory ? 1 : 0, rotate: 2, rollback: 1 }[phase]).fill({
+      provider: "openrouter", method: "GET",
+      path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
+    }));
     console.log(`router-rollout ${phase} passed`);
   } finally {
     lookup.mockRestore();
