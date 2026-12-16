@@ -104,8 +104,8 @@ test.skipIf(!web && !phase && !namespace)(`OpenRouter settings ${phase ?? "(pair
     registerOrgSecret(router, { getSession, orgSecret });
     registerModelRouters(router, {
       getSession, orgSecret, integration, store,
-      refresh: (id) => refreshRouterCatalog(id, {
-        store, integration, fetch: (provider, request) => runIntegrationOp(provider, request, integration),
+      refresh: (id, { connection }) => refreshRouterCatalog(id, {
+        store, connection, integration, fetch: (provider, request) => runIntegrationOp(provider, request, integration),
       }),
     });
   });

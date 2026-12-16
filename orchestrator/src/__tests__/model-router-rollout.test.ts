@@ -65,7 +65,7 @@ test.skipIf(phase === undefined && namespace === undefined)(`OpenRouter rollout 
         integration: deps.integration,
         store,
         orgSecret: { listSecrets },
-        refresh: (id) => refreshRouterCatalog(id, deps),
+        refresh: (id, { connection }) => refreshRouterCatalog(id, { ...deps, connection }),
       }),
     );
     return createClient(ModelRouterService, transport);

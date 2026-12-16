@@ -1,11 +1,16 @@
 import { create } from "@bufbuild/protobuf";
-import { expect, test } from "bun:test";
+import { Code, createClient, createRouterTransport } from "@connectrpc/connect";
+import { describe, expect, spyOn, test } from "bun:test";
 
+import { orgSecret } from "../control-plane/client.ts";
 import type { ModelRouterStore, RouterModelInput } from "../db/model-routers.ts";
 import { RunIntegrationOpResponseSchema } from "../gen/engram/app/v1/integration_op_pb.ts";
+import { ModelRouterService } from "../gen/engram/app/v1/model_router_pb.ts";
+import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts";
 import type { IntegrationOpResult, RunOpDeps } from "../integrations/run-op.ts";
-import { refreshRouterCatalog } from "../model-routers/catalog.ts";
+import { ModelRouterCatalogRefresher, refreshRouterCatalog } from "../model-routers/catalog.ts";
 import { discoverOpenRouterModels, discoverOpenRouterSessions } from "../model-routers/openrouter.ts";
+import { registerModelRouters } from "../rpc/model-routers.ts";
 
 const model = {
   id: "a/model",
@@ -83,7 +88,8 @@ function catalog() {
     connectors: { list: async () => [] },
     settingsFor: async () => settings,
   };
-  return { store, integration, settings, replacements, failures };
+  const connection = { isCurrent: async () => true };
+  return { store, integration, settings, replacements, failures, connection };
 }
 
 test("a refresh publishes only the eligible rows, once", async () => {
@@ -96,6 +102,130 @@ test("a refresh publishes only the eligible rows, once", async () => {
   expect(calls.replacements.map(rows => rows.map(m => m.modelId))).toEqual([["a/model"]]);
   expect(calls.failures).toEqual([]);
 });
+
+test("a host change during the key recheck stops publication", async () => {
+  const calls = catalog();
+  calls.connection.isCurrent = async () => {
+    calls.settings.api_host = "eu.openrouter.ai";
+    return true;
+  };
+  const { get } = discovery();
+  await expect(refreshRouterCatalog("openrouter", {
+    ...calls, fetch: (_, request) => get(request.path),
+  })).rejects.toThrow("host changed");
+  expect(calls.replacements).toEqual([]);
+  expect(calls.failures).toHaveLength(1);
+});
+
+const key = {
+  name: "openrouter.api_key", keyId: "fixture",
+  createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-02-01T00:00:00Z",
+};
+const rotated = { ...key, updatedAt: "2026-03-01T00:00:00Z" };
+type Lookup = Partial<typeof key>[] | Error;
+const changes: [string, Lookup][] = [
+  ["replaced key", [rotated]],
+  ["recreated key", [{ ...key, createdAt: key.updatedAt }]],
+  ["removed key", []],
+  ["different name", [{ ...key, name: "openrouter.api_key.old" }]],
+  ["missing creation time", [{ ...key, createdAt: undefined }]],
+  ["empty update time", [{ ...key, updatedAt: "" }]],
+  ["failed lookup", new Error("openrouter.api_key private-payload")],
+];
+
+for (const mode of ["manual", "scheduled"]) {
+  describe(`${mode} catalog refresh`, () => {
+    function setup(pages: IntegrationOpResult[], metadata: Lookup[]) {
+      const calls = catalog();
+      const requests: string[] = [];
+      calls.integration.integrationOp = {
+        async runIntegrationOp(request) {
+          if (!request.path) throw new Error("missing catalog path");
+          requests.push(request.path);
+          const result = pages.shift();
+          if (!result) throw new Error("unexpected page");
+          return create(RunIntegrationOpResponseSchema, result);
+        },
+        resolveIntegrationCredential: async () => { throw new Error("unexpected credential resolution"); },
+      };
+      const { store, integration } = calls;
+      const scheduler = new ModelRouterCatalogRefresher({ store, integration });
+      const transport = createRouterTransport(router => registerModelRouters(router, {
+        store, integration,
+        getSession: async () => ({ user: { id: "u1", role: "admin" } }),
+      }));
+      const admin = createClient(ModelRouterService, transport);
+      const refresh = () => mode === "scheduled"
+        ? scheduler.runOnce()
+        : admin.refreshRouterModels({ routerId: "openrouter" });
+      const lookups: number[] = [];
+      const lookup = spyOn(orgSecret, "listSecrets").mockImplementation(async () => {
+        lookups.push(requests.length);
+        const secrets = metadata.shift();
+        if (!secrets) throw new Error("unexpected metadata lookup");
+        if (secrets instanceof Error) throw secrets;
+        return create(ListSecretsResponseSchema, { secrets });
+      });
+      return { calls, requests, refresh, lookups, lookup };
+    }
+
+    test("a single page needs only the initial lookup", async () => {
+      const { calls, refresh, lookups, lookup } = setup([page([model])], [[{ name: key.name }]]);
+      try {
+        await refresh();
+        expect(calls.replacements).toHaveLength(1);
+        expect(lookups).toEqual([0]);
+      } finally {
+        lookup.mockRestore();
+      }
+    });
+
+    test("a stable key permits the session model after 100 tool-free entries", async () => {
+      const first = Array.from({ length: 100 }, (_, i) => ({ ...noTools, id: `a/${i}` }));
+      const { calls, requests, refresh, lookups, lookup } = setup(
+        [page(first, 101, next), page([model], 101)], [[key], [key]],
+      );
+      try {
+        await refresh();
+        expect(requests[1]).toBe("/api/v1/models/user?output_modalities=text&sort=newest&limit=100&offset=100");
+        expect(lookups).toEqual([0, 2]);
+        expect(calls.replacements.map(rows => rows.map(m => m.modelId))).toEqual([["a/model"]]);
+        expect(calls.failures).toEqual([]);
+      } finally {
+        lookup.mockRestore();
+      }
+    });
+
+    test.each(changes)("a changed key during paging leaves the previous complete set (%s)", async (_, change) => {
+      const pages = [page([noTools], 2, next), page([model], 2)];
+      const { calls, requests, refresh, lookups, lookup } = setup(
+        [...pages, ...pages], [[key], change, [rotated], [rotated]],
+      );
+      try {
+        const privateData = /private-payload|openrouter\.api_key|2026-/;
+        const attempt = refresh();
+        if (mode === "manual") {
+          await expect(attempt).rejects.toMatchObject({ code: Code.Unavailable });
+          await expect(attempt).rejects.not.toThrow(privateData);
+        } else {
+          await attempt;
+        }
+        expect(requests).toHaveLength(2);
+        expect(calls.replacements).toEqual([]);
+        expect(lookups).toEqual([0, 2]);
+        expect(calls.failures).toHaveLength(1);
+        expect(calls.failures[0]).not.toMatch(privateData);
+
+        await refresh();
+        expect(lookups).toEqual([0, 2, 2, 4]);
+        expect(calls.replacements.map(rows => rows.map(m => m.modelId))).toEqual([["a/model"]]);
+        expect(calls.failures).toHaveLength(1);
+      } finally {
+        lookup.mockRestore();
+      }
+    });
+  });
+}
 
 const last = { data: [{ ...model, description: "private-payload" }], total_count: 2, links: { next: null } };
 const invalidUtf8 = response(last);

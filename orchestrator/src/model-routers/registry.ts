@@ -8,7 +8,13 @@ export type RouterProtocol = (typeof ROUTER_PROTOCOLS)[number];
 export type RouterOperation = "session" | "generate_text" | "decide";
 
 export interface SecretNameClient {
-  listSecrets(req: Record<string, never>): Promise<{ secrets: Array<{ name: string }> }>;
+  listSecrets(req: Record<string, never>): Promise<{
+    secrets: Array<{ name: string; createdAt?: string; updatedAt?: string }>;
+  }>;
+}
+
+export interface RouterConnection {
+  isCurrent(): Promise<boolean>;
 }
 
 export interface ModelRouterDefinition {
@@ -19,7 +25,7 @@ export interface ModelRouterDefinition {
   credentialSecret?: string;
   setupUrl?: string;
   modelUrl?(modelId: string): string;
-  checkReadiness(client: SecretNameClient): Promise<boolean>;
+  checkReadiness(client: SecretNameClient): Promise<RouterConnection | null>;
   protocols: Readonly<Partial<Record<RouterProtocol, { basePath: string }>>>;
   defaultModel: string;
   catalog: {
@@ -38,7 +44,19 @@ const OPENROUTER: ModelRouterDefinition = {
   modelUrl: (modelId) => `https://openrouter.ai/${modelId}`,
   async checkReadiness(client) {
     const { secrets } = await client.listSecrets({});
-    return secrets.some((secret) => secret.name === this.credentialSecret);
+    const key = secrets.find((secret) => secret.name === this.credentialSecret);
+    if (!key) return null;
+    const { name, createdAt, updatedAt } = key;
+    return {
+      async isCurrent() {
+        // The sealing key can stay the same when the saved value changes.
+        const current = await client.listSecrets({});
+        if (!createdAt?.trim() || !updatedAt?.trim()) return false;
+        return current.secrets.some((secret) =>
+          secret.name === name && secret.createdAt === createdAt && secret.updatedAt === updatedAt
+        );
+      },
+    };
   },
   protocols: {
     anthropic_messages: { basePath: "/api" },

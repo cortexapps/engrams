@@ -18,6 +18,7 @@ import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts
 const { getModelRouterDefinition, selectRouterProtocol } = registry;
 const invalidKeyNames = ["", "  ", " example.key", "example.key "];
 
+const stableConnection = { isCurrent: async () => true };
 const integration = {
   connectors: { list: async () => [] },
   settingsFor: async () => ({ api_host: "eu.openrouter.ai" }),
@@ -93,14 +94,25 @@ describe("OpenRouter readiness", () => {
       },
     };
 
-    expect(await router.checkReadiness(client)).toBe(false);
+    expect(await router.checkReadiness(client)).toBeNull();
     names = ["openrouter.api_key"];
-    expect(await router.checkReadiness(client)).toBe(true);
+    expect(await router.checkReadiness(client)).toMatchObject({ isCurrent: expect.any(Function) });
     names = [];
-    expect(await router.checkReadiness(client)).toBe(false);
+    expect(await router.checkReadiness(client)).toBeNull();
     expect(reads).toBe(3);
     expect(await isRouterConnected("unknown", client)).toBe(false);
     expect(reads).toBe(3);
+  });
+
+  test.each([
+    { name: "openrouter.api_key" },
+    { name: "openrouter.api_key", createdAt: "", updatedAt: "2026-02-01T00:00:00Z" },
+    { name: "openrouter.api_key", createdAt: "2026-01-01T00:00:00Z", updatedAt: "" },
+  ])("readiness without both timestamps cannot verify a paged result (%#)", async (key) => {
+    const client = { listSecrets: async () => ({ secrets: [key] }) };
+    expect(await isRouterConnected("openrouter", client)).toBe(true);
+    const connection = await router.checkReadiness(client);
+    expect(await connection?.isCurrent()).toBe(false);
   });
 
   test("separates lookup failure from a missing key", async () => {
@@ -182,6 +194,7 @@ describe("OpenRouter model catalog", () => {
   test("commits one complete refresh and reports unseen rows", async () => {
     const fake = store();
     const result = await refreshRouterCatalog("openrouter", {
+      connection: stableConnection,
       store: fake.value,
       integration,
       fetch: async () => response([model("a/model"), model("b/model")]),
@@ -196,6 +209,7 @@ describe("OpenRouter model catalog", () => {
     for (const result of [response([model("a/model")], true), response([])]) {
       const fake = store();
       await expect(refreshRouterCatalog("openrouter", {
+        connection: stableConnection,
         store: fake.value,
         integration,
         fetch: async () => result,
@@ -355,7 +369,7 @@ describe("ModelRouterService policy audiences", () => {
       credentialSecret: undefined,
       setupUrl: "https://example.org/setup",
       modelUrl: undefined,
-      checkReadiness: async () => true,
+      checkReadiness: async (): Promise<registry.RouterConnection | null> => stableConnection,
     };
     const list = spyOn(registry, "listModelRouterDefinitions").mockReturnValue([fixture]);
     const get = spyOn(registry, "getModelRouterDefinition").mockReturnValue(fixture);
@@ -372,7 +386,7 @@ describe("ModelRouterService policy audiences", () => {
       const { model: updated } = await admin.updateRouterModelPolicy({ routerId: fixture.id, modelId: row.modelId });
       expect(listed.upstreamUrl).toBe("");
       expect(updated?.upstreamUrl).toBe("");
-      fixture.checkReadiness = async () => false;
+      fixture.checkReadiness = async () => null;
       await expect(admin.refreshRouterModels({ routerId: fixture.id })).rejects.toMatchObject({
         code: Code.FailedPrecondition, rawMessage: "configure Fixture before refreshing the catalog",
       });

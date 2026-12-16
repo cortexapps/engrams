@@ -6,8 +6,8 @@ import {
   type RunOpDeps,
 } from "../integrations/run-op.ts";
 import { errorMessage, log } from "../log.ts";
-import { getModelRouterDefinition, listModelRouterDefinitions } from "./registry.ts";
-import { isRouterConnected } from "./connected.ts";
+import { getModelRouterDefinition, listModelRouterDefinitions, type RouterConnection } from "./registry.ts";
+import { getRouterConnection } from "./connected.ts";
 
 export interface RouterCatalogRefreshResult {
   discovered: number;
@@ -24,7 +24,7 @@ export interface RouterCatalogDeps {
 
 export async function refreshRouterCatalog(
   routerId: string,
-  deps: RouterCatalogDeps,
+  deps: RouterCatalogDeps & { connection: RouterConnection },
 ): Promise<RouterCatalogRefreshResult> {
   const router = getModelRouterDefinition(routerId);
   if (!router) throw new Error(`unknown model router "${routerId}"`);
@@ -36,7 +36,9 @@ export async function refreshRouterCatalog(
     });
     const expectedHost = await resolveHost();
     const fetch = deps.fetch ?? runIntegrationOp;
+    let pages = 0;
     const models = await router.catalog.discoverSessions(async (path) => {
+      pages++;
       try {
         return await fetch(provider, { method: "GET", path, expectedHost }, deps.integration);
       } catch (error) {
@@ -44,6 +46,10 @@ export async function refreshRouterCatalog(
         throw new Error("catalog request failed");
       }
     });
+    // The coordinator resolves the saved key separately for each request.
+    if (pages > 1 && !(await deps.connection.isCurrent().catch(() => false))) {
+      throw new Error("could not verify the same connection across catalog pages");
+    }
     if ((await resolveHost()) !== expectedHost) throw new Error("catalog host changed");
     const { markedUnavailable } = await deps.store.replaceCatalog(routerId, models, now).catch(() => {
       throw new Error("could not save the catalog");
@@ -69,8 +75,9 @@ export class ModelRouterCatalogRefresher {
   async runOnce(): Promise<void> {
     await Promise.allSettled(
       listModelRouterDefinitions().map(async (router) => {
-        if (!(await isRouterConnected(router.id))) return;
-        return refreshRouterCatalog(router.id, this.deps);
+        const connection = await getRouterConnection(router.id);
+        if (!connection) return;
+        return refreshRouterCatalog(router.id, { ...this.deps, connection });
       }),
     );
   }
