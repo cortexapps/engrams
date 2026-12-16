@@ -271,6 +271,31 @@ export function droppedIntegrationsPrompt(names: readonly string[]): string {
   );
 }
 
+async function resolveSessionRouter(
+  id: string,
+  harness: string,
+  protocols: readonly string[],
+  deps: SessionCompileDeps,
+) {
+  const definition = getModelRouterDefinition(id);
+  if (!definition) {
+    throw new ConnectError(`model router \`${id}\` is not registered`, Code.InvalidArgument);
+  }
+  const adapter = selectRouterProtocol(definition, protocols);
+  if (!adapter) {
+    throw new ConnectError(
+      `harness \`${harness}\` has no protocol adapter for model router \`${id}\``,
+      Code.FailedPrecondition,
+    );
+  }
+  const host = await resolveIntegrationHost(definition.catalog.provider, {
+    connectors: deps.connectors,
+    settingsFor: async (provider) =>
+      storedSettingsOf((await deps.connections.getDefault(provider))?.config),
+  });
+  return { id, label: definition.label, defaultModel: definition.defaultModel, host, ...adapter };
+}
+
 /**
  * Compile a CreateSession request from an active profile. Throws
  * `FailedPrecondition` if the profile's image is no longer enabled.
@@ -304,22 +329,9 @@ export async function compileSessionCreateInput(
   if (!descriptor) {
     throw new ConnectError(`harness \`${selectedHarness}\` is not in the catalog`, Code.FailedPrecondition);
   }
-  const router = selectedRouterId ? getModelRouterDefinition(selectedRouterId) : null;
-  if (selectedRouterId && !router) {
-    throw new ConnectError(`model router \`${selectedRouterId}\` is not registered`, Code.InvalidArgument);
-  }
-  const routerHost = router ? await resolveIntegrationHost(router.catalog.provider, {
-    connectors: deps.connectors,
-    settingsFor: async (provider) =>
-      storedSettingsOf((await deps.connections.getDefault(provider))?.config),
-  }) : undefined;
-  const routerProtocol = router ? selectRouterProtocol(router, descriptor.routerProtocols ?? []) : null;
-  if (router && !routerProtocol) {
-    throw new ConnectError(
-      `harness \`${selectedHarness}\` has no protocol adapter for model router \`${router.id}\``,
-      Code.FailedPrecondition,
-    );
-  }
+  const router = selectedRouterId
+    ? await resolveSessionRouter(selectedRouterId, selectedHarness, descriptor.routerProtocols ?? [], deps)
+    : null;
   const modelId =
     opts.model ??
     profile.model ??
@@ -488,10 +500,10 @@ export async function compileSessionCreateInput(
   // carried separately in the integration policy.
   for (const [k, v] of Object.entries(modelOption?.env ?? {})) harness[k] = v;
   for (const [k, v] of Object.entries(effortOption?.env ?? {})) harness[k] = v;
-  if (router && routerProtocol && modelId) {
+  if (router && modelId) {
     harness.ENGRAM_MODEL_ROUTER_ID = router.id;
-    harness.ENGRAM_MODEL_ROUTER_PROTOCOL = routerProtocol;
-    harness.ENGRAM_MODEL_ROUTER_BASE_URL = `https://${routerHost}${router.protocols[routerProtocol].basePath}`;
+    harness.ENGRAM_MODEL_ROUTER_PROTOCOL = router.protocol;
+    harness.ENGRAM_MODEL_ROUTER_BASE_URL = `https://${router.host}${router.basePath}`;
     harness.ENGRAM_MODEL_ROUTER_MODEL = modelId;
     // The harness prices the turn's tokens with these; Claude Code's own cost
     // uses Anthropic's list, which is wrong for a routed model.
@@ -531,7 +543,7 @@ export async function compileSessionCreateInput(
   if(integrations.mcpServersJson) harness.ENGRAM_MCP_SERVERS=integrations.mcpServersJson;
   const harnessEnv = Object.keys(harness).length > 0 ? harness : undefined;
 
-  const routeEgress = routerHost ? [routerHost] : (descriptor.nativeEgress?.allowHosts ?? []);
+  const routeEgress = router ? [router.host] : (descriptor.nativeEgress?.allowHosts ?? []);
   policy.network.allow_hosts = [...new Set([...policy.network.allow_hosts, ...routeEgress])];
   policy.network.allow_host_patterns = [
     ...new Set([
@@ -544,7 +556,7 @@ export async function compileSessionCreateInput(
       secret_ref: router.credentialSecret,
       env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
       mode: "broker",
-      allow_hosts: routerHost ? [routerHost] : [],
+      allow_hosts: [router.host],
       allow_host_patterns: [],
     };
     policy.secrets.push(secret);

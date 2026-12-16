@@ -7,13 +7,15 @@ import type { ModelRouterStore, RouterModelInput } from "../db/model-routers.ts"
 import { ModelRouterCatalogRefresher, refreshRouterCatalog } from "../model-routers/catalog.ts";
 import { isRouterConnected } from "../model-routers/connected.ts";
 import { parseOpenRouterCatalog } from "../model-routers/openrouter.ts";
-import { getModelRouterDefinition } from "../model-routers/registry.ts";
+import * as registry from "../model-routers/registry.ts";
 import { registerModelRouters } from "../rpc/model-routers.ts";
 import {
   ModelRouterService,
   RouterModelAudience,
 } from "../gen/engram/app/v1/model_router_pb.ts";
 import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts";
+
+const { getModelRouterDefinition, selectRouterProtocol } = registry;
 
 const response = (data: unknown, truncated = false) => ({
   status: 200,
@@ -58,6 +60,18 @@ describe("OpenRouter readiness", () => {
   const router = getModelRouterDefinition("openrouter");
   if (!router) throw new Error("OpenRouter definition is missing");
   const lookupError = new Error("Secret metadata unavailable");
+
+  test("selects only a supported broker adapter in stable order", () => {
+    const single = { ...router, protocols: { anthropic_messages: { basePath: "/api" } } };
+    expect(selectRouterProtocol(single, ["openai_responses"])).toBeNull();
+    expect(selectRouterProtocol(single, ["anthropic_messages"])).toEqual({
+      protocol: "anthropic_messages", basePath: "/api", credentialSecret: "openrouter.api_key",
+    });
+    expect(selectRouterProtocol(router, ["openai_responses", "anthropic_messages"])?.protocol)
+      .toBe("anthropic_messages");
+    expect(selectRouterProtocol({ ...single, operations: ["decide"] }, ["anthropic_messages"])).toBeNull();
+    expect(selectRouterProtocol({ ...single, credentialSecret: undefined }, ["anthropic_messages"])).toBeNull();
+  });
 
   test("checks exact names again on every call", async () => {
     let names = ["openrouter.api_key.old"];
@@ -257,8 +271,55 @@ describe("ModelRouterService policy audiences", () => {
       defaultModel: "deepseek/deepseek-v4-pro-0813",
       protocols: ["anthropic_messages", "openai_responses"],
     });
-    expect((await api.listRouterModels(catalog)).models[0].upstreamUrl)
-      .toBe("https://openrouter.ai/deepseek/deepseek-v4-pro-0813");
+    const publicUrl = "https://openrouter.ai/deepseek/deepseek-v4-pro-0813";
+    expect((await api.listRouterModels(catalog)).models[0].upstreamUrl).toBe(publicUrl);
+    const updated = await client("admin").api.updateRouterModelPolicy({
+      routerId: catalog.routerId, modelId: row.modelId, enabled: true,
+    });
+    expect(updated.model?.upstreamUrl).toBe(publicUrl);
+  });
+
+  test("a link setup is private and model links are optional", async () => {
+    const base = getModelRouterDefinition("openrouter");
+    if (!base) throw new Error("OpenRouter definition is missing");
+    const fixture = {
+      ...base,
+      id: "fixture",
+      label: "Fixture",
+      credentialSecret: undefined,
+      setupUrl: "https://example.org/setup",
+      modelUrl: undefined,
+      checkReadiness: async () => true,
+    };
+    const list = spyOn(registry, "listModelRouterDefinitions").mockReturnValue([fixture]);
+    const get = spyOn(registry, "getModelRouterDefinition").mockReturnValue(fixture);
+    try {
+      const admin = client("admin").api;
+      const member = client("user").api;
+      const [linkAdmin] = (await admin.listModelRouters({})).routers;
+      const [linkMember] = (await member.listModelRouters({})).routers;
+      expect(linkAdmin.capabilities?.setup).toMatchObject({ case: "setupUrl", value: "https://example.org/setup" });
+      expect(linkAdmin.credentialSecret).toBe("");
+      expect(linkMember.capabilities?.setup.case).toBeUndefined();
+      expect(JSON.stringify(linkMember)).not.toContain(fixture.setupUrl);
+      const [listed] = (await member.listRouterModels({ routerId: fixture.id })).models;
+      const { model: updated } = await admin.updateRouterModelPolicy({ routerId: fixture.id, modelId: row.modelId });
+      expect(listed.upstreamUrl).toBe("");
+      expect(updated?.upstreamUrl).toBe("");
+      fixture.checkReadiness = async () => false;
+      await expect(admin.refreshRouterModels({ routerId: fixture.id })).rejects.toMatchObject({
+        code: Code.FailedPrecondition, rawMessage: "configure Fixture before refreshing the catalog",
+      });
+    } finally {
+      get.mockRestore();
+      list.mockRestore();
+    }
+  });
+
+  test("unknown routers cannot write policy", async () => {
+    const { api } = client("admin");
+    await expect(api.updateRouterModelPolicy({ routerId: "unknown", modelId: row.modelId }))
+      .rejects.toMatchObject({ code: Code.NotFound });
   });
 
   test("admin policy rejects user-enabled without programmatic enablement", async () => {

@@ -67,6 +67,34 @@ describe("router connection gating", () => {
     expect(result.routers[0].credentialSecret).toBe("");
   });
 
+  test("describes operations but restricts setup to administrators", async () => {
+    const names = ["openrouter.api_key"];
+    const [admin] = (await client("admin", names).listModelRouters({})).routers;
+    const [member] = (await client("user", names).listModelRouters({})).routers;
+    const operations = ["session", "generate_text", "decide"];
+    expect(admin.capabilities).toMatchObject({
+      operations, setup: { case: "apiKeySecret", value: "openrouter.api_key" },
+    });
+    expect(admin.credentialSecret).toBe("openrouter.api_key");
+    expect(member.capabilities?.operations).toEqual(operations);
+    expect(member.credentialSecret).toBe("");
+    expect(member.capabilities?.setup.case).toBeUndefined();
+    expect(JSON.stringify(member)).not.toContain("openrouter.api_key");
+  });
+
+  test("a connected member cannot refresh or change policy", async () => {
+    const refresh = mock(async () => refreshResult);
+    const updatePolicy = mock(async () => null);
+    const member = client("user", ["openrouter.api_key"], undefined, {
+      store: { ...fakeStore(), updatePolicy }, refresh,
+    });
+    await expect(member.refreshRouterModels(request)).rejects.toMatchObject({ code: Code.PermissionDenied });
+    await expect(member.updateRouterModelPolicy({ ...request, modelId: "cached", enabled: true }))
+      .rejects.toMatchObject({ code: Code.PermissionDenied });
+    expect(updatePolicy).toHaveBeenCalledTimes(0);
+    expect(refresh).toHaveBeenCalledTimes(0);
+  });
+
   test("reports the configured regional egress host", async () => {
     const result = await client("admin", ["openrouter.api_key"], "us.openrouter.ai").listModelRouters({});
     expect(result.routers[0].egressHosts).toEqual(["us.openrouter.ai"]);

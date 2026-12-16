@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file engram/app/v1/model_router.proto.
  */
 export const file_engram_app_v1_model_router: GenFile = /*@__PURE__*/
-  fileDesc("CiBlbmdyYW0vYXBwL3YxL21vZGVsX3JvdXRlci5wcm90bxINZW5ncmFtLmFwcC52MSL8AgoLTW9kZWxSb3V0ZXISCgoCaWQYASABKAkSDQoFbGFiZWwYAiABKAkSEwoLZGVzY3JpcHRpb24YAyABKAkSEQoJcHJvdG9jb2xzGAQgAygJEhkKEWNyZWRlbnRpYWxfc2VjcmV0GAUgASgJEhQKDGVncmVzc19ob3N0cxgGIAMoCRIdChVjcmVkZW50aWFsX2NvbmZpZ3VyZWQYByABKAgSJAoXbGFzdF9zdWNjZXNzZnVsX3N5bmNfYXQYCCABKAlIAIgBARIcCg9sYXN0X3N5bmNfZXJyb3IYCSABKAlIAYgBARITCgttb2RlbF9jb3VudBgKIAEoDRIdChVhdmFpbGFibGVfbW9kZWxfY291bnQYCyABKA0SGwoTZW5hYmxlZF9tb2RlbF9jb3VudBgMIAEoDRIVCg1kZWZhdWx0X21vZGVsGA0gASgJQhoKGF9sYXN0X3N1Y2Nlc3NmdWxfc3luY19hdEISChBfbGFzdF9zeW5jX2Vycm9yIpkECgtSb3V0ZXJNb2RlbBIRCglyb3V0ZXJfaWQYASABKAkSCgoCaWQYAiABKAkSFgoOY2Fub25pY2FsX3NsdWcYAyABKAkSDAoEbmFtZRgEIAEoCRITCgZhdXRob3IYBSABKAlIAIgBARIYCgtkZXNjcmlwdGlvbhgGIAEoCUgBiAEBEhYKDmNvbnRleHRfbGVuZ3RoGAcgASgEEhkKDHByb21wdF9wcmljZRgIIAEoCUgCiAEBEh0KEGNvbXBsZXRpb25fcHJpY2UYCSABKAlIA4gBARIYChBpbnB1dF9tb2RhbGl0aWVzGAogAygJEhkKEW91dHB1dF9tb2RhbGl0aWVzGAsgAygJEhwKFHN1cHBvcnRlZF9wYXJhbWV0ZXJzGAwgAygJEhwKD2h1Z2dpbmdfZmFjZV9pZBgNIAEoCUgEiAEBEhEKCWF2YWlsYWJsZRgOIAEoCBIPCgdlbmFibGVkGA8gASgIEhQKDHVzZXJfZW5hYmxlZBgQIAEoCBIUCgx1cHN0cmVhbV91cmwYESABKAkSEgoKdXBkYXRlZF9hdBgSIAEoCRIaChJzdXBwb3J0c19yZWFzb25pbmcYEyABKAhCCQoHX2F1dGhvckIOCgxfZGVzY3JpcHRpb25CDwoNX3Byb21wdF9wcmljZUITChFfY29tcGxldGlvbl9wcmljZUISChBfaHVnZ2luZ19mYWNlX2lkIhkKF0xpc3RNb2RlbFJvdXRlcnNSZXF1ZXN0IkcKGExpc3RNb2RlbFJvdXRlcnNSZXNwb25zZRIrCgdyb3V0ZXJzGAEgAygLMhouZW5ncmFtLmFwcC52MS5Nb2RlbFJvdXRlciJyChdMaXN0Um91dGVyTW9kZWxzUmVxdWVzdBIRCglyb3V0ZXJfaWQYASABKAkSNAoIYXVkaWVuY2UYAiABKA4yIi5lbmdyYW0uYXBwLnYxLlJvdXRlck1vZGVsQXVkaWVuY2USDgoGc2VhcmNoGAMgASgJIkYKGExpc3RSb3V0ZXJNb2RlbHNSZXNwb25zZRIqCgZtb2RlbHMYASADKAsyGi5lbmdyYW0uYXBwLnYxLlJvdXRlck1vZGVsIi8KGlJlZnJlc2hSb3V0ZXJNb2RlbHNSZXF1ZXN0EhEKCXJvdXRlcl9pZBgBIAEoCSJgChtSZWZyZXNoUm91dGVyTW9kZWxzUmVzcG9uc2USEgoKZGlzY292ZXJlZBgBIAEoDRIRCglhdmFpbGFibGUYAiABKA0SGgoSbWFya2VkX3VuYXZhaWxhYmxlGAMgASgNImwKHlVwZGF0ZVJvdXRlck1vZGVsUG9saWN5UmVxdWVzdBIRCglyb3V0ZXJfaWQYASABKAkSEAoIbW9kZWxfaWQYAiABKAkSDwoHZW5hYmxlZBgDIAEoCBIUCgx1c2VyX2VuYWJsZWQYBCABKAgiTAofVXBkYXRlUm91dGVyTW9kZWxQb2xpY3lSZXNwb25zZRIpCgVtb2RlbBgBIAEoCzIaLmVuZ3JhbS5hcHAudjEuUm91dGVyTW9kZWwqrQEKE1JvdXRlck1vZGVsQXVkaWVuY2USJQohUk9VVEVSX01PREVMX0FVRElFTkNFX1VOU1BFQ0lGSUVEEAASHgoaUk9VVEVSX01PREVMX0FVRElFTkNFX1VTRVIQARImCiJST1VURVJfTU9ERUxfQVVESUVOQ0VfUFJPR1JBTU1BVElDEAISJwojUk9VVEVSX01PREVMX0FVRElFTkNFX0FETUlOX0NBVEFMT0cQAzLGAwoSTW9kZWxSb3V0ZXJTZXJ2aWNlEmMKEExpc3RNb2RlbFJvdXRlcnMSJi5lbmdyYW0uYXBwLnYxLkxpc3RNb2RlbFJvdXRlcnNSZXF1ZXN0GicuZW5ncmFtLmFwcC52MS5MaXN0TW9kZWxSb3V0ZXJzUmVzcG9uc2USYwoQTGlzdFJvdXRlck1vZGVscxImLmVuZ3JhbS5hcHAudjEuTGlzdFJvdXRlck1vZGVsc1JlcXVlc3QaJy5lbmdyYW0uYXBwLnYxLkxpc3RSb3V0ZXJNb2RlbHNSZXNwb25zZRJsChNSZWZyZXNoUm91dGVyTW9kZWxzEikuZW5ncmFtLmFwcC52MS5SZWZyZXNoUm91dGVyTW9kZWxzUmVxdWVzdBoqLmVuZ3JhbS5hcHAudjEuUmVmcmVzaFJvdXRlck1vZGVsc1Jlc3BvbnNlEngKF1VwZGF0ZVJvdXRlck1vZGVsUG9saWN5Ei0uZW5ncmFtLmFwcC52MS5VcGRhdGVSb3V0ZXJNb2RlbFBvbGljeVJlcXVlc3QaLi5lbmdyYW0uYXBwLnYxLlVwZGF0ZVJvdXRlck1vZGVsUG9saWN5UmVzcG9uc2ViBnByb3RvMw");
+  fileDesc("CiBlbmdyYW0vYXBwL3YxL21vZGVsX3JvdXRlci5wcm90bxINZW5ncmFtLmFwcC52MSK6AwoLTW9kZWxSb3V0ZXISCgoCaWQYASABKAkSDQoFbGFiZWwYAiABKAkSEwoLZGVzY3JpcHRpb24YAyABKAkSEQoJcHJvdG9jb2xzGAQgAygJEhkKEWNyZWRlbnRpYWxfc2VjcmV0GAUgASgJEhQKDGVncmVzc19ob3N0cxgGIAMoCRIdChVjcmVkZW50aWFsX2NvbmZpZ3VyZWQYByABKAgSJAoXbGFzdF9zdWNjZXNzZnVsX3N5bmNfYXQYCCABKAlIAIgBARIcCg9sYXN0X3N5bmNfZXJyb3IYCSABKAlIAYgBARITCgttb2RlbF9jb3VudBgKIAEoDRIdChVhdmFpbGFibGVfbW9kZWxfY291bnQYCyABKA0SGwoTZW5hYmxlZF9tb2RlbF9jb3VudBgMIAEoDRIVCg1kZWZhdWx0X21vZGVsGA0gASgJEjwKDGNhcGFiaWxpdGllcxgOIAEoCzImLmVuZ3JhbS5hcHAudjEuTW9kZWxSb3V0ZXJDYXBhYmlsaXRpZXNCGgoYX2xhc3Rfc3VjY2Vzc2Z1bF9zeW5jX2F0QhIKEF9sYXN0X3N5bmNfZXJyb3IiZQoXTW9kZWxSb3V0ZXJDYXBhYmlsaXRpZXMSEgoKb3BlcmF0aW9ucxgBIAMoCRIYCg5hcGlfa2V5X3NlY3JldBgCIAEoCUgAEhMKCXNldHVwX3VybBgDIAEoCUgAQgcKBXNldHVwIpkECgtSb3V0ZXJNb2RlbBIRCglyb3V0ZXJfaWQYASABKAkSCgoCaWQYAiABKAkSFgoOY2Fub25pY2FsX3NsdWcYAyABKAkSDAoEbmFtZRgEIAEoCRITCgZhdXRob3IYBSABKAlIAIgBARIYCgtkZXNjcmlwdGlvbhgGIAEoCUgBiAEBEhYKDmNvbnRleHRfbGVuZ3RoGAcgASgEEhkKDHByb21wdF9wcmljZRgIIAEoCUgCiAEBEh0KEGNvbXBsZXRpb25fcHJpY2UYCSABKAlIA4gBARIYChBpbnB1dF9tb2RhbGl0aWVzGAogAygJEhkKEW91dHB1dF9tb2RhbGl0aWVzGAsgAygJEhwKFHN1cHBvcnRlZF9wYXJhbWV0ZXJzGAwgAygJEhwKD2h1Z2dpbmdfZmFjZV9pZBgNIAEoCUgEiAEBEhEKCWF2YWlsYWJsZRgOIAEoCBIPCgdlbmFibGVkGA8gASgIEhQKDHVzZXJfZW5hYmxlZBgQIAEoCBIUCgx1cHN0cmVhbV91cmwYESABKAkSEgoKdXBkYXRlZF9hdBgSIAEoCRIaChJzdXBwb3J0c19yZWFzb25pbmcYEyABKAhCCQoHX2F1dGhvckIOCgxfZGVzY3JpcHRpb25CDwoNX3Byb21wdF9wcmljZUITChFfY29tcGxldGlvbl9wcmljZUISChBfaHVnZ2luZ19mYWNlX2lkIhkKF0xpc3RNb2RlbFJvdXRlcnNSZXF1ZXN0IkcKGExpc3RNb2RlbFJvdXRlcnNSZXNwb25zZRIrCgdyb3V0ZXJzGAEgAygLMhouZW5ncmFtLmFwcC52MS5Nb2RlbFJvdXRlciJyChdMaXN0Um91dGVyTW9kZWxzUmVxdWVzdBIRCglyb3V0ZXJfaWQYASABKAkSNAoIYXVkaWVuY2UYAiABKA4yIi5lbmdyYW0uYXBwLnYxLlJvdXRlck1vZGVsQXVkaWVuY2USDgoGc2VhcmNoGAMgASgJIkYKGExpc3RSb3V0ZXJNb2RlbHNSZXNwb25zZRIqCgZtb2RlbHMYASADKAsyGi5lbmdyYW0uYXBwLnYxLlJvdXRlck1vZGVsIi8KGlJlZnJlc2hSb3V0ZXJNb2RlbHNSZXF1ZXN0EhEKCXJvdXRlcl9pZBgBIAEoCSJgChtSZWZyZXNoUm91dGVyTW9kZWxzUmVzcG9uc2USEgoKZGlzY292ZXJlZBgBIAEoDRIRCglhdmFpbGFibGUYAiABKA0SGgoSbWFya2VkX3VuYXZhaWxhYmxlGAMgASgNImwKHlVwZGF0ZVJvdXRlck1vZGVsUG9saWN5UmVxdWVzdBIRCglyb3V0ZXJfaWQYASABKAkSEAoIbW9kZWxfaWQYAiABKAkSDwoHZW5hYmxlZBgDIAEoCBIUCgx1c2VyX2VuYWJsZWQYBCABKAgiTAofVXBkYXRlUm91dGVyTW9kZWxQb2xpY3lSZXNwb25zZRIpCgVtb2RlbBgBIAEoCzIaLmVuZ3JhbS5hcHAudjEuUm91dGVyTW9kZWwqrQEKE1JvdXRlck1vZGVsQXVkaWVuY2USJQohUk9VVEVSX01PREVMX0FVRElFTkNFX1VOU1BFQ0lGSUVEEAASHgoaUk9VVEVSX01PREVMX0FVRElFTkNFX1VTRVIQARImCiJST1VURVJfTU9ERUxfQVVESUVOQ0VfUFJPR1JBTU1BVElDEAISJwojUk9VVEVSX01PREVMX0FVRElFTkNFX0FETUlOX0NBVEFMT0cQAzLGAwoSTW9kZWxSb3V0ZXJTZXJ2aWNlEmMKEExpc3RNb2RlbFJvdXRlcnMSJi5lbmdyYW0uYXBwLnYxLkxpc3RNb2RlbFJvdXRlcnNSZXF1ZXN0GicuZW5ncmFtLmFwcC52MS5MaXN0TW9kZWxSb3V0ZXJzUmVzcG9uc2USYwoQTGlzdFJvdXRlck1vZGVscxImLmVuZ3JhbS5hcHAudjEuTGlzdFJvdXRlck1vZGVsc1JlcXVlc3QaJy5lbmdyYW0uYXBwLnYxLkxpc3RSb3V0ZXJNb2RlbHNSZXNwb25zZRJsChNSZWZyZXNoUm91dGVyTW9kZWxzEikuZW5ncmFtLmFwcC52MS5SZWZyZXNoUm91dGVyTW9kZWxzUmVxdWVzdBoqLmVuZ3JhbS5hcHAudjEuUmVmcmVzaFJvdXRlck1vZGVsc1Jlc3BvbnNlEngKF1VwZGF0ZVJvdXRlck1vZGVsUG9saWN5Ei0uZW5ncmFtLmFwcC52MS5VcGRhdGVSb3V0ZXJNb2RlbFBvbGljeVJlcXVlc3QaLi5lbmdyYW0uYXBwLnYxLlVwZGF0ZVJvdXRlck1vZGVsUG9saWN5UmVzcG9uc2ViBnByb3RvMw");
 
 /**
  * @generated from message engram.app.v1.ModelRouter
@@ -80,6 +80,11 @@ export type ModelRouter = Message<"engram.app.v1.ModelRouter"> & {
    * @generated from field: string default_model = 13;
    */
   defaultModel: string;
+
+  /**
+   * @generated from field: engram.app.v1.ModelRouterCapabilities capabilities = 14;
+   */
+  capabilities?: ModelRouterCapabilities;
 };
 
 /**
@@ -88,6 +93,40 @@ export type ModelRouter = Message<"engram.app.v1.ModelRouter"> & {
  */
 export const ModelRouterSchema: GenMessage<ModelRouter> = /*@__PURE__*/
   messageDesc(file_engram_app_v1_model_router, 0);
+
+/**
+ * @generated from message engram.app.v1.ModelRouterCapabilities
+ */
+export type ModelRouterCapabilities = Message<"engram.app.v1.ModelRouterCapabilities"> & {
+  /**
+   * @generated from field: repeated string operations = 1;
+   */
+  operations: string[];
+
+  /**
+   * @generated from oneof engram.app.v1.ModelRouterCapabilities.setup
+   */
+  setup: {
+    /**
+     * @generated from field: string api_key_secret = 2;
+     */
+    value: string;
+    case: "apiKeySecret";
+  } | {
+    /**
+     * @generated from field: string setup_url = 3;
+     */
+    value: string;
+    case: "setupUrl";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message engram.app.v1.ModelRouterCapabilities.
+ * Use `create(ModelRouterCapabilitiesSchema)` to create a new message.
+ */
+export const ModelRouterCapabilitiesSchema: GenMessage<ModelRouterCapabilities> = /*@__PURE__*/
+  messageDesc(file_engram_app_v1_model_router, 1);
 
 /**
  * @generated from message engram.app.v1.RouterModel
@@ -194,7 +233,7 @@ export type RouterModel = Message<"engram.app.v1.RouterModel"> & {
  * Use `create(RouterModelSchema)` to create a new message.
  */
 export const RouterModelSchema: GenMessage<RouterModel> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 1);
+  messageDesc(file_engram_app_v1_model_router, 2);
 
 /**
  * @generated from message engram.app.v1.ListModelRoutersRequest
@@ -207,7 +246,7 @@ export type ListModelRoutersRequest = Message<"engram.app.v1.ListModelRoutersReq
  * Use `create(ListModelRoutersRequestSchema)` to create a new message.
  */
 export const ListModelRoutersRequestSchema: GenMessage<ListModelRoutersRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 2);
+  messageDesc(file_engram_app_v1_model_router, 3);
 
 /**
  * @generated from message engram.app.v1.ListModelRoutersResponse
@@ -224,7 +263,7 @@ export type ListModelRoutersResponse = Message<"engram.app.v1.ListModelRoutersRe
  * Use `create(ListModelRoutersResponseSchema)` to create a new message.
  */
 export const ListModelRoutersResponseSchema: GenMessage<ListModelRoutersResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 3);
+  messageDesc(file_engram_app_v1_model_router, 4);
 
 /**
  * @generated from message engram.app.v1.ListRouterModelsRequest
@@ -251,7 +290,7 @@ export type ListRouterModelsRequest = Message<"engram.app.v1.ListRouterModelsReq
  * Use `create(ListRouterModelsRequestSchema)` to create a new message.
  */
 export const ListRouterModelsRequestSchema: GenMessage<ListRouterModelsRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 4);
+  messageDesc(file_engram_app_v1_model_router, 5);
 
 /**
  * @generated from message engram.app.v1.ListRouterModelsResponse
@@ -268,7 +307,7 @@ export type ListRouterModelsResponse = Message<"engram.app.v1.ListRouterModelsRe
  * Use `create(ListRouterModelsResponseSchema)` to create a new message.
  */
 export const ListRouterModelsResponseSchema: GenMessage<ListRouterModelsResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 5);
+  messageDesc(file_engram_app_v1_model_router, 6);
 
 /**
  * @generated from message engram.app.v1.RefreshRouterModelsRequest
@@ -285,7 +324,7 @@ export type RefreshRouterModelsRequest = Message<"engram.app.v1.RefreshRouterMod
  * Use `create(RefreshRouterModelsRequestSchema)` to create a new message.
  */
 export const RefreshRouterModelsRequestSchema: GenMessage<RefreshRouterModelsRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 6);
+  messageDesc(file_engram_app_v1_model_router, 7);
 
 /**
  * @generated from message engram.app.v1.RefreshRouterModelsResponse
@@ -312,7 +351,7 @@ export type RefreshRouterModelsResponse = Message<"engram.app.v1.RefreshRouterMo
  * Use `create(RefreshRouterModelsResponseSchema)` to create a new message.
  */
 export const RefreshRouterModelsResponseSchema: GenMessage<RefreshRouterModelsResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 7);
+  messageDesc(file_engram_app_v1_model_router, 8);
 
 /**
  * @generated from message engram.app.v1.UpdateRouterModelPolicyRequest
@@ -344,7 +383,7 @@ export type UpdateRouterModelPolicyRequest = Message<"engram.app.v1.UpdateRouter
  * Use `create(UpdateRouterModelPolicyRequestSchema)` to create a new message.
  */
 export const UpdateRouterModelPolicyRequestSchema: GenMessage<UpdateRouterModelPolicyRequest> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 8);
+  messageDesc(file_engram_app_v1_model_router, 9);
 
 /**
  * @generated from message engram.app.v1.UpdateRouterModelPolicyResponse
@@ -361,7 +400,7 @@ export type UpdateRouterModelPolicyResponse = Message<"engram.app.v1.UpdateRoute
  * Use `create(UpdateRouterModelPolicyResponseSchema)` to create a new message.
  */
 export const UpdateRouterModelPolicyResponseSchema: GenMessage<UpdateRouterModelPolicyResponse> = /*@__PURE__*/
-  messageDesc(file_engram_app_v1_model_router, 9);
+  messageDesc(file_engram_app_v1_model_router, 10);
 
 /**
  * @generated from enum engram.app.v1.RouterModelAudience

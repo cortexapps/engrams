@@ -1,6 +1,8 @@
 export const ROUTER_PROTOCOLS = ["anthropic_messages", "openai_responses"] as const;
 export type RouterProtocol = (typeof ROUTER_PROTOCOLS)[number];
 
+export type RouterOperation = "session" | "generate_text" | "decide";
+
 export interface SecretNameClient {
   listSecrets(req: Record<string, never>): Promise<{ secrets: Array<{ name: string }> }>;
 }
@@ -9,9 +11,12 @@ export interface ModelRouterDefinition {
   id: string;
   label: string;
   description: string;
-  credentialSecret: string;
+  operations: readonly RouterOperation[];
+  credentialSecret?: string;
+  setupUrl?: string;
+  modelUrl?(modelId: string): string;
   checkReadiness(client: SecretNameClient): Promise<boolean>;
-  protocols: Readonly<Record<RouterProtocol, { basePath: string }>>;
+  protocols: Readonly<Partial<Record<RouterProtocol, { basePath: string }>>>;
   defaultModel: string;
   catalog: {
     provider: string;
@@ -24,7 +29,9 @@ const OPENROUTER: ModelRouterDefinition = {
   id: "openrouter",
   label: "OpenRouter",
   description: "Shared access to tool-capable models through OpenRouter.",
+  operations: ["session", "generate_text", "decide"],
   credentialSecret: "openrouter.api_key",
+  modelUrl: (modelId) => `https://openrouter.ai/${modelId}`,
   async checkReadiness(client) {
     const { secrets } = await client.listSecrets({});
     return secrets.some((secret) => secret.name === this.credentialSecret);
@@ -54,8 +61,13 @@ export function getModelRouterDefinition(id: string): ModelRouterDefinition | nu
 export function selectRouterProtocol(
   router: ModelRouterDefinition,
   harnessProtocols: readonly string[],
-): RouterProtocol | null {
-  return ROUTER_PROTOCOLS.find(
-    (protocol) => protocol in router.protocols && harnessProtocols.includes(protocol),
-  ) ?? null;
+): { protocol: RouterProtocol; basePath: string; credentialSecret: string } | null {
+  if (!router.operations.includes("session") || !router.credentialSecret) return null;
+  for (const protocol of ROUTER_PROTOCOLS) {
+    const adapter = router.protocols[protocol];
+    if (adapter && harnessProtocols.includes(protocol)) {
+      return { protocol, basePath: adapter.basePath, credentialSecret: router.credentialSecret };
+    }
+  }
+  return null;
 }
