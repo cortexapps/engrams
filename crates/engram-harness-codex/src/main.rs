@@ -580,7 +580,11 @@ impl AppServer {
         if let Some(oauth) = &oauth {
             write_auth_cache(&auth_path, &oauth.last_payload).await?;
         }
-        let bin = cli.codex_bin.clone().unwrap_or_else(resolve_codex_bin);
+        let bin = cli
+            .codex_bin
+            .clone()
+            .or_else(|| bundled_codex(&std::env::current_exe().ok()?))
+            .unwrap_or_else(|| PathBuf::from("codex"));
         let mut command = codex_app_server_command(&bin, &runtime_home);
         for value in overrides {
             command.args(["-c", &value]);
@@ -2382,12 +2386,10 @@ fn persisted_prompts(response: &Value) -> HashMap<String, PersistedTurn> {
     prompts
 }
 
-fn resolve_codex_bin() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("codex")))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("codex"))
+// Codex resolves its code-mode host relative to the executable.
+fn bundled_codex(harness: &Path) -> Option<PathBuf> {
+    let entrypoint = harness.parent()?.join("bin/codex");
+    entrypoint.is_file().then_some(entrypoint)
 }
 
 fn thread_params() -> Value {
@@ -2560,6 +2562,21 @@ async fn ensure_skills_link(home: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_codex_runs_beside_its_code_mode_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = dir.path().join("harness");
+        assert_eq!(bundled_codex(&harness), None);
+
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("codex"), []).unwrap();
+        std::fs::write(bin.join("codex-code-mode-host"), []).unwrap();
+        let entrypoint = bundled_codex(&harness).unwrap();
+        assert_eq!(entrypoint, bin.join("codex"));
+        assert!(entrypoint.with_file_name("codex-code-mode-host").is_file());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

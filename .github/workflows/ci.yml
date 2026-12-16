@@ -1626,12 +1626,14 @@ jobs:
             target/x86_64-unknown-linux-musl/release/engram-harness-codex \
             "$STAGE"
           echo "dir=$STAGE" >> "$GITHUB_OUTPUT"
+          # Preserve executable bits for the CLI and its packaged helpers.
+          tar -C "$STAGE" -cf var/harness-codex.tar .
 
       - name: Upload staged Codex harness as workflow artifact
         uses: actions/upload-artifact@v7
         with:
           name: harness-codex-artifact
-          path: ${{ steps.stage_codex.outputs.dir }}
+          path: var/harness-codex.tar
           if-no-files-found: error
           retention-days: 7
 
@@ -2139,14 +2141,15 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: harness-codex-artifact
-          path: var/harness-codex-stage
+          path: var
 
       - name: Restore +x on the harness binaries + hand the tree to tilt
         run: |
           # upload/download-artifact's ZIP drops Unix mode bits; the guest execs
           # /opt/engram/dyn/0/harness, so it must stay executable in the squashfs.
           chmod +x var/harness-claude-stage/harness var/harness-claude-stage/claude
-          chmod +x var/harness-codex-stage/harness var/harness-codex-stage/codex
+          mkdir -p var/harness-codex-stage
+          tar -xf var/harness-codex.tar -C var/harness-codex-stage
           ls -la var/harness-claude-stage/
           # Point `just bundles-squashfs` (tilt runs it next) at this downloaded
           # tree so it packs `harness-claude` into var/shared's stamp.

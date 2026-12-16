@@ -12,14 +12,16 @@ rm -rf "$out"
 mkdir -p "$out"
 cp -a "$tmp/package/." "$out/"
 cp -p "$wrapper" "$out/harness"
-cp -p "$out/bin/codex" "$out/codex"
 cp -p "$(dirname "$0")/harness.toml" "$out/harness.toml"
-chmod +x "$out/harness" "$out/codex"
+chmod +x "$out/harness"
+for binary in codex codex-code-mode-host; do
+    [[ -x "$out/bin/$binary" ]] || { echo "missing executable bin/$binary" >&2; exit 1; }
+done
 host_arch="$(uname -m)"
 if [[ "$(uname -s)" == Linux ]] \
     && { [[ "$arch" == x86_64 && "$host_arch" == x86_64 ]] \
         || [[ "$arch" == aarch64 && "$host_arch" == aarch64 ]]; }; then
-    "$(dirname "$0")/check-app-server-schema.sh" "$out/codex"
+    "$(dirname "$0")/check-app-server-schema.sh" "$out/bin/codex"
 else
     echo "staged Codex; schema execution deferred to its native-architecture CI gate" >&2
 fi
