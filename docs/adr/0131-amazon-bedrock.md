@@ -10,6 +10,11 @@ Builds on [ADR 0117](0117-first-class-model-routers.md) (model routers),
 
 ## Summary
 
+Establish the shared model router contract with OpenRouter first. Move
+its session, title and decision calls behind the contract and verify
+existing deployments before adding Bedrock. Each router declares the
+operations it supports. Each target declares its own capabilities.
+
 Any administrator-approved Bedrock model can serve any inference purpose
 for which it has the required capabilities. Check each purpose separately.
 For example, a model can generate task titles even if it cannot call tools.
@@ -17,14 +22,14 @@ One model can serve several purposes, or each can use a different model.
 When both Bedrock and OpenRouter can serve the same model for a task,
 the model picker shows a separate entry for each router.
 
-An administrator can also require Bedrock for every model call that
-Engrams manages. This includes calls made before a session exists. For
-example, Slack Smart Routing can send the opening message to a model to
-select a profile. A setting on that profile comes too late.
+An administrator can restrict all managed calls to Bedrock or OpenRouter.
+This includes calls before a session exists. For example, Slack Smart
+Routing can send the opening message to a model to select a profile.
+A setting on that profile comes too late.
 
-Add `bedrock` to the model router registry. Start with Claude Code and
-Codex sessions. Add task titles and automation decisions, then let an
-operator enforce a Bedrock-only deployment. Use short-term Bedrock bearer
+Implement the same contract for Bedrock. Start with Claude Code and
+Codex sessions. Add task titles and automation decisions, then enforce
+the deployment policy on every managed path. Use short-term Bedrock bearer
 tokens from an AWS Identity and Access Management (IAM) role first. Add
 AWS Signature Version 4 (SigV4) for deployments that prohibit bearer
 tokens. Both methods keep AWS credentials outside the guest.
@@ -34,11 +39,14 @@ tokens. Both methods keep AWS credentials outside the guest.
 The orchestrator already chooses a harness and a model router separately.
 It checks model policy before launch. The harness receives a model, an API
 base URL, a protocol and a placeholder. The host proxy supplies the secret.
-Three parts of this path need changes for Bedrock.
+Several parts of this path assume that every router works like OpenRouter.
 
 - `orchestrator/src/model-routers/registry.ts` requires a secret name and
   both protocols. `connected.ts` checks for that secret. `catalog.ts`
   parses every catalog as an OpenRouter response.
+- `orchestrator/src/rpc/model-routers.ts` checks the secret independently
+  and builds OpenRouter links for every model. The settings panel assumes
+  that every router needs an API key.
 - `orchestrator/src/rpc/task-create.ts` permits the router host and brokers
   a key for that host. Any program in a guest can construct another request
   to the same host. A launch check alone cannot restrict its model.
@@ -54,9 +62,9 @@ branches. The Bedrock adapter must preserve the meaning of these values.
 ## Goals and non-goals
 
 - Let the same deployment offer native providers, OpenRouter and Bedrock.
-  Preserve current behavior until an operator configures Bedrock.
-- Let a deployment run all managed inference with only AWS access. A
-  failed Bedrock call must never cause a call to another provider.
+  Preserve current behavior until an operator changes the configuration.
+- Let a deployment run all managed inference through one router. A
+  failed call must never cause a call to another provider.
 - Keep the same session, tool, usage and resume behavior on Firecracker
   and VZ. A deployment can use Bedrock without moving its storage to AWS.
 - Keep the existing harnesses and proxy. Do not give the guest general
@@ -69,25 +77,27 @@ branches. The Bedrock adapter must preserve the meaning of these values.
 
 ### 1. Select a route for each purpose
 
-The orchestrator resolves a route before it sends input to any model.
-The deployment sets the allowed providers. Administrators set defaults
-within that set. A route identifies the purpose, router, target, protocol,
-API operation, adapter version and configuration revision. A Bedrock
-revision binds the AWS account, source Region, endpoint, role and
-authentication method. A caller cannot override them.
+The deployment sets `allowedRouters` and `allowNativeProviders`.
+Administrators set defaults within that policy. A route identifies the
+purpose, router, target, protocol, API operation, adapter version and
+configuration revision. The policy revision records which rules applied
+when the resolver authorized the route. Save both revisions with it.
 
-| Purpose | Selection | Required capabilities | If the Bedrock route cannot run |
+| Purpose | Selection | Required Bedrock capabilities | If the Bedrock route cannot run |
 | --- | --- | --- | --- |
 | Agent session | Task, then profile, then deployment default | Harness protocol, streaming, tool calls and results, and follow-up turns with local history | Refuse the launch or report a turn error. |
 | Task title | Administrator's title model | Text input and a result that passes the title schema | Keep the existing title. |
 | Automation decision | Saved selection or explicit inheritance of the decision default | Valid answers, scores and distributions for the requested question types | Apply the block's error policy. |
 | Slack Smart Routing | Administrator's routing model before session creation | Decision capabilities and a passing routing evaluation for this version | Use the default profile or ask the user to select one. |
 
-Each caller declares its inputs, expected output and required features.
-Apply this rule to new purposes as well. The resolver selects an adapter
-that meets these requirements for the chosen target. If several qualify,
-use a stable order for that caller. Save the route before dispatch.
-Keep the same adapter on retry.
+Each caller declares its purpose, inputs, expected output and required
+features. The shared resolver checks deployment policy, caller permissions,
+router readiness, supported operations and target capabilities. For
+sessions it also checks the harness protocols. If several adapters qualify,
+use a stable order for that caller. Ask the router to compile the selected
+route. The resolver persists it with the session, title event or workflow
+run before VM creation or dispatch. Recheck policy on retry. Never select
+another route to recover from a failure.
 
 **Model picker.** Use one searchable list across all enabled routers.
 Users can select a model without first choosing a router. Offer only
@@ -107,8 +117,8 @@ Keep the ADR 0117 meaning of a saved profile with no router. It selects
 the native provider. A deployment default applies to new launches without
 a profile and to profiles that explicitly inherit the default. Save that
 choice separately. An administrator must update a native profile before
-using it in a Bedrock-only deployment. An incompatible selection is an
-error. Do not reinterpret a native model alias as a Bedrock target.
+using it where native providers are disabled. Reject an incompatible
+selection. Never reinterpret a native model alias as a Bedrock target.
 
 Use the same resolver for the web, CLI, API, saved profiles, automation
 runs, editor dry runs and draft sessions. PR review uses the session path.
@@ -125,7 +135,56 @@ an earlier routing decision on OpenRouter. Let the administrator disable
 these calls from the first release. Never infer consent to use a different
 provider from the presence of its key.
 
-### 2. Discover models and check compatibility by purpose
+### 2. Define the shared model router contract
+
+The registry maps a router ID to an implementation. It has no required
+secret name or fixed protocol set. A router can support session routing,
+text generation, decisions or any combination. Titles need text generation.
+Slack Smart Routing needs decisions. Router support alone does not qualify
+every target for that operation.
+
+| Operation | What the router returns |
+| --- | --- |
+| Describe | Stable ID, label, supported operations, session protocols, defaults and the setup fields or actions for administrators. |
+| Check readiness | Configuration revision, readiness for each operation and a safe explanation of missing configuration or failure. No credential values. |
+| Discover | A complete set of targets for the requested operation and revision or an error. Each target has an ID, label, operations, protocols and features. Links, limits and prices are optional. |
+| Compile | A route for the exact authorized selection or a typed error. A session gets client settings and a separate host rule. A background call gets an operation and a reference to the configured client. Neither contains credentials. |
+| Generate text or decide | The requested result, usage and cost when known, or a typed error with retry information. The caller validates the result and applies its error policy. |
+
+The router owns provider configuration, discovery and authentication.
+Keep AWS role selection, Region rules and request signing inside the
+Bedrock implementation. The shared resolver applies the same checks to
+all routers.
+
+The resolver rejects a changed revision or a compiled route that differs
+from the authorized selection. The catalog service commits a complete
+refresh atomically. On failure or partial results, keep the last complete
+catalog and record the error. A refresh for one operation cannot mark
+another operation's targets unavailable.
+
+Use one readiness check in `connected.ts`, manual and scheduled refreshes
+and `rpc/model-routers.ts`. Settings render the supplied setup actions,
+readiness and optional links. Only administrators can inspect setup or
+change policy. In `rpc/task-create.ts`, pass the compiled protocol, model,
+base URL and placeholder to the harness. The harness configures its
+client for that protocol. Forward the router's compiled egress rule to
+the coordinator. Reserve the route fields against overrides.
+
+**OpenRouter first.** Its implementation checks the organization key,
+resolves the configured host and compiles the existing brokered grant
+for that host. Preserve its provider ID, protocol paths and model defaults.
+Use its chat client for titles and its Decisions client for decisions.
+Move the tool filter out of the discovery query and parser. Apply the
+existing non-batch, text and tool requirements to session choices only.
+For the migrated bindings in section 5, the OpenRouter adapter declares
+the existing chat or Decisions operation for the exact target, including
+an ID resolved at run time. No session catalog row or new probe is
+required. This supplies capability information only. The resolver still
+checks authorization. Apply normal discovery checks to new selections.
+
+**Bedrock catalog.** Bind the AWS account, source Region, endpoint, role
+and authentication method to a configuration revision. A caller cannot
+override them.
 
 Start with one active Bedrock configuration per deployment. The operator
 specifies the source Region, a dedicated inference role and the allowed
@@ -147,13 +206,11 @@ harness can add an adapter for another API such as `ConverseStream` if
 it preserves the required stream, tool and history behavior. The host
 must support the corresponding request checks before use.
 
-Replace the registry's fixed key check and parser with provider operations
-for readiness, target discovery and route compilation. Discover foundation
-models and system-defined inference profiles with `ListFoundationModels`
-and `ListInferenceProfiles`. Read all pages. Use the operator's target
-policy as the upper bound. Do not filter the catalog by agent features
-or a fixed list of model IDs in code. A new model that works with an
-existing adapter needs no code change.
+Discover foundation models and system-defined inference profiles with
+`ListFoundationModels` and `ListInferenceProfiles`. Read all pages.
+Use the operator's target policy as the upper bound. Do not filter the
+catalog by agent features or a fixed list of model IDs in code. A new
+model that works with an existing adapter needs no code change.
 
 Use [model metadata](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_FoundationModelSummary.html)
 for facts such as input and output types and streaming support. Verify
@@ -186,15 +243,14 @@ Their authorization includes a Region-independent resource. Exclude them
 under a fixed Region policy. Allow them only if the operator explicitly
 accepts all current and future commercial destinations for that target.
 
-Keep the transactional refresh and the `enabled` and `user_enabled` gates
-from ADR 0117. New targets start disabled. An incomplete refresh leaves
-the last complete catalog intact. A complete refresh marks missing targets
-unavailable. Check current policy separately from the catalog at launch.
+Keep the `enabled` and `user_enabled` session gates from ADR 0117.
+New targets start disabled. A complete refresh marks missing targets
+unavailable for the operations it covers. Check current policy at launch.
 Scope catalog and policy to the configuration revision so a change of
 account, Region or role cannot inherit approval for an identically named
 target. Keep prior revisions available for sessions that refer to them.
 
-### 3. Compile and enforce the session route
+### 3. Enforce the compiled Bedrock session route
 
 Record the resolved route with the task session before the coordinator
 creates the VM. Send the coordinator a typed inference rule with the same
@@ -326,13 +382,44 @@ again after assignment. A host-agent roll can keep the existing proxy and
 its active streams. A new proxy must recover the rule before accepting
 traffic. A new binding needs fresh authorization.
 
-### 5. Route orchestrator calls through Bedrock
+### 5. Authorize background calls by purpose
 
-The orchestrator makes its own calls with the same route validation and
-credential issuer. Authorize them by purpose and configured model with
-separate cache entries. They have no guest, session grant or proxy. Check
-the programmatic model gate and active revision on each call. A disabled
-purpose makes no inference call.
+The orchestrator uses the shared resolver without a guest, session grant
+or proxy. Check a background grant for the purpose, router and target
+on each call. Check current policy, readiness and the saved revision
+even on a cache hit. A disabled purpose makes no call. New selections
+require explicit authorization. A title grant cannot authorize a decision,
+a session or connector access.
+
+**Upgrade OpenRouter before adding Bedrock.** Today these calls require
+an OpenRouter connection. They do not consult the tool-filtered session
+catalog, where a missing policy row means disabled. Before switching
+readers, backfill the following bindings and their background grants.
+Use the configured OpenRouter host. Leave session policy unchanged.
+
+| Existing use | Binding to preserve |
+| --- | --- |
+| Task titles | OpenRouter chat with `deepseek/deepseek-v4-flash`. Keep this exact ID, including for queued events. |
+| Explicit `decide` model | OpenRouter Decisions with the exact saved model ID. |
+| Omitted `decide` model, including Slack Smart Routing | OpenRouter Decisions with the existing pin `typesafe/jev-1.13`. An omission does not inherit a new default. |
+
+Migrate the built-in title default and the effective selections in stored
+workflow versions, overrides and pending runs. Bind each decision grant
+to the original workflow version, block and selection. For an existing
+template or reference, preserve the saved expression only in that block.
+Resolve it in the step and bind the resulting OpenRouter target before
+the first request. A copied or edited graph cannot claim a grant by
+omitting fields.
+
+Keep these bindings available independently of the session catalog.
+Do not grant session access to make a background call work. A missing
+key still skips title generation and returns `decided: false` with
+`router_not_connected` for decisions. Restoring a key cannot restore
+a revoked grant. Do not change the built-in Slack graph during upgrade.
+Publishing a new version can stop active runs, including pending choices.
+
+**Bedrock binding.** Use the Bedrock credential issuer with separate
+cache entries for each purpose, target and configuration revision.
 
 Use [Converse](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)
 as the default adapter for titles and decisions when it meets the
@@ -353,24 +440,19 @@ must use the saved selection. If policy now forbids it, skip generation.
 Keep the prompt limit, title schema, retry limit and custom title
 precedence. On failure keep the original title.
 
-**Automation decisions.** Make the decision client a capability of a
-router. Use it for authoring, dry runs and execution. Replace the checks
-for a particular router in the block registry, draft catalog, workflow
-dependencies and settings. Keep the checkpointed step. A replay reuses a
-recorded answer. A retry before the checkpoint can incur another charge.
+**Automation decisions.** Use the decision operation in the block registry,
+draft catalog, editor, dry runs and execution. For new selections, save
+the router and target together or explicitly inherit the decision default.
+Pin the selection in the run snapshot. Before dispatch, persist the
+resolved route and scoring version by run and block occurrence, including
+for old snapshots. Reuse them across attempts. Preserve step order and
+names from ADR 0119. Replay reuses a recorded answer. A retry before the
+checkpoint can incur another charge.
 
-An existing `decide` block with no model selects its pinned OpenRouter
-model. Preserve that meaning for old definitions and run snapshots.
-Reject an incompatible selection until the author migrates it. For new
-selections, save the router and target together or explicitly inherit
-the decision default. Use the same choices in the editor and dry run.
-
-Record the resolved route, model and scoring version in the existing
-run snapshot before any decision call. Retry against that selection and
-recheck policy. Preserve the step order and names from ADR 0119.
-
-The selected adapter submits the state and prepared questions. Validate
-the entire response before mapping it to the block's existing fields.
+Keep the OpenRouter response mapping, including its handling of absent
+confidence or probability fields. For Bedrock, validate the complete
+response against the following requirements before mapping it to the
+block's existing fields.
 
 | Question | Required result |
 | --- | --- |
@@ -378,10 +460,10 @@ the entire response before mapping it to the block's existing fields.
 | `score` | A score within the supplied scale, its level and a distribution over the levels. |
 | `yes_no` | A probability of yes and the boolean from the existing threshold. |
 
-Require the exact question IDs, finite probabilities in range and complete
-distributions that sum to one within a documented tolerance. Reject missing
-confidence data instead of filling it with certainty. A disabled decision
-route returns `decided: false`. For an invalid answer or exhausted retries,
+For Bedrock, require exact question IDs, finite probabilities in range
+and complete distributions that sum to one within a documented tolerance.
+Reject missing confidence data. A disabled decision route returns
+`decided: false`. For an invalid answer or exhausted retries,
 honor `onError` (`fail` or `undecided`). Preserve explicit model selections
 on existing graphs. Require an explicit migration for incompatible pins.
 
@@ -396,46 +478,62 @@ fresh approval after any change to those inputs.
 Workflow authors assess their own questions. The release tests below
 cover the common output contract and the built-in routing decisions.
 
-**Slack Smart Routing.** Give the built-in `decide` block an explicit
-routing model selection when the administrator enables Bedrock for this
-purpose. Keep existing run snapshots unchanged. A change to the general
-decision default must not change the routing model.
+**Slack Smart Routing.** Keep existing OpenRouter behavior until an
+administrator explicitly selects a Bedrock route for new runs. Store
+this selection separately from the built-in graph and the general
+decision default. Let existing runs finish on their saved route.
 
-A model's estimate of confidence has no proven relationship to the error
-rate of the existing decision model. Version the route, model, prompt,
-calibration and thresholds together. Fit calibration on labeled examples
-and evaluate on a separate set. Keep automatic routing off until that
-version meets the release criteria below. Apply the same rule when the
-profile picker times out. If the user requested a choice, the score falls below
-the approved threshold or the version lacks approval, use an allowed
-default or stop without launching. An unanswered question gives no new
-authority. Keep channel overrides and continued sessions unchanged.
+For Bedrock, verify how confidence estimates relate to the observed
+error rate. Version the route, model, prompt, calibration and thresholds
+together. Fit calibration on labeled examples and evaluate on a separate
+set. Keep automatic routing off until that version meets the release
+criteria below. Apply the same rule when the
+profile picker times out. If the user requested a choice, the score
+falls below the approved threshold or the version lacks approval, use
+an allowed default or stop without launching. An unanswered question
+gives no new authority. Preserve channel overrides and continued sessions.
 Report the actual provider and omit confidence claims without evidence.
 
-### 6. Enforce Bedrock-only operation
+### 6. Enforce the deployment policy
 
-Make this an explicit deployment policy. A check before activation reports
-incompatible profiles, automations, pinned models, grants, unfinished
-workflow steps, live sessions and resumable sessions. Reject activation
-until the operator resolves each conflict. Do not terminate a session or
-rewrite a saved selection. Pause new launches and inference dispatches
-during the final check. Wait for in-flight calls to other providers to
+Use one policy for all routers. Allow a routed call only if its router
+is in `allowedRouters`. Permit direct use of a harness's native provider
+only when `allowNativeProviders` is true. An empty list allows no routers.
+Adding a router to the registry never adds it to the policy.
+
+| Deployment | `allowedRouters` | `allowNativeProviders` |
+| --- | --- | --- |
+| Existing behavior on upgrade | `["openrouter"]` | `true` |
+| Mixed deployment with native providers | `["openrouter", "bedrock"]` | `true` |
+| OpenRouter only | `["openrouter"]` | `false` |
+| Bedrock only | `["bedrock"]` | `false` |
+
+The policy limits which providers may run. It grants no credentials or
+model permissions. Apply it in the resolver from Phase 0. Allow an
+operator to require one router only after every path enforces the policy.
+
+A check before activation reports incompatible profiles, automations,
+pinned models, grants, unfinished workflow steps, live sessions and
+resumable sessions. Reject activation until the operator resolves each
+conflict. Do not terminate a session or rewrite a saved selection.
+Pause new launches and inference dispatches during the final check.
+Wait for in-flight calls to providers that the new policy excludes to
 finish. Store the transition and policy revision in Postgres. Require
 every dispatcher to check the current revision before admitting work.
 A stale or restarting worker must wait until it can confirm the policy.
 Only report activation after all dispatchers enforce it.
 
-In this mode, enforce the policy in the orchestrator and coordinator.
+Enforce the same rules in the orchestrator and coordinator.
 
-- Reject native and other router selections, incompatible harnesses and
-  direct session requests without a verified Bedrock route. This includes
-  the operator CLI path that can call the coordinator directly. Validate
+- Reject disallowed providers, incompatible harnesses and routed requests
+  without a verified route. Check native launches against the explicit
+  native setting, including direct calls from the operator CLI. Validate
   the saved route on resume, reattach and child creation. A guest-supplied
   environment variable cannot establish a route.
-- Block other managed inference clients, their discovery jobs and built-in
-  model connector grants, including OpenRouter chat. Check before each
-  dispatch, including queued work and retries. An old key can remain in
-  the secret store without enabling traffic.
+- Block inference clients, discovery jobs and built-in model connector
+  grants for excluded routers. For example, Bedrock-only deployments
+  block OpenRouter chat even when a key remains in the secret store.
+  Check before each dispatch, including queued work and retries.
 - If a required policy, role or capability is missing, refuse the operation.
   Keep the local fallback for optional features. Never switch providers,
   targets, Regions or authentication methods after a failure.
@@ -513,16 +611,22 @@ adapt requests directly to compatible Bedrock APIs.
    the coordinator and host wire version and the separate proxy control
    protocol on adoption. Update their compatibility fixtures when a
    format changes. A reader must reject an unknown required rule.
-2. Record the minimum compatible release for each enabled method and
-   for Bedrock-only mode. Check it before rollout and rollback across
-   workers, orchestrators, coordinators, hosts, proxies and harnesses.
+2. Backfill background bindings without overwriting revocations or
+   duplicating grants. Include writes from old workers until they drain.
+   Reconcile again before switching readers.
+   Verify that every existing selection retains its authorization.
+   Do not enable new selection formats until all executors understand
+   them. Remove the old read path after the rollback window closes.
+3. Record the minimum compatible release for each enabled method and
+   policy. Before rollout or rollback, check all workers, orchestrators,
+   coordinators, hosts, proxies and harnesses.
    [ADR 0126](0126-reattach-generation-and-upgrade-drain.md) protects
    live VM adoption. Queued work, saved routes and evicted sessions also
    require compatible readers when there are no live VMs.
-3. Stop new Bedrock launches first on rollback. Retain the data, readers
+4. Stop new Bedrock launches first on rollback. Retain the data, readers
    and credential service for existing sessions. Refuse a downgrade
    below the required release while any saved work depends on it. Keep
-   Bedrock-only policy active until an operator explicitly changes it.
+   the active policy until an operator explicitly changes it.
 
 ## Phased implementation and acceptance
 
@@ -530,7 +634,40 @@ Each phase records its test evidence here. A probe with a local server
 can verify the client contract. Only a live AWS test can establish that
 IAM, the target and the selected Region work together.
 
-### Phase 1. Agent sessions with short-term tokens
+### Phase 0. Establish the contract with OpenRouter
+
+Complete this phase before implementing Bedrock.
+
+- Move OpenRouter behind the shared contract. Verify the configured
+  host, key rotation, catalog refresh, model links, both harness protocols,
+  brokered grants and session resume. Keep native launches and existing
+  model permissions unchanged. Test an incomplete refresh.
+- Upgrade a deployment that uses only OpenRouter. Start with an existing
+  workflow, a queued title and a pending Slack profile choice. Omit the
+  background models from the session catalog and leave their session
+  policies absent. Compare title and decision requests and results before
+  and after upgrade. Cover explicit, omitted and computed model IDs.
+  Include answers without probabilities and a Slack choice that times
+  out. Run the migration twice. Verify the same grants, no new session
+  permissions and no Bedrock calls. Verify the pending run finishes
+  without a change to its workflow version or routing behavior.
+- Exercise a retry, replay, a disconnected router and an upstream error.
+  Remove the key with a warm client cache. Verify no requests, no title
+  change and the existing disconnected decision result. Test revocation,
+  a copied workflow, a rolling upgrade and rollback.
+- Register a fake third router with one session protocol, a test signer
+  that needs no API key, a session model and a title-only model. Omit
+  decision support. Allow it in the test policy and authorize both uses.
+  Generate a title and keep that target out of the agent picker. Launch
+  a compatible session. Reject the title target and an incompatible
+  harness before VM creation.
+  Verify that the editor omits unsupported decisions and that direct
+  execution rejects them without an upstream call. Add only the router
+  implementation and its registration to the system under test.
+  Require no provider-specific branches in task creation, model selection,
+  catalog refresh, automation execution or settings.
+
+### Phase 1. Bedrock agent sessions with short-term tokens
 
 - First probe the bundled Claude Code and Codex versions against a local
   endpoint and then an approved Bedrock account. Record request paths,
@@ -569,7 +706,7 @@ IAM, the target and the selected Region work together.
   redaction across chunk boundaries on both HTTP versions. Count one
   attempt per upstream request and test a missing final usage event.
 
-### Phase 2. Titles and decisions
+### Phase 2. Bedrock titles and decisions
 
 - Use a model without agent tools for a title through Converse. Verify
   that it remains unavailable for a session that needs tools. Test one
@@ -595,17 +732,18 @@ IAM, the target and the selected Region work together.
   route, model or prompt change. Confirm that approval for a custom
   decision cannot enable Slack Smart Routing.
 
-### Phase 3. Bedrock-only deployments
+### Phase 3. Enforce Bedrock-only and OpenRouter-only deployments
 
-Run a deployment without other provider keys. Repeat with valid alternative
-credentials configured and traffic captured at test endpoints. Verify
-that the picker offers only Bedrock models in both runs. Exercise
-all purposes, including Slack routing before launch, a child session,
-automation drafting, PR review and direct coordinator admission. Force
-throttling, denied access, expired credentials and a rollback. Require
-zero inference requests to other providers in both runs. Attempt a
-downgrade with no live VMs, one evicted session, a queued title and
-a configured alternative provider. It must stop before dispatch.
+Run the same tests for each single-router policy. Start with only the
+allowed credentials. Repeat with valid alternatives and capture traffic
+at test endpoints. Verify that allowed calls succeed and that the picker
+offers only the allowed router. Exercise Slack routing before launch,
+titles, decisions, child sessions, automation drafting, PR review,
+connector grants and direct coordinator admission. Reject native launches.
+Force throttling, denied access, expired credentials and a rollback.
+Require zero discovery or inference requests to excluded providers.
+Attempt a downgrade with no live VMs, one evicted session, a queued
+title and a configured alternative provider. It must stop before dispatch.
 
 ### Phase 4. SigV4
 
