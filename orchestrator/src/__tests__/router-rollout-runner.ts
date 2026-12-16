@@ -4,28 +4,40 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "pg";
 
-const testFile = "./src/__tests__/model-router-rollout.test.ts";
+const readinessTest = "./src/__tests__/model-router-rollout.test.ts";
+const settingsTest = "./src/__tests__/router-settings-rollout.test.ts";
+const panelTest = "web/src/components/settings/ModelRoutersPanel.rollout.test.tsx";
+const installOptions = { stdio: "inherit", timeout: 180_000, killSignal: "SIGKILL" } as const;
 
 function git(...args: string[]): string {
-  return execFileSync("git", args, { encoding: "utf8" }).trim();
+  return execFileSync("git", args, { encoding: "utf8", timeout: 30_000 }).trim();
 }
 
-function prepareBaseline(root: string, revision: string, tmp: string): string {
+function prepareBaseline(root: string, revision: string, tmp: string, testFile: string) {
   const archive = join(tmp, "baseline.tar");
-  git("-C", root, "archive", "--format=tar", "-o", archive, revision, "--",
-    "orchestrator/", "crates/engram-egress-proxy/policy/google-credential-denylist.json");
-  execFileSync("tar", ["-xf", archive, "-C", tmp]);
-  const baseline = join(tmp, "orchestrator");
-  const service = "orchestrator/src/rpc/model-routers.ts";
-  if (realpathSync(join(tmp, service)) === realpathSync(join(root, service))) {
-    throw new Error("router service paths must differ");
+  const paths = ["orchestrator/", "crates/engram-egress-proxy/policy/google-credential-denylist.json"];
+  const sources = ["orchestrator/src/rpc/model-routers.ts"];
+  if (testFile === settingsTest) {
+    paths.push("web/");
+    sources.push("web/src/components/settings/ModelRoutersPanel.tsx");
   }
-  execFileSync("bun", ["install", "--frozen-lockfile"], { cwd: baseline, stdio: "inherit" });
+  git("-C", root, "archive", "--format=tar", "-o", archive, revision, "--", ...paths);
+  execFileSync("tar", ["-xf", archive, "-C", tmp], { timeout: 30_000 });
+  for (const source of sources) {
+    if (realpathSync(join(tmp, source)) === realpathSync(join(root, source))) {
+      throw new Error(`baseline and candidate paths must differ for ${source}`);
+    }
+  }
+  const baseline = join(tmp, "orchestrator");
+  execFileSync("bun", ["install", "--frozen-lockfile"], { cwd: baseline, ...installOptions });
   copyFileSync(join(root, "orchestrator", testFile), join(baseline, testFile));
-  return baseline;
+  if (testFile === settingsTest) {
+    execFileSync("pnpm", ["install", "--frozen-lockfile"], { cwd: join(tmp, "web"), ...installOptions });
+    copyFileSync(join(root, panelTest), join(tmp, panelTest));
+  }
 }
 
-async function runPhases(baseline: string, candidate: string, databaseUrl: string, client: Client) {
+async function runPhases(baseline: string, candidate: string, testFile: string, databaseUrl: string, client: Client) {
   const schema = `router_test_${crypto.randomUUID().replaceAll("-", "")}`;
   await client.query(`CREATE SCHEMA ${schema}`);
   try {
@@ -39,29 +51,35 @@ async function runPhases(baseline: string, candidate: string, databaseUrl: strin
       FOREIGN KEY (router_id, model_id)
       REFERENCES ${schema}.router_model (router_id, model_id) ON DELETE CASCADE
     `);
-    await client.query(`CREATE TABLE ${schema}.fixture_key (generation integer NOT NULL)`);
-    await client.query(`INSERT INTO ${schema}.fixture_key VALUES (0)`);
+    await client.query(`CREATE TABLE ${schema}.fixture_key (generation integer NOT NULL, host text NOT NULL)`);
+    await client.query(`INSERT INTO ${schema}.fixture_key VALUES (0, 'us.openrouter.ai')`);
 
-    for (const [phase, cwd] of [
-      ["seed", baseline],
-      ["upgrade", candidate],
-      ["edit", baseline],
-      ["rotate", candidate],
-      ["rollback", baseline],
+    const settings = testFile === settingsTest;
+    // The readiness service and the settings panel follow the same revision sequence.
+    for (const [phase, revision, settingsService] of [
+      ["seed", baseline, baseline],
+      ["upgrade", candidate, baseline],
+      ["edit", baseline, candidate],
+      ["rotate", candidate, candidate],
+      ["rollback", baseline, baseline],
     ]) {
       const output = execFileSync("bun", ["test", testFile], {
-        cwd,
+        cwd: join(settings ? settingsService : revision, "orchestrator"),
+        timeout: 60_000,
+        killSignal: "SIGKILL",
         env: {
           ...process.env,
           ORCHESTRATOR_DATABASE_URL: databaseUrl,
           ROUTER_TEST_SCHEMA: schema,
           ROUTER_TEST_PHASE: phase,
+          ROUTER_TEST_WEB: settings ? join(revision, "web") : undefined,
         },
         encoding: "utf8",
         stdio: ["ignore", "pipe", "inherit"],
       });
       process.stdout.write(output);
-      if (!output.split(/\r?\n/).includes(`router-rollout ${phase} passed`)) {
+      const marker = settings ? "router-settings" : "router-rollout";
+      if (!output.split(/\r?\n/).includes(`${marker} ${phase} passed`)) {
         throw new Error(`missing result for ${phase}`);
       }
     }
@@ -70,10 +88,13 @@ async function runPhases(baseline: string, candidate: string, databaseUrl: strin
   }
 }
 
-export async function runRollout(base: string, databaseUrl: string): Promise<void> {
-  if (!base || !databaseUrl) throw new Error("ROUTER_BASE_REV and ORCHESTRATOR_DATABASE_URL are required");
+export async function runRollout(base: string, databaseUrl: string, settingsBase = ""): Promise<void> {
+  if (Boolean(base) === Boolean(settingsBase) || !databaseUrl) {
+    throw new Error("set ORCHESTRATOR_DATABASE_URL and exactly one of ROUTER_BASE_REV or ROUTER_SETTINGS_BASE_REV");
+  }
+  const testFile = settingsBase ? settingsTest : readinessTest;
   const root = git("rev-parse", "--show-toplevel");
-  const revision = git("rev-parse", "--verify", "--end-of-options", `${base}^{commit}`);
+  const revision = git("rev-parse", "--verify", "--end-of-options", `${settingsBase || base}^{commit}`);
   const head = git("rev-parse", "HEAD");
   const dirty = git("status", "--porcelain") !== "";
   console.log(`router-rollout baseline ${revision} candidate ${head}${dirty ? " (uncommitted changes)" : ""}`);
@@ -81,11 +102,11 @@ export async function runRollout(base: string, databaseUrl: string): Promise<voi
 
   const tmp = mkdtempSync(join(tmpdir(), "router-rollout-"));
   try {
-    const baseline = prepareBaseline(root, revision, tmp);
+    prepareBaseline(root, revision, tmp, testFile);
     const client = new Client({ connectionString: databaseUrl });
     try {
       await client.connect();
-      await runPhases(baseline, join(root, "orchestrator"), databaseUrl, client);
+      await runPhases(tmp, root, testFile, databaseUrl, client);
     } finally {
       await client.end();
     }
@@ -95,5 +116,9 @@ export async function runRollout(base: string, databaseUrl: string): Promise<voi
 }
 
 if (import.meta.main) {
-  await runRollout(process.env.ROUTER_BASE_REV ?? "", process.env.ORCHESTRATOR_DATABASE_URL ?? "");
+  await runRollout(
+    process.env.ROUTER_BASE_REV ?? "",
+    process.env.ORCHESTRATOR_DATABASE_URL ?? "",
+    process.env.ROUTER_SETTINGS_BASE_REV,
+  );
 }
