@@ -6,8 +6,9 @@ tree="${1:?usage: build.sh <staged-tree-dir> <out.squashfs>}"
 out="${2:?usage: build.sh <staged-tree-dir> <out.squashfs>}"
 
 command -v mksquashfs >/dev/null || { echo "mksquashfs not found" >&2; exit 1; }
-[[ -x "$tree/harness" ]] || { echo "missing executable harness" >&2; exit 1; }
-[[ -x "$tree/codex" ]] || { echo "missing executable codex" >&2; exit 1; }
+for binary in harness bin/codex bin/codex-code-mode-host; do
+    [[ -x "$tree/$binary" ]] || { echo "missing executable $binary" >&2; exit 1; }
+done
 
 # shellcheck source=../_pack.sh
 . "$here/../_pack.sh"

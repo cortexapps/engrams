@@ -876,11 +876,14 @@ Each session reports its own frozen MCP powers and account type. Launch,
 profile validation and account preflight use the same connection resolver.
 An MCP write operation takes precedence over a read label on its power.
 
-Codex uses command overrides when a user configuration file exists. An
-initial, queued or live plan prompt cannot start if the session exposes MCP
-write tools. The filesystem sandbox cannot restrict remote writes. Claude
-checks the requested tool in its plan hook. Neither harness uses a stdio
-relay.
+Codex uses command overrides when a user configuration file exists. A plan
+turn uses the read-only sandbox with interactive approvals disabled. Codex
+denies calls that require approval in this mode. The external sandbox permits
+them in build mode. A read-only HTTP server relies on the host tool gate.
+For mixed servers and stdio, only exact read names bypass approval. Write
+patterns take precedence. Reads granted only by a glob can be unavailable
+in plan mode. Claude checks the requested tool in its plan hook. These
+controls guide planning. The session policy still governs outbound access.
 
 Restricted endpoints reject stream resumption with a cursor. The proxy
 cannot associate the cursor with the original list request. An ordinary

@@ -864,10 +864,6 @@ bundles-squashfs: dev-link-shared
         fi
     fi
     if [ -n "$codex_tree" ]; then
-        [ -x "$codex_tree/harness" ] && [ -x "$codex_tree/codex" ] || {
-            echo "Codex harness tree must contain executable harness + codex" >&2
-            exit 1
-        }
         fp="$(bundle_fingerprint "$codex_tree" deploy/bundles/harness-codex deploy/bundles/_pack.sh)"
         if sha="$(bundle_cache_get var/shared harness-codex "$fp")"; then
             echo "==> harness-codex bundle unchanged — reusing $sha.squashfs"
