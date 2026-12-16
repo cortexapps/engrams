@@ -8,6 +8,7 @@ import type { RouterDiscovery } from "./registry.ts";
 type GetPage = (path: string) => Promise<IntegrationOpResult>;
 const PAGE_SIZE = 100;
 const MAX_PAGES = 64;
+const NO_ELIGIBLE_MODELS = "catalog contained no eligible models";
 
 const OpenRouterModelSchema = z.object({
   id: z.string().min(1).refine(id => id === id.trim()),
@@ -94,7 +95,7 @@ function sessionModels(models: RouterModelInput[]): RouterModelInput[] {
     model.outputModalities.includes("text") &&
     model.supportedParameters.includes("tools")
   );
-  if (!sessions.length) throw new Error("catalog contained no eligible models");
+  if (!sessions.length) throw new Error(NO_ELIGIBLE_MODELS);
   return sessions;
 }
 
@@ -123,7 +124,7 @@ function textTargets(models: RouterModelInput[]): InventoryTarget[] {
 
 export async function discoverOpenRouter(get: GetPage): Promise<RouterDiscovery> {
   const models = await discoverOpenRouterModels(get);
-  if (!models.length) throw new Error("catalog contained no models");
+  if (!models.length) throw new Error(NO_ELIGIBLE_MODELS);
   return {
     sessions: () => sessionModels(models),
     generateText: () => textTargets(models),

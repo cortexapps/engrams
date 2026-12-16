@@ -60,6 +60,11 @@ const { discover, configurationRevision } = router.catalog;
 const chat = "/api/v1/chat/completions";
 const title = { ...noTools, name: "Title", endpoints: [chat] };
 const responses = { ...noTools, id: "a/responses", endpoints: ["/api/v1/responses"] };
+const noEligibleModels = "catalog contained no eligible models";
+const ineligibleCatalogs: [string, IntegrationOpResult][] = [
+  ["empty catalog", page([])],
+  ["no session models", page([title])],
+];
 
 test("one query supplies independent text and session projections", async () => {
   const { paths, get } = discovery([
@@ -117,7 +122,7 @@ test("a complete catalog without a chat endpoint has no text targets", async () 
 });
 
 test("an empty catalog cannot supply either projection", async () => {
-  await expect(discover(async () => page([]))).rejects.toThrow();
+  await expect(discover(async () => page([]))).rejects.toMatchObject({ message: noEligibleModels });
 });
 
 test("the first page need not contain a session model", async () => {
@@ -300,6 +305,24 @@ for (const mode of ["manual", "scheduled"]) {
       }
     });
 
+    test.each(ineligibleCatalogs)("session refresh preserves the previous complete set (%s)", async (_, catalogPage) => {
+      const { calls, refresh, lookup } = setup([catalogPage], [[{ name: key.name }]]);
+      try {
+        if (mode === "manual") {
+          await expect(refresh()).rejects.toMatchObject({
+            code: Code.Unavailable,
+            rawMessage: `router catalog refresh failed: ${noEligibleModels}`,
+          });
+        } else {
+          await refresh();
+        }
+        expect(calls.replacements).toEqual([]);
+        expect(calls.failures).toEqual([noEligibleModels]);
+      } finally {
+        lookup.mockRestore();
+      }
+    });
+
     test.each(changes)("a changed key during paging leaves the previous complete set (%s)", async (_, change) => {
       const pages = [page([noTools], 2, next), page([model], 2)];
       const { calls, requests, refresh, lookups, lookup } = setup(
@@ -410,13 +433,12 @@ test.each([2.5, Number.MAX_SAFE_INTEGER + 1])("invalid total %f stops before the
   expect(calls.replacements).toEqual([]);
 });
 
-test("empty or ineligible results preserve the last complete set", async () => {
-  for (const data of [[], [noTools]]) {
-    const calls = catalog();
-    await expect(refreshRouterCatalog("openrouter", { ...calls, fetch: async () => page(data) })).rejects.toThrow();
-    expect(calls.replacements).toEqual([]);
-    expect(calls.failures).toHaveLength(1);
-  }
+test.each(ineligibleCatalogs)("a direct refresh preserves the last complete set (%s)", async (_, catalogPage) => {
+  const calls = catalog();
+  const refresh = refreshRouterCatalog("openrouter", { ...calls, fetch: async () => catalogPage });
+  await expect(refresh).rejects.toMatchObject({ message: noEligibleModels });
+  expect(calls.replacements).toEqual([]);
+  expect(calls.failures).toEqual([noEligibleModels]);
 });
 
 test.each([1, 2])("a refresh stays on one regional host when settings change after page %i", async (after) => {
