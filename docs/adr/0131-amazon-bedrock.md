@@ -14,6 +14,8 @@ Any administrator-approved Bedrock model can serve any inference purpose
 for which it has the required capabilities. Check each purpose separately.
 For example, a model can generate task titles even if it cannot call tools.
 One model can serve several purposes, or each can use a different model.
+When both Bedrock and OpenRouter can serve the same model for a task,
+the model picker shows a separate entry for each router.
 
 An administrator can also require Bedrock for every model call that
 Engrams manages. This includes calls made before a session exists. For
@@ -86,6 +88,20 @@ Apply this rule to new purposes as well. The resolver selects an adapter
 that meets these requirements for the chosen target. If several qualify,
 use a stable order for that caller. Save the route before dispatch.
 Keep the same adapter on retry.
+
+**Model picker.** Use one searchable list across all enabled routers.
+Users can select a model without first choosing a router. Offer only
+models allowed for the caller and purpose. For sessions, also check
+compatibility with the selected harness. Show the router name beside
+the model in the list and after selection. A search for `Model A`
+can return both `Model A · Bedrock` and `Model A · OpenRouter`.
+
+Identify each routed entry by its router ID and exact target ID. Use
+the pair to mark, save and restore a selection. A task override replaces
+the whole pair, even when only the router changes.
+If a saved choice becomes unavailable, keep its label and show why.
+Never switch to the same model on another router automatically. Keep
+direct access and inheritance distinct from explicit router choices.
 
 Keep the ADR 0117 meaning of a saved profile with no router. It selects
 the native provider. A deployment default applies to new launches without
@@ -390,7 +406,7 @@ rate of the existing decision model. Version the route, model, prompt,
 calibration and thresholds together. Fit calibration on labeled examples
 and evaluate on a separate set. Keep automatic routing off until that
 version meets the release criteria below. Apply the same rule when the
-picker times out. If the user requested a choice, the score falls below
+profile picker times out. If the user requested a choice, the score falls below
 the approved threshold or the version lacks approval, use an allowed
 default or stop without launching. An unanswered question gives no new
 authority. Keep channel overrides and continued sessions unchanged.
@@ -529,6 +545,12 @@ IAM, the target and the selected Region work together.
 - Add the catalog, launch policy, broker, proxy rule, harness changes and
   settings. Test human and programmatic policy, catalog failures, disabled
   background inference, native launches and OpenRouter regressions.
+- Give both routers the same model name and ID. In the task composer and
+  profile editor, verify that a search returns two labeled entries.
+  Select each in turn, save and reopen the profile, then launch a task.
+  Check the displayed router and the actual destination. Override the
+  profile with the other entry for one task. Disable one entry and
+  verify that only its saved selection blocks a new launch.
 - Exercise both harnesses on Firecracker and VZ. Check streaming, tool use,
   cancellation, credential refresh, checkpoint, eviction, resume, a host
   roll and reassignment. Verify the actual destination and the absence of
@@ -557,7 +579,9 @@ IAM, the target and the selected Region work together.
   without native schema support.
 - Test title generation and failure, all three question types, malformed
   answers, dry runs, retries, replay, routing overrides and human choice.
-  Verify the saved graph and the editor use the same provider rules.
+  Verify that the picker for each background purpose lists only eligible
+  choices. Check that the editor, saved graph and dry run agree on the
+  router and target.
 - Change defaults during title redelivery and between a decision call
   and its checkpoint. Verify that neither retry changes provider. Test
   an old graph without a model and a draft that copies approval fields.
@@ -565,7 +589,7 @@ IAM, the target and the selected Region work together.
 - Before testing, set a maximum error rate and minimum coverage for each
   built-in decision. Compare with the current model on the same held-out
   examples. Report calibration, accuracy, abstentions, coverage, latency
-  and cost. Include unanswered pickers in the evaluation.
+  and cost. Include unanswered profile choices in the evaluation.
   Test a request for human choice and a change to the confidence threshold.
   Enable automatic routing only for versions that pass. Repeat after a
   route, model or prompt change. Confirm that approval for a custom
@@ -574,7 +598,8 @@ IAM, the target and the selected Region work together.
 ### Phase 3. Bedrock-only deployments
 
 Run a deployment without other provider keys. Repeat with valid alternative
-credentials configured and traffic captured at test endpoints. Exercise
+credentials configured and traffic captured at test endpoints. Verify
+that the picker offers only Bedrock models in both runs. Exercise
 all purposes, including Slack routing before launch, a child session,
 automation drafting, PR review and direct coordinator admission. Force
 throttling, denied access, expired credentials and a rollback. Require
