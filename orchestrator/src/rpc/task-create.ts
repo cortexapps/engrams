@@ -667,7 +667,10 @@ function withoutRouterEnv(env: Record<string, string>): Record<string, string> {
 
 /** Child sessions use the frozen launch policy even after profile edits. */
 export function buildLaunchPolicy(
-  profile: ProfileRow,
+  profile: Pick<
+    ProfileRow,
+    "id" | "harness" | "includeUserTokens" | "envVars" | "network" | "secrets" | "repos" | "apps"
+  >,
   sessionInput: SessionCreateInput,
 ): schema.TaskLaunchPolicy {
   return {
