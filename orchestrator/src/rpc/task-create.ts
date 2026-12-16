@@ -20,7 +20,6 @@ import {restoreIntegrations} from "../integrations/snapshot.ts";
 
 import { planIntegrations, type IntegrationOptions } from "../integrations/launch.ts";
 import type { ExecutionIdentity } from "../auth/execution.ts";
-import { resolveIntegrationHost } from "../integrations/run-op.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import { and, eq, isNull } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -48,29 +47,22 @@ import {
 import * as schema from "../db/schema.ts";
 import {
   policyHasContent,
-  storedSettingsOf,
   type CustomConnectorSource,
-  type IntegrationSecretJson,
 } from "../connectors/registry.ts";
 import { compileToolManifest } from "../tools/manifest.ts";
 import { tools as productionTools, type ToolRegistry } from "../tools/registry.ts";
 import { systemPromptForTaskType } from "../prompts/base.ts";
 import type { SpecPromptContext } from "../prompts/spec-mode.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
-import {
-  oauthCredential as defaultOAuthCredential,
-  orgSecret as defaultOrgSecret,
-} from "../control-plane/client.ts";
+import { oauthCredential as defaultOAuthCredential } from "../control-plane/client.ts";
 import {
   makeIntegrationConnectionStore,
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
-import { makeModelRouterStore, type ModelRouterStore } from "../db/model-routers.ts";
-import {
-  getModelRouterDefinition,
-  selectRouterProtocol,
-} from "../model-routers/registry.ts";
+import type { ModelRouterStore } from "../db/model-routers.ts";
+import type { SecretNameClient } from "../model-routers/registry.ts";
+import { resolveSessionRoute, type SessionRouteDeps } from "../model-routers/session.ts";
 
 const log = rootLog.child({ component: "task" });
 
@@ -181,29 +173,18 @@ export interface HarnessCatalogClient {
   }>;
 }
 
-/** Name-only slice of OrgSecretService. Secret values never cross this seam. */
-export interface OrgSecretNameClient {
-  listSecrets(req: Record<string, never>): Promise<{ secrets: Array<{ name: string }> }>;
-}
-
-export interface SessionCompileDeps {
+export interface SessionCompileDeps extends SessionRouteDeps {
   images: ImagesClient;
-  connectors: CustomConnectorSource;
   harnessCatalog: HarnessCatalogClient;
   /** Tool registry to compile into the harness manifest. Production uses the
    *  process-wide registry; tests may inject a focused registry. */
   toolRegistry?: ToolRegistry;
-  /** Resolve the owner's harness token for `envVar` (e.g. CLAUDE_CODE_OAUTH_TOKEN),
-   *  or null. Called for every human run to inject (and gate on) the selected
-   *  harness's declared user credential. */
+  /** A native human session needs the harness's declared user token. */
   resolveUserToken: (envVar: string) => Promise<string | null>;
   /** Resolve ALL of the owner's saved harness tokens (envVar → value). Called
    *  only when the profile sets includeUserTokens, to additionally carry the
    *  user's OTHER credentials into the sandbox. */
   resolveAllUserTokens: () => Promise<Record<string, string>>;
-  /** Name-only org-secret lookup used to reject unresolved descriptor refs.
-   *  Production uses the control-plane client; tests may inject a fake. */
-  orgSecret?: OrgSecretNameClient;
   /** Resolve whether the human owner has a live provider connection. */
   hasOAuthCredential?: (provider: string) => Promise<boolean>;
   oauthSubject?: { kind: OauthSubjectKind; id: string };
@@ -212,8 +193,6 @@ export interface SessionCompileDeps {
    *  Only `status === "connected"` rows satisfy the gate (a broken credential
    *  must block, not boot an unauthenticated session). */
   listUserConnectorCredentials?: () => Promise<Array<{ provider: string; status: string }>>;
-  connections: IntegrationConnectionStore;
-  modelRouters?: ModelRouterStore;
 }
 
 export interface SessionCompileOpts extends IntegrationOptions {
@@ -233,7 +212,7 @@ export interface SessionCompileOpts extends IntegrationOptions {
    *  effort. Unset = use the profile's default. */
   harness?: string;
   model?: string;
-  /** Empty or absent selects the harness's direct/native provider. */
+  /** An empty string selects native login. Omit to inherit the profile router. */
   modelRouter?: string;
   effort?: string;
   /** Extra harness env with the highest configurable precedence — e.g. the
@@ -271,31 +250,6 @@ export function droppedIntegrationsPrompt(names: readonly string[]): string {
   );
 }
 
-async function resolveSessionRouter(
-  id: string,
-  harness: string,
-  protocols: readonly string[],
-  deps: SessionCompileDeps,
-) {
-  const definition = getModelRouterDefinition(id);
-  if (!definition) {
-    throw new ConnectError(`model router \`${id}\` is not registered`, Code.InvalidArgument);
-  }
-  const adapter = selectRouterProtocol(definition, protocols);
-  if (!adapter) {
-    throw new ConnectError(
-      `harness \`${harness}\` has no protocol adapter for model router \`${id}\``,
-      Code.FailedPrecondition,
-    );
-  }
-  const host = await resolveIntegrationHost(definition.catalog.provider, {
-    connectors: deps.connectors,
-    settingsFor: async (provider) =>
-      storedSettingsOf((await deps.connections.getDefault(provider))?.config),
-  });
-  return { id, label: definition.label, defaultModel: definition.defaultModel, host, ...adapter };
-}
-
 /**
  * Compile a CreateSession request from an active profile. Throws
  * `FailedPrecondition` if the profile's image is no longer enabled.
@@ -321,70 +275,35 @@ export async function compileSessionCreateInput(
     );
   }
 
-  // ADR 0062/0063/0117: resolve the effective harness/router/model/effort (per-session
-  // override < profile default < deployment/descriptor default).
   const selectedHarness = opts.harness ?? profile.harness ?? DEFAULT_HARNESS;
   const selectedRouterId = opts.modelRouter ?? profile.modelRouter ?? undefined;
   const descriptor = harnesses.find((h) => h.name === selectedHarness)?.descriptor;
   if (!descriptor) {
     throw new ConnectError(`harness \`${selectedHarness}\` is not in the catalog`, Code.FailedPrecondition);
   }
+  const isHuman = !opts.programmatic;
+  const selectedModel = opts.model ?? profile.model ?? undefined;
   const router = selectedRouterId
-    ? await resolveSessionRouter(selectedRouterId, selectedHarness, descriptor.routerProtocols ?? [], deps)
+    ? await resolveSessionRoute({
+        routerId: selectedRouterId,
+        modelId: selectedModel,
+        harness: selectedHarness,
+        protocols: descriptor.routerProtocols ?? [],
+        human: isHuman,
+      }, deps)
     : null;
   const modelId =
-    opts.model ??
-    profile.model ??
-    router?.defaultModel ??
+    router?.modelId ??
+    selectedModel ??
     descriptor.models.find((m) => m.default)?.id ??
     descriptor.models[0]?.id;
-  let effortId: string | undefined =
-    opts.effort ??
-    profile.effort ??
-    descriptor.effort.find((e) => e.default)?.id ??
-    descriptor.effort[0]?.id;
   const modelOption = router ? undefined : descriptor.models.find((m) => m.id === modelId);
-  let routedModel;
-  if (router) {
-    if (!modelId) throw new ConnectError("a routed launch requires a model", Code.InvalidArgument);
-    // Independent reads (DB + control plane); the policy checks below
-    // keep their original order over the resolved results.
-    const secretClient: OrgSecretNameClient = deps.orgSecret ?? defaultOrgSecret;
-    const [routed, availableSecrets] = await Promise.all([
-      (deps.modelRouters ?? makeModelRouterStore()).getModel(router.id, modelId),
-      secretClient
-        .listSecrets({})
-        .then((r) => new Set(r.secrets.map((secret) => secret.name))),
-    ]);
-    routedModel = routed;
-    if (!routedModel || !routedModel.available) {
-      throw new ConnectError(`router model \`${modelId}\` is unavailable`, Code.FailedPrecondition);
-    }
-    if (!routedModel.enabled || (isHumanPrincipal(opts) && !routedModel.userEnabled)) {
-      log.warn({ routerId: router.id, modelId, human: isHumanPrincipal(opts) }, "model router policy rejected launch");
-      throw new ConnectError(`router model \`${modelId}\` is not enabled for this principal`, Code.PermissionDenied);
-    }
-    if (!routedModel.supportedParameters.includes("reasoning") && !routedModel.supportedParameters.includes("reasoning_effort")) {
-      effortId = undefined;
-    }
-    if (!availableSecrets.has(router.credentialSecret)) {
-      throw new ConnectError(
-        `${router.label} is not connected. Ask an administrator to configure it in Settings.`,
-        Code.FailedPrecondition,
-      );
-    }
-    log.info(
-      {
-        routerId: router.id,
-        modelId,
-        harness: selectedHarness,
-        principal: isHumanPrincipal(opts) ? "human" : "programmatic",
-      },
-      "model router launch accepted",
-    );
-  } else if (modelId && !modelOption) {
+  if (!router && modelId && !modelOption) {
     throw new ConnectError(`model \`${modelId}\` is not valid for harness \`${selectedHarness}\``, Code.InvalidArgument);
   }
+  const effortId = router && !router.supportsEffort
+    ? undefined
+    : opts.effort ?? profile.effort ?? descriptor.effort.find((e) => e.default)?.id ?? descriptor.effort[0]?.id;
   const effortOption = descriptor.effort.find((e) => e.id === effortId);
 
   // ADR 0107: a create-time session mode must be one the harness declares.
@@ -392,7 +311,6 @@ export async function compileSessionCreateInput(
   // a clean error instead of a queued-then-rejected first prompt.
   if (
     opts.harnessMode != null &&
-    descriptor != null &&
     !(descriptor.modes ?? []).some((mode) => mode.id === opts.harnessMode)
   ) {
     throw new ConnectError(
@@ -401,36 +319,19 @@ export async function compileSessionCreateInput(
     );
   }
 
-  // Strict-by-principal credentials (ADR 0063 B4, amended): a human-owned task
-  // carries the owner's per-user token; a service-account-created task carries
-  // the org secret. They are mutually exclusive — never both. The PRINCIPAL
-  // decides, never the task type/surface: a Slack mention email-matched to a
-  // real user is that user (a gate on the task type would boot Slack sessions
-  // credential-less — "Not logged in"), while an
-  // API-key creator is programmatic even for a "chat" task.
-  const isHuman = isHumanPrincipal(opts);
-
-  // General harness env, lowest → highest precedence: other user tokens < CLI
-  // dummy env < profile env_vars < strip native auth names < model env < effort
-  // env < git attribution < trigger extras < human user token. NEVER log values.
+  // Router settings take precedence over profile, model and effort values.
   const harness: Record<string, string> = {};
-  // The human credential env-var name is the selected harness's declared
-  // `user_env` (ADR 0063 — no longer the hardcoded CLAUDE_CODE_OAUTH_TOKEN).
-  const userEnv = descriptor?.auth?.userEnv;
-  const userOauth = descriptor?.auth?.userOauth;
-  const orgEnv = descriptor?.auth?.orgEnv;
+  const userEnv = descriptor.auth?.userEnv;
+  const userOauth = descriptor.auth?.userOauth;
+  const orgEnv = descriptor.auth?.orgEnv;
   let humanUserToken: string | undefined;
   let oauthCredential: SessionCreateInput["oauthCredential"];
   if (isHuman && !router) {
-    // The declared user credential is MANDATORY for a human run — a
-    // session without it boots unauthenticated. Always inject it, and BLOCK
-    // the create when the user hasn't set it (surfacing the descriptor's setup
-    // hint) rather than silently booting an un-authed session.
     if (userEnv) {
       const userToken = await deps.resolveUserToken(userEnv);
       if (!userToken) {
-        const label = descriptor?.label || selectedHarness;
-        const hint = descriptor?.auth?.userEnvHint;
+        const label = descriptor.label || selectedHarness;
+        const hint = descriptor.auth?.userEnvHint;
         throw new ConnectError(
           `${label} needs your ${userEnv} credential, which isn't set.` +
             (hint ? ` ${hint}` : "") +
@@ -443,8 +344,8 @@ export async function compileSessionCreateInput(
     if (userOauth) {
       const connected = await deps.hasOAuthCredential?.(userOauth.provider);
       if (!connected || !deps.oauthSubject) {
-        const label = descriptor?.label || selectedHarness;
-        const hint = descriptor?.auth?.userEnvHint;
+        const label = descriptor.label || selectedHarness;
+        const hint = descriptor.auth?.userEnvHint;
         throw new ConnectError(
           `${label} needs your ${userOauth.provider} connection.` +
             (hint ? ` ${hint}` : "") +
@@ -500,17 +401,15 @@ export async function compileSessionCreateInput(
   // carried separately in the integration policy.
   for (const [k, v] of Object.entries(modelOption?.env ?? {})) harness[k] = v;
   for (const [k, v] of Object.entries(effortOption?.env ?? {})) harness[k] = v;
-  if (router && modelId) {
-    harness.ENGRAM_MODEL_ROUTER_ID = router.id;
-    harness.ENGRAM_MODEL_ROUTER_PROTOCOL = router.protocol;
-    harness.ENGRAM_MODEL_ROUTER_BASE_URL = `https://${router.host}${router.basePath}`;
-    harness.ENGRAM_MODEL_ROUTER_MODEL = modelId;
-    // The harness prices the turn's tokens with these; Claude Code's own cost
-    // uses Anthropic's list, which is wrong for a routed model.
-    // Only the catalog sets it: a profile env var never prices a session.
-    const pricing = routedModel?.upstream.pricing;
-    if (pricing && typeof pricing === "object") {
-      harness.ENGRAM_MODEL_ROUTER_PRICING = JSON.stringify(pricing);
+  if (router) {
+    const env = router.harnessEnv;
+    harness.ENGRAM_MODEL_ROUTER_ID = env.ENGRAM_MODEL_ROUTER_ID;
+    harness.ENGRAM_MODEL_ROUTER_PROTOCOL = env.ENGRAM_MODEL_ROUTER_PROTOCOL;
+    harness.ENGRAM_MODEL_ROUTER_BASE_URL = env.ENGRAM_MODEL_ROUTER_BASE_URL;
+    harness.ENGRAM_MODEL_ROUTER_MODEL = env.ENGRAM_MODEL_ROUTER_MODEL;
+    // A profile cannot set prices for an unpriced catalog entry.
+    if (env.ENGRAM_MODEL_ROUTER_PRICING !== undefined) {
+      harness.ENGRAM_MODEL_ROUTER_PRICING = env.ENGRAM_MODEL_ROUTER_PRICING;
     } else {
       delete harness.ENGRAM_MODEL_ROUTER_PRICING;
     }
@@ -551,24 +450,8 @@ export async function compileSessionCreateInput(
       ...(router ? [] : (descriptor.nativeEgress?.allowHostPatterns ?? [])),
     ]),
   ];
-  if (router) {
-    const secret: IntegrationSecretJson = {
-      secret_ref: router.credentialSecret,
-      env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
-      mode: "broker",
-      allow_hosts: [router.host],
-      allow_host_patterns: [],
-    };
-    policy.secrets.push(secret);
-  }
-  // ADR 0063 B4: a programmatic task (cron / Slack / API) authenticates the
-  // harness with the ORG credential, not a per-user token. The org-secret value
-  // never leaves the coordinator (ADR 0057), so we can't read it here — instead
-  // append a literal secret-inject naming the org secret (named after the env
-  // var by convention; admins create an org secret `ANTHROPIC_API_KEY`). It
-  // ships in integration_policy_json and is resolved host-side by
-  // resolve_policy_secrets. An effective model that explicitly sets org_env to
-  // "" deliberately disables this native inject.
+  if (router) policy.secrets.push(router.grant);
+  // A native model can disable the programmatic credential with an empty org_env.
   const modelDisablesNativeOrgCredential =
     orgEnv !== undefined &&
     modelOption !== undefined &&
@@ -588,7 +471,7 @@ export async function compileSessionCreateInput(
     imageUri: image.imageUri,
     mode: "agent",
     harness: selectedHarness,
-    ...(router ? { modelRouter: router.id } : {}),
+    ...(router ? { modelRouter: router.routerId } : {}),
     ...(modelId != null ? { model: modelId } : {}),
     ...(effortId != null ? { effort: effortId } : {}),
     ...(opts.prompt != null ? { prompt: opts.prompt } : {}),
@@ -603,10 +486,6 @@ export async function compileSessionCreateInput(
     integrationConnections: integrations.integrationConnections,
     ...(integrations.integrationGrants.length ? {integrationEnv}:{}),
   };
-}
-
-function isHumanPrincipal(opts: SessionCompileOpts): boolean {
-  return !opts.programmatic;
 }
 
 // ---------------------------------------------------------------------------
@@ -654,7 +533,7 @@ export interface CreateTaskDeps {
   users?: UserIdentityStore;
   connections?: IntegrationConnectionStore;
   modelRouters?: ModelRouterStore;
-  orgSecret?: OrgSecretNameClient;
+  orgSecret?: SecretNameClient;
 }
 
 export interface CreateTaskParams {

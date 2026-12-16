@@ -1,0 +1,135 @@
+import { isDeepStrictEqual } from "node:util";
+import { Code, ConnectError } from "@connectrpc/connect";
+
+import { storedSettingsOf, type CustomConnectorSource, type IntegrationSecretJson } from "../connectors/registry.ts";
+import { orgSecret } from "../control-plane/client.ts";
+import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
+import { makeModelRouterStore, type ModelRouterStore, type RouterModelRow } from "../db/model-routers.ts";
+import { resolveIntegrationHost } from "../integrations/run-op.ts";
+import { log as rootLog } from "../log.ts";
+import {
+  getModelRouterDefinition,
+  selectRouterProtocol,
+  type RouterProtocol,
+  type SecretNameClient,
+} from "./registry.ts";
+
+const log = rootLog.child({ component: "task" });
+
+export interface SessionRouteRequest {
+  routerId: string;
+  modelId?: string;
+  harness: string;
+  protocols: readonly string[];
+  human: boolean;
+}
+
+export interface SessionRouteDeps {
+  connectors: CustomConnectorSource;
+  connections: IntegrationConnectionStore;
+  modelRouters?: ModelRouterStore;
+  orgSecret?: SecretNameClient;
+}
+
+export interface SessionRouteInput {
+  routerId: string;
+  modelId: string;
+  host: string;
+  protocol: RouterProtocol;
+  basePath: string;
+  credentialSecret: string;
+  model: RouterModelRow;
+}
+
+export interface CompiledSessionRoute {
+  routerId: string;
+  modelId: string;
+  host: string;
+  protocol: RouterProtocol;
+  supportsEffort: boolean;
+  harnessEnv: {
+    ENGRAM_MODEL_ROUTER_ID: string;
+    ENGRAM_MODEL_ROUTER_MODEL: string;
+    ENGRAM_MODEL_ROUTER_BASE_URL: string;
+    ENGRAM_MODEL_ROUTER_PROTOCOL: RouterProtocol;
+    ENGRAM_MODEL_ROUTER_PRICING?: string;
+  };
+  grant: IntegrationSecretJson;
+}
+
+function inconsistentRoute(): ConnectError {
+  return new ConnectError("model router returned an inconsistent session configuration", Code.FailedPrecondition);
+}
+
+/** Authorize one catalog entry before the router builds its session settings. */
+export async function resolveSessionRoute(
+  request: SessionRouteRequest,
+  deps: SessionRouteDeps,
+): Promise<CompiledSessionRoute> {
+  const { routerId, harness, protocols, human } = request;
+  const definition = getModelRouterDefinition(routerId);
+  if (!definition) {
+    throw new ConnectError(`model router \`${routerId}\` is not registered`, Code.InvalidArgument);
+  }
+  if (definition.id !== routerId) throw inconsistentRoute();
+  const adapter = selectRouterProtocol(definition, protocols);
+  if (!adapter || !definition.compileSession) {
+    throw new ConnectError(
+      `harness \`${harness}\` has no protocol adapter for model router \`${routerId}\``,
+      Code.FailedPrecondition,
+    );
+  }
+  const host = await resolveIntegrationHost(definition.catalog.provider, {
+    connectors: deps.connectors,
+    settingsFor: async (provider) =>
+      storedSettingsOf((await deps.connections.getDefault(provider))?.config),
+  });
+  const modelId = request.modelId ?? definition.defaultModel;
+  if (!modelId) throw new ConnectError("a routed launch requires a model", Code.InvalidArgument);
+  const [model, ready] = await Promise.all([
+    (deps.modelRouters ?? makeModelRouterStore()).getModel(routerId, modelId),
+    definition.checkReadiness(deps.orgSecret ?? orgSecret),
+  ]);
+  if (model && (model.routerId !== routerId || model.modelId !== modelId)) throw inconsistentRoute();
+  if (!model?.available) {
+    throw new ConnectError(`router model \`${modelId}\` is unavailable`, Code.FailedPrecondition);
+  }
+  if (!model.enabled || (human && !model.userEnabled)) {
+    log.warn({ routerId, modelId, human }, "model router policy rejected launch");
+    throw new ConnectError(`router model \`${modelId}\` is not enabled for this principal`, Code.PermissionDenied);
+  }
+  if (!ready) {
+    throw new ConnectError(
+      `${definition.label} is not connected. Ask an administrator to configure it in Settings.`,
+      Code.FailedPrecondition,
+    );
+  }
+
+  const { protocol, basePath, credentialSecret } = adapter;
+  const route = definition.compileSession({ routerId, modelId, host, protocol, basePath, credentialSecret, model });
+  const env = route.harnessEnv;
+  if (
+    route.routerId !== routerId ||
+    route.modelId !== modelId ||
+    route.host !== host ||
+    route.protocol !== protocol ||
+    env.ENGRAM_MODEL_ROUTER_ID !== routerId ||
+    env.ENGRAM_MODEL_ROUTER_MODEL !== modelId ||
+    env.ENGRAM_MODEL_ROUTER_PROTOCOL !== protocol ||
+    env.ENGRAM_MODEL_ROUTER_BASE_URL !== `https://${host}${basePath}` ||
+    !isDeepStrictEqual(route.grant, {
+      secret_ref: credentialSecret,
+      env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
+      mode: "broker",
+      allow_hosts: [host],
+      allow_host_patterns: [],
+    })
+  ) {
+    throw inconsistentRoute();
+  }
+  log.info(
+    { routerId, modelId, harness, principal: human ? "human" : "programmatic" },
+    "model router launch accepted",
+  );
+  return route;
+}

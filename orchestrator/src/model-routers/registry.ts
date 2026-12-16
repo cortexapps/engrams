@@ -18,6 +18,7 @@ export interface ModelRouterDefinition {
   checkReadiness(client: SecretNameClient): Promise<boolean>;
   protocols: Readonly<Partial<Record<RouterProtocol, { basePath: string }>>>;
   defaultModel: string;
+  compileSession?(input: import("./session.ts").SessionRouteInput): import("./session.ts").CompiledSessionRoute;
   catalog: {
     provider: string;
     path: string;
@@ -41,6 +42,34 @@ const OPENROUTER: ModelRouterDefinition = {
     openai_responses: { basePath: "/api/v1" },
   },
   defaultModel: "deepseek/deepseek-v4-pro-0813",
+  compileSession({ routerId, modelId, host, protocol, basePath, credentialSecret, model }) {
+    const { supportedParameters } = model;
+    const { pricing } = model.upstream;
+    return {
+      routerId,
+      modelId,
+      host,
+      protocol,
+      supportsEffort:
+        supportedParameters.includes("reasoning") || supportedParameters.includes("reasoning_effort"),
+      harnessEnv: {
+        ENGRAM_MODEL_ROUTER_ID: routerId,
+        ENGRAM_MODEL_ROUTER_MODEL: modelId,
+        ENGRAM_MODEL_ROUTER_BASE_URL: `https://${host}${basePath}`,
+        ENGRAM_MODEL_ROUTER_PROTOCOL: protocol,
+        ...(pricing && typeof pricing === "object"
+          ? { ENGRAM_MODEL_ROUTER_PRICING: JSON.stringify(pricing) }
+          : {}),
+      },
+      grant: {
+        secret_ref: credentialSecret,
+        env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
+        mode: "broker",
+        allow_hosts: [host],
+        allow_host_patterns: [],
+      },
+    };
+  },
   catalog: {
     provider: "openrouter",
     path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",

@@ -1,15 +1,6 @@
-/**
- * Task creation (ADR 0060 P2.7) — the shared create path.
- *
- * `compileSessionCreateInput` turns a profile into a CreateSession request;
- * `createTaskWithSession` is the ONE create path (UI CreateTask RPC + the
- * external-trigger ThreadControlPlane both call it): compile → create session →
- * persist task + primary task_session, compensating the orphan session on a DB
- * failure. Pure given injected deps — unit-tested with fakes for images /
- * connectors / the user-token resolver / the upstream session client / the DB.
- */
+/** Task creation saves the authorization snapshot before it starts the session. */
 
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe, spyOn } from "bun:test";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { getTableName } from "drizzle-orm";
 import { z } from "zod";
@@ -41,6 +32,7 @@ import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
+import * as registry from "../model-routers/registry.ts";
 import type { ModelRouterStore, RouterModelRow } from "../db/model-routers.ts";
 
 function defaultGrant(capability: string) {
@@ -114,6 +106,16 @@ const providerHarnessCatalog = (): HarnessCatalogClient => ({
               env: { ANTHROPIC_MODEL: "claude-opus-4-8" },
             },
           ],
+          effort: [{ id: "high", default: true, env: { MAX_THINKING_TOKENS: "32000" } }],
+        },
+      },
+      {
+        name: "codex",
+        descriptor: {
+          auth: { userOauth: { provider: "openai-codex", delivery: 1 }, orgEnv: "CODEX_API_KEY" },
+          routerProtocols: ["openai_responses"],
+          nativeEgress: { allowHosts: ["api.openai.com"], allowHostPatterns: ["*.openai.com"] },
+          models: [],
           effort: [],
         },
       },
@@ -583,6 +585,149 @@ describe("compileSessionCreateInput: federated connectors", () => {
   });
 });
 
+describe("session router authorization", () => {
+  const router = registry.getModelRouterDefinition("openrouter")!;
+  const routed = profile({ modelRouter: "openrouter", model: "z-ai/glm-5.2" });
+  const inconsistent = {
+    code: Code.FailedPrecondition,
+    rawMessage: "model router returned an inconsistent session configuration",
+  };
+
+  function compile(modelRouters = fakeModelRouters()) {
+    return compileSessionCreateInput(routed, {
+      ...deps(null),
+      harnessCatalog: providerHarnessCatalog(),
+      orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+      modelRouters,
+    });
+  }
+
+  test.each([
+    { profileModel: null, override: undefined, expected: "deepseek/deepseek-v4-pro-0813" },
+    { profileModel: "profile/model", override: undefined, expected: "profile/model" },
+    { profileModel: "profile/model", override: "selected/model", expected: "selected/model" },
+  ])("selects the request, profile or router model in order (%#)", async ({ profileModel, override, expected }) => {
+    const input = await compileSessionCreateInput(
+      profile({ modelRouter: "openrouter", model: profileModel }),
+      {
+        ...deps(null),
+        harnessCatalog: providerHarnessCatalog(),
+        orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+        modelRouters: fakeModelRouters(routedModel({ modelId: expected, supportedParameters: ["reasoning_effort"] })),
+      },
+      { model: override },
+    );
+    expect(input.model).toBe(expected);
+    expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_MODEL).toBe(expected);
+    expect(input.effort).toBe("high");
+    expect(input.harnessEnv?.MAX_THINKING_TOKENS).toBe("32000");
+  });
+
+  test("a listed key cannot bypass the router readiness check", async () => {
+    const check = router.checkReadiness.bind(router);
+    const readiness = spyOn(router, "checkReadiness");
+    const compiler = spyOn(router, "compileSession");
+    try {
+      readiness.mockImplementation(() => check({ listSecrets: async () => ({ secrets: [] }) }));
+      await expect(compile()).rejects.toMatchObject({ code: Code.FailedPrecondition });
+      expect(readiness).toHaveBeenCalledTimes(1);
+      expect(compiler).not.toHaveBeenCalled();
+    } finally {
+      compiler.mockRestore();
+      readiness.mockRestore();
+    }
+  });
+
+  test("a failed readiness lookup keeps the original RPC code", async () => {
+    const readiness = spyOn(router, "checkReadiness");
+    try {
+      readiness.mockRejectedValue(new ConnectError("lookup failed", Code.Unavailable));
+      await expect(compile()).rejects.toMatchObject({ code: Code.Unavailable });
+    } finally {
+      readiness.mockRestore();
+    }
+  });
+
+  test.each([{ modelId: "other/model" }, { routerId: "other" }])(
+    "rejects a catalog row for another target (%#)",
+    async (over) => {
+      const store = fakeModelRouters();
+      store.getModel = async () => routedModel(over);
+      await expect(compile(store)).rejects.toMatchObject(inconsistent);
+    },
+  );
+
+  test.each([
+    "router", "model", "host", "protocol", "URL", "environment model", "environment router", "environment protocol",
+    "grant host", "grant pattern", "grant key", "grant mode", "grant variable",
+  ])("rejects a session compiler that changes the %s", async (field) => {
+    const original = router.compileSession!.bind(router);
+    const compiler = spyOn(router, "compileSession");
+    try {
+      compiler.mockImplementation((input) => {
+        // Change the input too. It must not be the source of the expected host.
+        if (field === "host") input.host = "other.example";
+        const result = original(input);
+        switch (field) {
+          case "router": result.routerId = "other"; break;
+          case "model": result.modelId = "other/model"; break;
+          case "protocol": result.protocol = "openai_responses"; break;
+          case "URL": result.harnessEnv.ENGRAM_MODEL_ROUTER_BASE_URL = "https://other.example/api"; break;
+          case "environment model": result.harnessEnv.ENGRAM_MODEL_ROUTER_MODEL = "other/model"; break;
+          case "environment router": result.harnessEnv.ENGRAM_MODEL_ROUTER_ID = "other"; break;
+          case "environment protocol": result.harnessEnv.ENGRAM_MODEL_ROUTER_PROTOCOL = "openai_responses"; break;
+          case "grant host": result.grant.allow_hosts.push("other.example"); break;
+          case "grant pattern": result.grant.allow_host_patterns.push("*.example"); break;
+          case "grant key": result.grant.secret_ref = "other.key"; break;
+          case "grant mode": result.grant.mode = "literal"; break;
+          case "grant variable": result.grant.env_var = ORG_ENV; break;
+        }
+        return result;
+      });
+      await expect(compile()).rejects.toMatchObject(inconsistent);
+    } finally {
+      compiler.mockRestore();
+    }
+  });
+
+  test("only session router fields reach the harness", async () => {
+    const original = router.compileSession!.bind(router);
+    const compiler = spyOn(router, "compileSession");
+    try {
+      compiler.mockImplementation((input) => {
+        const result = original(input);
+        Object.assign(result.harnessEnv, { [ORG_ENV]: "unexpected" });
+        return result;
+      });
+      const input = await compile();
+      expect(compiler).toHaveBeenCalledTimes(1);
+      expect(input.harnessEnv?.[ORG_ENV]).toBeUndefined();
+    } finally {
+      compiler.mockRestore();
+    }
+  });
+
+  test("rejects a definition for a different router before launch", async () => {
+    const get = spyOn(registry, "getModelRouterDefinition");
+    try {
+      get.mockReturnValue({ ...router, id: "other" });
+      await expect(compile()).rejects.toMatchObject(inconsistent);
+    } finally {
+      get.mockRestore();
+    }
+  });
+
+  test("a session requires a compiler even with a matching protocol", async () => {
+    const get = spyOn(registry, "getModelRouterDefinition");
+    try {
+      get.mockReturnValue({ ...router, compileSession: undefined });
+      await expect(compile()).rejects.toMatchObject({ code: Code.FailedPrecondition });
+    } finally {
+      get.mockRestore();
+    }
+  });
+});
+
 describe("compileSessionCreateInput", () => {
   test("resolves the profile image → imageUri, mode agent", async () => {
     const inp = await compileSessionCreateInput(profile(), deps());
@@ -735,24 +880,7 @@ describe("compileSessionCreateInput", () => {
   test("binds a human Codex OAuth connection without putting OAuth bytes in harnessEnv", async () => {
     const codexDeps: SessionCompileDeps = {
       ...deps(null),
-      harnessCatalog: {
-        listHarnesses: async () => ({
-          harnesses: [
-            {
-              name: "codex",
-              descriptor: {
-                label: "Codex",
-                auth: {
-                  userOauth: { provider: "openai-codex", delivery: 1 },
-                  orgEnv: "CODEX_API_KEY",
-                },
-                models: [],
-                effort: [],
-              },
-            },
-          ],
-        }),
-      },
+      harnessCatalog: providerHarnessCatalog(),
       hasOAuthCredential: async (provider) => provider === "openai-codex",
       oauthSubject: {
         kind: OauthSubjectKind.USER,
@@ -765,30 +893,15 @@ describe("compileSessionCreateInput", () => {
       provider: "openai-codex",
     });
     expect(input.harnessEnv?.OPENAI_API_KEY).toBeUndefined();
+    expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_ID).toBeUndefined();
+    expect(JSON.parse(input.integrationPolicyJson!).network.allow_hosts).toEqual(["api.openai.com"]);
     expect(JSON.stringify(input.harnessEnv)).not.toContain("openai-codex");
   });
 
   test("blocks disconnected human Codex but keeps the service-account API-key path", async () => {
     const codexDeps: SessionCompileDeps = {
       ...deps(null),
-      harnessCatalog: {
-        listHarnesses: async () => ({
-          harnesses: [
-            {
-              name: "codex",
-              descriptor: {
-                label: "Codex",
-                auth: {
-                  userOauth: { provider: "openai-codex", delivery: 1 },
-                  orgEnv: "CODEX_API_KEY",
-                },
-                models: [],
-                effort: [],
-              },
-            },
-          ],
-        }),
-      },
+      harnessCatalog: providerHarnessCatalog(),
       hasOAuthCredential: async () => false,
       oauthSubject: {
         kind: OauthSubjectKind.USER,
@@ -882,89 +995,53 @@ describe("compileSessionCreateInput", () => {
     expect(unpriced.harnessEnv?.ENGRAM_MODEL_ROUTER_PRICING).toBeUndefined();
   });
 
-  test("routed models replace native auth and native egress for human and programmatic principals", async () => {
-    const providerDeps: SessionCompileDeps = {
-      ...deps(),
-      harnessCatalog: providerHarnessCatalog(),
-      orgSecret: {
-        listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }),
-      },
-      modelRouters: fakeModelRouters(),
-    };
-
-    for (const programmatic of [false, true]) {
-      const inp = await compileSessionCreateInput(
-        profile({ modelRouter: "openrouter", model: "z-ai/glm-5.2" }),
-        providerDeps,
-        programmatic ? { programmatic: true } : {},
-      );
-      expect(inp.harnessEnv).toMatchObject({
-        ENGRAM_MODEL_ROUTER_ID: "openrouter",
-        ENGRAM_MODEL_ROUTER_PROTOCOL: "anthropic_messages",
-        ENGRAM_MODEL_ROUTER_BASE_URL: "https://openrouter.ai/api",
-        ENGRAM_MODEL_ROUTER_MODEL: "z-ai/glm-5.2",
-      });
-      expect(inp.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY).toBeUndefined();
-      const policy = JSON.parse(inp.integrationPolicyJson!) as {
-        network: { allow_hosts: string[] };
-        secrets: Array<{
-          secret_ref: string;
-          env_var: string;
-          mode: string;
-          allow_hosts: string[];
-          allow_host_patterns: string[];
-        }>;
-      };
-      expect(policy.secrets).toEqual([
-        {
-          secret_ref: "openrouter.api_key",
-          env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
-          mode: "broker",
-          allow_hosts: ["openrouter.ai"],
-          allow_host_patterns: [],
-        },
-      ]);
-      expect(policy.secrets.some((secret) => secret.env_var === ORG_ENV)).toBe(false);
-      expect(inp.harnessEnv?.[USER_ENV]).toBeUndefined();
-      expect(policy.network.allow_hosts).toContain("openrouter.ai");
-      expect(policy.network.allow_hosts).not.toContain("api.anthropic.com");
-    }
-  });
-
-  test("the connection region controls both harness protocols and broker egress", async () => {
+  test.each([
+    { harness: "claude", protocol: "anthropic_messages", path: "/api" },
+    { harness: "codex", protocol: "openai_responses", path: "/api/v1" },
+  ])("routed launches replace native login and egress for both principals in every region (%#)", async ({
+    harness, protocol, path,
+  }) => {
     for (const host of ["openrouter.ai", "us.openrouter.ai", "eu.openrouter.ai"]) {
-      for (const protocol of ["anthropic_messages", "openai_responses"]) {
-        const connections = fakeConnections();
-        const row = (await connections.getDefault("openrouter"))!;
-        connections.getDefault = async () => ({
-          ...row,
-          config: { settings: { api_host: host } },
-        });
-        const inp = await compileSessionCreateInput(
-          profile({ modelRouter: "openrouter", model: "z-ai/glm-5.2" }),
+      const connections = fakeConnections();
+      const row = (await connections.getDefault("openrouter"))!;
+      connections.getDefault = async () => ({ ...row, config: { settings: { api_host: host } } });
+      for (const programmatic of [false, true]) {
+        const input = await compileSessionCreateInput(
+          profile({ harness, modelRouter: "openrouter", model: "z-ai/glm-5.2" }),
           {
             ...deps(),
             connections,
-            harnessCatalog: {
-              listHarnesses: async () => ({
-                harnesses: [{
-                  name: "claude",
-                  descriptor: { models: [], effort: [], routerProtocols: [protocol] },
-                }],
-              }),
-            },
+            harnessCatalog: providerHarnessCatalog(),
+            hasOAuthCredential: async () => true,
+            oauthSubject: { kind: OauthSubjectKind.USER, id: "user-1" },
             orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
             modelRouters: fakeModelRouters(),
           },
+          { programmatic },
         );
-        const path = protocol === "anthropic_messages" ? "/api" : "/api/v1";
-        expect(inp.harnessEnv?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe(`https://${host}${path}`);
-        const policy = JSON.parse(inp.integrationPolicyJson!);
-        expect(policy.network.allow_hosts).toContain(host);
-        expect(policy.secrets[0].allow_hosts).toEqual([host]);
-        if (host !== "openrouter.ai") {
-          expect(policy.network.allow_hosts).not.toContain("openrouter.ai");
-        }
+        expect(input.harness).toBe(harness);
+        expect(input.modelRouter).toBe("openrouter");
+        expect(input.harnessEnv).toMatchObject({
+          ENGRAM_MODEL_ROUTER_ID: "openrouter",
+          ENGRAM_MODEL_ROUTER_MODEL: "z-ai/glm-5.2",
+          ENGRAM_MODEL_ROUTER_BASE_URL: `https://${host}${path}`,
+          ENGRAM_MODEL_ROUTER_PROTOCOL: protocol,
+        });
+        expect(input.oauthCredential).toBeUndefined();
+        expect(input.harnessEnv?.[USER_ENV]).toBeUndefined();
+        expect(input.harnessEnv?.[ORG_ENV]).toBeUndefined();
+        expect(input.harnessEnv?.CODEX_API_KEY).toBeUndefined();
+        expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY).toBeUndefined();
+        const policy = JSON.parse(input.integrationPolicyJson!);
+        expect(policy.network.allow_hosts).toEqual([host]);
+        expect(policy.network.allow_host_patterns).toEqual([]);
+        expect(policy.secrets).toEqual([{
+          secret_ref: "openrouter.api_key",
+          env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
+          mode: "broker",
+          allow_hosts: [host],
+          allow_host_patterns: [],
+        }]);
       }
     }
   });
