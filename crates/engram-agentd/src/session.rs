@@ -63,7 +63,9 @@ impl GuestSession {
             workdir: req.env.get(engram_harness_proto::HARNESS_CWD_ENV).cloned(),
         };
         // A drive swapped while paused still has its old squashfs superblock.
-        crate::remount::remount_and_log();
+        tokio::task::spawn_blocking(crate::remount::remount_and_log)
+            .await
+            .map_err(std::io::Error::other)?;
         let mut gate_env = req.session_env.clone();
         gate_env.extend(req.env.clone());
         crate::swap::arm_at_bind(&gate_env);
