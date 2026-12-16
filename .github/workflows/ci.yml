@@ -514,13 +514,9 @@ jobs:
       - name: Seed blob test buckets
         run: bash deploy/dev/seed-buckets.sh
 
-      # ADR 0055 P2: mksquashfs for the engram-coordinator `skill_pack`
-      # determinism test (it self-skips without the tool — install it so
-      # the test actually RUNS in this lane). ADR 0093 retired the
-      # mke2fs/e2fsprogs setup that used to sit here: ext4 packing is
-      # pure Rust (mkext4).
-      - name: Install squashfs-tools
-        run: sudo apt-get install -y -qq --no-install-recommends squashfs-tools
+      # The skill pack test needs mksquashfs. The Codex app-server fixture needs jq.
+      - name: Install squashfs-tools and jq
+        run: sudo apt-get install -y -qq --no-install-recommends squashfs-tools jq
 
       - name: Check optional VM capabilities
         run: |
@@ -551,6 +547,28 @@ jobs:
       - name: cargo nextest run --workspace
         if: always()
         run: cargo nextest run --workspace --no-fail-fast
+
+      # Keep this comparison through the Codex provider compatibility window.
+      - name: Resume Codex sessions across an upgrade and rollback
+        if: always()
+        run: |
+          set -euo pipefail
+          baseline=14b076fa10b3394222d16903150d85bb75c494e4
+          if ! git cat-file -e "$baseline^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$baseline"
+          fi
+          previous=$(mktemp -d)
+          trap 'rm -rf "$previous"' EXIT
+          git archive "$baseline" | tar -x -C "$previous"
+          export CARGO_TARGET_DIR="$PWD/target"
+          (
+            cd "$previous"
+            cargo build --locked -p engram-harness-codex --bin engram-harness-codex
+          )
+          cp "$CARGO_TARGET_DIR/debug/engram-harness-codex" "$previous/engram-harness-codex"
+          ENGRAM_TEST_CODEX_BASELINE_BIN="$previous/engram-harness-codex" \
+            cargo nextest run -p engram-harness-codex --test provider_rollout \
+              --run-ignored ignored-only --no-tests fail provider_upgrade_and_rollback
 
       # Postgres-gated ignored tests — the FC `#[ignore]` set needs KVM
       # so we don't try to run them here. Scoping by `--test` keeps us
