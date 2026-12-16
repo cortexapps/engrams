@@ -933,6 +933,11 @@ jobs:
         run: bun run typecheck
       - name: apply orchestrator migrations
         run: bun run migrate
+      - name: Test OpenRouter upgrade and rollback
+        run: |
+          export ROUTER_BASE_REV=14b076fa10b3394222d16903150d85bb75c494e4
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
+          bun run src/__tests__/router-rollout-runner.ts
       - name: bun test
         run: bun test
 
