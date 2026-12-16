@@ -17,8 +17,8 @@ For each artifact this script:
      failed, or was cancelled. The release stops: a version tag on a stale
      build is worse than no release.
 
-The output is one `<artifact>\t<sha>` line per artifact, which release.yml
-reads to do the promotion.
+Stable releases promote the selected builds. Nightly charts pin the six
+image builds directly and use a separate CLI build.
 
 Usage (CI):   release-plan.py --repo cortexapps/engrams --sha "$SHA" --out plan.tsv
 Usage (test): release-plan.py --repo o/r --sha HEAD --tags-json tags.json --out plan.tsv
@@ -84,7 +84,9 @@ def main():
     ap.add_argument("--sha", required=True, help="the commit to release")
     ap.add_argument("--out", required=True, help="where to write the plan")
     ap.add_argument("--tags-json", help="read SHA tags from a file, not GHCR (testing)")
+    ap.add_argument("--images-only", action="store_true", help="omit the separately built nightly CLI")
     args = ap.parse_args()
+    artifacts = [a for a in ARTIFACTS if not args.images_only or a != "cli-tools"]
 
     release = git("rev-parse", f"{args.sha}^{{commit}}")
     history = git("rev-list", "--first-parent", release).split("\n")
@@ -92,10 +94,10 @@ def main():
     if args.tags_json:
         tags = {k: set(v) for k, v in json.loads(Path(args.tags_json).read_text()).items()}
     else:
-        tags = {a: published_shas(args.repo, a) for a in ARTIFACTS}
+        tags = {a: published_shas(args.repo, a) for a in artifacts}
 
     plan, errors = {}, []
-    for artifact in ARTIFACTS:
+    for artifact in artifacts:
         build = nearest_build(history, tags.get(artifact, set()))
         if build is None:
             errors.append(f"{artifact}: no published build at or before {release[:12]}")
@@ -131,7 +133,7 @@ def main():
             file=sys.stderr)
         return 1
 
-    Path(args.out).write_text("".join(f"{a}\t{plan[a]}\n" for a in ARTIFACTS))
+    Path(args.out).write_text("".join(f"{a}\t{plan[a]}\n" for a in artifacts))
     return 0
 
 

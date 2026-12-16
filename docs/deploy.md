@@ -194,12 +194,19 @@ charts carry the version as `appVersion`, and an image tag left empty
 falls back to it, so a checkout of `v0.10.0` installs the `0.10.0`
 images with no tag in your values.
 
+For a nightly test, download both `.tgz` charts, `images.tsv`, and
+`SHA256SUMS` from the same [prerelease](https://github.com/cortexapps/engrams/releases).
+Verify the downloads with `sha256sum --check --ignore-missing SHA256SUMS`.
+Use the packages in place of the chart directories below. Remove image
+tag overrides from your values. The packages pin all six images to the
+builds in `images.tsv`. The source checkout retains the stable defaults.
+
 Every push to `main` also publishes each image it rebuilds under the
-full commit SHA. To run an unreleased build, set the six tags
+full commit SHA. For a manual test, set the six tags
 (`image.tag`, `web.image.tag`, `orchestrator.image.tag` on the
 control-plane chart; `image.tag`, `operator.image.tag`,
-`nodeAssets.image.tag` on the fleet chart) to a SHA and use the charts
-of that commit. **Do not** deploy the floating `main` tag: the charts
+`nodeAssets.image.tag` on the fleet chart) to the respective build SHAs. Use the charts
+from the commit you want to test. **Do not** deploy the floating `main` tag: the charts
 pull with `IfNotPresent`, so a node that has `main` keeps the build it
 has while a new node pulls a newer one.
 
