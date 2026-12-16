@@ -286,9 +286,6 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         req: Request<app::GrantMcpClientRequest>,
     ) -> Result<Response<app::GrantMcpClientResponse>, Status> {
         self.auth.check(&req)?;
-        if !crate::admission::mcp_enabled() {
-            return Err(Status::failed_precondition("MCP is unavailable"));
-        }
         self.state
             .providers
             .oauth
@@ -303,9 +300,6 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         req: Request<app::BeginMcpConsentRequest>,
     ) -> Result<Response<app::BeginMcpConsentResponse>, Status> {
         self.auth.check(&req)?;
-        if !crate::admission::mcp_enabled() {
-            return Err(Status::failed_precondition("MCP is unavailable"));
-        }
         self.state
             .providers
             .oauth
@@ -320,9 +314,6 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         req: Request<app::CompleteMcpConsentRequest>,
     ) -> Result<Response<app::CompleteMcpConsentResponse>, Status> {
         self.auth.check(&req)?;
-        if !crate::admission::mcp_enabled() {
-            return Err(Status::failed_precondition("MCP is unavailable"));
-        }
         self.state
             .providers
             .oauth
@@ -337,9 +328,6 @@ impl app::o_auth_credential_service_server::OAuthCredentialService for AppOAuthC
         req: Request<app::DiscoverMcpAuthorizationRequest>,
     ) -> Result<Response<app::DiscoverMcpAuthorizationResponse>, Status> {
         self.auth.check(&req)?;
-        if !crate::admission::mcp_enabled() {
-            return Err(Status::failed_precondition("MCP is unavailable"));
-        }
         crate::providers::oauth_metadata::discover(req.into_inner())
             .await
             .map(Response::new)

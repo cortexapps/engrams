@@ -1,5 +1,5 @@
 import { Code, ConnectError } from "@connectrpc/connect";
-import { IntegrationBlocker, selectConnections, requireAvailable } from "./selection.ts";
+import { IntegrationBlocker, selectConnections } from "./selection.ts";
 import { credential } from "./mcp-accounts.ts";
 import { projectSession } from "../connectors/plan.ts";
 import { resolveBinding } from "./authorization.ts";
@@ -149,7 +149,6 @@ export async function assessIntegrations(
             "unattended",
             "Select an organization connection for unattended runs",
           );
-        requireAvailable(item);
         if (!item.native) return;
         const binding = await resolveBinding(item, execution);
         if ((await credential(item.connector.provider, binding.revision))?.status !== "connected")

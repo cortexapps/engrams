@@ -1,4 +1,3 @@
-import { mcpEnabled } from "../integrations/selection.ts";
 import { matchesTarget } from "../integrations/authorization.ts";
 import { selectedHosts } from "../connectors/resolve.ts";
 import { projectMcp } from "../connectors/harness.ts";
@@ -79,7 +78,6 @@ app.post("/api/v1/mcp/metadata", async (c) => {
   if (c.req.header("Origin") !== base) throw new HTTPException(403);
   await browser(c.req.raw.headers);
   await requireAdmin(c.req.raw.headers);
-  if (!mcpEnabled()) throw new HTTPException(404);
   const url = z.string().max(4096).url().refine((value) => {
     const u = URL.parse(value);
     return u?.protocol === "https:" && !u.username && !u.password && !u.port && !u.hash;
@@ -216,7 +214,6 @@ const machineInput = clientAuthentication.extend({
 app.get("/api/v1/mcp/accounts/:id/org/methods", async (c) => {
   await browser(c.req.raw.headers);
   await requireAdmin(c.req.raw.headers);
-  if (!mcpEnabled()) throw new HTTPException(404);
   const account = await target(c.req.param("id"));
   const { metadata: meta, destination, hash } = await previewDestination(account);
   const prior = await approvedDestination(account.fingerprint);
@@ -254,7 +251,6 @@ app.post("/api/v1/mcp/accounts/:id/:scope/:action", async (c) => {
     log.info({ caller: session.user.id, connectionId: id, scope }, "MCP account disconnected");
     return c.json({ ok: true });
   }
-  if (!mcpEnabled()) throw new HTTPException(404);
   const { provider, endpoint, auth, fingerprint } = await target(id);
   if (action === "approve") {
     if (scope !== "org") throw new HTTPException(403);

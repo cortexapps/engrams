@@ -13,7 +13,7 @@
  * Injectable deps (getSession, store, images) for tests.
  */
 
-import { selectConnections, mcpEnabled, requireAvailable } from "../integrations/selection.ts";
+import { selectConnections } from "../integrations/selection.ts";
 import type { GetSession } from "../auth/types.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import type { ConnectRouter } from "@connectrpc/connect";
@@ -443,7 +443,6 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
         if (grant.connectionId !== connection.connectionId) continue;
         const authority = authorities.get(grant.operation);
         if (!authority) continue;
-        if (!grant.authority) requireAvailable(connection);
         grant.authority = authority;
         grant.surface = connection.surface;
       }
@@ -466,8 +465,6 @@ export function registerProfiles(router: ConnectRouter, deps?: ProfileDeps): voi
       const surface = grant.surface || prior;
       if (surface !== undefined && surface !== "cli" && surface !== "mcp" && surface !== "both") throw new ConnectError("Invalid integration surface",Code.InvalidArgument);
       const scope = (grant.credentialScope ?? "").trim();
-      if(existing?.authority && (scope||"org")!==(existing.credentialScope??"org") && !mcpEnabled())
-        throw new ConnectError("MCP is unavailable",Code.FailedPrecondition);
       if (scope !== "" && scope !== "org" && scope !== "user") {
         throw new ConnectError(
           `invalid credential scope "${scope}" (expected "org" or "user")`,

@@ -11,10 +11,6 @@ use engram_core::{
     SessionState,
 };
 
-pub(crate) fn mcp_enabled() -> bool {
-    std::env::var("ENGRAM_MCP_ENABLED").as_deref() == Ok("1")
-}
-
 pub(crate) const FLEET: engram_protocol::heartbeat::FleetCapabilities =
     engram_protocol::heartbeat::FleetCapabilities {
         durability: Lifecycle::DURABLE,
@@ -72,17 +68,6 @@ pub(crate) fn validate_create(
         return Err(ApiError::BadRequest(
             "credential providers are unavailable".into(),
         ));
-    }
-    if !crate::admission::mcp_enabled()
-        && req.integration_policy.as_ref().is_some_and(|p| {
-            !p.gates.is_empty()
-                || !p.mcp_injects.is_empty()
-                || p.observes
-                    .iter()
-                    .any(|o| !o.mcp_tool.is_empty() || o.success_no_mcp_error)
-        })
-    {
-        return Err(ApiError::BadRequest("MCP policies are unavailable".into()));
     }
     validate_policy(req.integration_policy.as_ref())
 }

@@ -1,4 +1,3 @@
-import { mcpEnabled } from "../integrations/selection.ts";
 /**
  * Native IntegrationService (ADR 0057 C3) — connector catalog CRUD (Plane B).
  *
@@ -565,7 +564,6 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
       let parsed;
       try {
         parsed = parseConnector(raw, "upload");
-        if ((parsed.mcp || parsed.credential.source === "none") && !mcpEnabled()) throw new Error("MCP is unavailable");
       } catch (e) {
         throw new ConnectError((e as Error).message, Code.InvalidArgument);
       }
@@ -763,8 +761,6 @@ export function registerIntegration(router: ConnectRouter, deps?: IntegrationDep
     // `{ ok: false, message }`, not an RPC error.
     async discoverMcpTools(req, ctx) {
       const admin = await requireAdmin(ctx, getSession);
-      if (!mcpEnabled())
-        throw new ConnectError("MCP is unavailable", Code.FailedPrecondition);
       const registry = await loadRegistry(connectors);
       const saved = registry.get(req.provider);
       const draft = !!req.configJson;

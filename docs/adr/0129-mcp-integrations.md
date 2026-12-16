@@ -736,9 +736,10 @@ The proxy resolves gated hosts through the DNS policy, so an MCP-only
 grant needs no independent network permission. The host checks daemon
 protocol v2 on the same connection it uses for gated apply and replay.
 A daemon restart therefore cannot redirect a policy to an older reader.
-The coordinator accepts new gated sessions only with
-`ENGRAM_MCP_ENABLED=1`. Stored sessions keep their policy when the switch
-is off. Capture requests cannot carry integration gates.
+The coordinator validates MCP policies on admission. Capture requests
+cannot carry integration gates. MCP is available without a deployment
+flag. A process-wide opt-in would also disable CLI powers that use MCP,
+including Datadog profiling. The host enforces the same policy on replay.
 
 ### Connector compilation
 
@@ -811,19 +812,15 @@ to existing powers. The default CLI keeps GraphQL on the API host.
 MCP uses separate consent at the [MCP issuer](https://mcp.linear.app/.well-known/oauth-authorization-server).
 Verify both harnesses with that account before release.
 
-1. Deploy the readers and the enforcing proxy first. Check wire v42 and
-   daemon v2 across the fleet. Keep an MCP-aware rollback build.
-2. Enable the coordinator switch before the orchestrator switch. Limit
-   authoring to a controlled deployment for the canary. The switch is
-   process-wide. Test allowed and denied calls, list filtering, renewal,
-   restore and child sessions. Check both clients against both vendors.
-3. Deploy the new Datadog seed only after coordinator admission is on.
-   Otherwise a profile with profiling access fails admission, even in
-   CLI mode. For rollback, revert the seed release before stopping writes.
-   Keep enforcement for active and stored sessions.
+1. Deploy compatible readers and the enforcing proxy. Verify wire v42 and
+   daemon v2 across the fleet. The scheduler excludes hosts with a different
+   wire version. Check capacity during the roll.
+2. Use a controlled profile to test allowed and denied calls, list filtering,
+   renewal, restore and child sessions. Check both clients against both vendors.
+3. Keep a rollback build that enforces stored policies and accepts the
+   Datadog profiling rules. A pre-MCP reader cannot safely resume all sessions.
 4. Check denial, credential, filtering, discovery and startup errors.
-   Exclude credentials, arguments and bodies. Remove the write switch
-   only after the rollback window closes.
+   Exclude credentials, arguments and bodies.
 
 Implementation chain through authoring: `cab98247f`, `09dadecbf`,
 `7774b7715`, `253dadb87`, `169464065`, `31954c18d`, `b30e4edb6`,
@@ -847,8 +844,7 @@ early renewal to the final 30 seconds of a five-minute binding lease.
 Commit `9f646366a` records the visible powers with the selected account.
 
 The live check used a plain VM. It does not cover the complete harness
-and provider matrix. Keep the activation switch until the canary and
-rollback checks pass.
+and provider matrix. Verify canary and rollback behavior before acceptance.
 
 The VZ check also passed after a supervised proxy restart with the VM
 active. A separate slow start exposed a race. A daemon that missed the
@@ -916,8 +912,7 @@ identifies HTTP servers that need a tool grant when Both is selected.
 
 Profile save resolves surfaces and credential requirements without acquiring
 credentials. Preflight and launch assess the same connections and project the
-same policy. The feature switch applies to the operations, including MCP
-operations used by a CLI. Server names cannot end in an underscore because
+same policy. Host authorization also applies to MCP operations used by a CLI. Server names cannot end in an underscore because
 the harness uses two underscores to separate the server from the tool.
 
 On bulk replay, the daemon removes any stale registration for an invalid
