@@ -1366,6 +1366,41 @@ export const routerInventory = pgTable(
   ],
 );
 
+const backgroundGrantPurposes = ["title", "decision", "slack_routing"] as const;
+const backgroundGrantStates = ["granted", "revoked"] as const;
+// Match String.trim() independently of the database locale.
+const identifierPadding = sql`U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'`;
+
+export const backgroundModelGrant = pgTable(
+  "background_model_grant",
+  {
+    purpose: text("purpose", { enum: backgroundGrantPurposes }).notNull(),
+    routerId: text("router_id").notNull(),
+    modelId: text("model_id").notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+    state: text("state", { enum: backgroundGrantStates }).notNull(),
+    revision: integer("revision").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.purpose, t.routerId, t.modelId, t.configurationRevision] }),
+    check("background_model_grant_purpose", sql`${t.purpose} IN ${backgroundGrantPurposes}`),
+    check("background_model_grant_state", sql`${t.state} IN ${backgroundGrantStates}`),
+    check("background_model_grant_revision", sql`${t.revision} > 0`),
+    check(
+      "background_model_grant_router",
+      sql`${t.routerId} <> '' AND ${t.routerId} = btrim(${t.routerId}, ${identifierPadding})`,
+    ),
+    check(
+      "background_model_grant_model",
+      sql`${t.modelId} <> '' AND ${t.modelId} = btrim(${t.modelId}, ${identifierPadding})`,
+    ),
+    check(
+      "background_model_grant_configuration",
+      sql`${t.configurationRevision} <> '' AND ${t.configurationRevision} = btrim(${t.configurationRevision}, ${identifierPadding})`,
+    ),
+  ],
+);
+
 /** Custom webhook registrations verify with the generic scheme only. The
  * provider schemes (github_hmac_sha256, slack_v0) retired with ADR 0119 D5:
  * provider events arrive on the integration ingress routes, verified by the
