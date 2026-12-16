@@ -1,6 +1,6 @@
 /** Task creation saves the authorization snapshot before it starts the session. */
 
-import { expect, test, describe, spyOn } from "bun:test";
+import { expect, test, describe, mock, spyOn } from "bun:test";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { getTableName } from "drizzle-orm";
 import { z } from "zod";
@@ -1793,6 +1793,127 @@ describe("session route fields", () => {
       orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
     };
   }
+
+  test.each([
+    ["openrouter", "a/first", undefined, "a/Mixed:2", "openrouter", "a/Mixed:2"],
+    ["openrouter", "a/first", undefined, "opus", "openrouter", "opus"],
+    ["openrouter", "a/first", "openrouter", undefined, "openrouter", "a/first"],
+    [null, null, "openrouter", undefined, "openrouter", "deepseek/deepseek-v4-pro-0813"],
+    [null, "opus", "openrouter", "opus", "openrouter", "opus"],
+    ["openrouter", "a/first", "", undefined, undefined, "opus"],
+    ["openrouter", "a/first", "", "opus", undefined, "opus"],
+    [null, "opus", undefined, undefined, undefined, "opus"],
+  ])("selects the model and login on the same route (%#)", async (
+    profileRouter, profileModel, modelRouter, model, expectedRouter, expectedModel,
+  ) => {
+    for (const programmatic of [false, true]) {
+      const input = await compileSessionCreateInput(
+        profile({ modelRouter: profileRouter, model: profileModel }),
+        { ...deps(), ...routerDeps(routedModel({ modelId: expectedModel })) },
+        { modelRouter, model, programmatic },
+      );
+      expect(input.modelRouter).toBe(expectedRouter);
+      expect(input.model).toBe(expectedModel);
+      const policy = JSON.parse(input.integrationPolicyJson!);
+      if (expectedRouter) {
+        expect(input.harnessEnv).toMatchObject({
+          ENGRAM_MODEL_ROUTER_ID: expectedRouter,
+          ENGRAM_MODEL_ROUTER_MODEL: expectedModel,
+          ENGRAM_MODEL_ROUTER_PROTOCOL: "anthropic_messages",
+        });
+        expect(input.harnessEnv?.ANTHROPIC_MODEL).toBeUndefined();
+        expect(input.harnessEnv?.[USER_ENV]).toBeUndefined();
+        expect(policy.secrets).toMatchObject([{ mode: "broker", env_var: "ENGRAM_MODEL_ROUTER_API_KEY" }]);
+      } else {
+        expect(input.harnessEnv?.ANTHROPIC_MODEL).toBe("claude-opus-4-8");
+        for (const name of Object.keys(reserved)) expect(input.harnessEnv?.[name]).toBeUndefined();
+        expect(input.harnessEnv?.[USER_ENV]).toBe(programmatic ? undefined : "tok");
+        expect(policy.secrets).toMatchObject(programmatic ? [{ mode: "literal", env_var: ORG_ENV }] : []);
+      }
+    }
+  });
+
+  test("direct login can omit the model if the harness has no models", async () => {
+    const input = await compileSessionCreateInput(
+      profile({ harness: "codex", modelRouter: "openrouter", model: "a/first" }),
+      { ...deps(), ...routerDeps() },
+      { programmatic: true, modelRouter: "" },
+    );
+    expect(input.modelRouter).toBeUndefined();
+    expect(input.model).toBeUndefined();
+  });
+
+  describe.each(["new", "existing"])("model selection for %s tasks", (task) => {
+    function setup(profileOver: Partial<ProfileRow>, row = routedModel({ modelId: "opus" })) {
+      const records: Record<string, unknown>[] = [];
+      const sessions = fakeSessions();
+      const db = recordingDb(records, false, undefined, { updates: records });
+      const config = { ...createDeps(sessions, db, { profileOver }), ...routerDeps(row) };
+      const getModel = mock(config.modelRouters.getModel);
+      const listSecrets = mock(config.orgSecret.listSecrets);
+      config.modelRouters.getModel = getModel;
+      config.orgSecret.listSecrets = listSecrets;
+      const create = (overrides: { modelRouter?: string; model?: string }) => task === "new"
+        ? createTaskWithSession(config, { ...chat, ...overrides })
+        : createSessionForExistingTask(config, { taskId: "t1", role: "primary", profileId: "p1", ...overrides });
+      async function expectRejected(overrides: Parameters<typeof create>[0], error: { code: Code; rawMessage?: string }) {
+        await expect(create(overrides)).rejects.toMatchObject(error);
+        expect(records).toHaveLength(0);
+        expect(sessions.createReqs).toHaveLength(0);
+      }
+      return { create, expectRejected, sessions, getModel, listSecrets };
+    }
+
+    test.each([null, "unregistered"])("requires a model when changing to a named router (%#)", async (modelRouter) => {
+      const { expectRejected, getModel, listSecrets } = setup({ modelRouter, model: "opus" });
+      await expectRejected({ modelRouter: "openrouter" }, {
+        code: Code.InvalidArgument,
+        rawMessage: "Select a model when you change the model router.",
+      });
+      expect(getModel).not.toHaveBeenCalled();
+      expect(listSecrets).not.toHaveBeenCalled();
+    });
+
+    test("an explicit pair only authorizes the requested route", async () => {
+      const { create, sessions, getModel } = setup({ modelRouter: "unregistered", model: "opus" });
+      await create({ modelRouter: "openrouter", model: "opus" });
+      expect(getModel.mock.calls).toEqual([["openrouter", "opus"]]);
+      expect(sessions.createReqs[0]).toMatchObject({ modelRouter: "openrouter", model: "opus" });
+    });
+
+    test.each([
+      { model: "" }, { model: " opus" }, { modelRouter: "openrouter", model: "" },
+      { modelRouter: "openrouter", model: "opus " },
+    ])("rejects empty or padded models before authorization (%#)", async (overrides) => {
+      const { expectRejected, getModel } = setup({ model: "opus" });
+      await expectRejected(overrides, { code: Code.InvalidArgument });
+      expect(getModel).not.toHaveBeenCalled();
+    });
+
+    test("a router without a default requires a model", async () => {
+      const router = registry.getModelRouterDefinition("openrouter")!;
+      const get = spyOn(registry, "getModelRouterDefinition");
+      try {
+        get.mockReturnValue({ ...router, defaultModel: "" });
+        const { expectRejected, getModel } = setup({ model: null });
+        await expectRejected({ modelRouter: "openrouter" }, { code: Code.InvalidArgument });
+        expect(getModel).not.toHaveBeenCalled();
+      } finally {
+        get.mockRestore();
+      }
+    });
+
+    test.each([
+      [{ enabled: false }, Code.PermissionDenied],
+      [{ available: false }, Code.FailedPrecondition],
+    ])("checks the replacement model before launch (%#)", async (over, code) => {
+      const { expectRejected } = setup(
+        { modelRouter: "openrouter", model: "a/first" },
+        routedModel({ modelId: "opus", ...over }),
+      );
+      await expectRejected({ model: "opus" }, { code });
+    });
+  });
 
   test("a native launch clears profile and integration fields from the request and snapshot", async () => {
     const current = profile({

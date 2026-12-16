@@ -16,6 +16,27 @@ import {
 
 const log = rootLog.child({ component: "task" });
 
+/** An omitted router inherits the profile route. An empty router selects native login. */
+export function normalizeSessionSelection(
+  profile: { modelRouter?: string | null; model?: string | null },
+  overrides: { modelRouter?: string; model?: string },
+): { routerId: string | undefined; modelId: string | undefined } {
+  const profileRouter = profile.modelRouter || undefined;
+  const routerId = (overrides.modelRouter ?? profileRouter) || undefined;
+  if (routerId !== profileRouter && overrides.model === undefined) {
+    if (routerId && profile.model != null) {
+      throw new ConnectError("Select a model when you change the model router.", Code.InvalidArgument);
+    }
+    return { routerId, modelId: undefined };
+  }
+
+  const modelId = overrides.model ?? profile.model ?? undefined;
+  if (modelId !== undefined && (!modelId || modelId !== modelId.trim())) {
+    throw new ConnectError("Select a nonempty model ID without leading or trailing spaces.", Code.InvalidArgument);
+  }
+  return { routerId, modelId };
+}
+
 export interface SessionRouteRequest {
   routerId: string;
   modelId?: string;

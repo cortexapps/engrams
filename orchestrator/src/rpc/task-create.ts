@@ -45,7 +45,13 @@ import {
 import { integrationSnapshotHash } from "../integrations/grants.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 import type { SecretNameClient } from "../model-routers/registry.ts";
-import { applySessionRoute, isRouterEnv, resolveSessionRoute, type SessionRouteDeps } from "../model-routers/session.ts";
+import {
+  applySessionRoute,
+  isRouterEnv,
+  normalizeSessionSelection,
+  resolveSessionRoute,
+  type SessionRouteDeps,
+} from "../model-routers/session.ts";
 
 const log = rootLog.child({ component: "task" });
 
@@ -102,9 +108,7 @@ export interface SessionCreateInput {
    *  + execs (the proto `CreateSessionRequest.harness`). Resolved from the
    *  per-session override ?? profile ?? deployment default. */
   harness?: string;
-  /** ADR 0063 B2 echo: the resolved model/effort catalog option ids. They only
-   *  ride the task row for display — the coordinator learns them via the
-   *  compiled harness env, never via these fields. */
+  /** The task and its launch policy store the resolved selection. */
   model?: string;
   modelRouter?: string;
   effort?: string;
@@ -191,9 +195,8 @@ export interface SessionCompileOpts extends IntegrationOptions {
   /** ADR 0107: session mode riding the initial prompt (e.g. "plan").
    *  Validated against the selected harness's declared modes. */
   harnessMode?: string;
-  /** ADR 0063 B2: per-session override of the profile's default harness / model /
-   *  effort. Unset = use the profile's default. */
   harness?: string;
+  /** A session can inherit the profile model only on the same route. */
   model?: string;
   /** An empty string selects native login. Omit to inherit the profile router. */
   modelRouter?: string;
@@ -249,9 +252,7 @@ export async function compileSessionCreateInput(
   deps: SessionCompileDeps,
   opts: SessionCompileOpts = {},
 ): Promise<SessionCreateInput> {
-  // The two unconditional control-plane reads are independent — fetch
-  // them together (this fn sits on the ENTER→first-message hot path;
-  // every serial await here is user-visible latency).
+  // The catalogs are independent. Read both at once to reduce launch latency.
   const [catalog, { harnesses }] = await Promise.all([
     deps.images.listEnabledImages({}),
     deps.harnessCatalog.listHarnesses({}),
@@ -266,16 +267,15 @@ export async function compileSessionCreateInput(
   }
 
   const selectedHarness = opts.harness ?? profile.harness ?? DEFAULT_HARNESS;
-  const selectedRouterId = opts.modelRouter ?? profile.modelRouter ?? undefined;
   const descriptor = harnesses.find((h) => h.name === selectedHarness)?.descriptor;
   if (!descriptor) {
     throw new ConnectError(`harness \`${selectedHarness}\` is not in the catalog`, Code.FailedPrecondition);
   }
   const isHuman = !opts.programmatic;
-  const selectedModel = opts.model ?? profile.model ?? undefined;
-  const router = selectedRouterId
+  const { routerId, modelId: selectedModel } = normalizeSessionSelection(profile, opts);
+  const router = routerId
     ? await resolveSessionRoute({
-        routerId: selectedRouterId,
+        routerId,
         modelId: selectedModel,
         harness: selectedHarness,
         protocols: descriptor.routerProtocols ?? [],
@@ -563,8 +563,7 @@ export interface CreateSessionForExistingTaskParams {
   prompt?: string;
   /** ADR 0107: session mode for the initial prompt (e.g. "plan"). */
   harnessMode?: string;
-  /** ADR 0063 B2: per-session override of the profile's harness / model / effort
-   *  (an automation's stored selection). Unset = the profile's default. */
+  /** An automation can supply its own session settings. */
   harness?: string;
   model?: string;
   modelRouter?: string;
