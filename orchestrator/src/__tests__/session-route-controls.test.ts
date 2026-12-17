@@ -58,7 +58,10 @@ describe.skipIf(!database)("session route rollout", () => {
       await pool.query(
         "UPDATE session_route_rollout SET active = true, admission_open = true, minimum_reader = 1",
       );
-      const lock = "SELECT singleton FROM session_route_rollout FOR UPDATE NOWAIT";
+      const locks = [
+        "SELECT singleton FROM session_route_rollout FOR UPDATE NOWAIT",
+        "SELECT singleton FROM session_route_rollout FOR NO KEY UPDATE NOWAIT",
+      ];
       await db.transaction(async (tx) => {
         expect(await readSessionRollout(tx)).toEqual({
           active: true,
@@ -70,9 +73,11 @@ describe.skipIf(!database)("session route rollout", () => {
           (await pool.query("SELECT singleton FROM session_route_rollout FOR SHARE NOWAIT"))
             .rowCount,
         ).toBe(1);
-        await expect(pool.query(lock)).rejects.toMatchObject({ code: "55P03" });
+        for (const lock of locks) {
+          await expect(pool.query(lock)).rejects.toMatchObject({ code: "55P03" });
+        }
       });
-      expect((await pool.query(lock)).rowCount).toBe(1);
+      for (const lock of locks) expect((await pool.query(lock)).rowCount).toBe(1);
       await pool.query("UPDATE session_route_rollout SET admission_open = false");
       expect(await readSessionRollout(db)).toEqual({
         active: true,

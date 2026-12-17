@@ -416,6 +416,52 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     await expectNoChild();
   });
 
+  test("admission cannot close during a child insert", async () => {
+    // The task_session foreign key check waits for this profile row.
+    const blocker = await pool.connect();
+    let launch;
+    try {
+      await blocker.query("BEGIN");
+      const { rows } = await blocker.query<{ pid: number }>(
+        "SELECT pg_backend_pid() AS pid FROM profile WHERE id = $1 FOR UPDATE",
+        [profileId],
+      );
+      expect(rows).toHaveLength(1);
+      launch = Promise.allSettled([spawn()]);
+      const deadline = performance.now() + 3000;
+      while (true) {
+        const waiting = await writer.query(
+          `SELECT 1 FROM pg_stat_activity
+           WHERE datname = current_database() AND query LIKE 'insert into "task_session"%'
+             AND $1 = ANY(pg_blocking_pids(pid))`,
+          [rows[0].pid],
+        );
+        if (waiting.rowCount) break;
+        if (performance.now() >= deadline) throw new Error("Child insert did not wait for profile");
+      }
+      await expect(
+        writer.query(
+          `SELECT singleton FROM ${name}.session_route_rollout FOR NO KEY UPDATE NOWAIT`,
+        ),
+      ).rejects.toMatchObject({ code: "55P03" });
+    } finally {
+      try {
+        await blocker.query("ROLLBACK");
+      } finally {
+        blocker.release();
+      }
+      if (launch) {
+        const [child] = await launch;
+        if (child.status === "rejected") throw child.reason;
+      }
+    }
+    await setAdmission(false);
+    const { row } = await reservation();
+    expect(await spawn()).toEqual(row.result);
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.prompt).toHaveBeenCalledTimes(1);
+  });
+
   test("a committed retry and completed replay survive closure", async () => {
     api.create.mockRejectedValueOnce(failure);
     await expect(spawn()).rejects.toThrow("Child session launch failed");
