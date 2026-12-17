@@ -66,7 +66,9 @@ export function ComposePage() {
         idempotencyKey,
         ...(harnessOverride.harness ? { harness: harnessOverride.harness } : {}),
         ...(harnessOverride.model ? { model: harnessOverride.model } : {}),
-        ...(harnessOverride.modelRouter ? { modelRouter: harnessOverride.modelRouter } : {}),
+        ...(harnessOverride.modelRouter != null
+          ? { modelRouter: harnessOverride.modelRouter }
+          : {}),
         ...(harnessOverride.effort ? { effort: harnessOverride.effort } : {}),
         ...(harnessOverride.mode ? { harnessMode: harnessOverride.mode } : {}),
       });

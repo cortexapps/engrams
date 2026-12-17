@@ -6,7 +6,7 @@
  * snapshots. The store stays injectable so both paths are unit-testable.
  */
 
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 
 import * as schema from "./schema.ts";
@@ -25,16 +25,27 @@ export interface UserIdentityStore {
   getIdentities(userIds: string[]): Promise<Map<string, UserIdentity>>;
 }
 
+export async function readUserIdentity(
+  db: NodePgDatabase<typeof schema>,
+  userId: string,
+  scope: "active" | "all",
+): Promise<UserIdentity | null> {
+  const [identity] = await db
+    .select({ name: user.name, email: user.email })
+    .from(user)
+    .where(
+      and(
+        eq(user.id, userId),
+        scope === "active" ? or(isNull(user.banned), eq(user.banned, false)) : undefined,
+      ),
+    )
+    .limit(1);
+  return identity ?? null;
+}
+
 export function makeUserIdentityStore(db: NodePgDatabase<typeof schema>): UserIdentityStore {
   return {
-    async getIdentity(userId) {
-      const rows = await db
-        .select({ name: user.name, email: user.email })
-        .from(user)
-        .where(eq(user.id, userId))
-        .limit(1);
-      return rows[0] ?? null;
-    },
+    getIdentity: (userId) => readUserIdentity(db, userId, "all"),
     async getIdentities(userIds) {
       if (userIds.length === 0) return new Map();
       const rows = await db

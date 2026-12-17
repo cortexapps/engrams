@@ -310,6 +310,14 @@ mod tests {
     }
 }
 
+#[cfg(all(
+    test,
+    feature = "harness",
+    feature = "durability",
+    feature = "integrations"
+))]
+mod router_sessions;
+
 #[cfg(test)]
 #[cfg(feature = "durability")]
 mod readiness_tests {
@@ -331,9 +339,9 @@ mod readiness_tests {
     use engram_sim::{ManualClock, MemBlobStorage, SimEntropy, SimMetadataStore};
     use std::sync::Arc;
 
-    struct ReadinessHost {
-        meta: Arc<SimMetadataStore>,
-        session: SessionId,
+    #[derive(Default)]
+    pub(super) struct ReadinessHost {
+        expected_start: Option<(Arc<SimMetadataStore>, SessionId)>,
         starts: std::sync::atomic::AtomicUsize,
     }
     #[async_trait]
@@ -386,8 +394,12 @@ mod readiness_tests {
             _policy: SessionEgressPolicy,
             _fence: SessionFence,
         ) -> Result<(), SandboxError> {
+            let (meta, id) = self
+                .expected_start
+                .as_ref()
+                .expect("unexpected agent start");
             assert_eq!(
-                self.meta.get_session(self.session).await.unwrap().status,
+                meta.get_session(*id).await.unwrap().status,
                 SessionState::Created
             );
             self.starts
@@ -445,9 +457,8 @@ mod readiness_tests {
         );
         let session = meta.get_session(sid).await.unwrap();
         let host = Arc::new(ReadinessHost {
-            meta: meta.clone(),
-            session: sid,
-            starts: Default::default(),
+            expected_start: Some((meta.clone(), sid)),
+            ..Default::default()
         });
         let blob = Arc::new(MemBlobStorage::new());
         let services = crate::Services {
