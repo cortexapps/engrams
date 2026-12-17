@@ -10,6 +10,8 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-17
+
 ### Upgrade notes
 
 - **This upgrade checkpoints every running session first.** The release raises the host
@@ -31,7 +33,7 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
     that the new build created or checkpointed has no git credential configuration in its
     guest, and the previous build's proxy does not add one, so git to GitHub fails in that
     session. The previous build's hosts also report a lower reattach generation, so a
-    later upgrade drains every session again.
+    later upgrade drains every session again. ([#1895])
 - **git in a session authenticates through the host proxy.** For a session with GitHub
   access, the host's egress proxy adds the session's GitHub API credential to every request
   to the git host, `github.com`. The guest holds no git credential and no credential
@@ -61,13 +63,30 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
     get HTTP 503. Grant the capabilities the session needs (for example
     `github:contents:write`).
   - On the Process backend (development only) there is no egress proxy: a session gets
-    no git credential and no codex sign-in refresh.
+    no git credential and no codex sign-in refresh. ([#1895])
 - **Sessions from before the upgrade keep their earlier guest programs.** git works in
   them: on resume, the earlier guest agent writes the system git configuration again
   without the credential helper, because the setting that enabled the helper no longer
   arrives, and the proxy adds the credential. File sharing (`engram-share`) from
   `engrams exec` or a new shell, and the codex harness's OpenAI sign-in after its process
-  restarts, do not work in such a session. Create a new session to get them back.
+  restarts, do not work in such a session. Create a new session to get them back. ([#1895])
+- **Database migrations and wire version.** This release runs coordinator migrations
+  `0129`–`0133` and orchestrator migrations `0101`–`0107`. Coordinator migration `0131`
+  drops `session_broker_tokens`, which `0.13.0` still reads and writes; rolling back to
+  `0.13.0` requires restoring the coordinator database backup. The host wire version
+  changes from `38` to `42`, so upgrade both charts together. The Terraform modules did
+  not change. ([#1878], [#1895], [#1899], [#1950])
+- **Deployments behind an identity-aware proxy (IAP).** Add these unauthenticated paths
+  on the app host (see `deploy/helm/engram/values-iap.yaml.example`):
+  - `/api/v1/oidc/.well-known/openid-configuration` and `/api/v1/oidc/jwks` for federated
+    OIDC connectors (keep the older `/api/v1/integrations/google-cloud/oidc/...` paths
+    until existing Google Cloud connections move to the current issuer). ([#1878])
+  - `/api/v1/mcp/client/` (prefix) for native MCP OAuth client metadata. ([#1950])
+- **Google Cloud connections moved to the connector model.** Existing connections keep
+  working with their older issuer URL and show **Older issuer** in Settings. Move them to
+  the current issuer when you can; a later release removes the older URL. ([#1880])
+- **API removals.** `OAuthService` removed `FetchSessionCredential` and
+  `UpdateSessionCredential`. ([#1895])
 - **Sessions cannot reach private addresses through the egress proxy.** The proxy now
   refuses to connect to an allow-listed host whose name resolves to a loopback, private
   (RFC 1918, CGNAT), link-local, metadata or other reserved address. A Git server, package
@@ -123,6 +142,31 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 
 ### Added
 
+- **MCP integrations and native OAuth.** Connectors can expose remote HTTP MCP servers
+  and local stdio MCP servers alongside CLIs (including built-in MCP surfaces on Datadog
+  and Linear). Profiles select `cli`, `mcp`, or `both` per connection. The host egress
+  proxy filters `tools/list` and enforces per-tool `tools/call` grants, and native OAuth
+  supports personal and organization accounts, tool discovery, sessions, and automations.
+  ([#1950], [#1951])
+- **Generic OIDC federated credentials.** Connectors can mint short-lived upstream
+  credentials through OIDC workload identity federation (`/api/v1/oidc`), with generated
+  setup scripts and Terraform. Google Cloud now uses this model. ([#1878], [#1879],
+  [#1880])
+- **Built-in incident.io and Pylon connectors and CLIs.** Ships REST connectors and
+  bundled `inc` and `pylon` CLIs. ([#1907], [#1949])
+- **Operator labels on sessions.** Set immutable key-value labels on `CreateSession` and
+  filter active sessions with `label_selector` on `ListSessions`. ([#1885])
+- **One-session header credentials.** Session policies can reference `session_value`
+  secrets that are sealed per session, kept out of the guest environment, and injected by
+  the egress proxy. ([#1888])
+- **Microsoft Entra ID sign-in.** Accepts the Entra ID `xms_edov` claim as a verified
+  email when `email_verified` is absent. ([#1795])
+- **Nightly Helm chart packages.** Nightly prereleases now attach both `.tgz` charts
+  pinned to verified image SHAs and manifest digests (`images.tsv` and `SHA256SUMS`).
+  ([#1955])
+- **Linear issue search action for automations.** Added the `linear.search_issues`
+  integration action to filter issues by label, state type, and team key without starting
+  a session. ([#1991])
 - The coordinator uses jemalloc on Linux, exports its allocator statistics as
   `engram_coordinator_allocator_*_bytes`, and writes a heap profile to `/tmp` on `SIGUSR2`,
   as the host agent does. ([#1874])
@@ -136,7 +180,38 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
   orchestrator. Unset, nothing changes: the broker uses the control-plane bearer. Set it
   now: a later release will require it. ([#1860])
 
+### Changed
+
+- **Firecracker guest network isolation.** Enforces guest firewall rules in owned
+  iptables chains and inside the guest network namespace, and removes any owned rule not
+  in the current policy. ([#1887], [#1896])
+- **Codex plan mode and MCP tools.** Restores Codex code mode, allows planning with MCP
+  tools, uses native plan mode, and keeps plan reviews open after a turn finishes.
+  ([#1953], [#1956])
+- **Security hardening.** Blocks path traversal and DNS transaction ID collisions in the
+  egress proxy; rejects empty broker secrets and bounds file uploads in the orchestrator;
+  fails closed on capability checks and checks host ownership in the coordinator.
+  ([#1849], [#1850], [#1851], [#1860])
+- **Web UI.** Scales the automation canvas as one diagram, and marks prompts that the
+  coordinator gave up delivering. ([#1821], [#1827])
+- Dependency updates (AWS SDK, gRPC/tonic, kube, framer-motion 15, Astro 7.5, Bun 1.4.5,
+  Rust 1.100 builder images).
+
 ### Fixed
+
+- Preserves guest swap across resumes and shares one resume operation across concurrent
+  wake attempts. ([#1945])
+- `agentd` tracks kernel device mappings before base capture and retries detached bundle
+  mounts instead of losing the device. ([#1957])
+- Chunk GC pages expired-candidate deletions by key instead of re-scanning deleted index
+  entries on each batch. ([#1877])
+- The idle detector counts quiet time from the first re-announced idle state. ([#1876])
+- Keeps unsent composer text, attachments, and plan-mode state scoped to each session
+  when switching threads, and clips the running-tool shimmer so chat stops scrolling
+  sideways. ([#1833], [#1804])
+- Records sessions spawned by an automation agent with the `child` role so they never
+  replace the workstream's kept session. ([#1824])
+- Classifies `prompt_undeliverable` as a durable frame kind in the orchestrator. ([#1846])
 
 - The chunk sweep walked no shards when reading the pinned manifests took its whole mark
   budget, and its delete pass read every pinned manifest again before almost every batch. The
@@ -460,7 +535,8 @@ starts with **Upgrade notes**: read them before you upgrade. The upgrade procedu
 The first tagged release. See the
 [release notes](https://github.com/cortexapps/engrams/releases/tag/v0.10.0).
 
-[Unreleased]: https://github.com/cortexapps/engrams/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/cortexapps/engrams/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/cortexapps/engrams/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/cortexapps/engrams/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/cortexapps/engrams/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/cortexapps/engrams/compare/v0.10.0...v0.11.0
@@ -550,11 +626,40 @@ The first tagged release. See the
 [#1784]: https://github.com/cortexapps/engrams/pull/1784
 [#1788]: https://github.com/cortexapps/engrams/pull/1788
 [#1789]: https://github.com/cortexapps/engrams/pull/1789
+[#1795]: https://github.com/cortexapps/engrams/pull/1795
+[#1804]: https://github.com/cortexapps/engrams/pull/1804
+[#1821]: https://github.com/cortexapps/engrams/pull/1821
 [#1822]: https://github.com/cortexapps/engrams/pull/1822
+[#1824]: https://github.com/cortexapps/engrams/pull/1824
 [#1825]: https://github.com/cortexapps/engrams/pull/1825
 [#1826]: https://github.com/cortexapps/engrams/pull/1826
+[#1827]: https://github.com/cortexapps/engrams/pull/1827
+[#1833]: https://github.com/cortexapps/engrams/pull/1833
+[#1846]: https://github.com/cortexapps/engrams/pull/1846
 [#1849]: https://github.com/cortexapps/engrams/pull/1849
 [#1850]: https://github.com/cortexapps/engrams/pull/1850
+[#1851]: https://github.com/cortexapps/engrams/pull/1851
 [#1860]: https://github.com/cortexapps/engrams/pull/1860
 [#1869]: https://github.com/cortexapps/engrams/pull/1869
 [#1874]: https://github.com/cortexapps/engrams/pull/1874
+[#1876]: https://github.com/cortexapps/engrams/pull/1876
+[#1877]: https://github.com/cortexapps/engrams/pull/1877
+[#1878]: https://github.com/cortexapps/engrams/pull/1878
+[#1879]: https://github.com/cortexapps/engrams/pull/1879
+[#1880]: https://github.com/cortexapps/engrams/pull/1880
+[#1885]: https://github.com/cortexapps/engrams/pull/1885
+[#1887]: https://github.com/cortexapps/engrams/pull/1887
+[#1888]: https://github.com/cortexapps/engrams/pull/1888
+[#1895]: https://github.com/cortexapps/engrams/pull/1895
+[#1896]: https://github.com/cortexapps/engrams/pull/1896
+[#1899]: https://github.com/cortexapps/engrams/pull/1899
+[#1907]: https://github.com/cortexapps/engrams/pull/1907
+[#1945]: https://github.com/cortexapps/engrams/pull/1945
+[#1949]: https://github.com/cortexapps/engrams/pull/1949
+[#1950]: https://github.com/cortexapps/engrams/pull/1950
+[#1951]: https://github.com/cortexapps/engrams/pull/1951
+[#1953]: https://github.com/cortexapps/engrams/pull/1953
+[#1955]: https://github.com/cortexapps/engrams/pull/1955
+[#1956]: https://github.com/cortexapps/engrams/pull/1956
+[#1957]: https://github.com/cortexapps/engrams/pull/1957
+[#1991]: https://github.com/cortexapps/engrams/pull/1991
