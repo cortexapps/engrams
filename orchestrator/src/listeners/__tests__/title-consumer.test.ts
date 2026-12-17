@@ -99,7 +99,7 @@ describe("title consumer", () => {
   });
 
   test("validates and trims the final title before saving", async () => {
-    for (const invalid of ["  ", "x".repeat(121)]) {
+    for (const invalid of ["  ", "x".repeat(121), "a\u0000b", "a\ud800b", "a\udfffb"]) {
       const h = harness(untitled, async () => invalid);
       await h.consumer.handle(agentMessage("user", "a prompt"), ctx);
       expect(h.saved).toEqual([]);

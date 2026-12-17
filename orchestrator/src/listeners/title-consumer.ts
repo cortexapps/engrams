@@ -89,7 +89,9 @@ export function makeTitleConsumer(deps: TitleConsumerDeps): SessionConsumer {
         const title = await deps.generateTitle(sessionId, event.idx, prompt);
         if (title === null) return;
         const result = titleSchema.safeParse({ title });
-        if (result.success) await deps.saveSuggestedTitle(task.taskId, result.data.title);
+        // PostgreSQL text cannot preserve NUL or an unpaired surrogate.
+        if (!result.success || /[\0\p{Surrogate}]/u.test(result.data.title)) return;
+        await deps.saveSuggestedTitle(task.taskId, result.data.title);
       } catch (error) {
         if (error instanceof InvalidBackgroundChoiceError) return;
         // The pump logs the exception. Database errors can include the title or choice.

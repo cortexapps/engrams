@@ -185,6 +185,26 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
   );
 
   listenerTest(
+    "invalid text consumes one request and a valid surrogate pair survives storage",
+    async ({ consumer, state, requests, titles }) => {
+      state.reply = () => completion('{"title":"Fix \\u0000 text"}');
+      await consumer.handle(event, ctx);
+      expect(requests).toHaveLength(1);
+      expect(await titles()).toEqual({ suggested: null, custom: null });
+
+      state.reply = () => completion('{"title":"Fix \\ud83d text"}');
+      await consumer.handle({ ...event, idx: event.idx + 1n }, ctx);
+      expect(requests).toHaveLength(2);
+      expect(await titles()).toEqual({ suggested: null, custom: null });
+
+      state.reply = () => completion('{"title":"Fix \\ud83d\\ude80 text"}');
+      await consumer.handle({ ...event, idx: event.idx + 2n }, ctx);
+      expect(requests).toHaveLength(3);
+      expect(await titles()).toEqual({ suggested: "Fix 🚀 text", custom: null });
+    },
+  );
+
+  listenerTest(
     "a rejected redirect retries only the saved host within eight attempts",
     async ({ db, saveChoice, consumer, state, requests, titles }) => {
       await captureLegacyTitle(db);
