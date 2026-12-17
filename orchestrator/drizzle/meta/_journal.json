@@ -757,6 +757,13 @@
       "when": 1797286200000,
       "tag": "0107_mcp_destination",
       "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1797286300000,
+      "tag": "0108_router_inventory",
+      "breakpoints": true
     }
   ]
 }

@@ -8,6 +8,7 @@
 
 import type { z } from "zod";
 
+import type { RouterOperation } from "../../../model-routers/registry.ts";
 import type { AutomationInbox } from "../inbox.ts";
 import type { RunContext } from "../context.ts";
 
@@ -47,11 +48,8 @@ export interface BlockExecutor<C = unknown> {
   refusesDryRun?: boolean;
   /** Documented for the UI/catalog; not enforced at runtime. */
   outputs?: readonly string[];
-  /** The model router (registry id) the block calls. Authoring surfaces
-   * (the composer catalog, the builder palette) offer the block only while
-   * that router has a key; the engine still runs it either way, so a saved
-   * graph keeps working when the key goes (the block degrades itself). */
-  requiresRouter?: string;
+  /** Limits new drafts. Saved blocks handle unavailable operations at run time. */
+  requiresOperation?: RouterOperation;
   configSchema: z.ZodType<C>;
   /** Data half: runs inside one DBOS step. Absent for pure waits. */
   execute?(config: C, ctx: RunContext): Promise<BlockOutcome>;

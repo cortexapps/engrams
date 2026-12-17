@@ -49,8 +49,6 @@ const codex = create(HarnessSummarySchema, {
 });
 
 describe("SessionHarnessControls", () => {
-  // The row must state what the launch will actually use. "Default model" told
-  // the user nothing and cost a whole pill's width.
   test("shows the descriptor default, not the word Default", () => {
     render(
       <SessionHarnessControls
@@ -66,10 +64,6 @@ describe("SessionHarnessControls", () => {
     expect(screen.queryByTestId("session-harness-select")).toBeNull();
   });
 
-  // A profile that pins a model outranks the descriptor default, so the chip
-  // has to say the profile's model. It used to show the descriptor default: a
-  // spec launched under a profile pinned to GPT-5 mini advertised "GPT-5" and
-  // then ran the other one.
   test("shows the profile's pinned model ahead of the descriptor default", () => {
     render(
       <SessionHarnessControls
@@ -93,8 +87,80 @@ describe("SessionHarnessControls", () => {
         onChange={() => {}}
       />,
     );
-    expect(screen.getByTestId("session-model-select").textContent).toContain("GPT-5");
-    expect(screen.getByTestId("session-model-select").textContent).not.toContain("mini");
+    expect(screen.getByTestId("session-model-select").textContent).toBe("GPT-5");
+  });
+
+  test("Direct uses the harness default even if it offers the routed profile model", async () => {
+    render(
+      <SessionHarnessControls
+        harnesses={[codex]}
+        profileModelRouter="router-a"
+        profileModel="gpt-5-mini"
+        value={{ ...EMPTY_OVERRIDE, modelRouter: "" }}
+        onChange={() => {}}
+      />,
+    );
+    const model = screen.getByTestId("session-model-select");
+    expect(model.textContent).toBe("GPT-5");
+    await userEvent.click(model);
+    expect(await screen.findByRole("option", { name: "Harness default" })).toBeTruthy();
+  });
+
+  test("a different router requires a choice even if both routes offer the same model", async () => {
+    routerCatalog.routers = [
+      {
+        id: "router-b",
+        label: "Router B",
+        protocols: ["openai_responses"],
+        defaultModel: "shared",
+      },
+    ];
+    routerCatalog.models = [{ id: "shared", name: "Shared", supportsReasoning: false }];
+    const props = {
+      harnesses: [codex],
+      profileModelRouter: "router-a",
+      profileModel: "shared",
+      onChange: vi.fn(),
+    };
+    const value = { ...EMPTY_OVERRIDE, modelRouter: "router-b" };
+    const { rerender } = render(<SessionHarnessControls {...props} value={value} />);
+    const model = screen.getByTestId("session-model-select");
+    expect(model.textContent).toBe("Select a model");
+    await userEvent.click(model);
+    const shared = await screen.findByRole("option", { name: /Shared/ });
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    await userEvent.click(shared);
+    const selected = { ...value, model: "shared" };
+    expect(props.onChange).toHaveBeenCalledWith(selected);
+    rerender(<SessionHarnessControls {...props} value={selected} />);
+    expect(model.textContent).toBe("Shared");
+    expect(screen.queryByTestId("session-effort-select")).toBeNull();
+  });
+
+  test("only the profile route inherits its pinned model", () => {
+    routerCatalog.routers = [
+      { id: "router-a", label: "Router A", protocols: ["openai_responses"], defaultModel: "other" },
+    ];
+    routerCatalog.models = [
+      { id: "pinned", name: "Pinned", supportsReasoning: false },
+      { id: "other", name: "Other", supportsReasoning: true },
+    ];
+    const props = {
+      harnesses: [codex],
+      profileModelRouter: "router-a",
+      profileModel: "pinned",
+      onChange: vi.fn(),
+    };
+    const { rerender } = render(<SessionHarnessControls {...props} value={EMPTY_OVERRIDE} />);
+    const model = screen.getByTestId("session-model-select");
+    expect(model.textContent).toBe("Pinned");
+    const value = { ...EMPTY_OVERRIDE, modelRouter: "router-a" };
+    rerender(<SessionHarnessControls {...props} value={value} />);
+    expect(model.textContent).toBe("Pinned");
+    rerender(
+      <SessionHarnessControls harnesses={[codex]} value={value} onChange={props.onChange} />,
+    );
+    expect(model.textContent).toBe("Other");
   });
 
   test("picking an option records the override", async () => {
