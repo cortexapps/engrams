@@ -55,7 +55,7 @@ const exchange = {
   scopes: z.array(identifier),
   subjectScope: z.enum(SUBJECT_SCOPES),
 };
-const federated = z.discriminatedUnion("exchange", [
+export const federatedSnapshot = z.discriminatedUnion("exchange", [
   z.strictObject({
     ...exchange,
     exchange: z.literal("client_assertion"),
@@ -81,7 +81,7 @@ const connection = z.strictObject({
   displayName: z.string(),
   config: z.record(z.string(), z.json()),
   genericOidcIssuer: z.boolean().exactOptional(),
-  federated: federated.exactOptional(),
+  federated: federatedSnapshot.exactOptional(),
   mcpBinding: binding.exactOptional(),
   mcpPowers: z.array(identifier).min(1).exactOptional(),
 });

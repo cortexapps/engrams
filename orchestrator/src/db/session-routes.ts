@@ -1,8 +1,10 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
+import type { SelectResultFields } from "drizzle-orm/query-builders/select.types";
+import { z } from "zod";
 
-import { decodeWorkerLaunch } from "../integrations/worker-launch.ts";
+import { decodeWorkerLaunch, federatedSnapshot } from "../integrations/worker-launch.ts";
 import { getDb } from "./client.ts";
-import { taskSession } from "./schema.ts";
+import { task, taskSession } from "./schema.ts";
 import { sessionRouteBinding, type SessionRouteBinding } from "./session-route-binding.ts";
 
 export type { SessionRouteBinding };
@@ -40,30 +42,88 @@ export async function readSessionRoute(
   return row.routeMissing === true ? null : decodeRoute(row.route, row.validRouteVersion);
 }
 
-/** Read the launch and its authority together. Only two SQL nulls identify a legacy row. */
-export async function readWorkerLaunch(taskId: string, sessionId: string, db = getDb()) {
-  const [row] = await db
-    .select({
-      ...routeColumns,
-      launch: sql<unknown>`${taskSession.workerLaunch}`,
-      launchMissing: isNull(taskSession.workerLaunch),
-      validLaunchVersion: sql<boolean | null>`(${taskSession.workerLaunch} -> 'version') = '1'::jsonb`,
-      taskId: taskSession.taskId,
-      sessionId: taskSession.sessionId,
-      profileId: taskSession.profileId,
-      capabilities: sql<unknown>`${taskSession.capabilities}`,
-      integrationGrants: sql<unknown>`${taskSession.integrationGrants}`,
-      integrationConnections: sql<unknown>`${taskSession.integrationConnections}`,
-      integrationPrincipalId: taskSession.integrationPrincipalId,
-      integrationSnapshotHash: taskSession.integrationSnapshotHash,
-    })
-    .from(taskSession)
-    .where(sessionKey(taskId, sessionId));
-  if (!row) throw new Error("Task session was not found");
+type Session = typeof taskSession.$inferSelect;
+
+const workerColumns = {
+  ...routeColumns,
+  launch: sql<unknown>`${taskSession.workerLaunch}`,
+  launchMissing: isNull(taskSession.workerLaunch),
+  validLaunchVersion: sql<boolean | null>`(${taskSession.workerLaunch} -> 'version') = '1'::jsonb`,
+  taskId: taskSession.taskId,
+  sessionId: taskSession.sessionId,
+  profileId: taskSession.profileId,
+  capabilities: sql<unknown>`${taskSession.capabilities}`,
+  integrationGrants: sql<Session["integrationGrants"]>`${taskSession.integrationGrants}`,
+  integrationConnections: sql<Session["integrationConnections"]>`${taskSession.integrationConnections}`,
+  integrationPrincipalId: taskSession.integrationPrincipalId,
+  integrationSnapshotHash: taskSession.integrationSnapshotHash,
+};
+
+// Only two SQL nulls identify a legacy row.
+function decodeWorkerRow(row: SelectResultFields<typeof workerColumns>) {
   const { route, routeMissing, validRouteVersion, launch, launchMissing, validLaunchVersion, ...authority } = row;
   if (routeMissing === true && launchMissing === true) return null;
   if (routeMissing || launchMissing || validLaunchVersion !== true) {
     throw new Error("Saved worker launch is invalid");
   }
   return decodeWorkerLaunch({ ...authority, route: decodeRoute(route, validRouteVersion) }, launch);
+}
+
+/** Read the saved launch and its authority together. */
+export async function readWorkerLaunch(taskId: string, sessionId: string, db = getDb()) {
+  const [row] = await db.select(workerColumns).from(taskSession).where(sessionKey(taskId, sessionId));
+  if (!row) throw new Error("Task session was not found");
+  return decodeWorkerRow(row);
+}
+
+// Validate the fields the broker uses. Hash the original snapshot to include
+// optional fields that the broker does not read.
+const legacyBrokerSnapshot = z.object({
+  integrationGrants: z.array(z.object({
+    connectionId: z.string().min(1),
+    operation: z.string().min(1),
+    resourceConstraints: z.array(z.string()),
+  })),
+  integrationConnections: z.array(z.object({
+    id: z.string().min(1),
+    alias: z.string(),
+    provider: z.string().min(1),
+    displayName: z.string(),
+    config: z.record(z.string(), z.unknown()),
+    genericOidcIssuer: z.boolean().exactOptional(),
+    federated: federatedSnapshot.exactOptional(),
+  })).refine((connections) => new Set(connections.map(({ id }) => id)).size === connections.length),
+});
+
+/** A host supplies only the session ID. It must identify exactly one task. */
+export async function readBrokerSession(sessionId: string, db = getDb()) {
+  const rows = await db
+    .select({ worker: workerColumns, owner: task.createdByUserId })
+    .from(taskSession)
+    .innerJoin(task, eq(taskSession.taskId, task.id))
+    .where(eq(taskSession.sessionId, sessionId))
+    .limit(2);
+  if (rows.length !== 1) return null;
+
+  const [{ worker, owner }] = rows;
+  let saved;
+  try {
+    saved = await decodeWorkerRow(worker);
+    if (!saved) legacyBrokerSnapshot.parse(worker);
+  } catch {
+    return null;
+  }
+
+  const authority = saved?.authority ?? worker;
+  const { taskId, profileId, integrationGrants, integrationConnections } = authority;
+
+  return {
+    taskId,
+    userId: saved ? null : owner,
+    principalId: authority.integrationPrincipalId,
+    profileId,
+    integrationGrants,
+    integrationConnections,
+    integrationSnapshotHash: saved?.authority.integrationSnapshotHash,
+  };
 }
