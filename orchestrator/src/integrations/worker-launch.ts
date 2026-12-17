@@ -129,6 +129,20 @@ export function workerLaunchDigest(authority: WorkerAuthority, launch: WorkerLau
   return canonicalHash({ authority, launch });
 }
 
+export function encodeWorkerSession(
+  authority: WorkerAuthority,
+  launch: WorkerLaunch,
+  role: string,
+) {
+  const { route: sessionRoute, ...columns } = authority;
+  return structuredClone({
+    ...columns,
+    role,
+    sessionRoute,
+    workerLaunch: { ...launch, digest: workerLaunchDigest(authority, launch) },
+  } satisfies typeof taskSession.$inferInsert);
+}
+
 function check(valid: boolean): asserts valid {
   if (!valid) throw new Error();
 }

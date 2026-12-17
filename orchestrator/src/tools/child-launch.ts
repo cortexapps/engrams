@@ -1,5 +1,4 @@
-import type { taskSession } from "../db/schema.ts";
-import { workerLaunchDigest } from "../integrations/worker-launch.ts";
+import { encodeWorkerSession } from "../integrations/worker-launch.ts";
 import {
   buildLaunchPolicy,
   compileWorkerChild,
@@ -16,17 +15,14 @@ export async function prepareWorkerChild(
   { taskId, sessionId }: CreatedTask,
 ) {
   const { input, route, launch } = await compileWorkerChild(worker, deps, overrides);
-  const authority = structuredClone({ ...worker.authority, taskId, sessionId, route });
-  const { route: sessionRoute, ...columns } = authority;
-  const session = {
-    ...columns,
-    role: "primary",
-    sessionRoute,
-    workerLaunch: { ...launch, digest: workerLaunchDigest(authority, launch) },
-  } satisfies typeof taskSession.$inferInsert;
+  const session = encodeWorkerSession(
+    { ...worker.authority, taskId, sessionId, route },
+    launch,
+    "primary",
+  );
   const launchPolicy = buildLaunchPolicy(
     {
-      id: authority.profileId,
+      id: session.profileId,
       harness: route.harness,
       includeUserTokens: launch.includeUserTokens,
       envVars: launch.envVars,

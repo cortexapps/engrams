@@ -3,6 +3,7 @@ import type { IntegrationConnectionSnapshot, ProfileIntegrationGrant } from "../
 import { integrationSnapshotHash } from "../integrations/grants.ts";
 import {
   decodeWorkerLaunch,
+  encodeWorkerSession,
   workerLaunchDigest,
   type WorkerAuthority,
   type WorkerLaunch,
@@ -97,6 +98,33 @@ function save(authority: WorkerAuthority, launch: WorkerLaunch) {
   authority.integrationSnapshotHash = integrationSnapshotHash(authority);
   return { ...launch, digest: workerLaunchDigest(authority, launch) };
 }
+
+test("the row contains the exact worker and no aliases", async () => {
+  for (const { authority, launch } of [
+    await worker(),
+    await worker(false),
+    await apiWorker("programmatic"),
+  ]) {
+    authority.integrationSnapshotHash = integrationSnapshotHash(authority);
+    const original = structuredClone({ authority, launch });
+    const digest = workerLaunchDigest(authority, launch);
+    const row = encodeWorkerSession(authority, launch, "reviewer");
+
+    authority.integrationConnections[0].config.changed = true;
+    authority.route.modelId = "other";
+    launch.policy.network.allow_hosts.push("other.example.org");
+    launch.envVars.MODE = "changed";
+    launch.integrationEnv.EXAMPLE = "changed";
+
+    const { role, sessionRoute, workerLaunch, ...columns } = row;
+    expect(role).toBe("reviewer");
+    expect(row).not.toHaveProperty("route");
+    expect(workerLaunch.digest).toBe(digest);
+    expect(
+      await decodeWorkerLaunch({ ...columns, route: sessionRoute }, workerLaunch),
+    ).toStrictEqual(original);
+  }
+});
 
 function reordered(value: unknown) {
   return JSON.parse(JSON.stringify(value, (_, entry) =>
