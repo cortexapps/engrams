@@ -3,12 +3,11 @@ import { and, eq, isNotNull, isNull, ne } from "drizzle-orm";
 import { z } from "zod";
 
 import type { CuratedEvent } from "../control-plane/session-events.ts";
-import { readTitleChoice } from "../db/background-routes.ts";
 import { getDb } from "../db/client.ts";
 import { task as taskTable, taskSession as taskSessionTable } from "../db/schema.ts";
 import { log as rootLog } from "../log.ts";
 import { InvalidBackgroundChoiceError } from "../model-routers/background.ts";
-import { generateTitleForChoice } from "../model-routers/title.ts";
+import { generateTitleForChoice, resolveTitleChoice } from "../model-routers/title.ts";
 import type { SessionConsumer } from "./consumer.ts";
 
 const log = rootLog.child({ component: "title-consumer" });
@@ -125,7 +124,7 @@ export function makeProductionTitleConsumer(db = getDb()): SessionConsumer {
       return row ?? null;
     },
     async generateTitle(sessionId, idx, prompt) {
-      const choice = await readTitleChoice(sessionId, idx, db);
+      const choice = await resolveTitleChoice(sessionId, idx, db);
       return generateTitleForChoice(
         choice,
         {
