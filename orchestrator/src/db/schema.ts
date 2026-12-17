@@ -1087,6 +1087,26 @@ export const consumerCursor = pgTable(
   (t) => [primaryKey({ columns: [t.sessionId, t.consumer] })],
 );
 
+/** Open admission permits a saved skip when title generation is disabled. */
+export const titleRouteRollout = pgTable(
+  "title_route_rollout",
+  {
+    singleton: boolean("singleton").primaryKey(),
+    active: boolean("active").notNull(),
+    admissionOpen: boolean("admission_open").notNull(),
+    minimumReader: integer("minimum_reader").notNull(),
+    enabled: boolean("enabled").notNull(),
+  },
+  (t) => [
+    check("title_route_rollout_singleton", sql`${t.singleton}`),
+    check(
+      "title_route_rollout_state",
+      sql`(${t.active} AND ${t.minimumReader} >= 1) OR
+          (NOT ${t.active} AND NOT ${t.admissionOpen} AND ${t.minimumReader} = 0 AND ${t.enabled})`,
+    ),
+  ],
+);
+
 /** Title choices follow source events independently of cursor progress. */
 export const titleEventRoute = pgTable(
   "title_event_route",

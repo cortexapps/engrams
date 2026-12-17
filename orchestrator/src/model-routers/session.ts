@@ -9,6 +9,7 @@ import type { SessionRouteBinding } from "../db/session-routes.ts";
 import { resolveIntegrationHost } from "../integrations/run-op.ts";
 import { log as rootLog } from "../log.ts";
 import {
+  allowedRouters,
   getModelRouterDefinition,
   isSessionIdentifier,
   selectRouterProtocol,
@@ -42,7 +43,7 @@ export function normalizeSessionSelection(
 // Change the revision when the deployment rules change.
 const sessionPolicy = Object.freeze({
   revision: "session:v1",
-  allowedRouters: Object.freeze(["openrouter"]),
+  allowedRouters,
   allowNativeProviders: true,
 });
 

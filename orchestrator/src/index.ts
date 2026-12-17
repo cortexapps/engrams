@@ -86,6 +86,7 @@ import { assertBlockRegistryComplete } from "./automations/engine/blocks/index.t
 import { makeSweepRuntime } from "./sweep/production.ts";
 import { getDb, getPool } from "./db/client.ts";
 import { readSessionRollout } from "./db/session-route-rollout.ts";
+import { readTitleRollout } from "./db/title-route-rollout.ts";
 import { resolveDraftingSpec, resolveSpecMembership } from "./authz/resolve.ts";
 import { makePapercutStore } from "./db/papercuts.ts";
 import { makeReviewStore } from "./db/reviews.ts";
@@ -166,6 +167,7 @@ import { makeGithubReviewPoster } from "./reviews/github-review.ts";
 import { DEFAULT_TARGET_HYDRATOR_CONFIG, TargetHydrator } from "./reviews/target-hydrator.ts";
 
 await readSessionRollout();
+await readTitleRollout();
 
 const app = new Hono();
 const warnSpecDocument = (message: string) => log.warn({ message }, "spec document warning");
