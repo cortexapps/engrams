@@ -915,6 +915,49 @@
       "idempotency": {
         "kind": "client_id"
       }
+    },
+    {
+      "id": "search_issues",
+      "label": "Search issues",
+      "description": "List the Linear issues that carry a label, optionally in one state type and one team.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "stateType": {
+            "type": "string",
+            "enum": [
+              "triage",
+              "backlog",
+              "unstarted",
+              "started",
+              "completed",
+              "canceled"
+            ]
+          },
+          "teamKey": {
+            "type": "string"
+          },
+          "first": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "label"
+        ]
+      },
+      "execute": {
+        "kind": "graphql",
+        "document": "query EngramsAutomationIssueSearch($label: String!, $stateType: String, $teamKey: String, $first: Int) { issues(first: $first, filter: { labels: { name: { eq: $label } }, state: { type: { eq: $stateType } }, team: { key: { eq: $teamKey } } }) { nodes { id identifier title url createdAt state { name type } } } }"
+      },
+      "output": {
+        "issues": "data.issues.nodes"
+      },
+      "idempotency": {
+        "kind": "none"
+      }
     }
   ]
 }

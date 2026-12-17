@@ -280,6 +280,50 @@ describe("executeIntegrationAction — graphql", () => {
     await expectActionError(call("rate limit exceeded"), { permanent: false });
     await expectActionError(call("issueId must reference an issue"), { permanent: true });
   });
+
+  test("linear.search_issues sends a read-only query and returns the matching issues", async () => {
+    const nodes = [
+      {
+        id: "issue-1",
+        identifier: "ENG-1",
+        title: "Port a change",
+        url: "https://linear.app/i/ENG-1",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        state: { name: "Backlog", type: "backlog" },
+      },
+    ];
+    const f = fakeRunOp([json(200, { data: { issues: { nodes } } })]);
+    const outputs = await executeIntegrationAction(
+      {
+        provider: "linear",
+        actionId: "search_issues",
+        params: { label: "needs-port", stateType: "backlog", first: "10" },
+      },
+      CTX,
+      deps(f.runOp),
+    );
+    const body = JSON.parse(f.calls[0]!.req.body as string) as {
+      query: string;
+      variables: Record<string, unknown>;
+    };
+    expect(body.query.startsWith("query ")).toBe(true);
+    // A read has no idempotency key: only the caller's params are variables.
+    expect(body.variables).toEqual({ label: "needs-port", stateType: "backlog", first: 10 });
+    expect(outputs).toEqual({ issues: nodes });
+  });
+
+  test("linear.search_issues rejects a state type Linear does not have", async () => {
+    const f = fakeRunOp([]);
+    await expectActionError(
+      executeIntegrationAction(
+        { provider: "linear", actionId: "search_issues", params: { label: "x", stateType: "open" } },
+        CTX,
+        deps(f.runOp),
+      ),
+      { permanent: true, message: /expected one of/ },
+    );
+    expect(f.calls).toHaveLength(0);
+  });
 });
 
 describe("executeIntegrationAction — builtins", () => {

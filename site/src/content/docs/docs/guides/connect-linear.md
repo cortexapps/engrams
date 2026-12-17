@@ -36,7 +36,8 @@ a minute old.
 Sessions on a profile that grants Linear powers can query and mutate issues through the
 organization's connection; the token is brokered at the egress proxy and never seen by the
 agent. Automations can trigger on `issue.create`, `issue.update`, and `comment.create`,
-scoped by team key, and can create issues and comments as actions.
+scoped by team key. As actions, they can search issues by label, and create issues and
+comments.
 
 ## Personal Linear credentials
 
