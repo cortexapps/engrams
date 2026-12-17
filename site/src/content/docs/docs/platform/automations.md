@@ -100,8 +100,8 @@ output and exit status. Write files places rendered files into the sandbox's fil
 
 **Integrations.** Integration action calls an action on a connected integration with the
 organization's credential: post or update a Slack message, join a channel, post a pull
-request review, create or update an issue comment, set a commit status, create a Linear
-issue or comment. The credential is resolved on the server and the block never sees it.
+request review, create or update an issue comment, set a commit status, search Linear
+issues by label, create a Linear issue or comment. The credential is resolved on the server and the block never sees it.
 
 **Decisions.** Decide asks a decision model typed questions about a state, in one call:
 pick one of a list of options, rate on ordered levels, or yes or no. Each answer has a
