@@ -9,7 +9,7 @@ import {
 import type { getDb } from "../db/client.ts";
 import { readLegacyTitleBinding } from "../db/legacy-title-binding.ts";
 import { makeRouterInventoryStore } from "../db/router-inventory.ts";
-import { readTitleRollout } from "../db/title-route-rollout.ts";
+import { readTitleRollout } from "../db/route-rollout.ts";
 import { backgroundIdentifier, OPENROUTER_TITLE_MODEL, type TitleChoice } from "./background.ts";
 import {
   allowedRouters,
@@ -49,24 +49,54 @@ async function discovered(db: Database, key: BackgroundGrantKey, adapter: TextAd
   );
 }
 
-async function eligible(
-  db: Database,
-  key: BackgroundGrantKey,
-  adapter: TextAdapter,
-  choice: TitleRoute | null,
-  revision: number | undefined,
-) {
-  if (choice) {
-    if (revision === undefined) return false;
-    if (choice.policyRevision === titlePolicyRevision("inventory", revision)) {
-      return discovered(db, key, adapter);
-    }
-    if (choice.policyRevision !== titlePolicyRevision("original", revision)) return false;
+async function titleTarget(db: Database, choice: TitleRoute | null) {
+  const routerId = choice?.routerId ?? "openrouter";
+  const modelId = choice?.modelId ?? OPENROUTER_TITLE_MODEL;
+  const router = getModelRouterDefinition(routerId);
+  if (
+    !router?.text ||
+    router.id !== routerId ||
+    !allowedRouters.includes(routerId) ||
+    !router.operations.includes("generate_text")
+  ) {
+    return null;
   }
-  if (!adapter.supportsOriginalTitle?.(key.modelId)) return false;
-  const binding = await readLegacyTitleBinding(db);
-  if (!binding) return choice === null;
-  return revision !== undefined && isDeepStrictEqual(binding, { singleton: true, ...key });
+  const adapter = await router.text();
+  const configurationRevision = await adapter.configurationRevision(db);
+  if (
+    choice &&
+    (choice.protocol !== adapter.protocol ||
+      choice.apiOperation !== adapter.apiOperation ||
+      choice.adapterVersion !== adapter.adapterVersion ||
+      choice.configurationRevision !== configurationRevision)
+  ) {
+    return null;
+  }
+  const key = { purpose: "title", routerId, modelId, configurationRevision } satisfies BackgroundGrantKey;
+  const grants = makeBackgroundModelGrantStore(db);
+  const grant = await grants.read(key);
+  if (grant && grant.state !== "granted") return null;
+
+  async function eligible(route: TitleRoute | null) {
+    if (route) {
+      if (!grant) return false;
+      if (route.policyRevision === titlePolicyRevision("inventory", grant.revision)) {
+        return discovered(db, key, adapter);
+      }
+      if (route.policyRevision !== titlePolicyRevision("original", grant.revision)) return false;
+    }
+    if (!adapter.supportsOriginalTitle?.(modelId)) return false;
+    const binding = await readLegacyTitleBinding(db);
+    if (!binding) return route === null;
+    return !!grant && isDeepStrictEqual(binding, { singleton: true, ...key });
+  }
+
+  // Controls and grants can change while the client resolves.
+  const canSend = async () =>
+    (await eligible(choice)) &&
+    (await dispatchAllowed(db, choice)) &&
+    isDeepStrictEqual(await grants.read(key), grant);
+  return { router, adapter, key, grant, eligible, canSend };
 }
 
 async function dispatchAllowed(db: Database, choice: TitleRoute | null) {
@@ -82,44 +112,15 @@ export async function generateTitleForChoice(
   if (choice?.kind === "skip") return null;
   try {
     if (!(await dispatchAllowed(db, choice))) return null;
-    const routerId = choice?.routerId ?? "openrouter";
-    const modelId = choice?.modelId ?? OPENROUTER_TITLE_MODEL;
-    const router = getModelRouterDefinition(routerId);
-    if (
-      !router?.text ||
-      router.id !== routerId ||
-      !allowedRouters.includes(routerId) ||
-      !router.operations.includes("generate_text")
-    ) {
-      return null;
-    }
-    const adapter = await router.text();
-    const configurationRevision = await adapter.configurationRevision(db);
-    if (
-      choice &&
-      (choice.protocol !== adapter.protocol ||
-        choice.apiOperation !== adapter.apiOperation ||
-        choice.adapterVersion !== adapter.adapterVersion ||
-        choice.configurationRevision !== configurationRevision)
-    ) {
-      return null;
-    }
-    const key: BackgroundGrantKey = { purpose: "title", routerId, modelId, configurationRevision };
-    const grants = makeBackgroundModelGrantStore(db);
-    const grant = await grants.read(key);
-    if (grant && grant.state !== "granted") return null;
-    const checkTarget = () => eligible(db, key, adapter, choice, grant?.revision);
-    if (!(await checkTarget()) || !(await router.checkReadiness(orgSecret))) return null;
-    // Controls and grants can change while the client resolves.
-    const canSend = async () =>
-      (await checkTarget()) &&
-      (await dispatchAllowed(db, choice)) &&
-      isDeepStrictEqual(await grants.read(key), grant);
+    const target = await titleTarget(db, choice);
+    if (!target) return null;
+    const { router, adapter, key, eligible, canSend } = target;
+    if (!(await eligible(choice)) || !(await router.checkReadiness(orgSecret))) return null;
     const result = await adapter.generate({
       ...input,
       db,
-      modelId,
-      configurationRevision,
+      modelId: key.modelId,
+      configurationRevision: key.configurationRevision,
       canSend,
     });
     if (result.ok) return result.object.title;

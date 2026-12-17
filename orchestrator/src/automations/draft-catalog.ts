@@ -27,7 +27,6 @@ import { getBlock, listBlockTypes } from "./engine/blocks/registry.ts";
 import { registerEngineBlocks } from "./engine/blocks/index.ts";
 import { loadEventSample } from "../connectors/samples.ts";
 import { loadRegistry, type CustomConnectorSource } from "../connectors/registry.ts";
-import type { RouterOperation } from "../model-routers/registry.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
 import type { IntegrationEventStore } from "../db/integration-events.ts";
 
@@ -52,7 +51,7 @@ const CONDITIONS_NOTE =
   'path is a scope path ("event.raw.pull_request.user.type", "steps.facts.value.ok"); op is one of equals, not_equals, contains, matches, in, is_empty, gt, lt, is_true, is_false. ' +
   'Example: {"mode":"all","conditions":[{"path":"event.raw.pull_request.user.type","op":"not_equals","value":"Bot"}]}.';
 
-export function draftBlockCatalog(operations: ReadonlySet<RouterOperation> = new Set()): Record<string, unknown> {
+export function draftBlockCatalog(decisionsAvailable = false): Record<string, unknown> {
   registerEngineBlocks();
   const blocks = listBlockTypes()
     .filter((type) => {
@@ -60,7 +59,7 @@ export function draftBlockCatalog(operations: ReadonlySet<RouterOperation> = new
       // its close step comes from a way in's `close` role.
       if (type === AGENT_BLOCK_TYPE || type === AGENT_CLOSE_BLOCK_TYPE) return false;
       const operation = getBlock(type)!.requiresOperation;
-      return operation === undefined || operations.has(operation);
+      return operation === undefined || (operation === "decide" && decisionsAvailable);
     })
     .map((type) => {
       const executor = getBlock(type)!;

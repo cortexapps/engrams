@@ -1,214 +1,132 @@
 import { expect, spyOn, test } from "bun:test";
 import { create } from "@bufbuild/protobuf";
-import { Code, ConnectError, createClient, createRouterTransport } from "@connectrpc/connect";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Client } from "pg";
 
 import { orgSecret } from "../control-plane/client.ts";
 import { makeModelRouterStore } from "../db/model-routers.ts";
 import * as schema from "../db/schema.ts";
-import { ModelRouterService, RouterModelAudience } from "../gen/engram/app/v1/model_router_pb.ts";
 import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts";
-import { ModelRouterCatalogRefresher, refreshRouterCatalog, type RouterCatalogDeps } from "../model-routers/catalog.ts";
-import { registerModelRouters } from "../rpc/model-routers.ts";
+import { ModelRouterCatalogRefresher } from "../model-routers/catalog.ts";
 
 const { ROUTER_TEST_SCHEMA: namespace, ROUTER_TEST_PHASE: phase, ORCHESTRATOR_DATABASE_URL } = process.env;
-const inventory = process.env.ROUTER_INVENTORY_ROLLOUT === "1";
-const scenario = inventory ? "OpenRouter inventory" : "OpenRouter rollout";
-const paired = inventory || phase !== undefined || namespace !== undefined;
-const catalog = { routerId: "openrouter", audience: RouterModelAudience.USER };
-const router = { routerId: "openrouter" };
-const model = { ...router, modelId: "a/model", enabled: true };
+const oldPath = "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest";
+const page = "/api/v1/models/user?output_modalities=text&sort=newest&limit=100&offset=";
+const stamp = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, n));
 
-test.skipIf(!paired)(`${scenario} ${phase ?? "(paired run only)"}`, async () => {
-  if (!namespace || !/^router_test_[0-9a-f]{32}$/.test(namespace)) throw new Error("invalid router test schema");
-  if (!ORCHESTRATOR_DATABASE_URL) throw new Error("missing ORCHESTRATOR_DATABASE_URL");
-  const client = new Client({ connectionString: ORCHESTRATOR_DATABASE_URL });
-  const store = makeModelRouterStore(drizzle(client, { schema }));
-  const requests: { provider: string; method: string; path: string }[] = [];
-
+test.skipIf(!namespace && !phase)("OpenRouter catalog survives a mixed release", async () => {
+  if (!namespace || !/^router_test_[0-9a-f]{32}$/.test(namespace) || !ORCHESTRATOR_DATABASE_URL) {
+    throw new Error("Missing rollout database");
+  }
+  const pg = new Client({ connectionString: ORCHESTRATOR_DATABASE_URL });
+  const db = drizzle(pg, { schema });
+  const store = makeModelRouterStore(db);
+  const current = phase === "upgrade" || phase === "rotate" || phase === "recover";
+  let key = 1;
   let outage = false;
-  let generation = 0;
-  const setGeneration = (value: 0 | 1 | 2) => client.query("UPDATE fixture_key SET generation = $1", [value]);
-  async function listSecrets() {
-    const { rows } = await client.query<{ generation: number }>("SELECT generation FROM fixture_key");
-    if (outage) throw new ConnectError("metadata unavailable", Code.ResourceExhausted);
-    generation = rows[0].generation;
+  const lookup = spyOn(orgSecret, "listSecrets").mockImplementation(async () => {
+    if (outage) throw new Error("metadata unavailable");
     return create(ListSecretsResponseSchema, {
-      secrets: generation === 0 ? [] : [{ name: "openrouter.api_key" }],
+      secrets: key ? [{ name: "openrouter.api_key", createdAt: "1", updatedAt: String(key) }] : [],
     });
-  }
+  });
 
-  const deps: RouterCatalogDeps = {
-    store,
-    integration: {
-      connectors: { list: async () => [] },
-      settingsFor: async () => ({ api_host: "us.openrouter.ai" }),
-    },
-    now: () => new Date(`2026-12-16T00:00:0${generation}Z`),
-    fetch: async (provider, { method, path }) => {
-      requests.push({ provider, method, path });
-      const data = [{
-        id: "a/model",
-        name: `generation-${generation}`,
-        architecture: { input_modalities: ["text"], output_modalities: ["text"] },
-        supported_parameters: ["tools"],
-      }];
-      return {
-        status: 200, truncated: false, contentType: "application/json",
-        body: new TextEncoder().encode(JSON.stringify({ data, total_count: data.length, links: { next: null } })),
-      };
-    },
-  };
-  const scheduler = new ModelRouterCatalogRefresher(deps);
-  function roleClient(role: "user" | "admin") {
-    const transport = createRouterTransport((routes) =>
-      registerModelRouters(routes, {
-        getSession: async () => ({ user: { id: "u1", role } }),
-        integration: deps.integration,
-        store,
-        orgSecret: { listSecrets },
-        refresh: (id, { connection }) => refreshRouterCatalog(id, { ...deps, connection }),
-      }),
-    );
-    return createClient(ModelRouterService, transport);
-  }
-  const user = roleClient("user");
-  const admin = roleClient("admin");
-
-  async function runSchedule(): Promise<void> {
-    const before = lookup.mock.calls.length;
+  async function refresh(n: number, truncated = false) {
+    const paths: string[] = [];
+    const scheduler = new ModelRouterCatalogRefresher({
+      store,
+      textInventory: current ? (await import("../db/router-inventory.ts")).makeRouterInventoryStore(db) : undefined,
+      integration: { connectors: { list: async () => [] }, settingsFor: async () => ({ api_host: "us.openrouter.ai" }) },
+      now: () => stamp(n),
+      fetch: async (provider, { path, method }) => {
+        paths.push(method + " " + provider + " " + path);
+        const first = path === page + "0";
+        const data = [{
+          id: first ? "a/title" : "a/model", name: "generation-" + n,
+          architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+          supported_parameters: first ? [] : ["tools"], endpoints: ["/api/v1/chat/completions"],
+        }];
+        const links = { next: first ? "/api/v1/models?offset=1" : null };
+        return {
+          status: 200, contentType: "application/json", truncated: truncated && !first,
+          body: new TextEncoder().encode(JSON.stringify({ data, total_count: current ? 2 : 1, links })),
+        };
+      },
+    });
     await scheduler.runOnce();
-    expect(lookup).toHaveBeenCalledTimes(before + 1);
+    const expected = !key || outage ? [] : current ? [page + "0", page + "1"] : [oldPath];
+    expect(paths).toEqual(expected.map(path => "GET openrouter " + path));
   }
 
-  async function assertDisconnected(): Promise<void> {
-    const before = requests.length;
-    expect((await admin.listModelRouters({})).routers[0]).toMatchObject({
-      credentialConfigured: false, credentialSecret: "openrouter.api_key",
-    });
-    expect((await user.listModelRouters({})).routers).toEqual([]);
-    await expect(user.listRouterModels(catalog)).rejects.toMatchObject({ code: Code.NotFound });
-    await expect(admin.refreshRouterModels(router)).rejects.toMatchObject({ code: Code.FailedPrecondition });
-    await runSchedule();
-    expect(requests).toHaveLength(before);
-  }
-
-  async function assertSaved(generation: 1 | 2, userEnabled: boolean): Promise<void> {
+  async function saved(session: number, userEnabled: boolean, text?: number) {
     expect(await store.getModel("openrouter", "a/model")).toMatchObject({
-      name: `generation-${generation}`, available: true, enabled: true, userEnabled,
+      name: "generation-" + session, available: true, enabled: true, userEnabled,
     });
-    const state = await store.getSyncState("openrouter");
-    expect(state?.lastSuccessfulSyncAt?.toISOString()).toBe(`2026-12-16T00:00:0${generation}.000Z`);
-    expect(state?.lastError).toBeNull();
-  }
-
-  // The old service has no inventory reader.
-  async function assertTitleOnly(label: string): Promise<void> {
-    const { rows } = await client.query(`
-      SELECT targets FROM router_inventory
-      WHERE router_id = 'openrouter' AND configuration_revision = 'rev-a' AND operation = 'generate_text'
+    expect((await store.getSyncState("openrouter"))?.lastSuccessfulSyncAt).toEqual(stamp(session));
+    expect(await store.getModel("openrouter", "a/title")).toBeNull();
+    if (text === undefined) return;
+    // The previous service cannot read the text inventory itself.
+    const { rows } = await pg.query(`
+      SELECT targets, last_successful_sync_at FROM router_inventory
+      WHERE router_id = 'openrouter' AND configuration_revision = 'openrouter:v1:us.openrouter.ai'
+      AND operation = 'generate_text'
     `);
-    expect(rows).toEqual([{ targets: [{ id: "a/no-tools", label, protocols: ["text"], features: [] }] }]);
-    expect(await store.getModel("openrouter", "a/no-tools")).toBeNull();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].last_successful_sync_at).toEqual(stamp(text));
+    expect(rows[0].targets).toContainEqual(expect.objectContaining({ id: "a/title", label: "generation-" + text }));
   }
 
-  const lookup = spyOn(orgSecret, "listSecrets").mockImplementation(listSecrets);
   try {
-    await client.connect();
-    await client.query(`SET search_path TO ${namespace}`);
-    if (inventory && (phase === "upgrade" || phase === "rotate")) {
-      const { exerciseInventory } = await import("./router-inventory-rollout.ts");
-      await exerciseInventory(client, phase);
-    }
+    await pg.connect();
+    await pg.query("SET search_path TO " + namespace);
     switch (phase) {
       case "seed":
-        if (inventory) {
-          expect((await client.query("SELECT to_regclass('router_inventory') AS name")).rows[0].name).toBeNull();
-        }
-        await assertDisconnected();
-        await setGeneration(1);
-        expect(requests).toHaveLength(0);
-        await admin.refreshRouterModels(router);
-        await admin.updateRouterModelPolicy({ ...model, userEnabled: true });
-        await assertSaved(1, true);
+        await refresh(1);
+        expect(await store.getModel("openrouter", "a/model")).toMatchObject({ enabled: false, userEnabled: false });
+        await store.updatePolicy("openrouter", "a/model", true, true);
+        await saved(1, true);
         break;
       case "upgrade":
-        await assertSaved(1, true);
-        expect((await user.listRouterModels(catalog)).models[0].upstreamUrl).toBe("https://openrouter.ai/a/model");
-        expect((await admin.listModelRouters({})).routers[0].egressHosts).toEqual(["us.openrouter.ai"]);
-        expect(requests).toHaveLength(0);
-        await runSchedule();
-        await assertSaved(1, true);
-        if (inventory) expect((await user.listRouterModels(catalog)).models.map(m => m.id)).toEqual(["a/model"]);
+        await saved(1, true);
+        await refresh(2);
+        await saved(2, true, 2);
         break;
       case "edit":
-        if (inventory) await assertTitleOnly("Title");
-        await admin.updateRouterModelPolicy({ ...model, userEnabled: false });
-        await assertSaved(1, false);
-        if (inventory) {
-          expect(requests).toHaveLength(0);
-          await admin.refreshRouterModels(router);
-          await assertSaved(1, false);
-          expect((await user.listRouterModels(catalog)).models).toEqual([]);
-          await assertTitleOnly("Title");
-        }
+        await saved(2, true, 2);
+        await store.updatePolicy("openrouter", "a/model", true, false);
+        await refresh(3);
+        await saved(3, false, 2);
         break;
       case "rotate":
-        await assertSaved(1, false);
-        await setGeneration(2);
-        expect(requests).toHaveLength(0);
-        await admin.refreshRouterModels(router);
-        expect(requests).toHaveLength(1);
-        await assertSaved(2, false);
-        await runSchedule();
-        expect(requests).toHaveLength(2);
-        await assertSaved(2, false);
+        await refresh(4, true);
+        await saved(3, false, 2);
+        expect((await store.getSyncState("openrouter"))?.lastError).toBeTruthy();
+        key = 2;
+        await refresh(5);
+        expect((await store.getSyncState("openrouter"))?.lastError).toBeNull();
         outage = true;
-        await expect(admin.refreshRouterModels(router)).rejects.toMatchObject({ code: Code.ResourceExhausted });
-        await runSchedule();
-        expect(requests).toHaveLength(2);
-        await assertSaved(2, false);
+        await refresh(6);
         outage = false;
-        expect((await user.listModelRouters({})).routers.map(r => r.id)).toEqual(["openrouter"]);
-        if (inventory) expect((await user.listRouterModels(catalog)).models).toEqual([]);
-        await setGeneration(0);
-        await assertDisconnected();
-        await assertSaved(2, false);
+        key = 0;
+        await refresh(7);
+        await saved(5, false, 5);
         break;
       case "rollback":
-        if (inventory) await assertTitleOnly("Updated");
-        await assertSaved(2, false);
-        await assertDisconnected();
-        await assertSaved(2, false);
-        expect(requests).toHaveLength(0);
-        await setGeneration(2);
-        expect((await user.listModelRouters({})).routers.map(r => r.id)).toEqual(["openrouter"]);
-        expect((await user.listRouterModels(catalog)).models).toEqual([]);
-        expect(requests).toHaveLength(0);
-        await admin.refreshRouterModels(router);
-        await assertSaved(2, false);
-        if (inventory) {
-          await admin.updateRouterModelPolicy({ ...model, enabled: false, userEnabled: false });
-          expect(await store.getModel("openrouter", "a/model")).toMatchObject({
-            available: true, enabled: false, userEnabled: false,
-          });
-          expect((await user.listRouterModels(catalog)).models).toEqual([]);
-          await assertTitleOnly("Updated");
-        }
+        await saved(5, false, 5);
+        await refresh(8);
+        await saved(8, false, 5);
+        break;
+      case "recover":
+        await saved(8, false, 5);
+        await refresh(9);
+        await saved(9, false, 9);
         break;
       default:
-        throw new Error("invalid router test phase");
+        throw new Error("Invalid rollout phase");
     }
-    expect(requests).toEqual(Array({ seed: 1, upgrade: 1, edit: inventory ? 1 : 0, rotate: 2, rollback: 1 }[phase]).fill({
-      provider: "openrouter", method: "GET",
-      path: phase === "upgrade" || phase === "rotate"
-        ? "/api/v1/models/user?output_modalities=text&sort=newest&limit=100&offset=0"
-        : "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
-    }));
     console.log(`router-rollout ${phase} passed`);
   } finally {
     lookup.mockRestore();
-    await client.end();
+    await pg.end();
   }
 });

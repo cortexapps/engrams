@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 
 import { loadRegistry, parseConnector } from "../connectors/registry.ts";
 import { oauthCredential } from "../control-plane/client.ts";
-import { checkDb, getDb } from "../db/client.ts";
+import { getDb } from "../db/client.ts";
 import { makeBindingStore } from "../db/integration-bindings.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import { integrationBinding, user, type ProfileIntegrationGrant } from "../db/schema.ts";
@@ -61,12 +61,11 @@ type Selection = ProfileIntegrationGrant & { provider: string; visible?: boolean
 
 async function compile(
   selections: Selection[],
-  principal: string | null,
+  actor: { member: string } | { automation: string | null },
   definition = docs,
-  human = false,
 ) {
   const connectors = { list: async () => [{ provider: definition.provider, config: definition }] };
-  const member = human ? principal : null;
+  const member = "member" in actor ? actor.member : null;
   const { policy, mcp, bindings } = await sessionFor(
     selections,
     await loadRegistry(connectors),
@@ -78,7 +77,7 @@ async function compile(
     taskId: "task",
     sessionId: "later",
     profileId: "profile",
-    integrationPrincipalId: principal,
+    integrationPrincipalId: "member" in actor ? actor.member : actor.automation,
     route: {
       version: 1,
       kind: "native",
@@ -102,12 +101,12 @@ async function compile(
   };
   const launch: WorkerLaunch = {
     version: 1,
-    audience: human ? "human" : "programmatic",
+    audience: member ? "human" : "programmatic",
     execution: member && bindings.size ? "interactive" : "unattended",
     profileNetwork: network,
     imageUri: "image:1",
     effort: null,
-    includeUserTokens: human,
+    includeUserTokens: member !== null,
     envVars: { MODE: "build" },
     skills: ["base", "search"],
     integrationEnv: {},
@@ -139,7 +138,7 @@ async function denied(worker: Worker, deps: LaunchSources) {
 
 test("a later worker can restore a smaller projection after a profile edit", async () => {
   const profile = [catalog, { ...issues, visible: false }];
-  const { worker, deps } = await compile(profile, null);
+  const { worker, deps } = await compile(profile, { automation: null });
   profile.push({ ...catalog, operation: "write" });
   const original = structuredClone(worker);
   const { authority, launch } = original;
@@ -188,7 +187,7 @@ test("a later worker can restore a smaller projection after a profile edit", asy
 });
 
 test("a named programmatic worker with no powers keeps empty lists", async () => {
-  const { worker, deps } = await compile([], "automation");
+  const { worker, deps } = await compile([], { automation: "automation" });
   expect(await restoreWorkerIntegrations(worker, deps)).toMatchObject({
     integrationEnv: {},
     capabilities: [],
@@ -201,7 +200,7 @@ test("a named programmatic worker with no powers keeps empty lists", async () =>
 });
 
 test("all personal API sources require the recorded human and one current listing", async () => {
-  const { worker, deps } = await compile([issues], "member", docs, true);
+  const { worker, deps } = await compile([issues], { member: "member" });
   const { policy } = worker.launch;
   const inject = policy.injects[0];
   expect(inject.mint_source).toHaveProperty("oauth_user");
@@ -241,10 +240,8 @@ test("all personal API sources require the recorded human and one current listin
   }
 });
 
-const live = process.env.ORCHESTRATOR_DATABASE_URL && (await checkDb());
-
 for (const personal of [true, false]) {
-  test.skipIf(!live)(
+  test.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)(
     `deny the old account when its authority changes (${personal ? "hidden" : "shared"})`,
     async () => {
       const db = getDb();
@@ -301,9 +298,8 @@ for (const personal of [true, false]) {
               credentialScope: personal ? "user" : "org",
             },
           ],
-          personal ? id : null,
+          personal ? { member: id } : { automation: null },
           definition,
-          personal,
         );
         deps.connections = connections;
         const restore = () => restoreWorkerIntegrations(worker, deps);
@@ -335,14 +331,15 @@ for (const personal of [true, false]) {
         await denied(await decode(changed), deps);
         const moved = structuredClone(worker);
         const server = moved.launch.mcpServers[0];
-        if (server?.transport === "http") {
+        if (!personal) {
+          if (server?.transport !== "http") throw new Error("Missing HTTP server");
           server.url = "https://docs.example.test/other";
           await denied(await decode(moved), deps);
         }
-        list.mockResolvedValueOnce(status(3n, "revoked"));
-        await reject();
-        list.mockResolvedValueOnce(status(3n, "connected", "other"));
-        await reject();
+        for (const outcome of [status(3n, "revoked"), status(3n, "connected", "other")]) {
+          list.mockResolvedValueOnce(outcome);
+          await reject();
+        }
         list.mockRejectedValueOnce(new Error("marker"));
         await reject();
 

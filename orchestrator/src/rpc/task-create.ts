@@ -50,9 +50,8 @@ import {
   makeIntegrationConnectionStore,
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
-import { integrationSnapshotHash, withConnectionMemo } from "../integrations/grants.ts";
-import { decodeWorkerLaunch, encodeWorkerSession } from "../integrations/worker-launch.ts";
-import { FRESH_WORKER_READER_LEVEL, readSessionRollout } from "../db/session-route-rollout.ts";
+import { integrationSnapshotHash } from "../integrations/grants.ts";
+import { FRESH_WORKER_READER_LEVEL, readSessionRollout } from "../db/route-rollout.ts";
 import type { SessionRouteBinding } from "../db/session-routes.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 import type { SecretNameClient } from "../model-routers/registry.ts";
@@ -267,96 +266,6 @@ export async function compileSessionCreateInput(
   opts: SessionCompileOpts = {},
 ): Promise<SessionCreateInput> {
   return (await compileSession({ profile, opts }, deps)).input;
-}
-
-/** Prepare a fresh worker from the profile after the caller applies its limits. */
-export async function prepareProfileWorker(
-  profile: ProfileRow,
-  deps: SessionCompileDeps,
-  opts: Omit<SessionCompileOpts, "snapshot" | "expectedRoute">,
-  {
-    taskId,
-    sessionId,
-    role,
-    integrationPrincipalId,
-  }: CreatedTask & {
-    role: string;
-    integrationPrincipalId: string | null;
-  },
-) {
-  if ("snapshot" in opts || "expectedRoute" in opts) throw savedRouteUnavailable();
-  const audience = opts.programmatic ? "programmatic" : "human";
-  if (
-    audience === "human" &&
-    (deps.oauthSubject?.kind !== OauthSubjectKind.USER ||
-      deps.oauthSubject.id !== integrationPrincipalId)
-  ) {
-    throw new Error("The worker principal must match the user who starts the session.");
-  }
-
-  // The route and grants must use the same connector definitions and connection settings.
-  let definitions: ReturnType<CustomConnectorSource["list"]> | undefined;
-  const connectors = { list: () => (definitions ??= deps.connectors.list()) };
-  const connections = withConnectionMemo(deps.connections);
-  const compiled = await compileSession({ profile, opts }, { ...deps, connectors, connections });
-  const { input, route, integrations, auth, activeLogin, imageUri, effort, selectedSkills } =
-    compiled;
-  if (effort !== null && !compiled.effortOption) {
-    throw new ConnectError(
-      "The selected effort is not available for this session.",
-      Code.InvalidArgument,
-    );
-  }
-  if (!("mcpServers" in integrations)) throw savedRouteUnavailable();
-  const { capabilities, integrationGrants, integrationConnections } = integrations;
-  const snapshot = { profileId: profile.id, integrationGrants, integrationConnections };
-  const authority = {
-    ...snapshot,
-    taskId,
-    sessionId,
-    integrationPrincipalId,
-    integrationSnapshotHash: integrationSnapshotHash(snapshot),
-    capabilities,
-    route,
-  };
-  const session = encodeWorkerSession(
-    authority,
-    {
-      version: 1,
-      audience,
-      execution: integrations.execution,
-      profileNetwork: profile.network,
-      imageUri,
-      effort,
-      includeUserTokens: profile.includeUserTokens,
-      envVars: workerEnvironment(profile.envVars, auth),
-      skills: selectedSkills,
-      integrationEnv: workerEnvironment(integrations.integrationEnv, auth),
-      surfacedCapabilities: integrations.surfacedCapabilities,
-      mcpServers: integrations.mcpServers,
-      policy: integrations.policy,
-    },
-    role,
-  );
-  const worker = await decodeWorkerLaunch(authority, session.workerLaunch);
-  checkWorkerSecrets(worker, auth, activeLogin);
-  return {
-    input: { ...input, requestedSessionId: sessionId },
-    session,
-    launchPolicy: structuredClone(buildLaunchPolicy(profile, input)),
-  };
-}
-
-function workerEnvironment(env: Record<string, string>, auth: HarnessDescriptorView["auth"]) {
-  return Object.fromEntries(
-    Object.entries(env).filter(
-      ([name]) =>
-        !workerFields.has(name) &&
-        !isRouterEnv(name) &&
-        name !== auth?.userEnv &&
-        name !== auth?.orgEnv,
-    ),
-  );
 }
 
 /** Compile from the calling worker. The saved launch excludes the new login grant. */
@@ -630,17 +539,7 @@ async function compileSession(source: SessionSource, deps: SessionCompileDeps) {
       ? { integrationEnv: withoutRouterEnv(integrationEnv) }
       : {}),
   };
-  return {
-    input,
-    route: binding,
-    integrations,
-    auth: descriptor.auth,
-    activeLogin,
-    imageUri,
-    effort: effortId ?? null,
-    effortOption,
-    selectedSkills,
-  };
+  return { input, route: binding, effort: effortId ?? null };
 }
 
 // ---------------------------------------------------------------------------

@@ -47,31 +47,15 @@ export class InvalidBackgroundChoiceError extends Error {
   }
 }
 
+// Inputs are PostgreSQL JSONB or a choice built by the title resolver.
 function decodeChoice<T>(schema: z.ZodType<T>, value: unknown): T {
-  try {
-    if (value === null || typeof value !== "object") throw new Error();
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== null && prototype !== Object.prototype) throw new Error();
-
-    // Read only own JSON fields. Accessors can run caller code.
-    const record: Record<string, unknown> = Object.create(null);
-    for (const key of Reflect.ownKeys(value)) {
-      const field = Object.getOwnPropertyDescriptor(value, key);
-      if (
-        typeof key !== "string" ||
-        key === "__proto__" ||
-        !field?.enumerable ||
-        !("value" in field)
-      ) {
-        throw new Error();
-      }
-      record[key] = field.value;
-    }
-    return schema.parse(record);
-  } catch {
-    // Both reflection and schema errors can contain the saved value.
+  // Zod ignores this key when it copies fields into the parsed object.
+  if (value && typeof value === "object" && Object.hasOwn(value, "__proto__")) {
     throw new InvalidBackgroundChoiceError();
   }
+  const result = schema.safeParse(value);
+  if (!result.success) throw new InvalidBackgroundChoiceError();
+  return result.data;
 }
 
 export function decodeTitleChoice(value: unknown): TitleChoice {

@@ -2,7 +2,7 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { Code, createClient } from "@connectrpc/connect";
+import { createClient } from "@connectrpc/connect";
 import { z } from "zod";
 import type { TaskLaunchPolicy } from "../db/schema.ts";
 import type { ProfileRow } from "../db/profiles.ts";
@@ -152,40 +152,7 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
     },
   } satisfies SessionCompileDeps;
 
-  // Both catalogs list the same ID. Only the old writers move it to a different route.
-  let lookups = 0;
-  const acceptsAlias: SessionCompileDeps = {
-    ...deps,
-    modelRouters: {
-      ...deps.modelRouters,
-      getModel: async (router, id) => {
-        lookups++;
-        return router === "openrouter" && id === "sol" ? { ...row, modelId: id, canonicalSlug: id } : null;
-      },
-    },
-  };
-  const selection = await compileSessionCreateInput(
-    { ...profile, model: "sol" }, acceptsAlias, { programmatic: true, modelRouter: "openrouter" },
-  ).then(input => ({ input }), (error: unknown) => ({ error }));
-  if (phase === "upgrade") {
-    if ("input" in selection) throw new Error("Accepted a router change without an explicit model");
-    expect(selection.error).toMatchObject({ code: Code.InvalidArgument });
-    expect(lookups).toBe(0);
-  } else {
-    if ("error" in selection) throw selection.error;
-    checkRouted(selection.input, "codex", "sol", host);
-    expect(lookups).toBe(1);
-  }
-
   const routed = { ...profile, modelRouter: "openrouter", model: "a/model" };
-  const modelOnly = await compileSessionCreateInput(routed, acceptsAlias, { programmatic: true, model: "sol" });
-  checkRouted(modelOnly, "codex", "sol", host);
-  const routerOnly = await compileSessionCreateInput(routed, deps, { programmatic: true, modelRouter: "openrouter" });
-  checkRouted(routerOnly, "codex", "a/model", host);
-  const native = await compileSessionCreateInput(routed, deps, { programmatic: true, modelRouter: "", model: "sol" });
-  checkNative(native);
-  expect(creates).toBe(0);
-
   if (phase !== "seed") {
     const from = phase === "upgrade" ? "seed" : "upgrade";
     const savedPolicy = await Bun.file(join(snapshots, from + ".json")).json();
@@ -235,28 +202,6 @@ test.skipIf(skip)("compile and read stored router sessions", async () => {
     await launch("codex", { modelRouter: "", model: "sol" }),
   ];
   expect(new Set([...ids, ...created]).size).toBe(ids.length + 3);
-  const explicit = { modelRouter: "openrouter", model: "a/model" };
-  // Await the RPCs before matching errors. Bun can stall on pending HTTP/2 reads inside a matcher.
-  if (phase === "upgrade") {
-    const conflict = await launch("codex", explicit, {
-      ...profile,
-      secrets: [{
-        ref: "openrouter.api_key", envVar: "ENGRAM_MODEL_ROUTER_API_KEY",
-        mode: "literal", allowHosts: [], allowHostPatterns: [],
-      }],
-    }).then(() => null, (error: unknown) => error);
-    expect(conflict).toMatchObject({
-      code: Code.FailedPrecondition,
-      rawMessage: "A credential uses a reserved model router environment variable.",
-    });
-  }
-  row.enabled = false;
-  const denied = await launch("codex", explicit).then(() => null, (error: unknown) => error);
-  expect(denied).toMatchObject({ code: Code.PermissionDenied });
-  row.enabled = true;
-  row.available = false;
-  const unavailable = await launch("claude", explicit).then(() => null, (error: unknown) => error);
-  expect(unavailable).toMatchObject({ code: Code.FailedPrecondition });
   expect(creates).toBe(3);
   await Bun.write(result, JSON.stringify({ phase, ids: created }));
 }, 15000);

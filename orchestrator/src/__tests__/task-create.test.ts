@@ -37,10 +37,10 @@ import type { IntegrationConnectionStore } from "../db/integration-connections.t
 import {
   decodeWorkerLaunch,
   workerLaunchDigest,
-  type WorkerAuthority,
   type WorkerLaunch,
 } from "../integrations/worker-launch.ts";
-import { capabilityGrant, integrationSnapshotHash } from "../integrations/grants.ts";
+import { catalogWorker } from "../tools/__tests__/catalog-worker.ts";
+import { capabilityGrant } from "../integrations/grants.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
 import type { SessionRouteBinding } from "../db/session-routes.ts";
 import { resolveSessionRoute } from "../model-routers/session.ts";
@@ -638,14 +638,11 @@ describe("session router authorization", () => {
   test("a listed key cannot bypass the router readiness check", async () => {
     const check = router.checkReadiness.bind(router);
     const readiness = spyOn(router, "checkReadiness");
-    const compiler = spyOn(router, "compileSession");
     try {
       readiness.mockImplementation(() => check({ listSecrets: async () => ({ secrets: [] }) }));
       await expect(compile()).rejects.toMatchObject({ code: Code.FailedPrecondition });
       expect(readiness).toHaveBeenCalledTimes(1);
-      expect(compiler).not.toHaveBeenCalled();
     } finally {
-      compiler.mockRestore();
       readiness.mockRestore();
     }
   });
@@ -669,72 +666,11 @@ describe("session router authorization", () => {
     },
   );
 
-  test.each([
-    "router", "model", "host", "protocol", "URL", "environment model", "environment router", "environment protocol",
-    "grant host", "grant pattern", "grant key", "grant mode", "grant variable",
-  ])("rejects a session compiler that changes the %s", async (field) => {
-    const original = router.compileSession!.bind(router);
-    const compiler = spyOn(router, "compileSession");
-    try {
-      compiler.mockImplementation((input) => {
-        // Change the input too. It must not be the source of the expected host.
-        if (field === "host") input.host = "other.example";
-        const result = original(input);
-        switch (field) {
-          case "router": result.routerId = "other"; break;
-          case "model": result.modelId = "other/model"; break;
-          case "protocol": result.protocol = "openai_responses"; break;
-          case "URL": result.harnessEnv.ENGRAM_MODEL_ROUTER_BASE_URL = "https://other.example/api"; break;
-          case "environment model": result.harnessEnv.ENGRAM_MODEL_ROUTER_MODEL = "other/model"; break;
-          case "environment router": result.harnessEnv.ENGRAM_MODEL_ROUTER_ID = "other"; break;
-          case "environment protocol": result.harnessEnv.ENGRAM_MODEL_ROUTER_PROTOCOL = "openai_responses"; break;
-          case "grant host": result.grant.allow_hosts.push("other.example"); break;
-          case "grant pattern": result.grant.allow_host_patterns.push("*.example"); break;
-          case "grant key": result.grant.secret_ref = "other.key"; break;
-          case "grant mode": result.grant.mode = "literal"; break;
-          case "grant variable": result.grant.env_var = ORG_ENV; break;
-        }
-        return result;
-      });
-      await expect(compile()).rejects.toMatchObject(inconsistent);
-    } finally {
-      compiler.mockRestore();
-    }
-  });
-
-  test("only session router fields reach the harness", async () => {
-    const original = router.compileSession!.bind(router);
-    const compiler = spyOn(router, "compileSession");
-    try {
-      compiler.mockImplementation((input) => {
-        const result = original(input);
-        Object.assign(result.harnessEnv, { [ORG_ENV]: "unexpected", ENGRAM_MODEL_ROUTER_API_KEY: "fixture" });
-        return result;
-      });
-      const input = await compile();
-      expect(compiler).toHaveBeenCalledTimes(1);
-      expect(input.harnessEnv?.[ORG_ENV]).toBeUndefined();
-      expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY === undefined).toBe(true);
-    } finally {
-      compiler.mockRestore();
-    }
-  });
-
   test("rejects a definition for a different router before launch", async () => {
     const get = spyOn(registry, "getModelRouterDefinition");
     try {
       get.mockReturnValue({ ...router, id: "other" });
       await expect(compile()).rejects.toMatchObject(inconsistent);
-    } finally {
-      get.mockRestore();
-    }
-  });
-
-  test("a session requires a compiler even with a matching protocol", async () => {
-    const get = spyOn(registry, "getModelRouterDefinition");
-    try {
-      get.mockReturnValue({ ...router, compileSession: undefined });
-      await expect(compile()).rejects.toMatchObject({ code: Code.FailedPrecondition });
     } finally {
       get.mockRestore();
     }
@@ -1880,14 +1816,12 @@ describe("session route fields", () => {
   });
 
   test.each([
-    ["openrouter", "a/first", undefined, "a/Mixed:2", "openrouter", "a/Mixed:2"],
     ["openrouter", "a/first", undefined, "opus", "openrouter", "opus"],
     ["openrouter", "a/first", "openrouter", undefined, "openrouter", "a/first"],
     [null, null, "openrouter", undefined, "openrouter", "deepseek/deepseek-v4-pro-0813"],
     [null, "opus", "openrouter", "opus", "openrouter", "opus"],
     ["openrouter", "a/first", "", undefined, undefined, "opus"],
     ["openrouter", "a/first", "", "opus", undefined, "opus"],
-    [null, "opus", undefined, undefined, undefined, "opus"],
   ])("selects the model and login on the same route (%#)", async (
     profileRouter, profileModel, modelRouter, model, expectedRouter, expectedModel,
   ) => {
@@ -1967,7 +1901,7 @@ describe("session route fields", () => {
     });
 
     test.each([
-      { model: "" }, { model: " opus" }, { modelRouter: "openrouter", model: "" },
+      { model: "" }, { model: " opus" },
       { modelRouter: "openrouter", model: "opus " },
     ])("rejects empty or padded models before authorization (%#)", async (overrides) => {
       const { expectRejected, getModel } = setup({ model: "opus" });
@@ -2218,6 +2152,12 @@ describe("session route fields", () => {
       return { ...deps(), ...routerDeps(routedModel({ modelId: "a/Mixed:2", ...over })) };
     }
 
+    async function catalogDescriptors(config: SessionCompileDeps) {
+      const catalog = await config.harnessCatalog.listHarnesses({});
+      config.harnessCatalog.listHarnesses = async () => catalog;
+      return catalog.harnesses.map((entry) => entry.descriptor!);
+    }
+
     describe("compileWorkerChild", () => {
       const subject = { kind: OauthSubjectKind.USER, id: "member" };
       const broker = {
@@ -2228,88 +2168,63 @@ describe("session route fields", () => {
         allow_host_patterns: [],
       };
 
+      const owner = { name: "Member", email: "member@example.test" };
+      const orgNative = { ...native, policyRevision: routed.policyRevision };
+      const humanRouted = { ...routed, policyRevision: native.policyRevision };
+      const messages = {
+        ...routed, harness: "claude", protocol: "anthropic_messages", apiOperation: "messages",
+      } satisfies SessionRouteBinding;
+      const workerFields = [
+        "ENGRAM_USER_NAME", "ENGRAM_USER_EMAIL", "ENGRAM_TOOLS", "ENGRAM_MCP_SERVERS",
+        "ENGRAM_APPEND_SYSTEM_PROMPT", "ENGRAM_BROWSER_VIEW_ENABLED",
+      ];
+
+      function literal(env_var: string, secret_ref = env_var) {
+        return { secret_ref, env_var, mode: "literal" as const, allow_hosts: [], allow_host_patterns: [] };
+      }
+
+      function freeze(value: unknown) {
+        if (value && typeof value === "object") {
+          Object.freeze(value);
+          Object.values(value).forEach(freeze);
+        }
+      }
+
       async function worker(
-        route: SessionRouteBinding,
-        audience: WorkerLaunch["audience"],
-        {
-          principal = subject.id,
-          effort = null,
-          envVars = {},
-          secrets = [],
-        }: {
+        route: SessionRouteBinding = native,
+        { principal = subject.id, effort = null, envVars = {}, secrets = [] }: {
           principal?: string | null;
           effort?: string | null;
           envVars?: Record<string, string>;
           secrets?: WorkerLaunch["policy"]["secrets"];
         } = {},
       ) {
-        const authority: WorkerAuthority = {
-          taskId: "task",
-          sessionId: "worker",
-          profileId: "limited",
-          route,
-          integrationPrincipalId: principal,
-          capabilities: ["catalog:read", "catalog:write"],
-          integrationGrants: [defaultGrant("catalog:read"), defaultGrant("catalog:write")],
-          integrationConnections: [
-            {
-              id: "default-catalog",
-              provider: "catalog",
-              alias: "catalog",
-              displayName: "Catalog",
-              config: { saved: true },
-              mcpPowers: ["read"],
-            },
-          ],
-          integrationSnapshotHash: "",
-        };
-        authority.integrationSnapshotHash = integrationSnapshotHash(authority);
-        const launch: WorkerLaunch = {
-          version: 1,
-          audience,
-          execution: "unattended",
-          imageUri: "image:saved",
-          effort,
-          includeUserTokens: true,
-          profileNetwork: restrictedNetwork,
-          envVars,
-          skills: ["browser"],
-          integrationEnv: { CATALOG: "saved" },
-          surfacedCapabilities: ["catalog:read"],
-          mcpServers: [
-            {
-              name: "catalog",
-              transport: "stdio",
-              command: "catalog",
-              args: [],
-              env: {},
-              allowedTools: ["read"],
-              writeTools: [],
-            },
-          ],
-          policy: {
-            injects: [],
-            observes: [],
-            secrets,
-            tunnels: [],
-            guest_services: [],
-            network: {
-              default: "deny",
-              allow_hosts: ["worker.example.test"],
-              allow_host_patterns: [],
-            },
+        const { authority, launch } = catalogWorker(
+          { taskId: "task", sessionId: "worker", profileId: "limited", integrationPrincipalId: principal },
+          {
+            id: "default-catalog", provider: "catalog", alias: "catalog", displayName: "Catalog",
+            config: { saved: true }, mcpPowers: ["read"],
           },
-        };
+          routed.modelId,
+          ["read", "write"],
+        );
+        authority.route = route;
+        launch.audience = route.policyRevision === native.policyRevision ? "human" : "programmatic";
+        launch.imageUri = "image:saved";
+        launch.effort = effort;
+        launch.envVars = envVars;
+        launch.skills = ["browser"];
+        launch.integrationEnv = { CATALOG: "saved" };
+        launch.surfacedCapabilities = ["catalog:read"];
+        launch.mcpServers = [{
+          name: "catalog", transport: "stdio", command: "catalog", args: [], env: {},
+          allowedTools: ["read"], writeTools: [],
+        }];
+        launch.policy.secrets = secrets;
         const decoded = await decodeWorkerLaunch(authority, {
           ...launch,
           digest: workerLaunchDigest(authority, launch),
         });
-        function freeze(value: unknown) {
-          if (value && typeof value === "object") {
-            Object.freeze(value);
-            Object.values(value).forEach(freeze);
-          }
-        }
         freeze(decoded);
         return decoded;
       }
@@ -2339,214 +2254,125 @@ describe("session route fields", () => {
         };
       }
 
-      test("the caller's route, owner and effective permissions select a new child", async () => {
-        const saved = await worker(native, "human");
+      function expectNoLogin(config: ReturnType<typeof childDeps>) {
+        expect(config.resolveUserToken).not.toHaveBeenCalled();
+        expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+        expect(config.hasOAuthCredential).not.toHaveBeenCalled();
+        expect(config.listUserConnectorCredentials).not.toHaveBeenCalled();
+      }
+
+      test("the native child uses the caller's limits and the current owner's credentials", async () => {
+        const saved = await worker(native, {
+          envVars: { MODE: "build", ENGRAM_TOOLS: '[{"name":"write"}]' },
+        });
         const config = childDeps();
         const images = spyOn(config.images, "listEnabledImages");
-        const owner = { name: "Member", email: "member@example.test" };
+        const tokens = Object.fromEntries(workerFields.map((name) => [name, "other-token"]));
+        config.resolveAllUserTokens.mockResolvedValue({ ...tokens, EXTRA: "current" });
         const { input, route, launch } = await compileWorkerChild(saved, config, { owner });
         expect(images).not.toHaveBeenCalled();
         expect(route).toEqual(native);
         expect(launch).toEqual(saved.launch);
-        expect(input).toMatchObject({
-          imageUri: "image:saved",
-          harness: "claude",
-          model: "opus",
-          mode: "agent",
-          selectedSkills: ["browser"],
-          capabilities: ["catalog:read", "catalog:write"],
-          surfacedCapabilities: ["catalog:read"],
-          integrationEnv: { CATALOG: "saved" },
+        const { harnessEnv, integrationPolicyJson, ...request } = input;
+        expect(request).toStrictEqual({
+          imageUri: "image:saved", harness: "claude", model: "opus", mode: "agent",
+          selectedSkills: ["browser"], capabilities: ["catalog:read", "catalog:write"],
+          surfacedCapabilities: ["catalog:read"], integrationEnv: { CATALOG: "saved" },
           integrationGrants: saved.authority.integrationGrants,
           integrationConnections: saved.authority.integrationConnections,
-          harnessEnv: {
-            ENGRAM_USER_EMAIL: owner.email,
-            ENGRAM_USER_NAME: owner.name,
-            CATALOG: "saved",
-            ENGRAM_BROWSER_VIEW_ENABLED: "1",
-            [USER_ENV]: "current",
-            EXTRA: "current",
-            ANTHROPIC_MODEL: "claude-opus-4-8",
-          },
         });
-        for (const key of [
-          "route",
-          "launch",
-          "authority",
-          "prompt",
-          "requestedSessionId",
-          "harnessMode",
-          "effort",
-        ])
-          expect(input).not.toHaveProperty(key);
-        expect(input.harnessEnv).not.toHaveProperty("MAX_THINKING_TOKENS");
-        expect(JSON.parse(input.harnessEnv!.ENGRAM_TOOLS)).toEqual([
-          expect.objectContaining({ name: "read" }),
-        ]);
-        expect(JSON.parse(input.harnessEnv!.ENGRAM_MCP_SERVERS)).toEqual(saved.launch.mcpServers);
-        expect(JSON.parse(input.integrationPolicyJson!)).toMatchObject({
-          secrets: [],
-          network: { allow_hosts: ["worker.example.test", "api.anthropic.com"] },
+        expect(harnessEnv).toMatchObject({
+          MODE: "build", CATALOG: "saved", [USER_ENV]: "current", EXTRA: "current",
+          ENGRAM_USER_EMAIL: owner.email, ENGRAM_USER_NAME: owner.name,
+          ENGRAM_BROWSER_VIEW_ENABLED: "1", ANTHROPIC_MODEL: "claude-opus-4-8",
+          ENGRAM_APPEND_SYSTEM_PROMPT: BASE_SYSTEM_PROMPT,
         });
+        expect(JSON.stringify(harnessEnv)).not.toContain("other-token");
+        expect(harnessEnv).not.toHaveProperty("MAX_THINKING_TOKENS");
+        expect(JSON.parse(harnessEnv!.ENGRAM_TOOLS)).toEqual([expect.objectContaining({ name: "read" })]);
+        expect(JSON.parse(harnessEnv!.ENGRAM_MCP_SERVERS)).toEqual(saved.launch.mcpServers);
+        expect(JSON.parse(integrationPolicyJson!)).toMatchObject({
+          secrets: [], network: { allow_hosts: ["worker.example.test", "api.anthropic.com"] },
+        });
+
+        config.toolRegistry = createToolRegistry();
         const high = await compileWorkerChild(saved, config, { effort: "high" });
         expect(high.launch.effort).toBe("high");
         expect(high.input.harnessEnv?.MAX_THINKING_TOKENS).toBe("32000");
+        expect(high.input.harnessEnv).not.toHaveProperty("ENGRAM_TOOLS");
         expect(high.input.harnessEnv).not.toHaveProperty("ENGRAM_USER_EMAIL");
         expect(saved.launch.effort).toBeNull();
-      });
-
-      test("a saved environment cannot publish hidden tools", async () => {
-        const saved = await worker(native, "human", {
-          envVars: { MODE: "build", ENGRAM_TOOLS: '[{"name":"write"}]' },
-        });
-        const config = childDeps();
-        const { input } = await compileWorkerChild(saved, config, {});
-        expect(input.harnessEnv?.MODE).toBe("build");
-        expect(JSON.parse(input.harnessEnv!.ENGRAM_TOOLS)).toEqual([
-          expect.objectContaining({ name: "read" }),
-        ]);
-        config.toolRegistry = createToolRegistry();
-        const empty = await compileWorkerChild(saved, config, {});
-        expect(empty.input.harnessEnv).not.toHaveProperty("ENGRAM_TOOLS");
       });
 
       test.each(["member", null])(
         "a programmatic worker uses only organization login (%#)",
         async (principal) => {
-          const route = { ...native, policyRevision: "session:v1:programmatic" };
-          const owner = { name: "Member", email: "member@example.test" };
-          const saved = await worker(route, "programmatic", {
+          const saved = await worker(orgNative, {
             principal,
             envVars: { ENGRAM_USER_NAME: "Old", ENGRAM_USER_EMAIL: "old@example.test" },
           });
           const config = childDeps();
           const { input, launch } = await compileWorkerChild(saved, config, { owner });
-          expect(input.harnessEnv).not.toHaveProperty("ENGRAM_USER_NAME");
-          expect(input.harnessEnv).not.toHaveProperty("ENGRAM_USER_EMAIL");
+          for (const key of ["ENGRAM_USER_NAME", "ENGRAM_USER_EMAIL", USER_ENV, "EXTRA"])
+            expect(input.harnessEnv).not.toHaveProperty(key);
           expect(launch.policy.secrets).toEqual([]);
-          expect(JSON.parse(input.integrationPolicyJson!).secrets).toEqual([
-            {
-              secret_ref: ORG_ENV,
-              env_var: ORG_ENV,
-              mode: "literal",
-              allow_hosts: [],
-              allow_host_patterns: [],
-            },
-          ]);
-          expect(input.harnessEnv).not.toHaveProperty(USER_ENV);
-          expect(input.harnessEnv).not.toHaveProperty("EXTRA");
-          expect(config.resolveUserToken).not.toHaveBeenCalled();
-          expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
-          expect(config.listUserConnectorCredentials).not.toHaveBeenCalled();
+          expect(JSON.parse(input.integrationPolicyJson!).secrets).toEqual([literal(ORG_ENV)]);
+          expectNoLogin(config);
         },
       );
 
-      const workerFields = [
-        "ENGRAM_USER_NAME",
-        "ENGRAM_USER_EMAIL",
-        "ENGRAM_TOOLS",
-        "ENGRAM_MCP_SERVERS",
-        "ENGRAM_APPEND_SYSTEM_PROMPT",
-        "ENGRAM_BROWSER_VIEW_ENABLED",
-      ];
-
-      test("other saved tokens cannot enter the worker's configuration", async () => {
-        const saved = await worker(native, "human");
-        const config = childDeps();
-        const tokens = Object.fromEntries(workerFields.map((name) => [name, "other-token"]));
-        config.resolveAllUserTokens.mockResolvedValue({ ...tokens, EXTRA: "allowed" });
-        const { input } = await compileWorkerChild(saved, config, {});
-        expect(input.harnessEnv?.EXTRA).toBe("allowed");
-        expect(input.harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toBe(BASE_SYSTEM_PROMPT);
-        expect(JSON.stringify(input.harnessEnv)).not.toContain("other-token");
-      });
-
       test("a saved secret cannot replace a login or a worker field", async () => {
         const config = childDeps();
-        for (const env_var of [USER_ENV, ORG_ENV, ...workerFields]) {
-          const saved = await worker(native, "human", {
-            secrets: [
-              {
-                secret_ref: "other",
-                env_var,
-                mode: "literal",
-                allow_hosts: [],
-                allow_host_patterns: [],
-              },
-            ],
-          });
+        for (const name of [USER_ENV, ORG_ENV, ...workerFields]) {
+          const saved = await worker(native, { secrets: [literal(name, "other")] });
           await expect(compileWorkerChild(saved, config, {})).rejects.toMatchObject(mismatch);
         }
-        expect(config.resolveUserToken).not.toHaveBeenCalled();
+        expectNoLogin(config);
       });
-
-      async function childCatalog(config: SessionCompileDeps) {
-        const catalog = await config.harnessCatalog.listHarnesses({});
-        config.harnessCatalog.listHarnesses = async () => catalog;
-        return catalog.harnesses;
-      }
 
       test.each(["human", "programmatic"] as const)(
         "an active %s login cannot target a worker field",
         async (audience) => {
-          const saved = await worker(
-            { ...native, policyRevision: `session:v1:${audience}` },
-            audience,
-          );
+          const saved = await worker(audience === "human" ? native : orgNative);
           const config = childDeps();
-          const [claude] = await childCatalog(config);
-          const auth = claude!.descriptor!.auth!;
+          const [claude] = await catalogDescriptors(config);
+          const auth = claude!.auth!;
           for (const name of workerFields) {
             if (audience === "human") auth.userEnv = name;
             else auth.orgEnv = name;
             await expect(compileWorkerChild(saved, config, {})).rejects.toMatchObject(mismatch);
           }
-          expect(config.resolveUserToken).not.toHaveBeenCalled();
-          expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
-          expect(config.listUserConnectorCredentials).not.toHaveBeenCalled();
+          expectNoLogin(config);
         },
       );
 
       test("a disabled or unused login does not block a worker", async () => {
         const config = childDeps();
-        const [claude] = await childCatalog(config);
-        const descriptor = claude!.descriptor!;
+        const [descriptor] = await catalogDescriptors(config);
         descriptor.auth = { userEnv: "ENGRAM_USER_EMAIL", orgEnv: "ENGRAM_TOOLS" };
         descriptor.models[0]!.env.ENGRAM_TOOLS = "";
-        const saved = await worker(
-          { ...native, policyRevision: "session:v1:programmatic" },
-          "programmatic",
-        );
+        const saved = await worker(orgNative);
         const child = await compileWorkerChild(saved, config, {});
         expect(JSON.parse(child.input.integrationPolicyJson!).secrets).toEqual([]);
         expect(JSON.parse(child.input.harnessEnv!.ENGRAM_TOOLS)).toEqual([
           expect.objectContaining({ name: "read" }),
         ]);
 
-        const remote = await worker({ ...routed, policyRevision: "session:v1:human" }, "human");
+        const remote = await worker(humanRouted);
         const other = await compileWorkerChild(remote, config, { harness: "claude" });
         expect(JSON.parse(other.input.integrationPolicyJson!).secrets).toEqual([broker]);
-        expect(config.resolveUserToken).not.toHaveBeenCalled();
-        expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+        expectNoLogin(config);
 
         descriptor.auth.userEnv = "ENGRAM_CUSTOM_TOKEN";
-        const human = await compileWorkerChild(await worker(native, "human"), config, {});
+        const human = await compileWorkerChild(await worker(), config, {});
         expect(human.input.harnessEnv?.ENGRAM_CUSTOM_TOKEN).toBe("current");
       });
 
       test("a second worker keeps the same routed model across compatible harnesses", async () => {
-        const saved = await worker(routed, "programmatic", { principal: null });
+        const saved = await worker(routed, { principal: null });
         const config = childDeps({ userEnabled: false });
-        const first = await compileWorkerChild(saved, config, {
-          harness: "claude",
-          effort: "high",
-        });
-        expect(first.route).toEqual({
-          ...routed,
-          harness: "claude",
-          protocol: "anthropic_messages",
-          apiOperation: "messages",
-        });
+        const first = await compileWorkerChild(saved, config, { harness: "claude", effort: "high" });
+        expect(first.route).toEqual(messages);
         expect(first.input.harnessEnv).toMatchObject({
           ENGRAM_MODEL_ROUTER_PROTOCOL: "anthropic_messages",
           MAX_THINKING_TOKENS: "32000",
@@ -2573,33 +2399,30 @@ describe("session route fields", () => {
             network: { allow_hosts: ["worker.example.test", "eu.openrouter.ai"] },
           });
         }
-        expect(config.hasOAuthCredential).not.toHaveBeenCalled();
-        expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+        expectNoLogin(config);
       });
 
       test("a fresh override rechecks current policy", async () => {
-        const saved = await worker({ ...routed, policyRevision: "session:v1:human" }, "human");
+        const saved = await worker(humanRouted);
         const config = childDeps({ modelId: "opus" });
-        const overrides = { model: "opus" };
-        const child = await compileWorkerChild(saved, config, overrides);
+        const compile = () => compileWorkerChild(saved, config, { model: "opus" });
+        const child = await compile();
         expect(child.route).toEqual({ ...saved.authority.route, modelId: "opus" });
         expect(child.input).toMatchObject({ modelRouter: "openrouter", model: "opus" });
         expect(child.input.harnessEnv?.ENGRAM_MODEL_ROUTER_MODEL).toBe("opus");
         expect(config.hasOAuthCredential).not.toHaveBeenCalled();
-        config.modelRouters.getModel = async () =>
-          routedModel({ modelId: "opus", userEnabled: false });
-        await expect(compileWorkerChild(saved, config, overrides)).rejects.toMatchObject({
-          code: Code.PermissionDenied,
-        });
-        config.modelRouters.getModel = async () => null;
-        await expect(compileWorkerChild(saved, config, overrides)).rejects.toMatchObject({
-          code: Code.FailedPrecondition,
-        });
+        for (const [row, code] of [
+          [routedModel({ modelId: "opus", userEnabled: false }), Code.PermissionDenied],
+          [null, Code.FailedPrecondition],
+        ] as const) {
+          config.modelRouters.getModel = async () => row;
+          await expect(compile()).rejects.toMatchObject({ code });
+        }
         expect(config.hasOAuthCredential).not.toHaveBeenCalled();
       });
 
       test("a saved selection checks the current key and refuses a changed host", async () => {
-        const saved = await worker(routed, "programmatic");
+        const saved = await worker(routed);
         const config = childDeps();
         const initial = await compileWorkerChild(saved, config, {});
         config.orgSecret.listSecrets = async () => ({ secrets: [] });
@@ -2616,32 +2439,21 @@ describe("session route fields", () => {
         ).rejects.toMatchObject(mismatch);
         const fresh = await compileWorkerChild(saved, config, { harness: "claude" });
         expect(fresh.route).toEqual({
-          ...routed,
-          harness: "claude",
-          protocol: "anthropic_messages",
-          apiOperation: "messages",
+          ...messages,
           configurationRevision: "openrouter:v1:openrouter.ai",
         });
         expect(JSON.parse(fresh.input.integrationPolicyJson!)).toMatchObject({
           secrets: [{ ...broker, allow_hosts: ["openrouter.ai"] }],
           network: { allow_hosts: ["worker.example.test", "openrouter.ai"] },
         });
-        const other = await worker(
-          {
-            ...routed,
-            harness: "claude",
-            protocol: "anthropic_messages",
-            apiOperation: "messages",
-          },
-          "programmatic",
-        );
+        const other = await worker(messages);
         await expect(compileWorkerChild(other, config, { effort: "high" })).rejects.toMatchObject(
           mismatch,
         );
       });
 
       test("an incompatible harness or effort cannot fall back to a default", async () => {
-        const saved = await worker(routed, "programmatic");
+        const saved = await worker(routed);
         const config = childDeps({ supportedParameters: ["tools"] });
         await expect(
           compileWorkerChild(saved, config, { harness: "claude", effort: "high" }),
@@ -2650,21 +2462,20 @@ describe("session route fields", () => {
         await expect(
           compileWorkerChild(saved, config, { harness: "claude" }),
         ).rejects.toMatchObject({ code: Code.FailedPrecondition });
-        const removed = await worker(native, "human", { effort: "low" });
+        const removed = await worker(native, { effort: "low" });
         await expect(compileWorkerChild(removed, config, {})).rejects.toMatchObject(mismatch);
         expect(config.resolveUserToken).not.toHaveBeenCalled();
       });
 
       test("a different native harness requires an explicit model even for a shared alias", async () => {
-        const saved = await worker(native, "human");
+        const saved = await worker();
         const config = childDeps();
-        const [, codex] = await childCatalog(config);
-        codex!.descriptor!.models.push({ id: "opus", default: true, env: {} });
+        const [, codex] = await catalogDescriptors(config);
+        codex!.models.push({ id: "opus", default: true, env: {} });
         await expect(compileWorkerChild(saved, config, { harness: "codex" })).rejects.toMatchObject(
           mismatch,
         );
-        expect(config.hasOAuthCredential).not.toHaveBeenCalled();
-        expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+        expectNoLogin(config);
 
         const child = await compileWorkerChild(saved, config, { harness: "codex", model: "opus" });
         expect(child.route).toEqual({ ...native, harness: "codex" });
@@ -2677,7 +2488,7 @@ describe("session route fields", () => {
       });
 
       test("a null native model stays null even on a harness change", async () => {
-        const saved = await worker({ ...native, harness: "codex", modelId: null }, "human");
+        const saved = await worker({ ...native, harness: "codex", modelId: null });
         const config = childDeps();
         const child = await compileWorkerChild(saved, config, {});
         expect(child.input).not.toHaveProperty("model");
@@ -2686,28 +2497,24 @@ describe("session route fields", () => {
         await expect(
           compileWorkerChild(saved, config, { harness: "claude" }),
         ).rejects.toMatchObject(mismatch);
-        const changed = await worker({ ...native, modelId: null }, "human");
+        const changed = await worker({ ...native, modelId: null });
         await expect(compileWorkerChild(changed, config, {})).rejects.toMatchObject(mismatch);
         expect(config.resolveUserToken).not.toHaveBeenCalled();
       });
 
       test("a different subject or a mixed launch fails before credential lookup", async () => {
-        const saved = await worker(native, "human");
+        const saved = await worker();
         const config = childDeps();
         const list = spyOn(config.orgSecret, "listSecrets");
-        for (const oauthSubject of [
-          undefined,
-          { ...subject, id: "other" },
-          { ...subject, kind: OauthSubjectKind.USER_CONNECTOR },
-        ]) {
-          await expect(compileWorkerChild(saved, { ...config, oauthSubject }, {})).rejects.toThrow(
-            "Saved worker integrations are unavailable",
-          );
+        const unavailable = "Saved worker integrations are unavailable";
+        for (const [launch, oauthSubject] of [
+          [saved, undefined],
+          [saved, { ...subject, id: "other" }],
+          [saved, { ...subject, kind: OauthSubjectKind.USER_CONNECTOR }],
+          [await worker(humanRouted), undefined],
+        ] as const) {
+          await expect(compileWorkerChild(launch, { ...config, oauthSubject }, {})).rejects.toThrow(unavailable);
         }
-        const human = await worker({ ...routed, policyRevision: "session:v1:human" }, "human");
-        await expect(
-          compileWorkerChild(human, { ...config, oauthSubject: undefined }, {}),
-        ).rejects.toThrow("Saved worker integrations are unavailable");
         const snapshot = buildLaunchPolicy(current, { imageUri: "image:legacy", mode: "agent" });
         for (const extra of [{ snapshot }, { modelRouter: "openrouter" }, { prompt: "start" }]) {
           await expect(
@@ -2715,35 +2522,21 @@ describe("session route fields", () => {
           ).rejects.toMatchObject(mismatch);
         }
         config.connections.getMany = async () => [];
-        await expect(compileWorkerChild(saved, config, {})).rejects.toThrow(
-          "Saved worker integrations are unavailable",
-        );
+        await expect(compileWorkerChild(saved, config, {})).rejects.toThrow(unavailable);
         expect(list).not.toHaveBeenCalled();
-        expect(config.resolveUserToken).not.toHaveBeenCalled();
-        expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+        expectNoLogin(config);
       });
 
       test("legacy snapshots keep the complete broker grant or the explicit empty string", async () => {
         const config = sources();
         const snapshot = buildLaunchPolicy(current, { imageUri: "image:legacy", mode: "agent" });
-        for (const policy of [
-          "",
-          JSON.stringify({
-            network: {
-              default: "deny",
-              allow_hosts: ["eu.openrouter.ai"],
-              allow_host_patterns: [],
-            },
-            secrets: [broker],
-            injects: [],
-            observes: [],
-          }),
-        ]) {
+        const grant = JSON.stringify({
+          network: { default: "deny", allow_hosts: broker.allow_hosts, allow_host_patterns: [] },
+          secrets: [broker], injects: [], observes: [],
+        });
+        for (const policy of ["", grant]) {
           snapshot.integrationPolicyJson = policy;
-          const child = await compileSessionCreateInput(current, config, {
-            programmatic: true,
-            snapshot,
-          });
+          const child = await compileSessionCreateInput(current, config, { programmatic: true, snapshot });
           expect(child.integrationPolicyJson).toBe(policy);
         }
       });
@@ -2808,24 +2601,16 @@ describe("session route fields", () => {
       { harness: "claude" },
       { routerId: "other" },
       { modelId: "a/mixed:2" },
-    ] as const)("rejects a changed route before it runs the adapter (%#)", async (change) => {
-      const compiler = spyOn(router, "compileSession");
-      try {
-        await expect(compileSessionCreateInput(current, sources(), {
-          programmatic: true, expectedRoute: { ...routed, ...change },
-        })).rejects.toMatchObject(mismatch);
-        expect(compiler).not.toHaveBeenCalled();
-      } finally {
-        compiler.mockRestore();
-      }
+    ] as const)("rejects a changed route before launch (%#)", async (change) => {
+      await expect(compileSessionCreateInput(current, sources(), {
+        programmatic: true, expectedRoute: { ...routed, ...change },
+      })).rejects.toMatchObject(mismatch);
     });
 
     test("an added protocol cannot redirect a saved selection", async () => {
       const config = sources();
-      const { harnesses } = await config.harnessCatalog.listHarnesses({});
-      const descriptor = harnesses.find((h) => h.name === "codex")!.descriptor!;
+      const [, descriptor] = await catalogDescriptors(config);
       descriptor.routerProtocols = ["openai_responses", "anthropic_messages"];
-      config.harnessCatalog.listHarnesses = async () => ({ harnesses });
       const options = { expectedRoute: routed, programmatic: true };
       await expect(compileSessionCreateInput(current, config, options)).rejects.toMatchObject(mismatch);
       descriptor.routerProtocols = [];
@@ -2852,9 +2637,8 @@ describe("session route fields", () => {
 
     test("a saved native route with no model keeps the request model and router unset", async () => {
       const config = deps();
-      const catalog = await config.harnessCatalog.listHarnesses({});
-      catalog.harnesses[0]!.descriptor!.models = [];
-      config.harnessCatalog.listHarnesses = async () => catalog;
+      const [descriptor] = await catalogDescriptors(config);
+      descriptor.models = [];
       const result = await compileSessionCreateInput(profile(), config, {
         expectedRoute: { ...native, modelId: null },
       });

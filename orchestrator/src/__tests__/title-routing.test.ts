@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 
-import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import { captureLegacyTitle } from "../db/legacy-title-binding.ts";
 import * as schema from "../db/schema.ts";
 import type { TitleChoice } from "../model-routers/background.ts";
@@ -10,7 +9,9 @@ import {
   completion,
   key,
   original,
+  safe,
   selection,
+  skip,
   target,
   title,
   withTitleProvider,
@@ -41,10 +42,9 @@ function routingTest(
 describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => {
   routingTest(
     "active titles require saved choices even during rollback",
-    async ({ db, grants, inventory, generate, list, resolve, requests }) => {
+    async ({ db, grants, allowTextTarget, generate, list, resolve, requests }) => {
       await captureLegacyTitle(db);
-      await grants.compareAndSet(selection, null, "granted");
-      await inventory.publish(selection, [target], new Date(1));
+      await allowTextTarget();
       expect(await generate(null)).toBe(title);
       expect(requests).toHaveLength(1);
       list.mockClear();
@@ -54,7 +54,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
           .set({ active: true, minimumReader: 1, admissionOpen });
         expect(await generate(null)).toBeNull();
       }
-      expect(await generate({ version: 1, kind: "skip", purpose: "title" })).toBeNull();
+      expect(await generate(skip)).toBeNull();
       expect(list).not.toHaveBeenCalled();
       expect(requests).toHaveLength(1);
       expect(await generate(original)).toBe(title);
@@ -109,9 +109,9 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
       state.beforeCredential = async () => {
         await db.delete(schema.titleRouteRollout);
       };
-      await expect(generate(original)).rejects.toThrow(/^Could not generate a task title\.$/);
+      await expect(generate(original)).rejects.toThrow(safe);
       expect(await db.select().from(schema.titleRouteRollout)).toEqual([]);
-      expect(await generate({ version: 1, kind: "skip", purpose: "title" })).toBeNull();
+      expect(await generate(skip)).toBeNull();
       expect(requests).toHaveLength(0);
     },
   );
@@ -131,7 +131,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
   routingTest(
     "only an absent choice can use the original model before capture",
     async ({ db, grants, generate, requests }) => {
-      expect(await generate({ version: 1, kind: "skip", purpose: "title" })).toBeNull();
+      expect(await generate(skip)).toBeNull();
       expect(await generate(original)).toBeNull();
       expect(await generate(null)).toBe(title);
       expect(await db.select().from(schema.integrationConnection)).toEqual([]);
@@ -180,10 +180,8 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
 
   routingTest(
     "host drift cannot move a queued title or its original exception",
-    async ({ db, grants, generate, requests }) => {
-      const connections = makeIntegrationConnectionStore(db);
-      const row = await connections.ensureDefault("openrouter", "Router");
-      await connections.setConfig(row.id, { settings: { api_host: "eu.openrouter.ai" } });
+    async ({ db, grants, generate, requests, setHost }) => {
+      await setHost("eu.openrouter.ai");
       await captureLegacyTitle(db);
       const regional = { ...original, configurationRevision: "openrouter:v1:eu.openrouter.ai" };
       expect(await generate(null)).toBe(title);
@@ -192,7 +190,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
         expect(request.url).toBe("https://eu.openrouter.ai/api/v1/chat/completions");
         expect(await request.json()).toMatchObject({ model: key.modelId });
       }
-      await connections.setConfig(row.id, {});
+      await setHost();
       await grants.compareAndSet(key, null, "granted");
       expect(await generate(null)).toBeNull();
       expect(await generate(original)).toBeNull();
@@ -272,44 +270,24 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
     },
   );
 
-  routingTest(
-    "revocation during credential lookup prevents the HTTP request",
-    async ({ db, grants, generate, state, resolve, requests }) => {
+  for (const change of ["revocation", "key removal", "host change", "invalid settings"]) {
+    routingTest(`no request after ${change} during credential lookup`, async (fixture) => {
+      const { db, grants, generate, state, resolve, requests, setHost } = fixture;
+      if (change === "host change" || change === "invalid settings") await setHost();
       await captureLegacyTitle(db);
       state.beforeCredential = async () => {
-        await grants.compareAndSet(key, 1, "revoked");
+        if (change === "revocation") await grants.compareAndSet(key, 1, "revoked");
+        if (change === "key removal") state.connected = false;
+        if (change === "host change") await setHost("us.openrouter.ai");
+        if (change === "invalid settings") await setHost("private.invalid");
       };
-      expect(await generate(original)).toBeNull();
+      const result = generate(original);
+      if (change === "invalid settings") await expect(result).rejects.toThrow(safe);
+      else expect(await result).toBeNull();
       expect(resolve).toHaveBeenCalledTimes(1);
       expect(requests).toHaveLength(0);
-    },
-  );
-
-  routingTest(
-    "key removal during credential lookup skips the title",
-    async ({ db, generate, state, requests }) => {
-      await captureLegacyTitle(db);
-      state.beforeCredential = async () => {
-        state.connected = false;
-      };
-      expect(await generate(original)).toBeNull();
-      expect(requests).toHaveLength(0);
-    },
-  );
-
-  routingTest(
-    "host change during credential lookup skips the title",
-    async ({ db, generate, state, requests }) => {
-      const connections = makeIntegrationConnectionStore(db);
-      const row = await connections.ensureDefault("openrouter", "Router");
-      await captureLegacyTitle(db);
-      state.beforeCredential = async () => {
-        await connections.setConfig(row.id, { settings: { api_host: "us.openrouter.ai" } });
-      };
-      expect(await generate(original)).toBeNull();
-      expect(requests).toHaveLength(0);
-    },
-  );
+    });
+  }
 
   routingTest(
     "key rotation during credential lookup permits a new attempt for the same grant",
@@ -318,25 +296,11 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
       state.beforeCredential = async () => {
         state.generation++;
       };
-      await expect(generate(original)).rejects.toThrow(/^Could not generate a task title\.$/);
+      await expect(generate(original)).rejects.toThrow(safe);
       expect(requests).toHaveLength(0);
       state.beforeCredential = async () => {};
       expect(await generate(original)).toBe(title);
       expect(requests).toHaveLength(1);
-    },
-  );
-
-  routingTest(
-    "unreadable settings during credential lookup return a safe transient error",
-    async ({ db, generate, state, requests }) => {
-      const connections = makeIntegrationConnectionStore(db);
-      const row = await connections.ensureDefault("openrouter", "Router");
-      await captureLegacyTitle(db);
-      state.beforeCredential = async () => {
-        await connections.setConfig(row.id, { settings: { api_host: "private.invalid" } });
-      };
-      await expect(generate(original)).rejects.toThrow(/^Could not generate a task title\.$/);
-      expect(requests).toHaveLength(0);
     },
   );
 
@@ -354,9 +318,8 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
 
   routingTest(
     "a refresh during credential lookup can remove the selected target",
-    async ({ grants, inventory, generate, state, requests }) => {
-      await grants.compareAndSet(selection, null, "granted");
-      await inventory.publish(selection, [target], new Date(1));
+    async ({ allowTextTarget, inventory, generate, state, requests }) => {
+      await allowTextTarget();
       state.beforeCredential = () => inventory.publish(selection, [], new Date(2));
       expect(await generate(selection)).toBeNull();
       expect(requests).toHaveLength(0);

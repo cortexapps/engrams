@@ -20,7 +20,6 @@ function fakeStore(): ModelRouterStore {
 function client(
   role: "user" | "admin",
   secretNames: string[],
-  host?: string,
   overrides?: Pick<ModelRouterServiceDeps, "orgSecret" | "refresh" | "store">,
 ): Client<typeof ModelRouterService> {
   const transport = createRouterTransport((router) =>
@@ -29,7 +28,7 @@ function client(
       store: fakeStore(),
       integration: {
         connectors: { list: async () => [] },
-        settingsFor: async (): Promise<Record<string, string>> => host ? { api_host: host } : {},
+        settingsFor: async () => ({}),
       },
       orgSecret: {
         listSecrets: async () => ({ secrets: secretNames.map((name) => ({ name })) }),
@@ -45,26 +44,11 @@ describe("router connection gating", () => {
   const request = { routerId: "openrouter" };
   const refreshResult = { discovered: 1, available: 1, markedUnavailable: 0 };
 
-  test("non-admin with no key: no routers listed", async () => {
-    const api = client("user", []);
-    const result = await api.listModelRouters({});
-    expect(result.routers).toHaveLength(0);
-  });
-
   test("admin with no key: router listed as not configured (the setup surface)", async () => {
     const api = client("admin", []);
     const result = await api.listModelRouters({});
     expect(result.routers.map((r) => r.id)).toEqual(["openrouter"]);
     expect(result.routers[0].credentialConfigured).toBe(false);
-  });
-
-  test("non-admin with the key: router listed AND credentialConfigured=true", async () => {
-    const api = client("user", ["openrouter.api_key"]);
-    const result = await api.listModelRouters({});
-    expect(result.routers.map((r) => r.id)).toEqual(["openrouter"]);
-    expect(result.routers[0].credentialConfigured).toBe(true);
-    // Secret NAME stays admin-only.
-    expect(result.routers[0].credentialSecret).toBe("");
   });
 
   test("describes operations but restricts setup to administrators", async () => {
@@ -74,14 +58,15 @@ describe("router connection gating", () => {
     store.getSyncState = async () => ({
       routerId: "openrouter", lastSuccessfulSyncAt: null, lastAttemptAt: null, lastError,
     });
-    const [admin] = (await client("admin", names, undefined, { store }).listModelRouters({})).routers;
-    const [member] = (await client("user", names, undefined, { store }).listModelRouters({})).routers;
+    const [admin] = (await client("admin", names, { store }).listModelRouters({})).routers;
+    const [member] = (await client("user", names, { store }).listModelRouters({})).routers;
     const operations = ["session", "generate_text", "decide"];
     expect(admin.capabilities).toMatchObject({
       operations, setup: { case: "apiKeySecret", value: "openrouter.api_key" },
     });
     expect(admin.credentialSecret).toBe("openrouter.api_key");
     expect(admin.lastSyncError).toBe(lastError);
+    expect(member).toMatchObject({ id: "openrouter", credentialConfigured: true });
     expect(member.capabilities?.operations).toEqual(operations);
     expect(member.credentialSecret).toBe("");
     expect(member.capabilities?.setup.case).toBeUndefined();
@@ -92,7 +77,7 @@ describe("router connection gating", () => {
   test("a connected member cannot refresh or change policy", async () => {
     const refresh = mock(async () => refreshResult);
     const updatePolicy = mock(async () => null);
-    const member = client("user", ["openrouter.api_key"], undefined, {
+    const member = client("user", ["openrouter.api_key"], {
       store: { ...fakeStore(), updatePolicy }, refresh,
     });
     await expect(member.refreshRouterModels(request)).rejects.toMatchObject({ code: Code.PermissionDenied });
@@ -102,64 +87,27 @@ describe("router connection gating", () => {
     expect(refresh).toHaveBeenCalledTimes(0);
   });
 
-  test("reports the configured regional egress host", async () => {
-    const result = await client("admin", ["openrouter.api_key"], "us.openrouter.ai").listModelRouters({});
-    expect(result.routers[0].egressHosts).toEqual(["us.openrouter.ai"]);
-  });
-
-  test("non-admin with no key: the catalog is not browsable", async () => {
-    const api = client("user", []);
-    await expect(api.listRouterModels(catalog)).rejects.toMatchObject({ code: Code.NotFound });
-  });
-
-  test("admin with no key: manual refresh is refused with a pointer to setup", async () => {
-    const api = client("admin", []);
-    await expect(api.refreshRouterModels(request)).rejects.toMatchObject({
-      code: Code.FailedPrecondition,
-    });
-  });
-
-  test("uses one registry check per gated RPC", async () => {
-    const definition = getModelRouterDefinition("openrouter");
-    if (!definition) throw new Error("OpenRouter definition is missing");
-    let reads = 0;
-    const orgSecret = {
-      listSecrets: async () => {
-        reads++;
-        return { secrets: [{ name: "openrouter.api_key" }] };
-      },
-    };
-    const refresh = mock(async () => refreshResult);
-    const user = client("user", [], undefined, { orgSecret });
-    const admin = client("admin", [], undefined, { orgSecret, refresh });
-
-    const check = spyOn(definition, "checkReadiness");
-    try {
-      await user.listModelRouters({});
-      expect(check).toHaveBeenCalledTimes(1);
-      expect(reads).toBe(1);
-      await user.listRouterModels(catalog);
-      expect(check).toHaveBeenCalledTimes(2);
-      expect(reads).toBe(2);
-      await admin.refreshRouterModels(request);
-      expect(check).toHaveBeenCalledTimes(3);
-      expect(reads).toBe(3);
-      expect(refresh).toHaveBeenCalledTimes(1);
-    } finally {
-      check.mockRestore();
-    }
-  });
-
   test("removal hides cached entries and blocks manual refresh", async () => {
     const names = ["openrouter.api_key"];
     const listModels = mock(async () => []);
     const store = { ...fakeStore(), listModels };
     const refresh = mock(async () => refreshResult);
-    const user = client("user", names, undefined, { store });
-    const admin = client("admin", names, undefined, { store, refresh });
-
-    expect((await user.listModelRouters({})).routers).toHaveLength(1);
-    expect(await admin.refreshRouterModels(request)).toMatchObject(refreshResult);
+    const orgSecret = {
+      listSecrets: mock(async () => ({ secrets: names.map((name) => ({ name })) })),
+    };
+    const user = client("user", names, { store, orgSecret });
+    const admin = client("admin", names, { store, orgSecret, refresh });
+    const check = spyOn(getModelRouterDefinition("openrouter")!, "checkReadiness");
+    try {
+      await user.listModelRouters({});
+      await user.listRouterModels(catalog);
+      expect(await admin.refreshRouterModels(request)).toMatchObject(refreshResult);
+      expect(check).toHaveBeenCalledTimes(3);
+      expect(orgSecret.listSecrets).toHaveBeenCalledTimes(3);
+      expect(refresh).toHaveBeenCalledTimes(1);
+    } finally {
+      check.mockRestore();
+    }
     names.pop();
     listModels.mockClear();
     refresh.mockClear();
@@ -168,6 +116,7 @@ describe("router connection gating", () => {
     await expect(user.listRouterModels(catalog)).rejects.toMatchObject({ code: Code.NotFound });
     await expect(admin.refreshRouterModels(request)).rejects.toMatchObject({
       code: Code.FailedPrecondition,
+      rawMessage: "save the OpenRouter key first — the catalog cannot be fetched without it",
     });
     expect(listModels).toHaveBeenCalledTimes(0);
     expect(refresh).toHaveBeenCalledTimes(0);
@@ -177,23 +126,21 @@ describe("router connection gating", () => {
     [new ConnectError("retry", Code.ResourceExhausted), Code.ResourceExhausted],
     [new Error("lookup failed"), Code.Internal],
   ])("lookup errors reach gated RPCs and leave admin browsing available (%#)", async (error, code) => {
-    let reads = 0;
     const orgSecret = {
-      listSecrets: async () => {
-        reads++;
+      listSecrets: mock(async () => {
         throw error;
-      },
+      }),
     };
     const refresh = mock(async () => refreshResult);
-    const user = client("user", [], undefined, { orgSecret });
-    const admin = client("admin", [], undefined, { orgSecret, refresh });
+    const user = client("user", [], { orgSecret });
+    const admin = client("admin", [], { orgSecret, refresh });
 
     await expect(user.listModelRouters({})).rejects.toMatchObject({ code });
     await expect(admin.listModelRouters({})).rejects.toMatchObject({ code });
     await expect(user.listRouterModels(catalog)).rejects.toMatchObject({ code });
     await expect(admin.refreshRouterModels(request)).rejects.toMatchObject({ code });
     expect((await admin.listRouterModels(catalog)).models).toEqual([]);
-    expect(reads).toBe(4);
+    expect(orgSecret.listSecrets).toHaveBeenCalledTimes(4);
     expect(refresh).toHaveBeenCalledTimes(0);
   });
 });

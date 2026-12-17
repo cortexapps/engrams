@@ -2,7 +2,7 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { Code, ConnectError } from "@connectrpc/connect";
-import { and, eq, ne } from "drizzle-orm";
+import { and, count, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 
 import { config } from "../config.ts";
@@ -15,13 +15,24 @@ import {
   taskSession,
   type TaskLaunchPolicy,
 } from "./schema.ts";
-import { readSessionRollout } from "./session-route-rollout.ts";
-import { readWorkerLaunch } from "./session-routes.ts";
+import { readSessionRollout } from "./route-rollout.ts";
+import { decodeWorkerRow, workerColumns } from "./session-routes.ts";
 
 type Caller = { taskId?: string; sessionId: string };
 type Transaction = Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0];
 type Parent = Awaited<ReturnType<typeof spawnParent>>;
 type Operation = typeof coordinationOperation.$inferSelect;
+
+export type OperationKey = Pick<Operation, "callerSessionId" | "operation" | "idempotencyKey">;
+
+export function operationKey(key: OperationKey) {
+  return and(
+    eq(coordinationOperation.callerSessionId, key.callerSessionId),
+    eq(coordinationOperation.operation, key.operation),
+    eq(coordinationOperation.idempotencyKey, key.idempotencyKey),
+  );
+}
+
 interface PreparedChild {
   session: typeof taskSession.$inferInsert;
   launchPolicy: TaskLaunchPolicy;
@@ -30,6 +41,7 @@ interface PreparedChild {
 export async function spawnParent(ctx: Caller, db = getDb()) {
   const rows = await db
     .select({
+      saved: workerColumns,
       id: task.id,
       rootTaskId: task.rootTaskId,
       canonicalTaskName: task.canonicalTaskName,
@@ -41,12 +53,11 @@ export async function spawnParent(ctx: Caller, db = getDb()) {
     .where(eq(taskSession.sessionId, ctx.sessionId))
     .limit(2)
     .for("share");
-  const parent = rows[0];
-  if (!ctx.taskId || rows.length !== 1 || parent?.id !== ctx.taskId) {
+  if (!ctx.taskId || rows.length !== 1 || rows[0].id !== ctx.taskId) {
     throw new Error("Cannot identify the task for this session");
   }
-  const worker = await readWorkerLaunch(parent.id, ctx.sessionId, db);
-  return { ...parent, worker };
+  const [{ saved, ...parent }] = rows;
+  return { ...parent, worker: await decodeWorkerRow(saved) };
 }
 
 function invalid(): never {
@@ -58,6 +69,7 @@ const reservedId = z.string().uuid();
 async function checkOperation(tx: Transaction, operation: Operation) {
   const { reservedTaskId: taskId, reservedSessionId: sessionId, promptId } = operation;
   if (
+    operation.operation !== "spawn_session" ||
     !taskId ||
     !sessionId ||
     !promptId ||
@@ -109,7 +121,7 @@ async function savedChild(
 ) {
   const [child] = await tx.select().from(task).where(eq(task.id, taskId)).for("update");
   const rows = await tx
-    .select({ taskId: taskSession.taskId, role: taskSession.role })
+    .select({ saved: workerColumns, role: taskSession.role })
     .from(taskSession)
     .where(eq(taskSession.sessionId, sessionId))
     .limit(2)
@@ -124,11 +136,11 @@ async function savedChild(
     child.localTaskName !== lineage.localTaskName ||
     child.canonicalTaskName !== lineage.canonicalTaskName ||
     rows.length !== 1 ||
-    rows[0].taskId !== taskId ||
+    rows[0].saved.taskId !== taskId ||
     rows[0].role !== "primary"
   )
     invalid();
-  const worker = await readWorkerLaunch(taskId, sessionId, tx);
+  const worker = await decodeWorkerRow(rows[0].saved);
   if (Boolean(worker) !== Boolean(parent.worker)) invalid();
   return { worker, status: child.status, launchPolicy: child.launchPolicy };
 }
@@ -140,13 +152,13 @@ async function insertChild(
   { session, launchPolicy }: PreparedChild,
 ) {
   const { rootTaskId, spawningSessionId, canonicalTaskName } = lineage;
-  const live = await tx
-    .select({ id: task.id })
+  const [live] = await tx
+    .select({ total: count() })
     .from(task)
     .where(
       and(eq(task.rootTaskId, rootTaskId), ne(task.id, rootTaskId), ne(task.status, "cancelled")),
     );
-  if (live.length >= config.subSessionMaxDescendants) {
+  if (live.total >= config.subSessionMaxDescendants) {
     throw new Error(`task tree already has ${config.subSessionMaxDescendants} live descendants`);
   }
   const [inserted] = await tx
@@ -250,17 +262,10 @@ export async function resolveSpawn(reservation: Reservation, prepared?: Prepared
     if (!inserted) invalid();
     if (inserted.worker) {
       // A failure keeps this marker so deletion cannot reopen the reservation.
-      const { callerSessionId, idempotencyKey } = reservation.operation;
       await tx
         .update(coordinationOperation)
         .set({ result: state.commitment })
-        .where(
-          and(
-            eq(coordinationOperation.callerSessionId, callerSessionId),
-            eq(coordinationOperation.operation, "spawn_session"),
-            eq(coordinationOperation.idempotencyKey, idempotencyKey),
-          ),
-        );
+        .where(operationKey(reservation.operation));
     }
     return { kind: "created", reservation, ids, child: inserted, result } as const;
   });

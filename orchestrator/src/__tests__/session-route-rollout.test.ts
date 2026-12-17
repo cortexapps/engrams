@@ -8,7 +8,7 @@ import { integrationSnapshotHash } from "../integrations/grants.ts";
 import type { WorkerAuthority, WorkerLaunch } from "../integrations/worker-launch.ts";
 
 const { task, taskSession } = schema;
-const { SESSION_ROUTE_PHASE: phase, SESSION_ROUTE_SCHEMA: namespace, ORCHESTRATOR_DATABASE_URL } = process.env;
+const { ROUTER_TEST_PHASE: phase, ROUTER_TEST_SCHEMA: namespace, ORCHESTRATOR_DATABASE_URL } = process.env;
 const taskId = "t-1";
 const primary = "s-1";
 const worker = "s-2";
@@ -47,7 +47,7 @@ const routed = {
 } as const;
 
 test.skipIf(phase === undefined && namespace === undefined)("session route rollback", async () => {
-  if (!namespace || !/^session_route_test_[0-9a-f]{32}$/.test(namespace)) {
+  if (!namespace || !/^router_test_[0-9a-f]{32}$/.test(namespace)) {
     throw new Error("invalid session route schema");
   }
   if (!phase || !["seed", "upgrade", "edit", "rollback", "recover"].includes(phase)) {
@@ -105,21 +105,20 @@ test.skipIf(phase === undefined && namespace === undefined)("session route rollb
         break;
       case "upgrade":
       case "recover": {
-        const { readSessionRoute, readWorkerLaunch } = await import("../db/session-routes.ts");
+        const { readWorkerLaunch } = await import("../db/session-routes.ts");
         const { workerLaunchDigest } = await import("../integrations/worker-launch.ts");
         const { policyFor } = await import("./projections.ts");
         if (phase === "upgrade") {
           const routes = Bun.file(new URL("../../drizzle/0109_task_session_route.sql", import.meta.url));
           await client.query(await routes.text());
-          expect(await readSessionRoute(taskId, primary, db)).toBeNull();
-          expect(await readSessionRoute(taskId, worker, db)).toBeNull();
+          const existing = await client.query("SELECT session_route FROM task_session");
+          expect(existing.rows).toEqual([{ session_route: null }, { session_route: null }]);
           // PostgreSQL reports an undefined column until the second migration runs.
           await expect(readWorkerLaunch(taskId, worker, db)).rejects.toMatchObject({ cause: { code: "42703" } });
           const launches = Bun.file(new URL("../../drizzle/0110_task_session_worker_launch.sql", import.meta.url));
           await client.query(await launches.text());
         } else {
           await checkSessions("edited", "rolled-back", "third");
-          expect(await readSessionRoute(taskId, third, db)).toBeNull();
           expect(await readWorkerLaunch(taskId, third, db)).toBeNull();
         }
         for (const [id, route] of [[primary, native], [worker, routed]] as const) {
@@ -138,7 +137,6 @@ test.skipIf(phase === undefined && namespace === undefined)("session route rollb
               [route, saved, taskId, id],
             );
           }
-          expect(await readSessionRoute(taskId, id, db)).toEqual(route);
           expect(await readWorkerLaunch(taskId, id, db)).toStrictEqual({ authority, launch });
         }
         break;

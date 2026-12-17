@@ -397,10 +397,9 @@ describe("draftBlockCatalog", () => {
   });
 
   test("only a bound client with a declared decision operation needs a readiness check", async () => {
-    const list = spyOn(registry, "listModelRouterDefinitions").mockReturnValue([
-      { ...router, id: "other" },
-      { ...router, operations: ["session", "generate_text"] },
-    ]);
+    const lookup = spyOn(registry, "getModelRouterDefinition").mockReturnValue({
+      ...router, operations: ["session", "generate_text"],
+    });
     try {
       const { deps } = harness(row(definition()));
       const checks: string[] = [];
@@ -411,7 +410,7 @@ describe("draftBlockCatalog", () => {
       await expectDecision(toolHandler(deps, "automation_read"), false);
       expect(checks).toEqual([]);
     } finally {
-      list.mockRestore();
+      lookup.mockRestore();
     }
   });
 
@@ -429,7 +428,7 @@ describe("draftBlockCatalog", () => {
 
   test("golden: every user block type projects with a real JSON schema", () => {
     registerEngineBlocks();
-    const catalog = draftBlockCatalog(new Set(["decide"])) as {
+    const catalog = draftBlockCatalog(true) as {
       blocks: Array<{ type: string; config_schema: unknown }>;
     };
     // A registry change (new block, renamed type) must be a visible diff here.

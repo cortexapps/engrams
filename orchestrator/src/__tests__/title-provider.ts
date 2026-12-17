@@ -5,6 +5,7 @@ import type { Pool } from "pg";
 
 import { integrationOp, orgSecret } from "../control-plane/client.ts";
 import { makeBackgroundModelGrantStore } from "../db/background-model-grants.ts";
+import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import { makeRouterInventoryStore } from "../db/router-inventory.ts";
 import * as schema from "../db/schema.ts";
 import { ResolveIntegrationCredentialResponseSchema } from "../gen/engram/app/v1/integration_op_pb.ts";
@@ -40,6 +41,8 @@ export const target = {
   protocols: [original.protocol],
   features: ["text"],
 };
+export const skip = { version: 1, kind: "skip", purpose: "title" } as const;
+export const safe = /^Could not generate a task title\.$/;
 export const title = "Check a saved target";
 
 export function completion(
@@ -55,7 +58,10 @@ export function completion(
   });
 }
 
-function provider() {
+function setup(pool: Pool) {
+  const db = drizzle(pool, { schema });
+  const grants = makeBackgroundModelGrantStore(db);
+  const inventory = makeRouterInventoryStore(db);
   const requests: Request[] = [];
   const state = {
     connected: true,
@@ -89,6 +95,19 @@ function provider() {
     ),
   );
   return {
+    db,
+    pool,
+    grants,
+    inventory,
+    async allowTextTarget() {
+      await grants.compareAndSet(selection, null, "granted");
+      await inventory.publish(selection, [target], new Date(1));
+    },
+    async setHost(host?: string) {
+      const store = makeIntegrationConnectionStore(db);
+      const connection = await store.ensureDefault(key.routerId, "Router");
+      await store.setConfig(connection.id, host === undefined ? {} : { settings: { api_host: host } });
+    },
     state,
     requests,
     list,
@@ -99,17 +118,6 @@ function provider() {
       list.mockRestore();
       invalidateIntegrationClient(key.routerId);
     },
-  };
-}
-
-function setup(pool: Pool) {
-  const db = drizzle(pool, { schema });
-  return {
-    ...provider(),
-    db,
-    pool,
-    grants: makeBackgroundModelGrantStore(db),
-    inventory: makeRouterInventoryStore(db),
   };
 }
 

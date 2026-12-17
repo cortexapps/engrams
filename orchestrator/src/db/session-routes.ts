@@ -31,20 +31,9 @@ function decodeRoute(route: unknown, validVersion: boolean | null): SessionRoute
   return parsed.data;
 }
 
-/** Read the saved selection. The caller must check current permissions before use. */
-export async function readSessionRoute(
-  taskId: string,
-  sessionId: string,
-  db = getDb(),
-): Promise<SessionRouteBinding | null> {
-  const [row] = await db.select(routeColumns).from(taskSession).where(sessionKey(taskId, sessionId));
-  if (!row) throw new Error("Task session was not found");
-  return row.routeMissing === true ? null : decodeRoute(row.route, row.validRouteVersion);
-}
-
 type Session = typeof taskSession.$inferSelect;
 
-const workerColumns = {
+export const workerColumns = {
   ...routeColumns,
   launch: sql<unknown>`${taskSession.workerLaunch}`,
   launchMissing: isNull(taskSession.workerLaunch),
@@ -60,7 +49,7 @@ const workerColumns = {
 };
 
 // Only two SQL nulls identify a legacy row.
-function decodeWorkerRow(row: SelectResultFields<typeof workerColumns>) {
+export function decodeWorkerRow(row: SelectResultFields<typeof workerColumns>) {
   const { route, routeMissing, validRouteVersion, launch, launchMissing, validLaunchVersion, ...authority } = row;
   if (routeMissing === true && launchMissing === true) return null;
   if (routeMissing || launchMissing || validLaunchVersion !== true) {

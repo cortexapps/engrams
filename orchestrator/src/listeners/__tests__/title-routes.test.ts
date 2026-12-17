@@ -4,13 +4,13 @@ import {
   completion,
   key,
   original,
+  safe,
   selection,
-  target,
+  skip,
   title,
   withTitleProvider,
   type TitleFixture,
 } from "../../__tests__/title-provider.ts";
-import { makeIntegrationConnectionStore } from "../../db/integration-connections.ts";
 import { captureLegacyTitle } from "../../db/legacy-title-binding.ts";
 import { task, taskSession, titleEventRoute, titleRouteRollout } from "../../db/schema.ts";
 import { makeProductionTitleConsumer } from "../title-consumer.ts";
@@ -22,8 +22,6 @@ const event = {
   idx: 9007199254740992n,
   payloadJson: JSON.stringify({ role: "user", text: prompt + "private suffix" }),
 };
-const skip = { version: 1, kind: "skip", purpose: "title" };
-const safe = /^Could not generate a task title\.$/;
 
 async function setup(fixture: TitleFixture) {
   const { db, pool } = fixture;
@@ -41,10 +39,6 @@ async function setup(fixture: TitleFixture) {
         .from(task);
       return row;
     },
-    async allowTextTarget() {
-      await fixture.grants.compareAndSet(selection, null, "granted");
-      await fixture.inventory.publish(selection, [target], new Date(1));
-    },
     saveChoice(choice: unknown) {
       return db
         .insert(titleEventRoute)
@@ -52,6 +46,10 @@ async function setup(fixture: TitleFixture) {
         .returning();
     },
   };
+}
+
+async function expectRetries(consumer: ReturnType<typeof makeProductionTitleConsumer>, count = 7) {
+  for (let i = 0; i < count; i++) await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
 }
 
 function listenerTest(
@@ -86,9 +84,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
       await db.update(titleRouteRollout).set({ active: true, minimumReader: 2 });
       await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
       await db.delete(titleRouteRollout);
-      for (let attempt = 2; attempt < 8; attempt++) {
-        await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
-      }
+      await expectRetries(consumer, 6);
       await consumer.handle(event, ctx);
       await consumer.handle(event, ctx);
       expect(list).not.toHaveBeenCalled();
@@ -274,9 +270,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
     "a failed write cannot expose the title or cause unlimited calls",
     async ({ pool, consumer, requests, titles }) => {
       await pool.query("ALTER TABLE task ADD CHECK (suggested_title IS NULL)");
-      for (let call = 1; call < 8; call++) {
-        await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
-      }
+      await expectRetries(consumer);
       await consumer.handle(event, ctx);
       expect(await titles()).toEqual({ suggested: null, custom: null });
       expect(requests).toHaveLength(8);
@@ -300,9 +294,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
       await saveChoice(selection);
       state.reply = () =>
         Response.json({ error: { code: 429, message: "private details" } }, { status: 429 });
-      for (let call = 1; call < 8; call++) {
-        await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
-      }
+      await expectRetries(consumer);
       const restarted = makeProductionTitleConsumer(db);
       await expect(restarted.handle(event, ctx)).rejects.toThrow(safe);
       await grants.compareAndSet(selection, 1, "revoked");
@@ -317,14 +309,10 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
   for (const reason of ["revocation", "host change", "missing key"]) {
     listenerTest(
       `a queued title without a saved route stops after ${reason}`,
-      async ({ db, state, grants, consumer, requests, resolve, titles }) => {
+      async ({ db, state, grants, consumer, requests, resolve, titles, setHost }) => {
         await captureLegacyTitle(db);
         if (reason === "revocation") await grants.compareAndSet(key, 1, "revoked");
-        if (reason === "host change") {
-          const store = makeIntegrationConnectionStore(db);
-          const connection = await store.ensureDefault(key.routerId, "Router");
-          await store.setConfig(connection.id, { settings: { api_host: "eu.openrouter.ai" } });
-        }
+        if (reason === "host change") await setHost("eu.openrouter.ai");
         if (reason === "missing key") state.connected = false;
         await consumer.handle(event, ctx);
         expect(resolve).not.toHaveBeenCalled();
