@@ -1068,6 +1068,20 @@ export const consumerCursor = pgTable(
   (t) => [primaryKey({ columns: [t.sessionId, t.consumer] })],
 );
 
+/** Title choices follow source events independently of cursor progress. */
+export const titleEventRoute = pgTable(
+  "title_event_route",
+  {
+    sessionId: text("session_id").notNull(),
+    eventIdx: bigint("event_idx", { mode: "bigint" }).notNull(),
+    choice: jsonb("choice").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.sessionId, t.eventIdx] }),
+    check("title_event_route_index", sql`${t.eventIdx} >= 0`),
+    check("title_event_route_choice", sql`jsonb_typeof(${t.choice}) = 'object'`),
+  ],
+);
 
 // ---------------------------------------------------------------------------
 // DBOS orphan sweep (ADR 0104)
@@ -1366,6 +1380,41 @@ export const routerInventory = pgTable(
   ],
 );
 
+const backgroundGrantPurposes = ["title", "decision", "slack_routing"] as const;
+const backgroundGrantStates = ["granted", "revoked"] as const;
+// Match String.trim() independently of the database locale.
+const identifierPadding = sql`U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'`;
+
+export const backgroundModelGrant = pgTable(
+  "background_model_grant",
+  {
+    purpose: text("purpose", { enum: backgroundGrantPurposes }).notNull(),
+    routerId: text("router_id").notNull(),
+    modelId: text("model_id").notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+    state: text("state", { enum: backgroundGrantStates }).notNull(),
+    revision: integer("revision").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.purpose, t.routerId, t.modelId, t.configurationRevision] }),
+    check("background_model_grant_purpose", sql`${t.purpose} IN ${backgroundGrantPurposes}`),
+    check("background_model_grant_state", sql`${t.state} IN ${backgroundGrantStates}`),
+    check("background_model_grant_revision", sql`${t.revision} > 0`),
+    check(
+      "background_model_grant_router",
+      sql`${t.routerId} <> '' AND ${t.routerId} = btrim(${t.routerId}, ${identifierPadding})`,
+    ),
+    check(
+      "background_model_grant_model",
+      sql`${t.modelId} <> '' AND ${t.modelId} = btrim(${t.modelId}, ${identifierPadding})`,
+    ),
+    check(
+      "background_model_grant_configuration",
+      sql`${t.configurationRevision} <> '' AND ${t.configurationRevision} = btrim(${t.configurationRevision}, ${identifierPadding})`,
+    ),
+  ],
+);
+
 /** Custom webhook registrations verify with the generic scheme only. The
  * provider schemes (github_hmac_sha256, slack_v0) retired with ADR 0119 D5:
  * provider events arrive on the integration ingress routes, verified by the
@@ -1489,6 +1538,55 @@ export const automationVersion = pgTable(
   (t) => [primaryKey({ columns: [t.automationId, t.version] })],
 );
 
+export const legacyDecisionGrant = pgTable(
+  "legacy_decision_grant",
+  {
+    automationId: text("automation_id").notNull(),
+    version: integer("version").notNull(),
+    definitionHash: text("definition_hash").notNull(),
+    blockId: text("block_id").notNull(),
+    purpose: text("purpose", { enum: ["decision", "slack_routing"] }).notNull(),
+    routerId: text("router_id", { enum: ["openrouter"] }).notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+    selectionKind: text("selection_kind", {
+      enum: ["omitted", "literal", "template", "reference"],
+    }).notNull(),
+    modelId: text("model_id"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.automationId, t.version, t.definitionHash, t.blockId] }),
+    foreignKey({
+      columns: [t.automationId, t.version],
+      foreignColumns: [automationVersion.automationId, automationVersion.version],
+    }).onDelete("cascade"),
+    check("legacy_decision_grant_version", sql`${t.version} > 0`),
+    check("legacy_decision_grant_hash", sql`${t.definitionHash} ~ '^sha256:[0-9a-f]{64}$'`),
+    check("legacy_decision_grant_purpose", sql`${t.purpose} IN ('decision', 'slack_routing')`),
+    check("legacy_decision_grant_router", sql`${t.routerId} = 'openrouter'`),
+    check(
+      "legacy_decision_grant_selection",
+      sql`(${t.selectionKind} IN ('omitted', 'literal') AND ${t.modelId} IS NOT NULL) OR
+          (${t.selectionKind} IN ('template', 'reference') AND ${t.modelId} IS NULL)`,
+    ),
+    check(
+      "legacy_decision_grant_automation",
+      sql`${t.automationId} <> '' AND ${t.automationId} = btrim(${t.automationId}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_block",
+      sql`${t.blockId} <> '' AND ${t.blockId} = btrim(${t.blockId}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_configuration",
+      sql`${t.configurationRevision} <> '' AND ${t.configurationRevision} = btrim(${t.configurationRevision}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_model",
+      sql`${t.modelId} <> '' AND ${t.modelId} = btrim(${t.modelId}, ${identifierPadding})`,
+    ),
+  ],
+);
+
 export const automationRun = pgTable(
   "automation_run",
   {
@@ -1554,6 +1652,22 @@ export const automationRun = pgTable(
     index("automation_run_automation_created_idx").on(t.automationId, t.createdAt),
     index("automation_run_lease_idx").on(t.leaseExpiresAt),
     index("automation_run_concurrency_idx").on(t.automationId, t.concurrencyKey, t.status),
+  ],
+);
+
+/** All attempts at a frame in one run share its decision route. */
+export const decisionStepRoute = pgTable(
+  "decision_step_route",
+  {
+    runId: text("run_id")
+      .notNull()
+      .references(() => automationRun.id, { onDelete: "cascade" }),
+    framePath: text("frame_path").notNull(),
+    choice: jsonb("choice").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.runId, t.framePath] }),
+    check("decision_step_route_choice", sql`jsonb_typeof(${t.choice}) = 'object'`),
   ],
 );
 
