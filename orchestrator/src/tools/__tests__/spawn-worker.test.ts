@@ -1,7 +1,18 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from "bun:test";
 import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool, type PoolClient } from "pg";
 
 import { policyFor } from "../../__tests__/projections.ts";
 import { config } from "../../config.ts";
@@ -11,7 +22,9 @@ import {
   orgSecret,
   sessions,
 } from "../../control-plane/client.ts";
+import * as dbClient from "../../db/client.ts";
 import { getDb } from "../../db/client.ts";
+import * as schema from "../../db/schema.ts";
 import {
   automation,
   automationRun,
@@ -222,9 +235,62 @@ function clients() {
   };
 }
 
-describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved worker", () => {
+const database = process.env.ORCHESTRATOR_DATABASE_URL;
+
+describe.skipIf(!database)("spawn from a saved worker", () => {
+  const name = `spawn_worker_${crypto.randomUUID().replaceAll("-", "")}`;
+  let pool: Pool;
+  let writer: PoolClient;
+  let restoreDb: () => void;
   let api: ReturnType<typeof clients>;
+
+  beforeAll(async () => {
+    if (!database) throw new Error("missing ORCHESTRATOR_DATABASE_URL");
+    const url = new URL(database);
+    url.searchParams.set("options", `-c search_path=${name},public`);
+    pool = new Pool({ connectionString: url.toString() });
+    // Keep the writer separate from the transactions that inspect the reservation.
+    writer = await pool.connect();
+    await writer.query("SET lock_timeout = '1s'");
+    await writer.query(`CREATE SCHEMA ${name}`);
+    expect((await writer.query("SELECT current_schema()")).rows).toEqual([
+      { current_schema: name },
+    ]);
+    await writer.query(
+      `CREATE TABLE ${name}.session_route_rollout (LIKE public.session_route_rollout INCLUDING ALL)`,
+    );
+    await writer.query(
+      `INSERT INTO ${name}.session_route_rollout (singleton, active, admission_open, minimum_reader)
+       VALUES (true, true, true, 1)`,
+    );
+    const db = drizzle(pool, { schema });
+    expect((await db.execute(sql`SELECT current_schema()`)).rows).toEqual([
+      { current_schema: name },
+    ]);
+    const factory = spyOn(dbClient, "getDb").mockReturnValue(db);
+    restoreDb = () => factory.mockRestore();
+  });
+
+  afterAll(async () => {
+    restoreDb?.();
+    try {
+      await writer?.query(`DROP SCHEMA IF EXISTS ${name} CASCADE`);
+    } finally {
+      writer?.release();
+      await pool?.end();
+    }
+  });
+
+  async function setAdmission(open: boolean) {
+    const result = await writer.query(
+      `UPDATE ${name}.session_route_rollout SET admission_open = $1`,
+      [open],
+    );
+    expect(result.rowCount).toBe(1);
+  }
+
   beforeEach(async () => {
+    await setAdmission(true);
     api = clients();
     const db = getDb();
     await db
@@ -303,6 +369,66 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
       .where(inArray(integrationConnection.id, [connection.id, root]));
     await db.delete(routerModel).where(inArray(routerModel.modelId, [original, selected]));
     await db.delete(user).where(inArray(user.id, [creator, member]));
+  });
+
+  async function expectNoChild() {
+    const { taskId, sessionId, row } = await reservation();
+    expect(row).toMatchObject({
+      status: "failed",
+      result: null,
+      error: "Child session launch failed",
+    });
+    const db = getDb();
+    expect(await db.select().from(task).where(eq(task.id, taskId))).toHaveLength(0);
+    expect(
+      await db.select().from(taskSession).where(eq(taskSession.sessionId, sessionId)),
+    ).toHaveLength(0);
+    expect(api.get).not.toHaveBeenCalled();
+    expect(api.create).not.toHaveBeenCalled();
+    expect(api.copy).not.toHaveBeenCalled();
+    expect(api.prompt).not.toHaveBeenCalled();
+  }
+
+  const closed = { code: Code.FailedPrecondition, rawMessage: "Child session launch failed" };
+
+  async function expectClosedAdmission(request: Parameters<typeof spawn>[0]) {
+    await setAdmission(false);
+    await expect(spawn(request)).rejects.toMatchObject(closed);
+    expect(api.harness).not.toHaveBeenCalled();
+    expect(api.secrets).not.toHaveBeenCalled();
+    expect(api.credentials).not.toHaveBeenCalled();
+    await expectNoChild();
+  }
+
+  test.each(["inherited", "explicit"])("closed admission stops an %s route", async (source) => {
+    await expectClosedAdmission(
+      source === "explicit" ? { ...args, model_override: selected } : args,
+    );
+  });
+
+  test("closure during preparation prevents commit", async () => {
+    api.harness.mockImplementationOnce(async () => {
+      await setAdmission(false);
+      return catalog;
+    });
+    await expect(spawn()).rejects.toMatchObject(closed);
+    expect(api.harness).toHaveBeenCalledTimes(1);
+    await expectNoChild();
+  });
+
+  test("a committed retry and completed replay survive closure", async () => {
+    api.create.mockRejectedValueOnce(failure);
+    await expect(spawn()).rejects.toThrow("Child session launch failed");
+    const { sessionId, promptId } = await reservation();
+    await setAdmission(false);
+    api.get.mockResolvedValue(live(sessionId));
+    expect(await spawn()).toEqual({ session_id: sessionId, canonical_task_name: "child" });
+    expect(await spawn()).toEqual((await reservation()).row.result);
+    expect(api.harness).toHaveBeenCalledTimes(1);
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.events).toEqual(["copy", "prompt"]);
+    expect(api.prompt.mock.calls.map(([input]) => input.promptId)).toEqual([promptId]);
   });
 
   test("the calling session owns the child and grandchild before boot", async () => {
@@ -437,7 +563,8 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
     },
   );
 
-  test("a legacy caller keeps the task snapshot and two SQL nulls", async () => {
+  test("a legacy caller keeps the task snapshot and two SQL nulls during closure", async () => {
+    await setAdmission(false);
     const db = getDb();
     await db.update(taskSession).set({ workerLaunch: null, sessionRoute: null }).where(pair);
     await db
@@ -547,12 +674,17 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
     expect(api.prompt).toHaveBeenCalledTimes(1);
   });
 
-  test("a failed preparation keeps the reservation available for a retry", async () => {
+  test("a failed preparation can retry the same reservation when admission reopens", async () => {
     await enable(original, false);
     await expect(spawn()).rejects.toMatchObject({ code: Code.PermissionDenied });
     const { taskId, sessionId, promptId, row } = await reservation();
     expect(row).toMatchObject({ status: "failed", result: null });
     await enable(original, true);
+    api.harness.mockClear();
+    api.secrets.mockClear();
+    api.credentials.mockClear();
+    await expectClosedAdmission(args);
+    await setAdmission(true);
     expect(await spawn()).toEqual({ session_id: sessionId, canonical_task_name: "child" });
     expect(await readWorkerLaunch(taskId, sessionId)).not.toBeNull();
     expect(api.create).toHaveBeenCalledTimes(1);
@@ -629,6 +761,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("spawn from a saved work
     const { row, sessionId, promptId } = await reservation();
     expect(row.status).toBe("failed");
     expect(row.error).not.toContain(failure.message);
+    await setAdmission(false);
     await enable(selected, false);
     await expect(spawn(request)).rejects.toMatchObject({ code: Code.PermissionDenied });
     expect(api.create).toHaveBeenCalledTimes(1);

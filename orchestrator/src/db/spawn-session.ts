@@ -15,6 +15,7 @@ import {
   taskSession,
   type TaskLaunchPolicy,
 } from "./schema.ts";
+import { readSessionRollout } from "./session-route-rollout.ts";
 import { readWorkerLaunch } from "./session-routes.ts";
 
 type Caller = { taskId?: string; sessionId: string };
@@ -235,6 +236,9 @@ export async function resolveSpawn(reservation: Reservation, prepared?: Prepared
     if (state.kind === "complete") return state;
     const { ids, child, lineage, result } = state;
     if (child) return { kind: "saved", reservation, ids, child, result } as const;
+    if (reservation.parent.worker && !(await readSessionRollout(tx)).admissionOpen) {
+      throw new ConnectError("Child session admission is closed", Code.FailedPrecondition);
+    }
     if (lineage.canonicalTaskName.split("/").length > config.subSessionMaxDepth) {
       throw new Error(`sub-session depth exceeds ${config.subSessionMaxDepth}`);
     }
