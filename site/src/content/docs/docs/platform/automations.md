@@ -60,14 +60,15 @@ and the Settings tab shows the version history with a diff.
 
 | Trigger | Fires on | You set |
 |---|---|---|
-| Integration event | An event from GitHub, Slack, or Linear | the provider, the event keys, and a scope: an explicit list, or the keys of one of your map inputs |
+| Integration event | An event from GitHub, Slack, Linear, or Vanta | the provider, the event keys, and a scope: an explicit list, or the keys of one of your map inputs |
 | Schedule | A cron expression in an IANA timezone | the schedule and the timezone; one schedule per automation |
 | Webhook | A signed request from a system without a connector | a registration (see below), the event keys, and an optional filter on the payload |
 | Manual | The Run now button | nothing |
 
 GitHub events cover pull requests opening, updating, and closing, review comments, issues,
 pushes, check runs, and releases. Slack events are app mentions, messages, and reactions.
-Linear events are issue and comment creation and updates. An integration trigger can mark
+Linear events are issue and comment creation and updates. Vanta events cover test and check
+changes. An integration trigger can mark
 some event keys as continue-only: they never open a run, they only join one that is already
 open. That is how a reply in a Slack thread reaches the run that owns the thread and never
 starts a second one.
@@ -178,10 +179,12 @@ references to org secrets by name. A map input's keys can be the trigger's scope
 repository to a map is how you enroll it.
 
 Credentials never live in a definition. Integration actions use the organization's
-connection. A secret reference input holds a name that the server resolves at run time. A
-session gets what its profile grants, and a block can narrow that further: deny-default
-network, drop the profile's secrets, add a system prompt. A session can also be created on
-behalf of a particular person, so it runs with that person's credentials and git identity.
+connection, and unattended runs require an organization account for MCP connectors as well. A
+secret reference input holds a name that the server resolves at run time. A profile marked
+**Programmatic only** is restricted to automations, API keys, and admins. A session gets what
+its profile grants, and a block can narrow that further: deny-default network, drop the
+profile's secrets, add a system prompt. A session can also be created on behalf of a
+particular person, so it runs with that person's credentials and git identity.
 
 ## The built-ins
 
@@ -223,8 +226,8 @@ X-Engrams-Delivery:      <an id, optional>
 
 A bad signature is a 401, an unknown slug is a 404, a retired registration is a 410, and an
 accepted delivery is a 200. Fields named like credentials are stripped from the payload before
-it is stored. GitHub, Slack, and Linear do not use this path; they arrive through their
-integrations.
+it is stored. GitHub, Slack, Linear, and Vanta do not use this path; they arrive through
+their integrations.
 
 ## Limits
 

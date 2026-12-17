@@ -33,7 +33,7 @@ the images of that release; a checkout of `main` can name a version that is not 
 
 ```sh
 git clone https://github.com/cortexapps/engrams.git && cd engrams
-git checkout "$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+git checkout "$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)"
 ```
 
 To move to a later release afterwards, see [Upgrade engrams](../upgrade/).
@@ -198,6 +198,10 @@ There is no identity proxy in this posture: the orchestrator's login wall is the
 
 Sessions need an enabled image. From Settings → Images, or with the CLI, register your
 registry if it is private and enable an image. `eclipse-temurin:21-jre` is a good first pick.
+If your registry resolves to a private address (for example Artifact Registry through Private
+Service Connect), set `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on both the coordinator and the
+host agents (`extraEnv` in both charts); public registries such as `pkg.dev` and `ghcr.io`
+need no change.
 Use a glibc-based image; the built-in harnesses do not run on Alpine, and a session on a musl
 image hangs at "delivering". The enable pipeline materializes the image, boots a capture VM
 on the KVM pool, and takes the base snapshot.

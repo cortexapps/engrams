@@ -693,7 +693,7 @@ Production hardening will add a first-frame token handshake. Token injection opt
 
 Initial scope is exec-only — `Stat`/`Upload`/`Download`/`Ping`/`Shutdown` verbs from the original design are deferred. They'll land when the surface is needed (file upload for snapshot transfer, ping for liveness, etc.).
 
-Versioning: TODO. Two consumers exist now (the agentd vsock proto + the Phase 3 coordinator-to-host WS proto in `engram-protocol`). Both are unversioned; first-frame version negotiation lands with the broader auth/handshake work in Phase 6.
+Versioning: coordinator-to-host gRPC requests carry `x-engram-wire-version` (`engram_protocol::WIRE_VERSION`) and reject any mismatch with `failed_precondition`. Host heartbeats also report `engram_protocol::REATTACH_GENERATION` so the pre-upgrade drain hook knows when a new host-agent build cannot reattach to running VMs.
 
 ---
 
@@ -731,20 +731,18 @@ A restored VM registers the policy again even when it has no harness.
 
 ## Database schema (Postgres)
 
-The authoritative schema lives in `deploy/migrations/*.sql` — currently 17 sequential migrations applied by `sqlx::migrate!()` at coordinator startup. The original founding-design sketch reproduced here drifted heavily as the system grew (`messages` was replaced by `session_events`; `enabled_images`, `harness_packs`, `registry_credentials`, and `session_secrets` were added in Phase 5; the snapshot row gained the sealed-blob-ref quartet `(wrapped_dek, nonce, ciphertext, key_id)` in ADR 0005); rather than restate it in two places, treat the migrations directory as the source of truth.
+The authoritative coordinator schema lives in `deploy/migrations/*.sql` (130+ sequential migrations applied by `sqlx::migrate!()` at coordinator startup); the orchestrator schema lives in `orchestrator/drizzle/*.sql` (100+ migrations applied by the Drizzle migrator pre-upgrade job). Treat those migration directories as the source of truth rather than restating every column here.
 
-**Key tables, briefly:**
+**Key coordinator tables, briefly:**
 
-- `sessions` — id, repo, image identity, current `host_id` + `sandbox_id` (NULL when no live VM), status (`Pending` / `Active` / `Idle` / `ColdEvicted` / `Dead` / `Failed`), timestamps.
-- `hosts` — id, hostname, cloud metadata, capacity, heartbeat timestamp, status (`Ready` / `Draining` / `Dead`).
-- `snapshots` — id, session, host, `local_path` (hot tier), `blob_present` + sealed-blob-ref columns (cold tier — ADR 0005), `image_version`, sizes, timestamps.
-- `session_events` — append-only conversation + tool-call log keyed `(session_id, idx)`. Drives the SSE replay stream.
-- `enabled_images` — per-deployment allowlist of OCI image URIs that sessions can spawn against (Phase 5b).
-- `harness_packs` — `name → OCI URI` map for built-in harnesses (`claude`, `noop`).
-- `registry_credentials` — KEK-sealed creds for OCI registry pulls. Encrypted with the same envelope shape as `session_secrets` (`engram-crypto::CredCipher`).
-- `session_secrets` — sealed per-request overrides (e.g. `CLAUDE_CODE_OAUTH_TOKEN`) needed to rebuild the harness env on cold resume.
+- `sessions` — id, image identity, current `host_id` + `sandbox_id` (NULL when no live VM), status (`Pending` / `Active` / `Idle` / `HostLost` / `Dead` / `Failed` / `Completed`), operator `labels`, timestamps.
+- `hosts` — id, hostname, cloud metadata, capacity and thin-pool headroom, heartbeat timestamp, `wire_version`, `reattach_generation`, status (`Ready` / `Draining` / `Dead`).
+- `snapshots` — id, session, host, JSON metadata pointing to chunk-store disk, memory, and swap manifests, image version, timestamps.
+- `session_events` — append-only conversation + tool-call log keyed `(session_id, idx)`. Drives the SSE replay stream and telemetry exporters.
+- `enabled_images` — per-deployment catalog of enabled OCI images, runtime settings, and base snapshot references.
+- `registry_credentials`, `session_secrets`, `session_credential_values` — KEK-sealed credentials (`engram-crypto::CredCipher`). `session_credential_values` holds per-session proxy-injected header values separately from guest environment secrets and is deleted on terminal session states.
 
-See `deploy/migrations/` for the live DDL.
+See `deploy/migrations/` and `orchestrator/drizzle/` for the live DDL.
 
 ---
 

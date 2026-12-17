@@ -45,6 +45,8 @@ On Firecracker, a VM's disk is a thin volume in a device-mapper pool on the host
 owns it: no host process is in the data path, and a host agent restart does not touch a running
 VM's disk. A base image is staged into the pool once per host, and every session's volume is a
 snapshot of that image, so creating a session writes nothing. Guest writes land in the pool.
+On resume, when `/dev/ublk-control` (`ublk_drv`) is present, the VM boots first and missing
+disk blocks copy in behind it so time to first prompt does not grow with disk size.
 
 Memory is paged in lazily. The host agent owns a `userfaultfd` for the VM's memory region,
 and on a page fault it resolves the address to a chunk, fetches it if needed, and copies the
@@ -68,5 +70,7 @@ the chunks it does not already hold.
 
 Chunks that no manifest references are collected by the coordinator on a schedule. Deleting
 a session drops its manifests; deleting an image drops its base manifest once no session
-references it. The blob store is the durable tier: as long as it holds a session's chunks,
-that session can be restored on any host, including a fleet that has been replaced entirely.
+references it. `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB` (default `512`) bounds the memory the
+sweep's pin set uses per pass. The blob store is the durable tier: as long as it holds a
+session's chunks, that session can be restored on any host, including a fleet that has been
+replaced entirely.

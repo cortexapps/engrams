@@ -21,8 +21,9 @@ URL, and no webhook.
 1. Open Settings → Model routers. The OpenRouter card says "key required" until a key is
    saved, and until then the router is invisible everywhere else: no Route option in the task
    composer or the profile editor, and no catalog refresh.
-2. Paste the key and select Save key. It is stored as the org secret `openrouter.api_key`,
-   sealed like every other org secret.
+2. Paste the key, choose the API region (`openrouter.ai`, `us.openrouter.ai`, or
+   `eu.openrouter.ai`) if your workspace requires a regional host, and select Save key. The
+   key is stored as the org secret `openrouter.api_key`, sealed like every other org secret.
 3. Select Refresh catalog. engrams fetches OpenRouter's model list, keeps the models that
    produce text and support tools, and drops the rest. The catalog refreshes on its own every
    six hours after that; if a refresh fails, the card shows the error and the last good
@@ -52,11 +53,12 @@ it. Switching to a harness that cannot speak the router's protocol clears the ro
 Three things change on a routed launch, and all of them are enforced before the session
 boots.
 
-- **Egress.** The session may reach `openrouter.ai` and may not reach the provider's own
+- **Egress.** The session may reach the configured OpenRouter host (`openrouter.ai`,
+  `us.openrouter.ai`, or `eu.openrouter.ai`) and may not reach the provider's own
   API hosts. A routed Claude Code session cannot call Anthropic directly, and a routed Codex
   session cannot reach OpenAI or ChatGPT.
-- **Credentials.** The router key is brokered at the egress proxy for `openrouter.ai` and is
-  never in the VM's environment. The person's own Claude Code token or ChatGPT connection is
+- **Credentials.** The router key is brokered at the egress proxy for the configured
+  OpenRouter host and is never in the VM's environment. The person's own Claude Code token or ChatGPT connection is
   not injected, so someone with no provider credential of their own can still start a routed
   session. The organization's `ANTHROPIC_API_KEY` or `CODEX_API_KEY` is not injected either.
 - **Effort.** If the model does not advertise reasoning support, the effort setting is

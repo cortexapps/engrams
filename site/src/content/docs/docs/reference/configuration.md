@@ -13,7 +13,7 @@ where, for anyone reading a manifest or running a component outside the charts.
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string, from the coordinator's Secret. |
-| `ENGRAM_AUTH_TOKENS` | Comma-separated bearer tokens that hosts and the orchestrator present. Empty means every host request is refused. |
+| `ENGRAM_AUTH_TOKENS` | Comma-separated bearer tokens that hosts and the orchestrator present. Empty means every host request is refused (`ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1` disables this check for local development only). |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer for the coordinator's private RPC port. Empty means every call is refused. |
 | `ENGRAM_CONNECTION_BROKER_BEARER` | The bearer the coordinator sends to the orchestrator's connection credential broker. It must match the orchestrator's `CONNECTION_BROKER_BEARER`. When the orchestrator has no `CONNECTION_BROKER_BEARER`, it accepts its control-plane bearer here. |
 | `ENGRAM_BLOB_BACKEND` | `gcs`, `s3`, or `local` for development. |
@@ -24,9 +24,14 @@ where, for anyone reading a manifest or running a component outside the charts.
 | `ENGRAM_KEK_AWS_KEY_ID` | With `aws-kms`: the KMS key id, ideally the ARN. |
 | `ENGRAM_SECRETS_BACKEND` | `gcp`, `aws`, or `env` for development. |
 | `ENGRAM_GCP_PROJECT_ID` | With `gcp`: the Secret Manager project. |
-| `ENGRAM_CHUNK_GC_INTERVAL_SECS`, `ENGRAM_CHUNK_GC_RETAIN_SECS` | How often chunk garbage collection runs, and how long an unreferenced chunk is kept before deletion. |
-| `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES` | Set to `1` to pull from or push to a registry whose name resolves to a private, loopback, or link-local address, such as an in-cluster registry or a cloud registry behind a private endpoint. Unset, those registries are refused. Set the same value on the coordinator and the host agents. |
+| `ENGRAM_CHUNK_GC_INTERVAL_SECS`, `ENGRAM_CHUNK_GC_RETAIN_SECS`, `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB` | How often chunk garbage collection runs, how long an unreferenced chunk is kept before deletion, and the pin-set memory limit per sweep (default `512` MiB). |
+| `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES` | Set to `1` to pull from or push to a registry whose name resolves to a private, loopback, or link-local address, such as an in-cluster registry or a cloud registry behind a private endpoint. Unset, those registries are refused. Set the same value on the coordinator and the host agents. Plain HTTP to a loopback registry also requires `ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1` (local development only). |
 | `ENGRAM_PLACEMENT_POOL_FLOOR_BYTES` | Free space a node's session-disk pool must keep for the scheduler to place a new session on it; default 16 GiB. A node deletes the checkpoint volumes of evicted sessions it kept for a fast resume when its free space falls under twice this value, so set it on the host agents too. |
+
+On Linux, the coordinator uses jemalloc, exports allocator metrics as
+`engram_coordinator_allocator_*_bytes`, and writes a heap profile to `/tmp` on `SIGUSR2`
+(the same as the host agent). The orchestrator logs JSON by default; set
+`ENGRAM_LOG_FORMAT=pretty` for human-readable output.
 
 Cloud credentials are ambient: Workload Identity on GKE, IRSA on EKS, bound to the
 coordinator's ServiceAccount. There are no key files.
@@ -90,9 +95,12 @@ invalidates on its own, because the CA's fingerprint is part of its file names.
 ## DNS and the one bypass
 
 Guest DNS on port 53 is redirected to the proxy, which checks names against the same
-allow-list as the TLS interception. The one transport-layer bypass is DNS over HTTPS: if a
-profile allows a DoH endpoint such as `cloudflare-dns.com` or `dns.google`, guests can resolve
-any name through it on port 443. The mitigation is operator-side. Do not allow-list one.
+allow-list as the TLS interception. Regardless of the allow-list, the proxy refuses to
+connect to any hostname that resolves to a loopback, private (RFC 1918, CGNAT), link-local,
+metadata, or other reserved address; no setting turns this check off. The one
+transport-layer bypass is DNS over HTTPS: if a profile allows a DoH endpoint such as
+`cloudflare-dns.com` or `dns.google`, guests can resolve any name through it on port 443.
+The mitigation is operator-side. Do not allow-list one.
 
 ## Health endpoints
 

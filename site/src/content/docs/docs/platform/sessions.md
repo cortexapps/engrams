@@ -15,14 +15,16 @@ cloud, with the isolation, the credentials, and the durability handled for you.
 ## A task and its sessions
 
 A **task** is one unit of work: a prompt, a profile, and one or more sessions. A **session**
-is one microVM running one harness. The dashboard, Slack, and `engrams task list` all show
-tasks; a task's page is the transcript of its primary session. A task can spawn sub-tasks,
-and the tree is shown on the parent.
+is one microVM running one harness. The dashboard, Slack, and `engrams task list` all show tasks; a task's page is the transcript
+of its primary session. A task can spawn child sessions, and the tree is shown on the parent.
+When a spawned child finishes a turn, engrams sends a prompt to the parent session carrying
+the child's outcome and last message, so the parent does not have to poll for it.
 
 A **profile** is what an admin hands you: the image, the repositories to clone, environment
-variables, the egress policy, the integrations the agent may use, the skills it gets, and the
-session apps it publishes. The composer shows, before you launch, exactly what the session
-will be able to reach and which credentials it will carry.
+variables, the egress policy, the integrations (CLI and MCP) the agent may use, the skills it
+gets, and the session apps it publishes. An admin can mark a profile **Programmatic only**,
+which limits launches to automations, API keys, and admins. The composer shows, before you
+launch, exactly what the session will be able to reach and which credentials it will carry.
 
 ## Starting one
 
@@ -78,6 +80,15 @@ made one. In the second case a session by someone who has not connected their ac
 that integration switched off rather than silently falling back to the org credential. In
 every case the credential is brokered at the host's egress proxy and never enters the VM; see
 [Egress and secret brokering](../../concepts/egress-and-brokering/).
+
+## Labels and retention
+
+- **Operator labels.** API callers can attach up to 32 immutable key-value labels at session
+  creation (`CreateSessionRequest.labels`; keys 1–63 bytes of `a-z`, `0-9`, `-`, `_`, `.`,
+  `/`; values up to 255 bytes with no control characters) and filter active sessions with
+  `ListSessionsRequest.label_selector` (queued sessions are not listed).
+- **Retention policy.** Admins configure how long to keep run step details and finished
+  workflow records (7 to 365 days, default 30) under Settings → Retention.
 
 ## Apps from inside a session
 

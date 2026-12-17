@@ -44,10 +44,16 @@ runs.
 
 ![The profile editor, with the session policy panel listing powers, reachable hosts, and credentials](../../../../assets/screenshots/profile-editor.png)
 
-Two things are refused regardless of the allow-list. The Google credential-exchange
-endpoints are blocked even under a broad `*.googleapis.com` pattern, because a service
-account key that reached them could mint tokens the policy never granted. And if you allow a
-DNS-over-HTTPS resolver, VMs can resolve any name through it, so do not.
+Three things are refused regardless of the allow-list:
+
+- **Private and reserved IP addresses.** The proxy refuses to connect to any allow-listed
+  hostname whose DNS name resolves to a loopback, private (RFC 1918, CGNAT), link-local,
+  metadata, or other reserved address. No setting turns this off.
+- **Google credential-exchange endpoints.** They are blocked even under a broad
+  `*.googleapis.com` pattern, because a service account key that reached them could mint
+  tokens the policy never granted.
+- **DNS-over-HTTPS resolvers.** If you allow a DNS-over-HTTPS resolver, VMs can resolve any
+  name through it, so do not allow-list one.
 
 ## TLS
 
@@ -62,20 +68,36 @@ its key lives on each cloud.
 ## Brokered credentials
 
 A **connector** describes a service: the hosts it lives on, the header that carries its
-credential, and the operations an agent may perform, as HTTP method and path patterns or as
-GraphQL operations. engrams ships two dozen and you can add your own.
+credential, and the operations an agent may perform — as HTTP method and path patterns,
+GraphQL operations, or MCP tools. engrams ships 31 built-in connectors and you can add your
+own. Connectors can expose a CLI surface, an MCP surface, or both; see
+[MCP integrations](../../guides/mcp-integrations/) for remote HTTP and local stdio MCP
+servers, native OAuth, and per-tool allow-listing.
 
 When a profile grants a connector, the credential stays sealed in the org secret store. At
 session start the coordinator unseals it and hands it to the host's proxy along with the
 policy. Each matching request is rewritten on the way out: the proxy strips any header of
 the same name the agent supplied and inserts the real one. A request to a connector's host
-whose shape matches none of its operations is refused. Inside the VM, a connector's CLI runs
-with a placeholder token that the proxy replaces; the agent is told not to log in.
+whose shape matches none of its operations is refused with HTTP `403` and a JSON body naming
+the rejected request. Inside the VM, a connector's CLI runs with a placeholder token that
+the proxy replaces; the agent is told not to log in.
+
+**Git authentication** goes through the same proxy. For a session with GitHub access, the
+proxy intercepts `github.com` and injects the session's GitHub credential (an App
+installation token, user OAuth or personal token, connector OAuth token, federated token, or
+static secret); the guest holds no git credential and no credential helper. Any git
+credential the guest sends is overwritten, responses from `github.com` are not compressed,
+and clients that use their own certificate store (such as a JVM) must trust the session CA.
+If a session's profile grants no `github` capability or its GitHub credential cannot be
+minted, every request to `github.com` returns HTTP `503` (including public clones).
 
 A **profile secret** works one of two ways. Literal puts the value in the session's
 environment. Broker puts a placeholder there and substitutes the value at the proxy, only on
 the hosts that secret is allowed to reach; a placeholder that appears in a request to any
-other host drops the connection.
+other host drops the connection. API callers can also pass a one-session header credential
+through `session_value` in `integration_policy_json`: the coordinator seals the value for
+that session only, keeps it out of the guest environment, and has the proxy inject it as the
+configured header.
 
 Credentials that expire, such as OAuth tokens and the GitHub App's installation tokens, are
 refreshed by the proxy itself before they go stale.

@@ -188,7 +188,7 @@ export const extensible = {
       kicker: "Connectors",
       title: "Connect the tools your work needs.",
       body: "Define a service’s hosts, credential headers, and allowed operations. The proxy enforces those rules and inserts the key outside the VM. Profiles choose which connections each session can use.",
-      foot: "24 built in · unlimited custom",
+      foot: "31 built in · unlimited custom",
       href: "concepts/egress-and-brokering/",
     },
   ],

@@ -15,8 +15,9 @@ more sessions and is what the dashboard, Slack, and `engrams task` show.
 **Profile.** An admin-curated bundle of session settings: image, repositories, environment,
 egress policy, integration access, skills, and session apps.
 
-**Automation.** A trigger, a tree of blocks, and typed inputs that start and drive sessions
-without a person typing a prompt. Runs are durable and recorded step by step. See
+**Automation.** An agent with ways in: a profile, a prompt, a scope (per event, per key, or
+per automation), and triggers that start, continue, or close the agent without a person
+typing a prompt. Runs are durable and recorded step by step. See
 [Automations](../../platform/automations/).
 
 **Model router.** A service such as OpenRouter that supplies models to a harness in place of
@@ -64,8 +65,9 @@ manifest points at the base image's chunks plus the ones the session changed.
 sessions start with caches filled and daemons running. See
 [Authoring a warm hook](../../guides/warm-hooks/).
 
-**Connection.** A configured, credentialed instance of an integration, such as a Slack
-workspace or a Google Cloud service account, that profiles can grant to sessions.
+**Connection.** A configured, credentialed instance of an integration — CLI, REST, GraphQL,
+MCP, or federated — such as a Slack workspace, Linear, or a Google Cloud service account,
+that profiles can grant to sessions.
 
 **Skill.** A read-only bundle of tools mounted into the VM alongside the harness: shared
 browser, IDE, file sharing, and admin-uploaded packs.

@@ -49,8 +49,10 @@ review, so a busy pull request does not pile up stale comments.
 
 Reviews in the sidebar is the ledger: one row per reviewed pull request, newest pass first,
 with the repository, the author, the pull request's state, the stage the pass reached, and
-the findings by severity. Filters narrow it by repository, author, state, stage, and
-severity.
+the findings by severity. Use the **All / Mine** switch to focus on your own pull requests
+(matched by the login on your GitHub token in Settings → Credentials; save your token again
+if it was stored before login tracking existed), and use filters to narrow by repository,
+author, state, stage, and severity.
 
 A row opens the pull request's dossier: the findings ledger, the state of the addressed pass,
 and the finder's and verifier's transcripts, so you can see why a finding was kept or
