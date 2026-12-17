@@ -56,7 +56,9 @@ export function makeExternalToolCompletionGuard(deps?: {
       throw new ConnectError(`invalid result for tool ${row.toolName}`, Code.InvalidArgument);
     }
     try {
-      validateToolOutput(tool, result);
+      // Forward the exact value the schema checked. Duplicate keys otherwise
+      // reach Rust even though JSON.parse already chose the last value.
+      request.resultJson = JSON.stringify(validateToolOutput(tool, result));
     } catch {
       throw new ConnectError(`invalid result for tool ${row.toolName}`, Code.InvalidArgument);
     }

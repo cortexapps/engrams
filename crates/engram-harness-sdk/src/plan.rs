@@ -30,14 +30,7 @@ impl PlanDecision {
     }
 }
 
-/// What a rejected plan must say to the model, on EVERY delivery path: the
-/// claude hook's deny verdict, claude's abandoned-re-fire fallback message, and
-/// codex's revision turn.
-///
-/// A verdict alone is not enough. "Plan rejected by the reviewer: <feedback>"
-/// makes the model re-propose a byte-identical plan, and on codex the same
-/// shape ends the turn outright. The
-/// imperative — revise, call the tool again, stay read-only — is load-bearing.
+/// Ask Claude to submit the revised plan through its injected tool.
 pub fn changes_requested_message(decision: &PlanDecision) -> String {
     format!(
         "{} Revise the plan now and call exit_plan_mode again with the updated \
@@ -46,17 +39,11 @@ pub fn changes_requested_message(decision: &PlanDecision) -> String {
     )
 }
 
-/// What an APPROVED plan says to the model. Delivered as the `exit_plan_mode`
-/// tool result on the id-stable re-fire (the injected tool re-fires like any
-/// deferred MCP tool — unlike the old native binding), so it must be an
-/// imperative to build, not a bare "approved". Symmetric with
-/// `changes_requested_message`.
+/// Both harnesses need an explicit instruction to start implementation.
 pub const APPROVED_MESSAGE: &str =
     "Your plan was approved. Implement it now, following the plan you presented.";
 
-/// Render an `exit_plan_mode` decision as the instruction the model reads, on
-/// every delivery path (the claude bridge serve on re-fire, the tier-2 fallback
-/// user message). Approve → build; reject → revise.
+/// Claude receives the same instruction on tool replay and fallback delivery.
 pub fn decision_message(decision: &PlanDecision) -> String {
     if decision.approved() {
         APPROVED_MESSAGE.to_string()

@@ -482,7 +482,7 @@ const Composer: FC = () => {
   if (planPending) hints.push("the agent proposed a plan — review it above ↑");
   if (canRecall && isEmpty) hints.push("↑ to edit queued message");
   if (isRunning) hints.push("esc to interrupt");
-  if (planMode) hints.push("plan mode — a read-only design pass");
+  if (planMode) hints.push("plan mode");
   const hintLine = hints.length ? hints.join(" · ") : hint;
 
   return (
@@ -515,7 +515,7 @@ const Composer: FC = () => {
           // it isn't run-gated.
           placeholder={
             planMode
-              ? "Describe what to plan — the agent explores, it won't edit…"
+              ? "Describe what to plan…"
               : enterToSend
                 ? "Reply to the task…   (↵ to send, ⇧↵ for newline)"
                 : "Reply to the task…   (⌘↵ to send)"

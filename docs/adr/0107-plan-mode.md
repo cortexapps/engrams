@@ -1,4 +1,4 @@
-# ADR 0107: Plan mode — a harness-agnostic read-only design pass with an approval gate
+# ADR 0107: Plan mode — a design pass with an approval gate
 
 Status: 2026-07-31 — **Accepted.** Implemented end to end on PR #927 (one
 commit per phase; see §Implementation record). Renumbered from 0106 after
@@ -27,7 +27,7 @@ harness-agnostic.** The harness survey:
 | Harness | Native plan support | Plan-completion signal | Mode-change cost |
 | --- | --- | --- | --- |
 | Claude Code | `--permission-mode plan` | `ExitPlanMode` tool call `{plan, planFilePath}` | argv change ⇒ process respawn with `--resume` |
-| Codex | plan "collaboration mode"; per-turn `sandboxPolicy` override | none — the plan is the turn's final message | none (per-turn params) |
+| Codex | native plan collaboration mode | completed plan item | select the mode on each turn |
 | OpenCode (survey) | plan agent with `edit/bash: deny` | agent switch by the user | agent switch |
 | pi (survey) | deliberately none | none | n/a |
 
@@ -70,15 +70,9 @@ Run against the pinned CLI versions before this ADR was written:
    Resume WITHOUT the flag plus an injected "Your plan was approved — implement
    it." user message produces one clean implementation turn — no re-fire, no
    stray self-continuation. The approve path is confirmed end to end.
-8. Codex (schema-verified via `codex app-server generate-json-schema`):
-   `TurnStartParams.sandboxPolicy` accepts
-   `{"type": "readOnly", "networkAccess": <bool>}` as a per-turn override. The
-   override is sticky ("this turn and subsequent turns"), so the build turn
-   after approval must explicitly restore the normal policy.
-   `approvalPolicy` has the same per-turn override shape. Open item: codex
-   `readOnly` engages codex's own OS sandbox (Landlock/seccomp on Linux); the
-   vendored FC guest kernel (ADR 0025) must enable it, else codex plan turns
-   fall back to the prompt + exit-tool contract only.
+8. The original Codex spike used a sticky sandbox override. Codex 0.161.0
+   supports native planning through `turn/start.collaborationMode`. The adapter
+   now uses this behavior and keeps the same VM permissions in both modes.
 
 ## Decision
 
@@ -146,12 +140,9 @@ exit_plan_mode
   nativeBindings: { claude: "ExitPlanMode" }                  // no codex binding — deliberate
 ```
 
-The absence of a codex binding is what makes the design uniform: the claude
-harness only injects manifest tools without a claude native binding, and codex
-routes every manifest tool without a codex binding through its generic
-dynamic-tool park path. So codex and every future custom harness receive
-`exit_plan_mode` as an injected tool with near-zero adapter code, while claude
-intercepts its native `ExitPlanMode` — whose training the model already has.
+Codex converts a completed native plan item into the same deferred review
+that Claude submits through its injected tool. Codex does not receive a
+dynamic `exit_plan_mode` tool.
 
 Everything downstream is the unmodified ADR 0089 machinery: the
 `pending_tool_calls` ledger, `CompleteToolCall` + the session-handling guard +
@@ -165,7 +156,7 @@ new durability machinery.
 | | Plan turns | Enforcement backstop | Approve | Reject |
 | --- | --- | --- | --- | --- |
 | claude | respawn `--resume` with `--permission-mode plan` when the stamp and the running process disagree (the clean ResumeForDeferred respawn path) | hook bridge: deny Write/Edit/MultiEdit/NotebookEdit while the fire says plan mode, EXCEPT plan-file paths; Bash gets no opinion instead of today's unconditional allow (an allow would override the CLI's own plan gating) | flip stamp → default, respawn `--resume`, inject the user turn "Your plan was approved — implement it.", emit an explicit `ToolCallCompleted` (the existing stashed-result drain machinery). No re-fire dependency — see spike finding 5. | keep stamp = plan, stash → respawn (still plan) → the re-fired ExitPlanMode is answered `deny` + reason = the feedback text — the CLI's native keep-planning affordance (spike finding 4) |
-| codex | per-turn: stamp = plan ⇒ `start_turn` sends `sandboxPolicy: {type: "readOnly"}` and prefixes a harness-owned plan preamble ("read-only design pass; call exit_plan_mode with the complete markdown plan"). No respawn ever. | the turn sandbox itself; `exit_plan_mode` arriving while the stamp says otherwise gets an immediate protocol-error result, no park | respond to the parked JSON-RPC call with the decision, flip the stamp, end the plan turn, start a fresh full-access turn "Plan approved — implement it." (restoring the sticky sandbox override) | respond `{decision: "reject", feedback}`; the thread stays in plan mode |
+| Codex | select `plan` on the turn | Codex guides planning through its native instructions | start a `default` turn with the approved plan | start a `plan` turn with the feedback |
 | custom | descriptor declaration + injected tool + prompt contract | none — enforcement is advisory for harnesses that cannot restrict themselves; this ADR states that honestly | generic ToolResult delivery | generic ToolResult delivery |
 
 ### 4. Headless policy: auto-approve when ownerless
@@ -191,7 +182,7 @@ Summarized here; the full UX spec lives with the web-tier phase.
   read-only WorkPane "Plan" tab renders the full document with a revision
   switcher.
 - **Composer**: a `⊹ Plan` chip; mode rides the next SendPrompt. Faint thread
-  markers narrate transitions ("planning — read-only", "plan approved —
+  markers narrate transitions ("planning", "plan approved —
   building").
 - **Attention**: the contracted-but-never-set task status `awaiting_review`
   (task.proto, orchestrator schema) is set by the tool-consumer when a
@@ -238,35 +229,13 @@ One commit per phase. As-built divergences from the proposal:
   AskUserQuestion filter became "every `nativeBindings.claude` name in
   ENGRAM_TOOLS ∪ `mcp__engrams__*`", with the AUQ literal as the
   corrupt-env fallback. New bindings need no bridge change.
-- **Codex build turn rides the queue**: approve answers the parked JSON-RPC
-  call, emits the explicit completion, interrupts the read-only turn, and
-  QUEUES the build prompt — `turn/completed` consumes it and `start_turn`
-  re-reads the flipped stamp (the sticky `sandboxPolicy` override is
-  re-sent every turn by design).
-- **A rejection is an INSTRUCTION, on every delivery path** (found in live
-  use). ADR 0089's deferred-tool delivery is two-tier, and AUQ already
-  solved the hard half: tier 1 answers the id-stable re-fire inside the
-  hook, and tier 2 fires when the turn ends with the result still stashed
-  (`is_delivery_resume`) — it drains the result into a fresh user message
-  plus an explicit `ToolCallCompleted` so the outbox row retires. Tier 2 is
-  the normal case for a plan, because a parked plan sitting in front of a
-  human gets idle-evicted and the respawned CLI mints a new `tool_use_id`.
-  Plan mode inherited both tiers for free but stated only a VERDICT
-  ("Plan rejected by the reviewer: …"): session 93869a67 re-proposed a
-  byte-identical plan, and tier 2's generic `- <id>: {json}` rendering is a
-  data dump. One shared `plan::changes_requested_message` — verdict plus
-  "revise now, call exit_plan_mode again, stay in plan mode" — now backs
-  claude's deny verdict, claude's tier-2 fallback (which became tool-aware),
-  and codex's revision turn.
-- **Codex REJECT also rides the queue** (found in live use, sessions
-  fe3cd981 + 98111e00): the tool-result channel is not a steer for codex.
-  Answering the parked call `success: true` with the raw decision JSON, and
-  then answering it `success: false` with the reviewer's words in
-  `contentItems`, BOTH made the model narrate "Plan submitted for review."
-  and end the turn. A reject is now symmetric with an approve — answer the
-  call, interrupt, and queue the feedback as a fresh user turn — with the
-  stamp left at `plan`, so the revision turn is still read-only. Claude
-  needs none of this: `deny` + reason is its native keep-planning verdict.
+- The first Codex adapter interrupted a dynamic tool call to deliver a
+  decision. A tool result alone often ended the turn without a revision.
+  Native planning now ends with a completed plan item. The adapter submits
+  the decision in a new turn after the current turn ends.
+- Claude needs an explicit instruction to revise and submit the plan again.
+  A bare rejection could produce the same plan twice. Both Claude delivery
+  paths use `plan::changes_requested_message`.
 - **Attention is derived, not written**: task rows never store
   `awaiting_review`. The task list derives it at read time from the
   `pending_tool_calls` ledger (requested-but-unsubmitted session-handled
@@ -294,9 +263,6 @@ One commit per phase. As-built divergences from the proposal:
 
 ## Open questions
 
-- Landlock availability in the FC guest kernel for codex `readOnly` turns
-  (verify on the dev VM before leaning on the sandbox as the sole
-  enforcement for codex).
 - Interactive Slack plan approval (needs a generic Slack presenter
   dispatcher; notification-with-link is the current scope).
 
@@ -308,7 +274,7 @@ The claude pin question above is resolved. Claude >= 2.1.187 removed BOTH the
 ToolSearch-loadable, in default and plan permission modes). So the claude
 native bindings for `ask_user_question` and `exit_plan_mode` were dropped from
 the registry, and claude now receives both tools through the injected MCP path
-— the uniform design this ADR already shipped for codex and custom harnesses.
+— the design originally used for Codex and custom harnesses.
 A 2.1.212 probe confirmed the deferred-tool spine is intact: `defer` parks the
 turn (`terminal_reason: tool_deferred`, the MCP server never sees the call),
 streaming `--resume` re-fires the pending call with the SAME `tool_use_id`,

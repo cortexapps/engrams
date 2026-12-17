@@ -80,9 +80,9 @@ function PlanAttempt({ marker }: { marker: Extract<SystemMarker, { kind: "plan_a
 }
 
 // ADR 0107: a faint centered mode-transition marker in the durability
-// register — "planning — read-only" going in, "plan mode off" going out.
+// register — "planning" going in, "plan mode off" going out.
 function Mode({ marker }: { marker: Extract<SystemMarker, { kind: "mode" }> }) {
-  const label = marker.mode === "plan" ? "planning — read-only" : "plan mode off";
+  const label = marker.mode === "plan" ? "planning" : "plan mode off";
   return (
     <div className="flex items-center justify-center gap-2 py-1 text-xs text-muted-foreground">
       <MapIcon className="size-3.5" />

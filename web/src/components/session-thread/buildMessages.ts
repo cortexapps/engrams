@@ -180,7 +180,7 @@ export type SystemMarker =
       at: string;
     }
   // ADR 0107: a validated session-mode directive rode a prompt — a faint
-  // one-line marker narrating the transition ("planning — read-only" /
+  // one-line marker narrating the transition ("planning" /
   // "plan mode off").
   | { kind: "mode"; mode: string; at: string }
   // ADR 0107: the agent called exit_plan_mode OUTSIDE plan mode (the harness
@@ -1029,12 +1029,7 @@ export function buildMessages(
 
       case "run_completed":
       case "run_interrupted": {
-        // ADR 0107: a plan decision ENDS the read-only turn by design — the
-        // codex adapter interrupts it and starts the revision/build turn from
-        // the queue. That is a handoff, not a cancellation, and rendering it
-        // as red "interrupted" tells the reviewer their approval broke
-        // something. The plan receipt already narrates the
-        // transition; the run just closes normally.
+        // Older transcripts record a plan handoff as an interruption.
         const interrupted = ev.type === "run_interrupted" && !planHandoff;
         const ok = interrupted ? false : ev.type === "run_interrupted" || ev.ok;
         const footer: RunFooter = {

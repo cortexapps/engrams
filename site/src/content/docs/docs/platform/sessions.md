@@ -30,7 +30,7 @@ From the dashboard, Start a task takes a prompt and a profile. Beside them are t
 the profile leaves open:
 
 - **Harness**: Claude Code or Codex, or a harness your organization registered.
-- **Mode**: Build, or Plan for a read-only pass that ends in a plan you approve.
+- **Mode**: Choose Build to start work or Plan to ask the agent for a proposal you can review.
 - **Model** and **effort**: the harness's models and its effort levels, or a model from a
   connected router such as OpenRouter.
 

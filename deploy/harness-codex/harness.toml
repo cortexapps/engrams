@@ -47,9 +47,7 @@ id = "luna"
 label = "GPT Luna"
 env = { ENGRAM_CODEX_MODEL = "gpt-6-luna" }
 
-# Session modes (ADR 0107). Pure declaration: mode selection rides prompts
-# (harness_mode) and the harness maps `plan` to a read-only turn sandbox plus
-# the injected exit_plan_mode tool.
+# The adapter selects Codex’s native collaboration mode for each turn.
 [[modes]]
 id      = "default"
 label   = "Build"
