@@ -30,19 +30,22 @@ export type LegacyDecision = Selection &
     definitionHash: string;
   };
 
+function reference(value: unknown): Selection {
+  if (!isValueRef(value) || !isSafePath(value.$ref)) {
+    throw new Error("Invalid decision reference");
+  }
+  return { selectionKind: "reference", modelId: null };
+}
+
 function selection(config: Record<string, unknown>): Selection {
+  if (Object.hasOwn(config, "$ref") && Object.keys(config).length === 1) return reference(config);
   if (!Object.hasOwn(config, "model")) {
     return { selectionKind: "omitted", modelId: DEFAULT_DECISION_MODEL };
   }
   const model = config.model;
-  if (typeof model === "string") {
-    if (model.includes("${{")) return { selectionKind: "template", modelId: null };
-    return { selectionKind: "literal", modelId: backgroundIdentifier.parse(model) };
-  }
-  if (isValueRef(model) && isSafePath(model.$ref)) {
-    return { selectionKind: "reference", modelId: null };
-  }
-  throw new Error("Invalid decision model");
+  if (typeof model !== "string") return reference(model);
+  if (model.includes("${{")) return { selectionKind: "template", modelId: null };
+  return { selectionKind: "literal", modelId: backgroundIdentifier.parse(model) };
 }
 
 /** Identify selections in a stored effective definition or run checkpoint. */

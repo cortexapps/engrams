@@ -6,8 +6,11 @@ import {
   SLACK_BRAIN_DEFINITION,
   SLACK_BRAIN_DEFINITION_VERSION,
 } from "../builtins/slack-brain.ts";
-import { applyBlockOverrides, type BlockDef } from "../engine/definition.ts";
+import { registerEngineBlocks } from "../engine/blocks/index.ts";
+import { applyBlockOverrides, validateDefinition, type BlockDef } from "../engine/definition.ts";
 import { legacyDecisions, type LegacyDecisionSource } from "../legacy-decisions.ts";
+
+registerEngineBlocks();
 
 const pin = "typesafe/jev-1.13";
 const slack: LegacyDecisionSource = {
@@ -71,7 +74,9 @@ test("each decision keeps its exact selection", () => {
   const source = workflow({
     id: "gate",
     type: "branch",
-    config: {},
+    config: {
+      conditions: { mode: "all", conditions: [{ path: "inputs.on", op: "is_true" }] },
+    },
     then: [decide("implicit")],
     else: [decide("explicit", { model: pin })],
   });
@@ -88,7 +93,8 @@ test("each decision keeps its exact selection", () => {
       block: decide("last", { model: "provider/${{ inputs.name }}" }),
     },
   ];
-  expect(legacyDecisions(source)).toMatchObject([
+  const definition = validateDefinition(source.definition);
+  expect(legacyDecisions({ ...source, definition })).toMatchObject([
     { blockId: "implicit", selectionKind: "omitted", modelId: pin },
     { blockId: "explicit", selectionKind: "literal", modelId: pin },
     { blockId: "computed", selectionKind: "reference", modelId: null },
@@ -97,6 +103,41 @@ test("each decision keeps its exact selection", () => {
   const model = "a/Mixed:2-𐀀";
   expect(legacyDecisions(workflow(decide("pick", { model })))[0]?.modelId).toBe(model);
   expect(legacyDecisions(workflow({ id: "other", type: "code", config: {} }))).toEqual([]);
+});
+
+test("a reference to the whole decision config can supply a model", () => {
+  const config = decide("pick", { model: "a/first" }).config;
+  const source = workflow(
+    {
+      id: "choose",
+      type: "code",
+      config: { mode: "value", source: `export default () => (${JSON.stringify(config)})` },
+    },
+    { id: "pick", type: "decide", config: { $ref: "steps.choose.value" } },
+  );
+  const definition = validateDefinition(source.definition);
+  expect(legacyDecisions({ ...source, definition })).toMatchObject([
+    { blockId: "pick", selectionKind: "reference", modelId: null },
+  ]);
+});
+
+test("an extra $ref field leaves the decision model unchanged", () => {
+  const source = workflow(
+    decide("implicit", { $ref: "inputs.config" }),
+    decide("explicit", { $ref: "inputs.config", model: "a/first" }),
+  );
+  const definition = validateDefinition(source.definition);
+  expect(legacyDecisions({ ...source, definition })).toMatchObject([
+    { blockId: "implicit", selectionKind: "omitted", modelId: pin },
+    { blockId: "explicit", selectionKind: "literal", modelId: "a/first" },
+  ]);
+});
+
+test("invalid references to the whole decision config cannot claim the default model", () => {
+  for (const config of [{ $ref: "steps.__proto__" }, { $ref: "steps..value" }, { $ref: 1 }]) {
+    const source = workflow({ id: "pick", type: "decide", config });
+    expect(() => legacyDecisions(source)).toThrow();
+  }
 });
 
 test("an invalid model is never an omission", () => {

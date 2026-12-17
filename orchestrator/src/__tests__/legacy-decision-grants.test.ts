@@ -3,7 +3,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { ZodError } from "zod";
 
 import { SLACK_BRAIN_BUILTIN_KEY } from "../automations/builtins/slack-brain.ts";
-import type { AutomationDefinition, BlockDef } from "../automations/engine/definition.ts";
+import { registerEngineBlocks } from "../automations/engine/blocks/index.ts";
+import { validateDefinition, type BlockDef } from "../automations/engine/definition.ts";
 import { legacyDecisions, type LegacyDecisionSource } from "../automations/legacy-decisions.ts";
 import { definitionOf, makeAutomationEngineStore, makeAutomationStore } from "../db/automations.ts";
 import { makeBackgroundModelGrantStore } from "../db/background-model-grants.ts";
@@ -36,7 +37,9 @@ function decide(id: string, config: Record<string, unknown> = {}): BlockDef {
   };
 }
 
-const workflow: AutomationDefinition = {
+registerEngineBlocks();
+
+const workflow = validateDefinition({
   engine: 1,
   trigger: { kind: "manual" },
   inputsSchema: [],
@@ -52,13 +55,15 @@ const workflow: AutomationDefinition = {
     {
       id: "gate",
       type: "branch",
-      config: {},
+      config: {
+        conditions: { mode: "all", conditions: [{ path: "steps.route.decided", op: "is_true" }] },
+      },
       then: [decide("literal", { model: modelId })],
       else: [decide("computed", { model: { $ref: "steps.choose.value" } })],
     },
     decide("expression", { model: "provider/".repeat(1024) + "${{ inputs.name }}" }),
   ],
-};
+});
 
 async function create(): Promise<LegacyDecisionSource> {
   const row = await makeAutomationStore().create(
