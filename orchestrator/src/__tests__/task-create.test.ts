@@ -986,7 +986,9 @@ describe("compileSessionCreateInput", () => {
       expect(error).toBeInstanceOf(ConnectError);
       if (!(error instanceof ConnectError)) throw error;
       expect(error.code).toBe(Code.FailedPrecondition);
-      expect(error.message).toContain("openrouter.api_key");
+      expect(error.message).not.toContain("openrouter.api_key");
+      expect(error.message).toContain("OpenRouter");
+      expect(error.message).toContain("admin");
     }
   });
 

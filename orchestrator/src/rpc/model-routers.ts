@@ -13,24 +13,35 @@ import { orgSecret as defaultOrgSecret } from "../control-plane/client.ts";
 import {
   ModelRouterService,
   RouterModelAudience,
+  type ModelRouterCapabilities,
 } from "../gen/engram/app/v1/model_router_pb.ts";
-import { refreshRouterCatalog, type RouterCatalogDeps } from "../model-routers/catalog.ts";
-import { getModelRouterDefinition, listModelRouterDefinitions } from "../model-routers/registry.ts";
+import { refreshRouterCatalog } from "../model-routers/catalog.ts";
+import {
+  getModelRouterDefinition,
+  listModelRouterDefinitions,
+  ROUTER_PROTOCOLS,
+  routerKeyName,
+  type SecretNameClient,
+  type ModelRouterDefinition,
+} from "../model-routers/registry.ts";
 import { requireAdmin, requireUser, type GetSession } from "./require.ts";
-
-interface SecretMetadataClient {
-  listSecrets(req: Record<string, never>): Promise<{ secrets: Array<{ name: string }> }>;
-}
 
 export interface ModelRouterServiceDeps {
   getSession?: GetSession;
   integration?: RunOpDeps;
   store?: ModelRouterStore;
-  orgSecret?: SecretMetadataClient;
-  refresh?: (routerId: string, deps: RouterCatalogDeps) => ReturnType<typeof refreshRouterCatalog>;
+  orgSecret?: SecretNameClient;
+  refresh?: typeof refreshRouterCatalog;
 }
 
-function modelToProto(row: RouterModelRow) {
+function setupFor(definition: ModelRouterDefinition): ModelRouterCapabilities["setup"] {
+  const keyName = routerKeyName(definition);
+  if (keyName) return { case: "apiKeySecret", value: keyName };
+  if (definition.setupUrl) return { case: "setupUrl", value: definition.setupUrl };
+  return { case: undefined };
+}
+
+function modelToProto(row: RouterModelRow, definition: ModelRouterDefinition) {
   return {
     routerId: row.routerId,
     id: row.modelId,
@@ -48,8 +59,7 @@ function modelToProto(row: RouterModelRow) {
     available: row.available,
     enabled: row.enabled,
     userEnabled: row.userEnabled,
-    // Model pages use the public website, independent of the API region.
-    upstreamUrl: `https://openrouter.ai/${row.modelId}`,
+    upstreamUrl: definition.modelUrl?.(row.modelId) ?? "",
     updatedAt: row.updatedAt.toISOString(),
     supportsReasoning:
       row.supportedParameters.includes("reasoning") ||
@@ -66,34 +76,29 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
   router.service(ModelRouterService, {
     async listModelRouters(_req, ctx) {
       const user = await requireUser(ctx, getSession);
-      // Computed for every role — it is a boolean about a NAME, not
-      // secret material. Non-admins only ever see connected routers
-      // (filtered below); admins see the rest too, because the
-      // settings panel is where the key gets saved in the first place.
-      const configured = new Set(
-        (await secrets.listSecrets({})).secrets.map((secret) => secret.name),
-      );
-      const visible = listModelRouterDefinitions().filter(
-        (definition) =>
-          user.role === "admin" || configured.has(definition.credentialSecret),
-      );
+      const isAdmin = user.role === "admin";
       const routers = await Promise.all(
-        visible.map(async (definition) => {
+        listModelRouterDefinitions().map(async (definition) => {
+          const credentialConfigured = (await definition.checkReadiness(secrets)) !== null;
+          if (!isAdmin && !credentialConfigured) return null;
+
           const [models, state, host] = await Promise.all([
             store.listModels(definition.id, "admin"),
             store.getSyncState(definition.id),
             resolveIntegrationHost(definition.catalog.provider, deps?.integration),
           ]);
+          const setup = isAdmin ? setupFor(definition) : undefined;
           return {
             id: definition.id,
             label: definition.label,
             description: definition.description,
-            protocols: Object.keys(definition.protocols),
-            credentialSecret: user.role === "admin" ? definition.credentialSecret : "",
+            protocols: ROUTER_PROTOCOLS.filter((protocol) => definition.protocols[protocol]),
+            credentialSecret: setup?.case === "apiKeySecret" ? setup.value : "",
+            capabilities: { operations: [...definition.operations], setup },
             egressHosts: [host],
-            credentialConfigured: configured.has(definition.credentialSecret),
+            credentialConfigured,
             lastSuccessfulSyncAt: state?.lastSuccessfulSyncAt?.toISOString(),
-            lastSyncError: state?.lastError ?? undefined,
+            lastSyncError: isAdmin ? state?.lastError ?? undefined : undefined,
             modelCount: models.length,
             availableModelCount: models.filter((model) => model.available).length,
             enabledModelCount: models.filter((model) => model.enabled).length,
@@ -101,7 +106,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
           };
         }),
       );
-      return { routers };
+      return { routers: routers.filter((router) => router !== null) };
     },
 
     async listRouterModels(req, ctx) {
@@ -110,16 +115,9 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
       if (!definition) {
         throw new ConnectError("model router not found", Code.NotFound);
       }
-      // A router without its credential is invisible to non-admins —
-      // same boundary as listModelRouters, held here too so a stale
-      // client cannot browse a catalog it can never launch against.
-      if (user.role !== "admin") {
-        const configured = new Set(
-          (await secrets.listSecrets({})).secrets.map((secret) => secret.name),
-        );
-        if (!configured.has(definition.credentialSecret)) {
-          throw new ConnectError("model router not found", Code.NotFound);
-        }
+      // A cached router ID gives no access after key removal.
+      if (user.role !== "admin" && !(await definition.checkReadiness(secrets))) {
+        throw new ConnectError("model router not found", Code.NotFound);
       }
       let audience: StoreAudience;
       switch (req.audience) {
@@ -138,7 +136,8 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
         default:
           throw new ConnectError("invalid audience", Code.InvalidArgument);
       }
-      return { models: (await store.listModels(req.routerId, audience, req.search)).map(modelToProto) };
+      const rows = await store.listModels(req.routerId, audience, req.search);
+      return { models: rows.map((row) => modelToProto(row, definition)) };
     },
 
     async refreshRouterModels(req, ctx) {
@@ -147,19 +146,17 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
       if (!definition) {
         throw new ConnectError("model router not found", Code.NotFound);
       }
-      {
-        const configured = new Set(
-          (await secrets.listSecrets({})).secrets.map((secret) => secret.name),
+      const connection = await definition.checkReadiness(secrets);
+      if (!connection) {
+        throw new ConnectError(
+          routerKeyName(definition)
+            ? `save the ${definition.label} key first — the catalog cannot be fetched without it`
+            : `configure ${definition.label} before refreshing the catalog`,
+          Code.FailedPrecondition,
         );
-        if (!configured.has(definition.credentialSecret)) {
-          throw new ConnectError(
-            `save the ${definition.label} key first — the catalog cannot be fetched without it`,
-            Code.FailedPrecondition,
-          );
-        }
       }
       try {
-        return await refresh(req.routerId, { store });
+        return await refresh(req.routerId, { store, connection, integration: deps?.integration });
       } catch (error) {
         throw new ConnectError(
           `router catalog refresh failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -173,9 +170,11 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
       if (req.userEnabled && !req.enabled) {
         throw new ConnectError("available to users requires enabled", Code.InvalidArgument);
       }
+      const definition = getModelRouterDefinition(req.routerId);
+      if (!definition) throw new ConnectError("model router not found", Code.NotFound);
       const model = await store.updatePolicy(req.routerId, req.modelId, req.enabled, req.userEnabled);
       if (!model) throw new ConnectError("router model not found", Code.NotFound);
-      return { model: modelToProto(model) };
+      return { model: modelToProto(model, definition) };
     },
   });
 }
