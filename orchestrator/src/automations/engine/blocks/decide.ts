@@ -16,8 +16,7 @@
  * into a label, rate a PR's risk or an incident's severity, decide "is this
  * noise?" before an expensive session.
  *
- * An org without OpenRouter gets `{ decided: false }` — a normal output, so a
- * graph falls back deterministically and the org keeps today's behavior.
+ * If no decision client is connected, the block returns `{ decided: false }`.
  *
  * The call runs inside the block's checkpointed step: a call whose result was
  * recorded is never made again on replay. The guarantee is at-least-once, not
@@ -259,7 +258,7 @@ function message(error: unknown): string {
 export function registerDecideBlock(): void {
   registerBlock<DecideConfig>({
     type: "decide",
-    requiresRouter: "openrouter",
+    requiresOperation: "decide",
     outputs: ["decided", "reason", "model", "answers", "cost"],
     configSchema: decideConfigSchema,
     async execute(config, ctx): Promise<BlockOutcome> {

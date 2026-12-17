@@ -1,14 +1,26 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { Connector, Operation } from "./schema.ts";
 
-const literal = z
-  .string()
-  .max(4096)
-  .regex(/^[^\0\r\n]*$/);
+const envValue = z.string().regex(/^[^\0\r\n]*$/);
+const literal = envValue.max(4096);
 const key = z
   .string()
   .regex(/^(?!(?:ENGRAM|CODEX|ANTHROPIC|CLAUDE|OPENAI|AWS_BEDROCK)_)[A-Za-z_][A-Za-z_0-9]*$/);
 const environment = z.record(key, literal);
+const endpoint = z
+  .string()
+  .regex(/^\/(?!\/)[^\\#*\s\p{Cc}]*$/u)
+  .refine((path) => {
+    const url = URL.parse(path, "https://example.test");
+    return !!url && url.pathname + url.search === path && !url.pathname.includes("//");
+  });
+const hostSchema = z.string().regex(/^[a-z0-9][a-z0-9.-]*$/);
+const command = z
+  .string()
+  .regex(/^(?:\/)?[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/);
+const args = z.array(literal).max(128);
+
 export const clientAuthentication = z.strictObject({
   method: z.enum(["client_secret_post", "client_secret_basic", "private_key_jwt"]),
   secretRef: z.string().regex(/^mcp\.[a-zA-Z0-9_.-]{1,120}$/),
@@ -55,23 +67,15 @@ export const facetSchema = z.discriminatedUnion("transport", [
           "A confidential client requires manual registration",
         )
         .optional(),
-      endpoint: z
-        .string()
-        .regex(/^\/(?!\/)[^\\#*\s\p{Cc}]*$/u)
-        .refine((path) => {
-          const url = new URL(path, "https://example.test");
-          return url.pathname + url.search === path && !url.pathname.includes("//");
-        }),
-      host: z.string().regex(/^[a-z0-9][a-z0-9.-]*$/),
+      endpoint,
+      host: hostSchema,
       doc: literal.optional(),
     })
     .partial({ host: true }),
   z.strictObject({
     transport: z.literal("stdio"),
-    command: z
-      .string()
-      .regex(/^(?:\/)?[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/),
-    args: z.array(literal).max(128).optional(),
+    command,
+    args: args.optional(),
     binSource: z.enum(["image", "bundled", "uploaded"]),
     bundle: z
       .string()
@@ -89,6 +93,68 @@ export const toolSchema = z.strictObject({
     .refine((name) => Buffer.byteLength(name) <= 128),
   access: z.enum(["read", "write"]).optional(),
 });
+
+function isUnreservedName(name: string) {
+  return name !== "engrams" && !name.includes("__") && !name.endsWith("_");
+}
+
+const selection = {
+  name: z.string().regex(/^[a-z0-9][a-z0-9_-]*$/).refine(isUnreservedName),
+  allowedTools: z.array(toolSchema.shape.mcpTool),
+  writeTools: z.array(toolSchema.shape.mcpTool),
+};
+
+const compiledHost = hostSchema.refine((host) => {
+  const labels = host.split(".");
+  return (
+    labels.length >= 2 &&
+    labels.every((label) => label.length > 0 && !label.startsWith("-") && !label.endsWith("-"))
+  );
+});
+
+const compiledServer = z
+  .discriminatedUnion("transport", [
+    z.strictObject({
+      ...selection,
+      transport: z.literal("http"),
+      url: z.string().refine((raw) => {
+        // The URL parser rewrites some numeric hosts. The compiler keeps their spelling.
+        const parts = /^https:\/\/([^/]+)(\/.*)$/s.exec(raw);
+        if (!parts || !URL.canParse(raw)) return false;
+        const [, host, path] = parts;
+        return compiledHost.safeParse(host).success && endpoint.safeParse(path).success;
+      }),
+    }),
+    z.strictObject({
+      ...selection,
+      transport: z.literal("stdio"),
+      command,
+      args,
+      // A list of hosts from a setting can exceed the connector literal limit.
+      env: z.record(key, envValue),
+    }),
+  ])
+  .refine(({ transport, allowedTools, writeTools }) => {
+    if (!allowedTools.length)
+      return transport === "stdio" && writeTools.length === 1 && writeTools[0] === "*";
+    const allowed = new Set(allowedTools);
+    return writeTools.every((name) => allowed.has(name));
+  });
+
+const savedServer = z.transform((input, ctx) => {
+  const result = compiledServer.safeParse(input);
+  // Zod can omit an own __proto__ key even in a strict object.
+  if (!result.success || !isDeepStrictEqual(result.data, input)) {
+    ctx.addIssue({ code: "custom", message: "Invalid saved MCP server" });
+    return z.NEVER;
+  }
+  return result.data;
+});
+
+export const compiledMcpServers = z
+  .array(savedServer)
+  .refine((servers) => new Set(servers.map((server) => server.name)).size === servers.length);
+export type CompiledMcpServer = z.infer<typeof compiledMcpServers>[number];
 
 export type McpFacet = z.infer<typeof facetSchema>;
 export type McpToolMatch = z.infer<typeof toolSchema>;
@@ -122,8 +188,7 @@ export function checkFacet(connector: Connector) {
     if (setting.env) key.parse(setting.env);
   }
   for (const name of Object.keys(cli?.dummyEnv ?? {})) key.parse(name);
-  if (provider === "engrams" || provider.includes("__") || provider.endsWith("_"))
-    throw new Error("Reserved MCP server name");
+  if (!isUnreservedName(provider)) throw new Error("Reserved MCP server name");
   if (tools.some((op) => op.asset && isTool(op.match) && op.match.mcpTool.includes("*")))
     throw new Error("An MCP asset needs an exact tool name");
   if (mcp.transport === "http") {
@@ -184,7 +249,7 @@ export function requirements(connector: Connector, surface: Surface, operations:
 
 export function remoteHost(mcp: Extract<McpFacet, { transport: "http" }>, hosts: string[]) {
   const host = mcp.host ?? (hosts.length === 1 ? hosts[0] : undefined);
-  if (!host || !hosts.includes(host) || !/^[a-z0-9][a-z0-9.-]*$/.test(host))
+  if (!host || !hosts.includes(host) || !hostSchema.safeParse(host).success)
     throw new Error("MCP requires an exact configured host");
   return host;
 }

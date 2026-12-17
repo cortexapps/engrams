@@ -94,6 +94,8 @@ permissions:
   packages: read
 
 env:
+  # Last main build before the router changes. Retire with the rollback window.
+  ROUTER_BASE_REV: 7b87711458fa9c81a232c2506538478a2b745e65
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   SQLX_OFFLINE: "true"
@@ -517,13 +519,9 @@ jobs:
       - name: Seed blob test buckets
         run: bash deploy/dev/seed-buckets.sh
 
-      # ADR 0055 P2: mksquashfs for the engram-coordinator `skill_pack`
-      # determinism test (it self-skips without the tool — install it so
-      # the test actually RUNS in this lane). ADR 0093 retired the
-      # mke2fs/e2fsprogs setup that used to sit here: ext4 packing is
-      # pure Rust (mkext4).
-      - name: Install squashfs-tools
-        run: sudo apt-get install -y -qq --no-install-recommends squashfs-tools
+      # The skill pack test needs mksquashfs. The Codex app-server fixture needs jq.
+      - name: Install squashfs-tools and jq
+        run: sudo apt-get install -y -qq --no-install-recommends squashfs-tools jq
 
       - name: Check optional VM capabilities
         run: |
@@ -554,6 +552,28 @@ jobs:
       - name: cargo nextest run --workspace
         if: always()
         run: cargo nextest run --workspace --no-fail-fast
+
+      # Keep this comparison through the Codex provider compatibility window.
+      - name: Resume Codex sessions across an upgrade and rollback
+        if: always()
+        run: |
+          set -euo pipefail
+          baseline="$ROUTER_BASE_REV"
+          if ! git cat-file -e "$baseline^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$baseline"
+          fi
+          previous=$(mktemp -d)
+          trap 'rm -rf "$previous"' EXIT
+          git archive "$baseline" | tar -x -C "$previous"
+          export CARGO_TARGET_DIR="$PWD/target"
+          (
+            cd "$previous"
+            cargo build --locked -p engram-harness-codex --bin engram-harness-codex
+          )
+          cp "$CARGO_TARGET_DIR/debug/engram-harness-codex" "$previous/engram-harness-codex"
+          ENGRAM_TEST_CODEX_BASELINE_BIN="$previous/engram-harness-codex" \
+            cargo nextest run -p engram-harness-codex --test provider_rollout \
+              --run-ignored ignored-only --no-tests fail provider_upgrade_and_rollback
 
       # Postgres-gated ignored tests — the FC `#[ignore]` set needs KVM
       # so we don't try to run them here. Scoping by `--test` keeps us
@@ -599,6 +619,24 @@ jobs:
             --run-ignored ignored-only \
             --no-fail-fast \
             --test-threads=16
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - name: Check saved sessions across orchestrator upgrade and rollback
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          driver=orchestrator/src/__tests__/router-session-writer.test.ts
+          (cd orchestrator && bun install --frozen-lockfile)
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
+          git archive "$ROUTER_BASE_REV" orchestrator crates/engram-egress-proxy/policy/google-credential-denylist.json |
+            tar -x -C "$tmp"
+          cp "$driver" "$tmp/$driver"
+          (cd "$tmp/orchestrator" && bun install --frozen-lockfile)
+          export ENGRAM_TEST_ROUTER_BASE="$tmp/orchestrator" ENGRAM_TEST_ROUTER_CANDIDATE="$PWD/orchestrator"
+          cargo nextest run -p engram-coordinator --lib --run-ignored ignored-only --no-tests fail router_session_upgrade_and_rollback
 
       # ADR 0098 D4: the SimMetadataStore conformance suite's live-PG
       # half. Every scenario runs against BOTH the in-memory sim store
@@ -757,20 +795,8 @@ jobs:
       - uses: pnpm/action-setup@v6
         with:
           version: 9
-      # Node 26 ("Lithium") is the newest Active LTS line: LTS since
-      # 2026-10-28, maintenance 2027-10-20, EOL 2029-04-30. Node 26 is the
-      # last release under the two-per-year model; from Node 27 every annual
-      # major becomes LTS (no odd/even distinction). Node 24 moved to
-      # Maintenance LTS on 2026-10-20.
-      #
-      # This major is pinned in FIVE places that must move together:
-      #   - here (the web lane)
-      #   - the site lane below (same `setup-node` version)
-      #   - .github/workflows/site-deploy.yml
-      #   - docker/web.Dockerfile   (`FROM node:<major>-alpine`)
-      #   - flake.nix               (`nodejs_<major>`, the `nix develop` shell)
-      # They had drifted to 20 / 24 / 22 respectively; Node 20 went EOL
-      # 2026-04-30, so CI was building on an unsupported runtime.
+      # Keep Node in sync across the web, site and orchestrator jobs,
+      # site-deploy.yml, docker/web.Dockerfile and flake.nix.
       - uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -793,9 +819,7 @@ jobs:
       - name: pnpm build (tsc -b + vite build)
         run: pnpm build
 
-      # Vitest. Currently exercises TerminalPane mount/unmount/remount
-      # ordering against a mocked ghostty-web; expand as more components
-      # gain regression tests.
+      # The orchestrator job runs the settings panel against both service revisions.
       - name: pnpm test (vitest)
         run: pnpm test
 
@@ -844,12 +868,8 @@ jobs:
           SITE_URL: https://cortexapps.github.io
           BASE_PATH: /engrams
 
-  # ADR 0051 Task 14: the orchestration tier (Bun/Hono). install + tsc
-  # --noEmit + bun test. A Postgres service backs (a) the live DB-gated tests
-  # (db.test.ts etc., which self-skip without a reachable ORCHESTRATOR_DATABASE_URL)
-  # and (b) the ADR 0060 DBOS engine — DBOS keeps its system tables in a `dbos`
-  # schema of this same database. The .live smoke test still self-skips without a
-  # live coordinator.
+  # PostgreSQL backs the rollout tests, the DBOS engine and the service tests.
+  # The live smoke test requires a running coordinator.
   orchestrator:
     name: orchestrator (bun)
     needs: detect
@@ -936,6 +956,21 @@ jobs:
         run: bun run typecheck
       - name: apply orchestrator migrations
         run: bun run migrate
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install the candidate settings panel
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+      - name: Check OpenRouter upgrade, mixed clients and rollback
+        run: |
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
+          bun run src/__tests__/router-rollout-runner.ts
       - name: bun test
         run: bun test
 
