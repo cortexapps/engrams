@@ -201,7 +201,7 @@ test("a saved revision must match before a credential lookup", async () => {
   expect(state.resolutions).toBe(0);
 });
 
-test("a warm client cannot bypass another metadata or credential source", async () => {
+test("a warm client cannot bypass another metadata source", async () => {
   const { deps, state } = connection();
   await getOpenRouterClient(undefined, deps);
   const other = connection();
@@ -210,6 +210,12 @@ test("a warm client cannot bypass another metadata or credential source", async 
     getOpenRouterDecisions(undefined, { ...deps, secrets: other.deps.secrets }),
   ).rejects.toThrow();
   expect(state.resolutions).toBe(1);
+});
+
+test("a warm client cannot bypass another credential source", async () => {
+  const { deps } = connection();
+  await getOpenRouterClient(undefined, deps);
+  const other = connection();
   await getOpenRouterClient(undefined, { ...deps, integrationOp: other.deps.integrationOp });
   expect(other.state.resolutions).toBe(1);
 });
