@@ -1,0 +1,95 @@
+import { isDeepStrictEqual } from "node:util";
+import type { DBOSClient } from "@dbos-inc/dbos-sdk";
+
+import { getDb, getPool } from "./client.ts";
+import type { DecisionCheckpoint } from "./legacy-decision-sources.ts";
+import { automation, legacyDecisionCapture as control } from "./schema.ts";
+
+type Verb = "capture" | "verify";
+
+async function listIds() {
+  const rows = await getDb().select({ id: automation.id }).from(automation).orderBy(automation.id);
+  return rows.map(({ id }) => id);
+}
+
+async function checkControl(verb: Verb, empty: boolean) {
+  const db = getDb();
+  const rows = await db.select().from(control);
+  const [row] = rows;
+  if (rows.length !== 1 || row.singleton !== true || typeof row.closed !== "boolean")
+    throw new Error();
+  if (verb === "capture" && row.closed) throw new Error();
+  if (empty && !row.closed && row.configurationRevision === null) return;
+  const { readLegacyOpenRouter } = await import("./legacy-openrouter.ts");
+  const { configurationRevision } = await readLegacyOpenRouter(db);
+  if (row.configurationRevision !== configurationRevision) throw new Error();
+}
+
+async function scan(verb: Verb, checkpoint: DecisionCheckpoint) {
+  const { captureLegacyDecisions, verifyLegacyDecisions } =
+    await import("./legacy-decision-capture.ts");
+  const db = getDb();
+  const ids = await listIds();
+  const captured = new Map<string, number>();
+  if (verb === "capture") {
+    for (const id of ids) {
+      captured.set(id, await captureLegacyDecisions(id, db, checkpoint));
+    }
+    if (!isDeepStrictEqual(ids, await listIds())) throw new Error();
+  }
+
+  for (const id of ids) {
+    const count = await verifyLegacyDecisions(id, db, checkpoint);
+    if (verb === "capture" && count !== captured.get(id)) throw new Error();
+  }
+
+  await checkControl(verb, ids.length === 0);
+  if (!isDeepStrictEqual(ids, await listIds())) throw new Error();
+  return ids.length ? "Verified the original automation decisions." : "No automations to check.";
+}
+
+async function migrate(verb: Verb) {
+  // Configuration validation errors can contain private values.
+  const { config } = await import("../config.ts");
+  const url = new URL(config.databaseUrl);
+  if (!["postgres:", "postgresql:", "socket:"].includes(url.protocol)) throw new Error();
+
+  const sdk = await import("@dbos-inc/dbos-sdk");
+  const { readDecisionCheckpoint } = await import("../workflows/decision-checkpoint.ts");
+  const pool = getPool();
+  let idleError: Error | undefined;
+  pool.on("error", (error) => {
+    idleError = error;
+  });
+  let client: DBOSClient | undefined;
+  try {
+    const result = await scan(verb, async (run) => {
+      const reader = (client ??= await sdk.DBOSClient.create({
+        systemDatabaseUrl: config.databaseUrl,
+        systemDatabaseSchemaName: "dbos",
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      }));
+      return readDecisionCheckpoint(run, {
+        getWorkflowStatus: async (id) => (await reader.getWorkflow(id)) ?? null,
+        listWorkflowSteps: (id, opts) => reader.listWorkflowSteps(id, opts),
+      });
+    });
+    if (idleError) throw idleError;
+    return result;
+  } finally {
+    await Promise.all([client?.destroy(), pool.end()]);
+  }
+}
+
+const [verb, ...extra] = process.argv.slice(2);
+if (extra.length || (verb !== "capture" && verb !== "verify")) {
+  console.error("Usage: bun src/db/migrate-decisions.ts capture|verify");
+  process.exitCode = 1;
+} else {
+  try {
+    console.log(await migrate(verb));
+  } catch {
+    console.error("Cannot confirm the original automation decisions.");
+    process.exitCode = 1;
+  }
+}

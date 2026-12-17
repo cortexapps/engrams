@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
-import type { Pool } from "pg";
 
 import { SLACK_BRAIN_BUILTIN_KEY } from "../automations/builtins/slack-brain.ts";
 import { registerEngineBlocks } from "../automations/engine/blocks/index.ts";
@@ -13,25 +12,12 @@ import { captureLegacyDecisions, verifyLegacyDecisions } from "../db/legacy-deci
 import { readLegacyOpenRouter } from "../db/legacy-openrouter.ts";
 import * as schema from "../db/schema.ts";
 import { canonicalHash } from "../integrations/grants.ts";
+import { withDecisions } from "./decision-database.ts";
 import { withTitleDatabase } from "./title-database.ts";
 
 const { legacyDecisionGrant: grant, legacyDecisionCapture: control, automationRun } = schema;
 const revision = "openrouter:v1:openrouter.ai";
 type Database = ReturnType<typeof getDb>;
-
-async function withDecisions(run: (db: Database, pool: Pool) => Promise<void>) {
-  await withTitleDatabase(async (pool) => {
-    for (const table of ["automation", "automation_version", "automation_run"]) {
-      await pool.query(`CREATE TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
-    }
-    for (const migration of ["0112_legacy_decision_grant", "0116_legacy_decision_capture"]) {
-      await pool.query(
-        await Bun.file(new URL(`../../drizzle/${migration}.sql`, import.meta.url)).text(),
-      );
-    }
-    await run(drizzle(pool, { schema }), pool);
-  });
-}
 
 registerEngineBlocks();
 const config = { state: "text", questions: { keep: { type: "yes_no", instructions: "Keep?" } } };
