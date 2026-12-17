@@ -41,6 +41,12 @@ const decisionRoute = z.strictObject({
 export type TitleChoice = z.infer<typeof titleChoice>;
 export type DecisionRoute = z.infer<typeof decisionRoute>;
 
+export class InvalidBackgroundChoiceError extends Error {
+  constructor() {
+    super("Invalid saved background choice.");
+  }
+}
+
 function decodeChoice<T>(schema: z.ZodType<T>, value: unknown): T {
   try {
     if (value === null || typeof value !== "object") throw new Error();
@@ -64,7 +70,7 @@ function decodeChoice<T>(schema: z.ZodType<T>, value: unknown): T {
     return schema.parse(record);
   } catch {
     // Both reflection and schema errors can contain the saved value.
-    throw new Error("Invalid saved background choice.");
+    throw new InvalidBackgroundChoiceError();
   }
 }
 

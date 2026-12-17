@@ -5,38 +5,25 @@ import {
   makeTitleConsumer,
   parseUserPrompt,
   type TitleableTask,
+  type TitleConsumerDeps,
 } from "../title-consumer.ts";
 
 function agentMessage(role: string, text: string): CuratedEvent {
   return { idx: 3n, kind: "agent_message", payloadJson: JSON.stringify({ role, text }) };
 }
 
-interface Harness {
-  consumer: ReturnType<typeof makeTitleConsumer>;
-  generated: string[];
-  saved: Array<{ taskId: string; title: string }>;
-}
-
-function harness(
-  task: TitleableTask | null,
-  opts: {
-    generate?: (prompt: string) => Promise<string>;
-    isPermanent?: (err: unknown) => boolean;
-  } = {},
-): Harness {
-  const generated: string[] = [];
+function harness(task: TitleableTask | null, generate?: TitleConsumerDeps["generateTitle"]) {
+  const generated: { sessionId: string; idx: bigint; prompt: string }[] = [];
   const saved: Array<{ taskId: string; title: string }> = [];
   const consumer = makeTitleConsumer({
-    routerConnected: async () => true,
     findTitleableTask: async () => task,
-    generateTitle: async (prompt) => {
-      generated.push(prompt);
-      return opts.generate ? opts.generate(prompt) : "Fix login button on mobile";
+    generateTitle: async (sessionId, idx, prompt) => {
+      generated.push({ sessionId, idx, prompt });
+      return generate ? generate(sessionId, idx, prompt) : "Fix login button on mobile";
     },
     saveSuggestedTitle: async (taskId, title) => {
       saved.push({ taskId, title });
     },
-    isPermanentError: opts.isPermanent ?? (() => false),
   });
   return { consumer, generated, saved };
 }
@@ -66,7 +53,7 @@ describe("title consumer", () => {
   test("titles an untitled human task from the first user prompt", async () => {
     const h = harness(untitled);
     await h.consumer.handle(agentMessage("user", "fix the login button on mobile"), ctx);
-    expect(h.generated).toEqual(["fix the login button on mobile"]);
+    expect(h.generated).toEqual([{ ...ctx, idx: 3n, prompt: "fix the login button on mobile" }]);
     expect(h.saved).toEqual([{ taskId: "t1", title: "Fix login button on mobile" }]);
   });
 
@@ -90,87 +77,61 @@ describe("title consumer", () => {
     expect(h.saved).toEqual([]);
   });
 
-  test("no connected router: the raw title stands and the model is never called", async () => {
-    const generated: string[] = [];
-    const saved: string[] = [];
-    const consumer = makeTitleConsumer({
-      routerConnected: async () => false,
-      findTitleableTask: async () => untitled,
-      generateTitle: async (prompt) => {
-        generated.push(prompt);
-        return "never";
-      },
-      saveSuggestedTitle: async (_taskId, title) => {
-        saved.push(title);
-      },
-      isPermanentError: () => false,
-    });
-    // Must not throw either — a closed gate is a quiet skip, not a
-    // retryable failure the pump would redeliver.
-    await consumer.handle(agentMessage("user", "fix the login button"), ctx);
-    expect(generated).toHaveLength(0);
-    expect(saved).toHaveLength(0);
-  });
-
   test("ignores assistant messages without touching the DB or the model", async () => {
     let lookups = 0;
     const consumer = makeTitleConsumer({
-      routerConnected: async () => true,
       findTitleableTask: async () => {
         lookups += 1;
         return untitled;
       },
       generateTitle: async () => "nope",
       saveSuggestedTitle: async () => {},
-      isPermanentError: () => false,
     });
     await consumer.handle(agentMessage("assistant", "working on it"), ctx);
     expect(lookups).toBe(0);
   });
 
-  test("a permanent failure gives up on the first call — no retry loop", async () => {
-    const h = harness(untitled, {
-      generate: async () => {
-        throw new Error("401 bad key");
-      },
-      isPermanent: () => true,
-    });
+  test("a refusal consumes the event without a save", async () => {
+    const h = harness(untitled, async () => null);
     await h.consumer.handle(agentMessage("user", "a prompt"), ctx);
     expect(h.generated).toHaveLength(1);
     expect(h.saved).toEqual([]);
   });
 
-  test("a transient failure throws to the pump until the 8-call cap, then gives up", async () => {
-    const h = harness(untitled, {
-      generate: async () => {
-        throw new Error("openrouter 429");
-      },
-    });
-    const event = agentMessage("user", "a prompt");
-    for (let call = 1; call < 8; call += 1) {
-      await expect(h.consumer.handle(event, ctx)).rejects.toThrow("openrouter 429");
+  test("validates and trims the final title before saving", async () => {
+    for (const invalid of ["  ", "x".repeat(121)]) {
+      const h = harness(untitled, async () => invalid);
+      await h.consumer.handle(agentMessage("user", "a prompt"), ctx);
+      expect(h.saved).toEqual([]);
     }
-    // The 8th call exhausts the budget: swallowed, cursor advances.
+    const title = "x".repeat(120);
+    const h = harness(untitled, async () => "  " + title + " ");
+    await h.consumer.handle(agentMessage("user", "a prompt"), ctx);
+    expect(h.saved).toEqual([{ taskId: "t1", title }]);
+  });
+
+  test("a failed cursor write cannot exceed eight attempts after a refusal", async () => {
+    const h = harness(untitled, async () => null);
+    const event = agentMessage("user", "a prompt");
+    for (let delivery = 0; delivery < 9; delivery++) await h.consumer.handle(event, ctx);
+    expect(h.generated).toHaveLength(8);
+  });
+
+  test("a transient failure has eight attempts per session and event", async () => {
+    const h = harness(untitled, async () => {
+      throw new Error("private provider details");
+    });
+    const event = agentMessage("user", "private prompt");
+    const safe = /^Could not generate a task title\.$/;
+    for (let call = 1; call < 8; call += 1) {
+      await expect(h.consumer.handle(event, ctx)).rejects.toThrow(safe);
+    }
     await h.consumer.handle(event, ctx);
     expect(h.generated).toHaveLength(8);
     expect(h.saved).toEqual([]);
-  });
-
-  test("a new event gets a fresh retry budget", async () => {
-    const h = harness(untitled, {
-      generate: async () => {
-        throw new Error("flaky");
-      },
-    });
-    const first = agentMessage("user", "a prompt");
-    for (let call = 1; call < 8; call += 1) {
-      await expect(h.consumer.handle(first, ctx)).rejects.toThrow("flaky");
-    }
-    await h.consumer.handle(first, ctx); // budget exhausted → swallowed
-
-    // A later prompt event fails too — it must THROW (fresh budget), not
-    // inherit the exhausted one and give up silently.
-    const second: CuratedEvent = { ...agentMessage("user", "try again"), idx: 9n };
-    await expect(h.consumer.handle(second, ctx)).rejects.toThrow("flaky");
+    await expect(h.consumer.handle(event, { sessionId: "s2" })).rejects.toThrow(safe);
+    await expect(h.consumer.handle({ ...event, idx: 4n }, { sessionId: "s2" })).rejects.toThrow(
+      safe,
+    );
   });
 });
