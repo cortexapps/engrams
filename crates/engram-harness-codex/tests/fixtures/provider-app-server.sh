@@ -33,7 +33,8 @@ while IFS= read -r line; do
             else
                 turn="turn-2"
             fi
-            printf '{"id":%s,"result":{"thread":{"id":"%s","turns":%s}}}\n' "$id" "$thread" "$(cat "$history")"
+            printf '%s\n' "$line" | jq -ce --arg thread "$thread" --slurpfile turns "$history" \
+                'select(.params.model | type == "string") | {id,result:{model:.params.model,thread:{id:$thread,turns:$turns[0]}}}'
             ;;
         turn/start)
             printf '%s\n' "$line" | jq -c --arg turnId "$turn" \
