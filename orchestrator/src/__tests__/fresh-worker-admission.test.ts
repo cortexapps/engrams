@@ -6,6 +6,7 @@ import type { Pool, PoolClient } from "pg";
 import { readWorkerLaunch } from "../db/session-routes.ts";
 import {
   database,
+  expectAdmissionLock,
   limitedNetwork,
   lockControl,
   profileNetwork,
@@ -241,40 +242,9 @@ describe.skipIf(!database)("fresh profile workers", () => {
         "the level %i control stays locked through the worker insert",
         async (level) => {
           await admit(level);
-          const blocker = await pool.connect();
-          let pending;
-          try {
-            await blocker.query("BEGIN");
-            await blocker.query("LOCK TABLE task_session IN SHARE MODE");
-            const { rows } = await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-            pending = Promise.allSettled([launch()]);
-            const deadline = performance.now() + 3000;
-            while (true) {
-              const waiting = await observer.query(
-                `SELECT 1 FROM pg_stat_activity
-               WHERE datname = current_database() AND query LIKE 'insert into "task_session"%'
-                 AND $1 = ANY(pg_blocking_pids(pid))`,
-                [rows[0].pid],
-              );
-              if (waiting.rowCount) break;
-              if (performance.now() >= deadline) throw new Error("Worker insert did not wait");
-            }
-            expect(
-              (await observer.query("SELECT singleton FROM session_route_rollout FOR SHARE NOWAIT"))
-                .rowCount,
-            ).toBe(1);
-            await expect(observer.query(lockControl)).rejects.toMatchObject({ code: "55P03" });
-          } finally {
-            try {
-              await blocker.query("ROLLBACK");
-            } finally {
-              blocker.release();
-            }
-            if (pending) {
-              const [result] = await pending;
-              if (result.status === "rejected") throw result.reason;
-            }
-          }
+          await expectAdmissionLock(pool, observer, launch, (blocker) =>
+            blocker.query("LOCK TABLE task_session IN SHARE MODE"),
+          );
           expect(calls.filter((call) => call === "boot")).toHaveLength(1);
         },
         10_000,

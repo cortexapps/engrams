@@ -1,89 +1,27 @@
 import { describe, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
 
 import { SLACK_BRAIN_BUILTIN_KEY } from "../automations/builtins/slack-brain.ts";
-import { registerEngineBlocks } from "../automations/engine/blocks/index.ts";
-import { validateDefinition } from "../automations/engine/definition.ts";
 import { effectiveDefinition, makeAutomationStore } from "../db/automations.ts";
-import type { getDb } from "../db/client.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
-import { captureLegacyDecisions, verifyLegacyDecisions } from "../db/legacy-decision-capture.ts";
+import { migrateWorkflow } from "../db/legacy-decision-capture.ts";
 import { readLegacyOpenRouter } from "../db/legacy-openrouter.ts";
 import * as schema from "../db/schema.ts";
+import type { DecisionRun } from "../workflows/decision-checkpoint.ts";
 import { canonicalHash } from "../integrations/grants.ts";
-import { withDecisions } from "./decision-database.ts";
-import { withTitleDatabase } from "./title-database.ts";
+import {
+  withDecisions,
+  addRun,
+  create,
+  workflow,
+  overrides,
+  noCheckpoint,
+  revision,
+  rejected,
+  waiter,
+} from "./decision-database.ts";
 
 const { legacyDecisionGrant: grant, legacyDecisionCapture: control, automationRun } = schema;
-const revision = "openrouter:v1:openrouter.ai";
-type Database = ReturnType<typeof getDb>;
-
-registerEngineBlocks();
-const config = { state: "text", questions: { keep: { type: "yes_no", instructions: "Keep?" } } };
-const workflow = validateDefinition({
-  engine: 1,
-  trigger: { kind: "manual" },
-  inputsSchema: [],
-  settings: { endSessionsOnFinish: false },
-  blocks: [
-    {
-      id: "choose",
-      type: "code",
-      config: { source: 'export default () => "a/first"', mode: "value" },
-      tunable: ["source"],
-    },
-    { id: "route", type: "decide", config },
-    { id: "literal", type: "decide", config: { ...config, model: "a/model" } },
-    {
-      id: "computed",
-      type: "decide",
-      config: { ...config, model: { $ref: "steps.choose.value" } },
-    },
-    { id: "expression", type: "decide", config: { ...config, model: "a/${{ inputs.name }}" } },
-  ],
-});
-const overrides = { choose: { source: 'export default () => "a/current"' } };
-const noCheckpoint = async () => {
-  throw new Error("Unexpected checkpoint");
-};
-
-function create(db: Database, definition = workflow, builtinKey?: string) {
-  return makeAutomationStore(db).create(
-    {
-      name: "Workflow",
-      description: "",
-      enabled: false,
-      definition,
-      nextFireAt: null,
-      builtinKey,
-      kind: builtinKey ? "builtin" : "user",
-    },
-    null,
-  );
-}
-
-function addRun(db: Database, automationId: string, id: string, status: "pending" | "waiting") {
-  return db.insert(automationRun).values({
-    automationId,
-    id,
-    status,
-    trigger: { source: "manual" },
-    startedAt: status === "pending" ? null : new Date(),
-  });
-}
-
-async function rejected(
-  operation: Promise<unknown>,
-  message = "Cannot confirm the original automation decisions.",
-) {
-  const error = await operation.catch((e: unknown) => e);
-  expect(error).toBeInstanceOf(Error);
-  if (error instanceof Error) {
-    expect(error.message).toBe(message);
-    expect(error.cause).toBeUndefined();
-  }
-}
 
 describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision capture", () => {
   test("one open control starts without a host and cannot close until a host is set", async () => {
@@ -114,7 +52,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
           pool.query("UPDATE legacy_decision_capture SET configuration_revision = $1", [revision]),
         ).rejects.toMatchObject({ code: "23514" });
       }
-      const pin = { closed: true, configurationRevision: "openrouter:v1:openrouter.ai" };
+      const pin = { closed: true, configurationRevision: revision };
       await expect(
         db.transaction(async (tx) => {
           await tx.update(control).set(pin);
@@ -127,12 +65,11 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
   });
 
   test("reads the default host from the supplied database or transaction", async () => {
-    await withTitleDatabase(async (pool) => {
-      const db = drizzle(pool, { schema });
+    await withDecisions(async (db) => {
       const globalRouter = {
         routerId: "openrouter",
         host: "openrouter.ai",
-        configurationRevision: "openrouter:v1:openrouter.ai",
+        configurationRevision: revision,
       };
       expect(await readLegacyOpenRouter(db)).toEqual(globalRouter);
       await db.transaction(async (tx) => {
@@ -153,8 +90,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
   });
 
   test("rejects invalid raw settings without exposing the stored value", async () => {
-    await withTitleDatabase(async (pool) => {
-      const db = drizzle(pool, { schema });
+    await withDecisions(async (db, pool) => {
       await makeIntegrationConnectionStore(db).ensureDefault("openrouter", "Router");
       for (const config of [
         null,
@@ -182,7 +118,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
   test("captures only distinct saved, effective and checkpoint graphs of an archived workflow", async () => {
     await withDecisions(async (db) => {
       const store = makeAutomationStore(db);
-      const first = await create(db, workflow, SLACK_BRAIN_BUILTIN_KEY);
+      const first = await create(db, workflow, "builtin", SLACK_BRAIN_BUILTIN_KEY);
       const { id } = first;
       await addRun(db, id, "pending", "pending");
       await addRun(db, id, "old", "waiting");
@@ -196,7 +132,11 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
       const earlier = effectiveDefinition(first.version, {
         choose: { source: 'export default () => "a/earlier"' },
       });
-      const checkpoint = async () => earlier;
+      const calls: string[] = [];
+      const checkpoint = async ({ id }: DecisionRun) => {
+        calls.push(id);
+        return earlier;
+      };
       const key = { routerId: "openrouter", modelId: "a/model" };
       await db.insert(schema.backgroundModelGrant).values({
         ...key,
@@ -220,9 +160,10 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
         title: await db.select().from(schema.legacyTitleBinding),
       });
       const before = await preserved();
-      expect(await captureLegacyDecisions(id, db, checkpoint)).toBe(24);
-      expect(await captureLegacyDecisions(id, db, checkpoint)).toBe(24);
-      expect(await verifyLegacyDecisions(id, db, checkpoint)).toBe(24);
+      expect(await migrateWorkflow("capture", id, db, checkpoint)).toBe(24);
+      expect(await migrateWorkflow("capture", id, db, checkpoint)).toBe(24);
+      expect(await migrateWorkflow("verify", id, db, checkpoint)).toBe(24);
+      expect(calls).toEqual(["old", "same", "old", "same", "old", "same"]);
       expect(await preserved()).toEqual(before);
       const rows = await db.select().from(grant);
       expect(rows).toHaveLength(24);
@@ -269,29 +210,43 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
         });
       }
       await db.delete(automationRun);
-      expect(await verifyLegacyDecisions(id, db, noCheckpoint)).toBe(16);
-      expect(await captureLegacyDecisions(id, db, noCheckpoint)).toBe(16);
+      expect(await migrateWorkflow("verify", id, db, noCheckpoint)).toBe(16);
+      expect(await migrateWorkflow("capture", id, db, noCheckpoint)).toBe(16);
       expect(await db.select().from(grant)).toHaveLength(24);
     });
   });
 
   test("an empty workflow needs a pin but adds no decisions", async () => {
     await withDecisions(async (db) => {
-      const { id } = await create(db, { ...workflow, blocks: workflow.blocks.slice(0, 1) });
-      await rejected(verifyLegacyDecisions(id, db, noCheckpoint));
-      expect(await captureLegacyDecisions(id, db, noCheckpoint)).toBe(0);
-      expect(await verifyLegacyDecisions(id, db, noCheckpoint)).toBe(0);
+      const { id } = await create(db, {
+        ...workflow,
+        blocks: workflow.blocks.slice(0, 1),
+      });
+      await rejected(migrateWorkflow("verify", id, db, noCheckpoint));
+      expect(await migrateWorkflow("capture", id, db, noCheckpoint)).toBe(0);
+      expect(await migrateWorkflow("verify", id, db, noCheckpoint)).toBe(0);
       expect(await db.select().from(grant)).toEqual([]);
     });
   });
 
-  test("verification detects a missing computed selection without replacing it", async () => {
-    await withDecisions(async (db) => {
+  test("verification checks all selections without trying to write", async () => {
+    await withDecisions(async (db, pool) => {
       const { id } = await create(db);
-      expect(await captureLegacyDecisions(id, db, noCheckpoint)).toBe(4);
+      expect(await migrateWorkflow("capture", id, db, noCheckpoint)).toBe(4);
+      // A statement trigger catches even an insert that would hit only conflicts.
+      await pool.query(`
+        CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'unexpected write'; END $$;
+        CREATE TRIGGER reject_write BEFORE INSERT OR UPDATE ON legacy_decision_grant
+          FOR EACH STATEMENT EXECUTE FUNCTION reject_write();
+      `);
+      expect(await migrateWorkflow("verify", id, db, noCheckpoint)).toBe(4);
       await db.delete(grant).where(eq(grant.blockId, "computed"));
-      await rejected(verifyLegacyDecisions(id, db, noCheckpoint));
+      await rejected(migrateWorkflow("verify", id, db, noCheckpoint));
       expect(await db.select().from(grant)).toHaveLength(3);
+      await pool.query("DROP TRIGGER reject_write ON legacy_decision_grant");
+      expect(await migrateWorkflow("capture", id, db, noCheckpoint)).toBe(4);
+      expect(await migrateWorkflow("verify", id, db, noCheckpoint)).toBe(4);
     });
   });
 
@@ -302,12 +257,12 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
       const connections = makeIntegrationConnectionStore(db);
       const row = await connections.ensureDefault("openrouter", "Router");
       await connections.setConfig(row.id, { settings: { api_host: "eu.openrouter.ai" } });
-      expect(await captureLegacyDecisions(id, db, noCheckpoint)).toBe(4);
-      await rejected(verifyLegacyDecisions(copy.id, db, noCheckpoint));
+      expect(await migrateWorkflow("capture", id, db, noCheckpoint)).toBe(4);
+      await rejected(migrateWorkflow("verify", copy.id, db, noCheckpoint));
       for (const host of ["us.openrouter.ai", "invalid"]) {
         await connections.setConfig(row.id, { settings: { api_host: host } });
-        await rejected(captureLegacyDecisions(copy.id, db, noCheckpoint));
-        await rejected(verifyLegacyDecisions(id, db, noCheckpoint));
+        await rejected(migrateWorkflow("capture", copy.id, db, noCheckpoint));
+        await rejected(migrateWorkflow("verify", id, db, noCheckpoint));
       }
       expect(await db.select().from(control)).toEqual([
         { singleton: true, closed: false, configurationRevision: "openrouter:v1:eu.openrouter.ai" },
@@ -316,7 +271,15 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
     });
   });
 
-  for (const change of ["checkpoint failure", "override", "run start", "default host", "close"]) {
+  for (const change of [
+    "checkpoint failure",
+    "override",
+    "version",
+    "run start",
+    "instance",
+    "default host",
+    "close",
+  ]) {
     test(`${change} during a checkpoint read stops capture`, async () => {
       await withDecisions(async (db, pool) => {
         const { id } = await create(db);
@@ -324,11 +287,20 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
         await addRun(db, id, "wait", "waiting");
         let checked = false;
         await rejected(
-          captureLegacyDecisions(id, db, async () => {
+          migrateWorkflow("capture", id, db, async () => {
             expect(pool.idleCount).toBe(pool.totalCount);
             switch (change) {
               case "override":
                 await makeAutomationStore(db).setBlockOverrides(id, overrides);
+                break;
+              case "version":
+                await makeAutomationStore(db).saveVersion(id, workflow, null);
+                break;
+              case "instance":
+                await db
+                  .update(automationRun)
+                  .set({ instanceId: "changed" })
+                  .where(eq(automationRun.id, "pending"));
                 break;
               case "run start":
                 await db
@@ -367,10 +339,10 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
         sql`ALTER TABLE legacy_decision_capture DROP CONSTRAINT legacy_decision_capture_singleton`,
       );
       await db.update(control).set({ singleton: false });
-      await rejected(captureLegacyDecisions(id, db, noCheckpoint));
+      await rejected(migrateWorkflow("capture", id, db, noCheckpoint));
       await db.delete(control);
-      await rejected(captureLegacyDecisions(id, db, noCheckpoint));
-      await rejected(verifyLegacyDecisions(id, db, noCheckpoint));
+      await rejected(migrateWorkflow("capture", id, db, noCheckpoint));
+      await rejected(migrateWorkflow("verify", id, db, noCheckpoint));
       expect(await db.select().from(grant)).toEqual([]);
       expect(await db.select().from(control)).toEqual([]);
     });
@@ -392,7 +364,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
         configurationRevision: revision,
       } as const;
       await db.insert(grant).values(conflict);
-      await rejected(captureLegacyDecisions(id, db, noCheckpoint));
+      await rejected(migrateWorkflow("capture", id, db, noCheckpoint));
       expect(await db.select().from(grant)).toEqual([conflict]);
       expect((await db.select().from(control))[0].configurationRevision).toBeNull();
     });
@@ -403,10 +375,10 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
       const { id } = await create(db);
       await db.transaction(async (tx) => {
         await makeIntegrationConnectionStore(tx).ensureDefault("openrouter", "Router");
-        await rejected(captureLegacyDecisions(id, db, noCheckpoint));
+        await rejected(migrateWorkflow("capture", id, db, noCheckpoint));
       });
       expect(await db.select().from(grant)).toEqual([]);
-      expect(await captureLegacyDecisions(id, db, noCheckpoint)).toBe(4);
+      expect(await migrateWorkflow("capture", id, db, noCheckpoint)).toBe(4);
     });
   });
 
@@ -427,29 +399,19 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision captu
       `);
       const { capture, close } = await db.transaction(async (tx) => {
         await tx.execute(sql`LOCK TABLE barrier IN ACCESS EXCLUSIVE MODE`);
-        async function waiter(blocker: number) {
-          const deadline = performance.now() + 1000;
-          while (performance.now() < deadline) {
-            const result = await tx.execute<{ pid: number }>(
-              sql`SELECT pid FROM pg_locks WHERE NOT granted AND ${blocker}::int = ANY(pg_blocking_pids(pid))`,
-            );
-            if (result.rows.length) return result.rows[0].pid;
-          }
-          throw new Error("Expected a blocked transaction");
-        }
         const blocker = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
-        const capture = captureLegacyDecisions(id, db, noCheckpoint);
-        const writer = await waiter(blocker.rows[0].pid);
+        const capture = migrateWorkflow("capture", id, db, noCheckpoint);
+        const writer = await waiter(tx, blocker.rows[0].pid);
         const close = pool.query("UPDATE legacy_decision_capture SET closed=true");
-        await waiter(writer);
+        await waiter(tx, writer);
         return { capture, close };
       });
       expect(await capture).toBe(8);
       await close;
-      expect(await verifyLegacyDecisions(id, db, noCheckpoint)).toBe(8);
-      await rejected(captureLegacyDecisions(id, db, noCheckpoint));
+      expect(await migrateWorkflow("verify", id, db, noCheckpoint)).toBe(8);
+      await rejected(migrateWorkflow("capture", id, db, noCheckpoint));
       const copy = await create(db);
-      await rejected(captureLegacyDecisions(copy.id, db, noCheckpoint));
+      await rejected(migrateWorkflow("capture", copy.id, db, noCheckpoint));
       expect(await db.select().from(grant)).toHaveLength(8);
     });
   });

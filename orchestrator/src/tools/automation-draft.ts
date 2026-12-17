@@ -11,8 +11,7 @@
  * reject the WHOLE tools/list.
  */
 
-import { connectedBlockOperations } from "../model-routers/operations.ts";
-import { isRouterConnected } from "../model-routers/connected.ts";
+import { decisionsConnected } from "../model-routers/connected.ts";
 import { z } from "zod";
 
 import { definitionOf, effectiveDefinition, SaveVersionConflictError } from "../db/automations.ts";
@@ -189,9 +188,7 @@ export function registerAutomationDraftTools(
         case "catalog":
           return {
             part: args.part,
-            content: draftBlockCatalog(
-              await connectedBlockOperations(deps.routerConnected ?? isRouterConnected),
-            ),
+            content: draftBlockCatalog(await decisionsConnected(deps.routerConnected)),
           };
         case "patterns":
           return { part: args.part, content: draftPatterns() };

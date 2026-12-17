@@ -52,7 +52,7 @@ import {
 } from "../db/integration-connections.ts";
 import { integrationSnapshotHash, withConnectionMemo } from "../integrations/grants.ts";
 import { decodeWorkerLaunch, encodeWorkerSession } from "../integrations/worker-launch.ts";
-import { FRESH_WORKER_READER_LEVEL, readSessionRollout } from "../db/session-route-rollout.ts";
+import { FRESH_WORKER_READER_LEVEL, readSessionRollout } from "../db/route-rollout.ts";
 import type { SessionRouteBinding } from "../db/session-routes.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 import type { SecretNameClient } from "../model-routers/registry.ts";

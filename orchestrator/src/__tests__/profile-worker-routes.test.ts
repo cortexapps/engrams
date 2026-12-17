@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { Code } from "@connectrpc/connect";
 import { drizzle } from "drizzle-orm/node-postgres";
 
+import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import * as schema from "../db/schema.ts";
 import { readWorkerLaunch } from "../db/session-routes.ts";
 import {
@@ -11,6 +12,8 @@ import {
   type Db,
   type SessionCreateInput,
 } from "../rpc/task-create.ts";
+import { prepareWorkerChild } from "../tools/child-launch.ts";
+import { policyFor } from "./projections.ts";
 import {
   database,
   limitedNetwork,
@@ -96,12 +99,8 @@ describe.skipIf(!database)("saved profile worker routes", () => {
       execution: { kind: "interactive", memberId: "owner" },
     });
     const [first] = await committed.select().from(schema.task);
-    expect(first).toMatchObject({
-      harness: "agent",
-      model: "model",
-      modelRouter: null,
-      effort: "high",
-    });
+    const selection = { harness: "agent", model: "model", modelRouter: null, effort: "high" };
+    expect(first).toMatchObject(selection);
     expect(first.launchPolicy?.capabilities).toEqual(["openrouter:chat:write"]);
     const hostname = inputs[0].apps![0].hostname;
     expect(inputs[0].harnessEnv).toMatchObject({ TOKEN: "live-token", API: "https://" + hostname });
@@ -119,15 +118,11 @@ describe.skipIf(!database)("saved profile worker routes", () => {
     });
     const [after] = await committed.select().from(schema.task);
     expect(after.launchPolicy).toEqual(first.launchPolicy);
-    expect(after).toMatchObject({
-      model: "model",
-      modelRouter: null,
-      harness: "agent",
-      effort: "high",
-    });
+    expect(after).toMatchObject(selection);
     expect(await committed.select().from(schema.sessionListener)).toMatchObject([
       { sessionId: "session" },
     ]);
+    await committed.update(schema.profile).set({ envVars: { OTHER: "changed" } });
     const initial = await readWorkerLaunch("task", "session", committed);
     const later = await readWorkerLaunch("task", "later", committed);
     expect(initial).toMatchObject({
@@ -142,6 +137,7 @@ describe.skipIf(!database)("saved profile worker routes", () => {
         envVars: { API: "${API_INGRESS_URL}" },
       },
     });
+    if (!later) throw new Error("Missing worker");
     expect(later).toMatchObject({
       authority: {
         integrationPrincipalId: null,
@@ -162,10 +158,13 @@ describe.skipIf(!database)("saved profile worker routes", () => {
         execution: "unattended",
         skills: ["search"],
         profileNetwork: limitedNetwork,
-        policy: { secrets: [], network: { allow_hosts: limitedNetwork.allowHosts } },
+        surfacedCapabilities: [],
+        mcpServers: [],
       },
     });
-    expect(later?.launch.envVars).toEqual({});
+    expect(later.launch.envVars).toEqual({});
+    expect(later.launch.integrationEnv).toEqual({});
+    expect(later.launch.policy).toEqual(policyFor([], undefined, { network: limitedNetwork }));
     expect(inputs[1].harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toContain("private instructions");
     expect(inputs[1].harnessEnv?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe(
       "https://eu.openrouter.ai/api/v1",
@@ -180,6 +179,23 @@ describe.skipIf(!database)("saved profile worker routes", () => {
     ]) {
       expect(JSON.stringify({ initial, later })).not.toContain(value);
     }
+
+    const child = await prepareWorkerChild(
+      later,
+      {
+        ...deps,
+        connections: makeIntegrationConnectionStore(deps.db),
+        resolveUserToken: async (env) => deps.secrets.get("owner", env),
+        resolveAllUserTokens: async () => deps.secrets.getAll("owner"),
+      },
+      {},
+      { taskId: "child", sessionId: "child-session" },
+    );
+    expect(child.session.sessionRoute).toEqual(later.authority.route);
+    expect(child.session.workerLaunch).toEqual({ ...later.launch, digest: expect.any(String) });
+    expect(child.session.capabilities).toEqual([]);
+    expect(child.input.harnessEnv).not.toHaveProperty("TOKEN");
+    expect(calls.filter((call) => call === "secret")).toHaveLength(1);
   });
 
   test("a service API key can select an organization model after key rotation on the same host", async () => {
@@ -238,55 +254,57 @@ describe.skipIf(!database)("saved profile worker routes", () => {
     expect(await committed.select().from(schema.sessionListener)).toEqual([]);
   }
 
+  function removeHarnessField(key: "routerProtocols" | "effort") {
+    const { listHarnesses } = deps.harnessCatalog;
+    deps.harnessCatalog.listHarnesses = async (req) => {
+      const catalog = await listHarnesses(req);
+      catalog.harnesses[0].descriptor![key] = [];
+      return catalog;
+    };
+  }
+
+  const unavailable = Code.FailedPrecondition;
+  const denied = Code.PermissionDenied;
   test.each([
-    ["host change", Code.FailedPrecondition],
-    ["key removal", Code.FailedPrecondition],
-    ["protocol removal", Code.FailedPrecondition],
-    ["harness effort removal", Code.FailedPrecondition],
-    ["model effort removal", Code.FailedPrecondition],
-    ["user permission removal", Code.PermissionDenied],
-    ["model disabled", Code.PermissionDenied],
-  ] as const)("rechecks the selected destination after %s", async (change, code) => {
+    [
+      "host change",
+      unavailable,
+      () =>
+        committed
+          .update(schema.integrationConnection)
+          .set({ config: { settings: { api_host: "us.openrouter.ai" } } }),
+    ],
+    [
+      "key removal",
+      unavailable,
+      () => {
+        deps.orgSecret!.listSecrets = async () => ({ secrets: [] });
+      },
+    ],
+    ["protocol removal", unavailable, () => removeHarnessField("routerProtocols")],
+    ["harness effort removal", unavailable, () => removeHarnessField("effort")],
+    [
+      "model effort removal",
+      unavailable,
+      () => committed.update(schema.routerModel).set({ supportedParameters: [] }),
+    ],
+    [
+      "user permission removal",
+      denied,
+      () => committed.update(schema.routerModelPolicy).set({ userEnabled: false }),
+    ],
+    [
+      "model disabled",
+      denied,
+      () => committed.update(schema.routerModelPolicy).set({ enabled: false, userEnabled: false }),
+    ],
+  ] as const)("rechecks the selected destination after %s", async (_, code, change) => {
     const store = deps.modelRouters!;
     const { getModel } = store;
     let reads = 0;
     store.getModel = async (routerId, modelId) => {
       const row = await getModel(routerId, modelId);
-      if (++reads === 1) {
-        switch (change) {
-          case "host change":
-            await committed
-              .update(schema.integrationConnection)
-              .set({ config: { settings: { api_host: "us.openrouter.ai" } } });
-            break;
-          case "key removal":
-            deps.orgSecret!.listSecrets = async () => ({ secrets: [] });
-            break;
-          case "protocol removal":
-          case "harness effort removal": {
-            const { listHarnesses } = deps.harnessCatalog;
-            deps.harnessCatalog.listHarnesses = async (req) => {
-              const catalog = await listHarnesses(req);
-              const descriptor = catalog.harnesses[0].descriptor!;
-              if (change === "protocol removal") descriptor.routerProtocols = [];
-              else descriptor.effort = [];
-              return catalog;
-            };
-            break;
-          }
-          case "model effort removal":
-            await committed.update(schema.routerModel).set({ supportedParameters: [] });
-            break;
-          case "user permission removal":
-            await committed.update(schema.routerModelPolicy).set({ userEnabled: false });
-            break;
-          case "model disabled":
-            await committed
-              .update(schema.routerModelPolicy)
-              .set({ enabled: false, userEnabled: false });
-            break;
-        }
-      }
+      if (++reads === 1) await change();
       return row;
     };
     await expect(createTaskWithSession(deps, { ...primary, ...target })).rejects.toMatchObject({

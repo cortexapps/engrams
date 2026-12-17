@@ -14,7 +14,7 @@ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool, type PoolClient } from "pg";
 
-import { policyFor } from "../../__tests__/projections.ts";
+import { expectAdmissionLock } from "../../__tests__/profile-worker-fixture.ts";
 import { config } from "../../config.ts";
 import {
   harnessCatalog,
@@ -23,7 +23,6 @@ import {
   sessions,
 } from "../../control-plane/client.ts";
 import * as dbClient from "../../db/client.ts";
-import { getDb } from "../../db/client.ts";
 import * as schema from "../../db/schema.ts";
 import {
   automation,
@@ -39,6 +38,7 @@ import {
   taskSession,
   user,
 } from "../../db/schema.ts";
+import { spawnParent } from "../../db/spawn-session.ts";
 import { readWorkerLaunch } from "../../db/session-routes.ts";
 import { ListHarnessesResponseSchema } from "../../gen/engram/app/v1/harness_pb.ts";
 import { ListCredentialsResponseSchema } from "../../gen/engram/app/v1/oauth_pb.ts";
@@ -49,19 +49,16 @@ import {
   GetSessionResponseSchema,
   SendPromptResponseSchema,
 } from "../../gen/engram/app/v1/session_pb.ts";
-import { integrationSnapshotHash } from "../../integrations/grants.ts";
-import {
-  workerLaunchDigest,
-  type WorkerAuthority,
-  type WorkerLaunch,
-} from "../../integrations/worker-launch.ts";
+import { encodeWorkerSession } from "../../integrations/worker-launch.ts";
 import { registerCoordinationTools } from "../coordination.ts";
 import { createToolRegistry } from "../registry.ts";
+import { catalogWorker, network } from "./catalog-worker.ts";
 
 const registry = createToolRegistry();
 registerCoordinationTools(registry);
 const root = crypto.randomUUID();
 const first = crypto.randomUUID();
+const unknown = crypto.randomUUID();
 const caller = crypto.randomUUID();
 const creator = crypto.randomUUID();
 const member = crypto.randomUUID();
@@ -75,11 +72,6 @@ const connection = {
   displayName: "Catalog",
   config: {},
 };
-const network = {
-  default: "deny" as const,
-  allowHosts: ["worker.example.test"],
-  allowHostPatterns: [],
-};
 const args = {
   task_name: "child",
   message: "work",
@@ -88,18 +80,19 @@ const args = {
 };
 const parent = { taskId: root, sessionId: caller };
 const pair = eq(taskSession.sessionId, caller);
+const legacy = { sessionRoute: null, workerLaunch: null };
 const key = eq(coordinationOperation.callerSessionId, caller);
 
-async function spawn(
-  request: typeof args & {
-    model_override?: string;
-    harness_override?: string;
-    effort_override?: string;
-  } = args,
-  ids: { taskId: string; sessionId: string } = parent,
-) {
-  const tool = registry.get("spawn_session");
-  if (tool?.handling !== "handled") throw new Error("Missing spawn handler");
+type Caller = { taskId?: string; sessionId: string };
+type SpawnOptions = Partial<typeof args> & {
+  model_override?: string;
+  harness_override?: string;
+  effort_override?: string;
+};
+
+async function call(name: string, request: unknown, ids: Caller = parent) {
+  const tool = registry.get(name);
+  if (tool?.handling !== "handled") throw new Error(`Missing handler for ${name}`);
   return tool.handler(
     {
       ...ids,
@@ -112,83 +105,18 @@ async function spawn(
   );
 }
 
-function worker(sessionId: string, principal: string | null) {
-  const human = principal !== null;
-  const snapshot = {
-    profileId,
-    integrationConnections: [connection],
-    integrationGrants: (human ? ["read", "write"] : ["read"]).map((operation) => ({
-      connectionId: connection.id,
-      operation,
-      resourceConstraints: [],
-    })),
-  };
-  const common = { version: 1, operation: "session", harness: "agent" } as const;
-  const authority: WorkerAuthority = {
-    taskId: root,
-    sessionId,
-    ...snapshot,
-    integrationSnapshotHash: integrationSnapshotHash(snapshot),
-    integrationPrincipalId: principal,
-    capabilities: snapshot.integrationGrants.map((g) => "catalog:" + g.operation),
-    route: human
-      ? { ...common, kind: "native", modelId: "native", policyRevision: "session:v1:human" }
-      : {
-          ...common,
-          kind: "routed",
-          modelId: original,
-          routerId: "openrouter",
-          protocol: "anthropic_messages",
-          adapterVersion: "1",
-          apiOperation: "messages",
-          configurationRevision: "openrouter:v1:openrouter.ai",
-          policyRevision: "session:v1:programmatic",
-        },
-  };
-  const profileNetwork = human ? { ...network, allowHosts: ["owner.example.test"] } : network;
-  const launch: WorkerLaunch = {
-    version: 1,
-    audience: human ? "human" : "programmatic",
-    execution: human ? "interactive" : "unattended",
-    profileNetwork,
-    imageUri: human ? "image:owner" : "image:worker",
-    includeUserTokens: !human,
-    effort: null,
-    integrationEnv: {},
-    envVars: {},
-    skills: [],
-    surfacedCapabilities: authority.capabilities,
-    policy: policyFor([], undefined, { network: profileNetwork }),
-    mcpServers: [],
-  };
-  const { route, ...columns } = authority;
-  return {
-    ...columns,
-    sessionRoute: route,
-    workerLaunch: { ...launch, digest: workerLaunchDigest(authority, launch) },
-  };
+function spawn(request: SpawnOptions = {}, ids?: Caller) {
+  return call("spawn_session", { ...args, ...request }, ids);
 }
 
-async function reservation(sessionId: string = caller) {
-  const [row] = await getDb()
-    .select()
-    .from(coordinationOperation)
-    .where(eq(coordinationOperation.callerSessionId, sessionId));
-  if (!row?.reservedSessionId || !row.reservedTaskId || !row.promptId)
-    throw new Error("Expected a reservation");
-  return {
-    taskId: row.reservedTaskId,
-    sessionId: row.reservedSessionId,
-    promptId: row.promptId,
-    row,
-  };
-}
-
-function enable(modelId: string, enabled: boolean) {
-  return getDb()
-    .update(routerModelPolicy)
-    .set({ enabled })
-    .where(eq(routerModelPolicy.modelId, modelId));
+function worker(sessionId: string, integrationPrincipalId: string | null) {
+  const { authority, launch } = catalogWorker(
+    { taskId: root, sessionId, profileId, integrationPrincipalId },
+    connection,
+    integrationPrincipalId ? null : original,
+    integrationPrincipalId ? ["read", "write"] : ["read"],
+  );
+  return encodeWorkerSession(authority, launch, "worker");
 }
 
 const catalog = create(ListHarnessesResponseSchema, {
@@ -239,6 +167,7 @@ const database = process.env.ORCHESTRATOR_DATABASE_URL;
 
 describe.skipIf(!database)("spawn from a saved worker", () => {
   const name = `spawn_worker_${crypto.randomUUID().replaceAll("-", "")}`;
+  let db: ReturnType<typeof dbClient.getDb>;
   let pool: Pool;
   let writer: PoolClient;
   let restoreDb: () => void;
@@ -263,7 +192,7 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
       `INSERT INTO ${name}.session_route_rollout (singleton, active, admission_open, minimum_reader)
        VALUES (true, true, true, 1)`,
     );
-    const db = drizzle(pool, { schema });
+    db = drizzle(pool, { schema });
     expect((await db.execute(sql`SELECT current_schema()`)).rows).toEqual([
       { current_schema: name },
     ]);
@@ -281,6 +210,35 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     }
   });
 
+  async function reservation(sessionId: string = caller) {
+    const [row] = await db
+      .select()
+      .from(coordinationOperation)
+      .where(eq(coordinationOperation.callerSessionId, sessionId));
+    if (!row?.reservedSessionId || !row.reservedTaskId || !row.promptId)
+      throw new Error("Expected a reservation");
+    return {
+      taskId: row.reservedTaskId,
+      sessionId: row.reservedSessionId,
+      promptId: row.promptId,
+      row,
+    };
+  }
+
+  function enable(modelId: string, enabled: boolean) {
+    return db
+      .update(routerModelPolicy)
+      .set({ enabled })
+      .where(eq(routerModelPolicy.modelId, modelId));
+  }
+
+  function enableConnection(enabled: boolean) {
+    return db
+      .update(integrationConnection)
+      .set({ enabled })
+      .where(eq(integrationConnection.id, connection.id));
+  }
+
   async function setAdmission(open: boolean) {
     const result = await writer.query(
       `UPDATE ${name}.session_route_rollout SET admission_open = $1`,
@@ -292,7 +250,6 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   beforeEach(async () => {
     await setAdmission(true);
     api = clients();
-    const db = getDb();
     await db
       .insert(profile)
       .values({ id: profileId, name: profileId, imageId: "image", harness: "agent" });
@@ -348,13 +305,12 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   afterEach(async () => {
     const { events, ...spies } = api;
     for (const spy of Object.values(spies)) spy.mockRestore();
-    const db = getDb();
     const children = await db
       .select({ id: taskSession.sessionId })
       .from(taskSession)
       .innerJoin(task, eq(taskSession.taskId, task.id))
       .where(eq(task.rootTaskId, root));
-    const sessionIds = [caller, first, ...children.map((c) => c.id)];
+    const sessionIds = [caller, first, unknown, ...children.map((c) => c.id)];
     const removed = await db
       .delete(coordinationOperation)
       .where(inArray(coordinationOperation.callerSessionId, sessionIds))
@@ -371,6 +327,28 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     await db.delete(user).where(inArray(user.id, [creator, member]));
   });
 
+  test("one locked read identifies the caller and its saved launch", async () => {
+    const queries: string[] = [];
+    const observed = drizzle(pool, { schema, logger: { logQuery: (q) => queries.push(q) } });
+    const { worker } = await spawnParent(parent, observed);
+    expect(worker?.authority).toMatchObject(parent);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain("for share");
+  });
+
+  async function expectAbsent(taskId: string, sessionId: string) {
+    expect(await db.select().from(task).where(eq(task.id, taskId))).toHaveLength(0);
+    expect(
+      await db.select().from(taskSession).where(eq(taskSession.sessionId, sessionId)),
+    ).toHaveLength(0);
+  }
+
+  async function failLaunch(stage: "create" | "copy", request: SpawnOptions = {}) {
+    api[stage].mockRejectedValueOnce(failure);
+    await expect(spawn(request)).rejects.toThrow("Child session launch failed");
+    return reservation();
+  }
+
   async function expectNoChild() {
     const { taskId, sessionId, row } = await reservation();
     expect(row).toMatchObject({
@@ -378,11 +356,7 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
       result: null,
       error: "Child session launch failed",
     });
-    const db = getDb();
-    expect(await db.select().from(task).where(eq(task.id, taskId))).toHaveLength(0);
-    expect(
-      await db.select().from(taskSession).where(eq(taskSession.sessionId, sessionId)),
-    ).toHaveLength(0);
+    await expectAbsent(taskId, sessionId);
     expect(api.get).not.toHaveBeenCalled();
     expect(api.create).not.toHaveBeenCalled();
     expect(api.copy).not.toHaveBeenCalled();
@@ -391,7 +365,7 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
 
   const closed = { code: Code.FailedPrecondition, rawMessage: "Child session launch failed" };
 
-  async function expectClosedAdmission(request: Parameters<typeof spawn>[0]) {
+  async function expectClosedAdmission(request: SpawnOptions) {
     await setAdmission(false);
     await expect(spawn(request)).rejects.toMatchObject(closed);
     expect(api.harness).not.toHaveBeenCalled();
@@ -401,9 +375,7 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   }
 
   test.each(["inherited", "explicit"])("closed admission stops an %s route", async (source) => {
-    await expectClosedAdmission(
-      source === "explicit" ? { ...args, model_override: selected } : args,
-    );
+    await expectClosedAdmission(source === "explicit" ? { model_override: selected } : {});
   });
 
   test("closure during preparation prevents commit", async () => {
@@ -418,43 +390,12 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
 
   test("admission cannot close during a child insert", async () => {
     // The task_session foreign key check waits for this profile row.
-    const blocker = await pool.connect();
-    let launch;
-    try {
-      await blocker.query("BEGIN");
-      const { rows } = await blocker.query<{ pid: number }>(
-        "SELECT pg_backend_pid() AS pid FROM profile WHERE id = $1 FOR UPDATE",
-        [profileId],
-      );
-      expect(rows).toHaveLength(1);
-      launch = Promise.allSettled([spawn()]);
-      const deadline = performance.now() + 3000;
-      while (true) {
-        const waiting = await writer.query(
-          `SELECT 1 FROM pg_stat_activity
-           WHERE datname = current_database() AND query LIKE 'insert into "task_session"%'
-             AND $1 = ANY(pg_blocking_pids(pid))`,
-          [rows[0].pid],
-        );
-        if (waiting.rowCount) break;
-        if (performance.now() >= deadline) throw new Error("Child insert did not wait for profile");
-      }
-      await expect(
-        writer.query(
-          `SELECT singleton FROM ${name}.session_route_rollout FOR NO KEY UPDATE NOWAIT`,
-        ),
-      ).rejects.toMatchObject({ code: "55P03" });
-    } finally {
-      try {
-        await blocker.query("ROLLBACK");
-      } finally {
-        blocker.release();
-      }
-      if (launch) {
-        const [child] = await launch;
-        if (child.status === "rejected") throw child.reason;
-      }
-    }
+    await expectAdmissionLock(pool, writer, spawn, async (blocker) => {
+      const result = await blocker.query("SELECT id FROM profile WHERE id = $1 FOR UPDATE", [
+        profileId,
+      ]);
+      expect(result.rowCount).toBe(1);
+    });
     await setAdmission(false);
     const { row } = await reservation();
     expect(await spawn()).toEqual(row.result);
@@ -463,9 +404,7 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   });
 
   test("a committed retry and completed replay survive closure", async () => {
-    api.create.mockRejectedValueOnce(failure);
-    await expect(spawn()).rejects.toThrow("Child session launch failed");
-    const { sessionId, promptId } = await reservation();
+    const { sessionId, promptId } = await failLaunch("create");
     await setAdmission(false);
     api.get.mockResolvedValue(live(sessionId));
     expect(await spawn()).toEqual({ session_id: sessionId, canonical_task_name: "child" });
@@ -478,7 +417,6 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   });
 
   test("the calling session owns the child and grandchild before boot", async () => {
-    const db = getDb();
     await db.insert(automation).values({ id: root, name: root });
     await db.insert(automationRun).values({
       id: root,
@@ -538,14 +476,13 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
       return create(CreateSessionResponseSchema, { sessionId: source });
     });
     await spawn({
-      ...args,
       model_override: selected,
       effort_override: "high",
       harness_override: "other",
     });
     const child = await reservation();
     await enable(original, false);
-    expect(await spawn(args, child)).toEqual({
+    expect(await spawn({}, child)).toEqual({
       session_id: source,
       canonical_task_name: "child/child",
     });
@@ -557,8 +494,8 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   test.each([false, null])(
     "a human worker uses its own account and git identity with banned = %j",
     async (banned) => {
-      await getDb().update(user).set({ banned }).where(eq(user.id, member));
-      await getDb().update(taskSession).set(worker(caller, member)).where(pair);
+      await db.update(user).set({ banned }).where(eq(user.id, member));
+      await db.update(taskSession).set(worker(caller, member)).where(pair);
       await spawn();
       expect(api.credentials.mock.calls[0][0].subject?.id).toBe(member);
       expect(api.create.mock.calls[0][0]).toMatchObject({
@@ -568,55 +505,29 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     },
   );
 
-  test.each(["service", "missing", "banned"])(
-    "a %s account cannot supply human credentials",
-    async (account) => {
-      const db = getDb();
+  for (const stage of ["initial launch", "pre-boot retry"]) {
+    test.each(["service", "missing", "banned"])(`a %s account blocks ${stage}`, async (account) => {
       await db.update(taskSession).set(worker(caller, member)).where(pair);
-      if (account === "service") {
-        await db
-          .update(user)
-          .set({ email: "apikey+" + member + "@service.local" })
-          .where(eq(user.id, member));
-      } else if (account === "banned") {
-        await db.update(user).set({ banned: true }).where(eq(user.id, member));
-      } else {
-        await db.delete(user).where(eq(user.id, member));
+      const retry = stage === "pre-boot retry";
+      if (retry) await failLaunch("create");
+      const identity = eq(user.id, member);
+      if (account === "missing") await db.delete(user).where(identity);
+      else {
+        const change =
+          account === "banned" ? { banned: true } : { email: `apikey+${member}@service.local` };
+        await db.update(user).set(change).where(identity);
       }
       await expect(spawn()).rejects.toMatchObject({ code: Code.PermissionDenied });
-      expect(api.credentials).not.toHaveBeenCalled();
-      expect(api.create).not.toHaveBeenCalled();
+      expect(api.credentials).toHaveBeenCalledTimes(retry ? 1 : 0);
+      expect(api.create).toHaveBeenCalledTimes(retry ? 1 : 0);
       expect(api.events).toEqual([]);
-    },
-  );
-
-  test.each(["missing", "banned"])(
-    "a %s human identity blocks a pre-boot retry",
-    async (account) => {
-      const db = getDb();
-      await db.update(taskSession).set(worker(caller, member)).where(pair);
-      api.create.mockRejectedValueOnce(failure);
-      await expect(spawn()).rejects.toThrow();
-      if (account === "banned") {
-        await db.update(user).set({ banned: true }).where(eq(user.id, member));
-      } else {
-        await db.delete(user).where(eq(user.id, member));
-      }
-      await expect(spawn()).rejects.toMatchObject({ code: Code.PermissionDenied });
-      expect(api.credentials).toHaveBeenCalledTimes(1);
-      expect(api.create).toHaveBeenCalledTimes(1);
-      expect(api.events).toEqual([]);
-    },
-  );
+    });
+  }
 
   test("a legacy caller keeps the task snapshot and two SQL nulls during closure", async () => {
     await setAdmission(false);
-    const db = getDb();
-    await db.update(taskSession).set({ workerLaunch: null, sessionRoute: null }).where(pair);
-    await db
-      .update(integrationConnection)
-      .set({ enabled: false })
-      .where(eq(integrationConnection.id, connection.id));
+    await db.update(taskSession).set(legacy).where(pair);
+    await enableConnection(false);
     await spawn();
     const { sessionId } = await reservation();
     expect(api.create.mock.calls[0][0]).toMatchObject({
@@ -637,13 +548,61 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     ).toHaveLength(1);
   });
 
-  test("a missing, ambiguous or invalid worker cannot reserve or use a session", async () => {
-    const db = getDb();
+  const identityError = /^Cannot identify the task for this session$/;
+  test("only a unique caller can reserve a child", async () => {
     await db.insert(task).values({ id: member, type: "chat" });
+    for (const ids of [
+      { sessionId: caller },
+      { ...parent, taskId: "" },
+      { ...parent, sessionId: unknown },
+      { ...parent, taskId: member },
+    ]) {
+      await expect(spawn({}, ids)).rejects.toThrow(identityError);
+    }
     await db.insert(taskSession).values({ taskId: member, sessionId: caller });
-    await expect(spawn()).rejects.toThrow();
+    await expect(spawn()).rejects.toThrow(identityError);
     await db.delete(taskSession).where(pair);
-    await expect(spawn()).rejects.toThrow();
+    await expect(spawn()).rejects.toThrow(identityError);
+    await expectNoReservation();
+  });
+
+  async function expectNoReservation() {
+    const callers = inArray(coordinationOperation.callerSessionId, [first, caller, unknown]);
+    expect(await db.select().from(coordinationOperation).where(callers)).toEqual([]);
+    expect(api.harness).not.toHaveBeenCalled();
+    expect(api.create).not.toHaveBeenCalled();
+    expect(api.events).toEqual([]);
+  }
+
+  test("a historical result survives without a child only for a unique legacy caller", async () => {
+    await db.update(task).set({ launchPolicy: null }).where(eq(task.id, root));
+    await db.update(taskSession).set(legacy).where(eq(taskSession.taskId, root));
+    await db.insert(task).values({ id: member, type: "chat" });
+    await db.insert(taskSession).values({ taskId: member, sessionId: first });
+    await expect(spawn({}, { taskId: root, sessionId: first })).rejects.toThrow(identityError);
+    await expectNoReservation();
+    const error = "tasks created before launch-policy snapshots cannot spawn children";
+    await expect(spawn()).rejects.toThrow(error);
+    const { sessionId, row } = await reservation();
+    expect(row).toMatchObject({ status: "failed", error });
+    const result = { session_id: sessionId, canonical_task_name: args.task_name };
+    const [before] = await db
+      .update(coordinationOperation)
+      .set({ status: "complete", result, error: null })
+      .where(key)
+      .returning();
+    await db.insert(taskSession).values({ taskId: member, sessionId: caller });
+    await expect(spawn()).rejects.toThrow(identityError);
+    expect(await db.select().from(coordinationOperation).where(key)).toEqual([before]);
+    await db.delete(task).where(eq(task.id, member));
+    expect(await spawn()).toEqual(result);
+    await expect(spawn({ message: "different" })).rejects.toThrow(
+      "idempotency key was already used with different arguments",
+    );
+  });
+
+  test("an invalid worker cannot reserve or use a session", async () => {
+    await db.delete(taskSession).where(pair);
     const row = worker(caller, null);
     for (const patch of [
       { workerLaunch: null },
@@ -655,10 +614,7 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
       await expect(spawn()).rejects.toThrow();
       await db.delete(taskSession).where(pair);
     }
-    expect(await db.select().from(coordinationOperation).where(key)).toHaveLength(0);
-    expect(api.harness).not.toHaveBeenCalled();
-    expect(api.create).not.toHaveBeenCalled();
-    expect(api.events).toEqual([]);
+    await expectNoReservation();
   });
 
   test("current policy, credentials, connections and host must permit a new child", async () => {
@@ -667,16 +623,9 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     await enable(original, true);
     api.secrets.mockResolvedValueOnce(create(ListSecretsResponseSchema));
     await expect(spawn()).rejects.toThrow();
-    const db = getDb();
-    await db
-      .update(integrationConnection)
-      .set({ enabled: false })
-      .where(eq(integrationConnection.id, connection.id));
+    await enableConnection(false);
     await expect(spawn()).rejects.toThrow("Child session launch failed");
-    await db
-      .update(integrationConnection)
-      .set({ enabled: true })
-      .where(eq(integrationConnection.id, connection.id));
+    await enableConnection(true);
     await db.insert(integrationConnection).values({
       id: root,
       provider: "openrouter",
@@ -691,21 +640,38 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     expect(api.events).toEqual([]);
   });
 
+  test("a message can reuse a spawn key without changing either result", async () => {
+    const child = await spawn();
+    const { sessionId } = await reservation();
+    const message = {
+      session_id: sessionId,
+      message: "next",
+      idempotency_key: args.idempotency_key,
+    };
+    const send = () => call("send_session_message", message);
+    api.prompt.mockRejectedValueOnce(failure);
+    await expect(send()).rejects.toThrow(failure.message);
+    const sent = await send();
+    expect(sent).toEqual({ session_id: sessionId, accepted: true });
+    expect(await spawn()).toEqual(child);
+    expect(await send()).toEqual(sent);
+    expect(api.prompt).toHaveBeenCalledTimes(3);
+  });
+
   test("a completed result needs the same arguments, caller and child, but no new model check", async () => {
     const result = await spawn();
     await enable(original, false);
     expect(await spawn()).toEqual(result);
-    await expect(spawn({ ...args, message: "different" })).rejects.toMatchObject({
+    await expect(spawn({ message: "different" })).rejects.toMatchObject({
       code: Code.AlreadyExists,
     });
-    const db = getDb();
     const { taskId, row } = await reservation();
     await db.insert(task).values({ id: member, type: "chat" });
     await db
       .update(taskSession)
-      .set({ sessionRoute: null, workerLaunch: null, taskId: member })
+      .set({ ...legacy, taskId: member })
       .where(pair);
-    await expect(spawn(args, { taskId: member, sessionId: caller })).rejects.toThrow();
+    await expect(spawn({}, { taskId: member, sessionId: caller })).rejects.toThrow();
     await db.update(taskSession).set(worker(caller, null)).where(pair);
     await db
       .update(coordinationOperation)
@@ -729,7 +695,7 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     api.harness.mockClear();
     api.secrets.mockClear();
     api.credentials.mockClear();
-    await expectClosedAdmission(args);
+    await expectClosedAdmission({});
     await setAdmission(true);
     expect(await spawn()).toEqual({ session_id: sessionId, canonical_task_name: "child" });
     expect(await readWorkerLaunch(taskId, sessionId)).not.toBeNull();
@@ -740,20 +706,13 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   test.each(["create", "copy"])(
     "a failed %s cannot recreate a deleted child on retry",
     async (stage) => {
-      if (stage === "create") api.create.mockRejectedValueOnce(failure);
-      else api.copy.mockRejectedValueOnce(failure);
-      await expect(spawn()).rejects.toThrow();
-      const { taskId, sessionId, row } = await reservation();
-      const db = getDb();
+      const { taskId, sessionId, row } = await failLaunch(stage);
       await db.delete(task).where(eq(task.id, taskId));
       await expect(spawn()).rejects.toThrow("Child session launch failed");
       expect(row.status).toBe("failed");
       expect(row.result).not.toBeNull();
       expect((await reservation()).row.result).toEqual(row.result);
-      expect(await db.select().from(task).where(eq(task.id, taskId))).toHaveLength(0);
-      expect(
-        await db.select().from(taskSession).where(eq(taskSession.sessionId, sessionId)),
-      ).toHaveLength(0);
+      await expectAbsent(taskId, sessionId);
       expect(api.harness).toHaveBeenCalledTimes(1);
       expect(api.get).toHaveBeenCalledTimes(stage === "create" ? 1 : 0);
       expect(api.create).toHaveBeenCalledTimes(1);
@@ -763,48 +722,28 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   );
 
   test("a deleted child cannot be recreated while the first create is pending", async () => {
-    const waiting = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
+    let pending;
     api.create.mockImplementationOnce(async ({ requestedSessionId }) => {
-      waiting.resolve();
-      await resume.promise;
+      const { taskId, row } = await reservation();
+      await db.delete(task).where(eq(task.id, taskId));
+      const [retry] = await Promise.allSettled([spawn()]);
+      pending = { row, retry };
       return create(CreateSessionResponseSchema, { sessionId: requestedSessionId });
     });
-    const pending = spawn();
-    try {
-      await Promise.race([pending, waiting.promise]);
-      const { taskId, row } = await reservation();
-      await getDb().delete(task).where(eq(task.id, taskId));
-      await expect(spawn()).rejects.toThrow();
-      resume.resolve();
-      await expect(pending).rejects.toThrow();
-      expect(row.status).toBe("reserved");
-      expect(row.result).not.toBeNull();
-      expect(api.create).toHaveBeenCalledTimes(1);
-      expect(api.get).not.toHaveBeenCalled();
-      expect(api.copy).not.toHaveBeenCalled();
-      expect(api.prompt).not.toHaveBeenCalled();
-    } finally {
-      resume.resolve();
-      await pending.catch(() => {});
-    }
-  });
-
-  test("a changed prompt ID after a failed copy invalidates the commitment", async () => {
-    api.copy.mockRejectedValueOnce(failure);
     await expect(spawn()).rejects.toThrow();
-    await getDb().update(coordinationOperation).set({ promptId: crypto.randomUUID() }).where(key);
-    await expect(spawn()).rejects.toThrow();
-    expect(api.get).not.toHaveBeenCalled();
+    expect(pending).toMatchObject({
+      row: { status: "reserved", result: expect.any(Object) },
+      retry: { status: "rejected" },
+    });
     expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.get).not.toHaveBeenCalled();
+    expect(api.copy).not.toHaveBeenCalled();
     expect(api.prompt).not.toHaveBeenCalled();
   });
 
   test("a pre-boot failure retries the committed route and IDs only after authorization", async () => {
-    const request = { ...args, model_override: selected };
-    api.create.mockRejectedValueOnce(failure);
-    await expect(spawn(request)).rejects.toThrow();
-    const { row, sessionId, promptId } = await reservation();
+    const request = { model_override: selected };
+    const { row, sessionId, promptId } = await failLaunch("create", request);
     expect(row.status).toBe("failed");
     expect(row.error).not.toContain(failure.message);
     await setAdmission(false);
@@ -861,11 +800,8 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   });
 
   test("a live retry at the limit keeps the prompt ID across copy and prompt failures", async () => {
-    api.copy.mockRejectedValueOnce(failure);
-    await expect(spawn()).rejects.toThrow();
+    const { sessionId, promptId } = await failLaunch("copy");
     expect(api.prompt).not.toHaveBeenCalled();
-    const { sessionId, promptId } = await reservation();
-    const db = getDb();
     await db.insert(task).values(
       Array.from({ length: config.subSessionMaxDescendants - 1 }, () => ({
         id: crypto.randomUUID(),
@@ -887,26 +823,30 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
       await db.select().from(sessionListener).where(eq(sessionListener.sessionId, sessionId)),
     ).toHaveLength(1);
     await enable(original, true);
-    await expect(spawn({ ...args, task_name: "another", idempotency_key: "next" })).rejects.toThrow(
+    await expect(spawn({ task_name: "another", idempotency_key: "next" })).rejects.toThrow(
       "Child session launch failed",
     );
   });
 
-  test.each(["missing probe", "live probe", "authorization", "create"])(
+  test.each(["missing probe", "live probe", "authorization", "create", "copy"])(
     "cancellation during %s stops the next external call",
     async (stage) => {
       async function cancel() {
         const { taskId } = await reservation();
-        await getDb().update(task).set({ status: "cancelled" }).where(eq(task.id, taskId));
+        await db.update(task).set({ status: "cancelled" }).where(eq(task.id, taskId));
       }
-      if (stage === "create") {
+      if (stage === "copy") {
+        api.copy.mockImplementationOnce(async () => {
+          await cancel();
+          return create(CopyFilesResponseSchema);
+        });
+      } else if (stage === "create") {
         api.create.mockImplementationOnce(async ({ requestedSessionId }) => {
           await cancel();
           return create(CreateSessionResponseSchema, { sessionId: requestedSessionId });
         });
       } else {
-        api.create.mockRejectedValueOnce(failure);
-        await expect(spawn()).rejects.toThrow();
+        await failLaunch("create");
         if (stage === "authorization") {
           api.harness.mockImplementationOnce(async () => {
             await cancel();
@@ -922,8 +862,16 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
       }
       await expect(spawn()).rejects.toThrow();
       expect(api.create).toHaveBeenCalledTimes(1);
+      if (stage === "copy") {
+        await expect(spawn()).rejects.toThrow();
+        expect(api.get).not.toHaveBeenCalled();
+      }
+      const { taskId } = await reservation();
+      expect(
+        await db.select({ status: task.status }).from(task).where(eq(task.id, taskId)),
+      ).toEqual([{ status: "cancelled" }]);
       expect(api.harness).toHaveBeenCalledTimes(stage === "authorization" ? 2 : 1);
-      expect(api.copy).not.toHaveBeenCalled();
+      expect(api.copy).toHaveBeenCalledTimes(stage === "copy" ? 1 : 0);
       expect(api.prompt).not.toHaveBeenCalled();
     },
   );
@@ -931,7 +879,6 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   test.each(["caller", "child", "reservation"])(
     "a changed %s during copy prevents the prompt",
     async (target) => {
-      const db = getDb();
       await db.insert(task).values({ id: member, type: "chat" });
       api.copy.mockImplementationOnce(async ({ sourceSessionId, targetSessionId }) => {
         if (target === "reservation") {
@@ -963,27 +910,10 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
     expect(api.prompt).toHaveBeenCalledTimes(1);
   });
 
-  test("cancellation during file copy cannot restart the child or send a prompt", async () => {
-    api.copy.mockImplementationOnce(async () => {
-      const { taskId } = await reservation();
-      await getDb().update(task).set({ status: "cancelled" }).where(eq(task.id, taskId));
-      return create(CopyFilesResponseSchema);
-    });
+  test("a changed, partial or foreign reservation fails before any session probe", async () => {
+    const { taskId, sessionId, promptId } = await failLaunch("copy");
+    await db.update(coordinationOperation).set({ promptId: crypto.randomUUID() }).where(key);
     await expect(spawn()).rejects.toThrow();
-    await expect(spawn()).rejects.toThrow();
-    const { taskId } = await reservation();
-    expect(
-      await getDb().select({ status: task.status }).from(task).where(eq(task.id, taskId)),
-    ).toEqual([{ status: "cancelled" }]);
-    expect(api.prompt).not.toHaveBeenCalled();
-    expect(api.get).not.toHaveBeenCalled();
-  });
-
-  test("a partial or foreign reservation fails before any session probe", async () => {
-    api.copy.mockRejectedValueOnce(failure);
-    await expect(spawn()).rejects.toThrow();
-    const { taskId, sessionId, promptId } = await reservation();
-    const db = getDb();
     await db.update(coordinationOperation).set({ promptId: null }).where(key);
     await expect(spawn()).rejects.toThrow();
     await db.update(coordinationOperation).set({ promptId }).where(key);
@@ -1009,8 +939,8 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
 
   test("the caller must still be unique after preparation", async () => {
     api.harness.mockImplementationOnce(async () => {
-      await getDb().insert(task).values({ id: member, type: "chat" });
-      await getDb().insert(taskSession).values({ taskId: member, sessionId: caller });
+      await db.insert(task).values({ id: member, type: "chat" });
+      await db.insert(taskSession).values({ taskId: member, sessionId: caller });
       return catalog;
     });
     await expect(spawn()).rejects.toThrow();
@@ -1019,54 +949,31 @@ describe.skipIf(!database)("spawn from a saved worker", () => {
   });
 
   test("a concurrent winner takes precedence over an earlier selection", async () => {
-    const waiting = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
+    let winner;
     api.harness.mockImplementationOnce(async () => {
-      waiting.resolve();
-      await resume.promise;
+      winner = await spawn();
+      api.get.mockResolvedValue(live((await reservation()).sessionId));
       return catalog;
     });
-    const slow = spawn();
-    try {
-      await Promise.race([slow, waiting.promise]);
-      const winner = await spawn();
-      const { sessionId } = await reservation();
-      api.get.mockResolvedValue(live(sessionId));
-      resume.resolve();
-      expect(await slow).toEqual(winner);
-      expect(api.create).toHaveBeenCalledTimes(1);
-      expect(api.prompt).toHaveBeenCalledTimes(1);
-    } finally {
-      resume.resolve();
-      await slow.catch(() => {});
-    }
+    expect(await spawn()).toEqual(winner);
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.prompt).toHaveBeenCalledTimes(1);
   });
 
   test("a stale failure cannot replace a completed operation", async () => {
-    const waiting = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
+    let result;
     api.prompt.mockImplementationOnce(async () => {
-      waiting.resolve();
-      await resume.promise;
+      api.get.mockResolvedValue(live((await reservation()).sessionId));
+      result = await spawn();
       throw failure;
     });
-    const slow = spawn();
-    try {
-      await Promise.race([slow, waiting.promise]);
-      const { sessionId, promptId } = await reservation();
-      api.get.mockResolvedValue(live(sessionId));
-      const result = await spawn();
-      resume.resolve();
-      await expect(slow).rejects.toThrow();
-      expect((await reservation()).row).toMatchObject({ status: "complete", result, error: null });
-      expect(api.create).toHaveBeenCalledTimes(1);
-      expect(api.prompt.mock.calls.map(([request]) => request.promptId)).toEqual([
-        promptId,
-        promptId,
-      ]);
-    } finally {
-      resume.resolve();
-      await slow.catch(() => {});
-    }
+    await expect(spawn()).rejects.toThrow();
+    const { row, promptId } = await reservation();
+    expect(row).toMatchObject({ status: "complete", result, error: null });
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.prompt.mock.calls.map(([request]) => request.promptId)).toEqual([
+      promptId,
+      promptId,
+    ]);
   });
 });

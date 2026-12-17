@@ -1,27 +1,19 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Code } from "@connectrpc/connect";
-import { eq } from "drizzle-orm";
 
 import { interpolateEnv } from "../apps/env.ts";
-import { getDb } from "../db/client.ts";
 import type { ProfileRow } from "../db/profiles.ts";
-import { profile, task, taskSession } from "../db/schema.ts";
-import { readWorkerLaunch } from "../db/session-routes.ts";
-import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import { snapshotConnectionStore } from "../integrations/grants.ts";
 import {
   buildLaunchPolicy,
   compileSessionCreateInput,
-  effectiveSessionProfile,
   prepareProfileWorker,
   type HarnessDescriptorView,
-  type SessionCompileDeps,
   type SessionCompileOpts,
 } from "../rpc/task-create.ts";
-import { prepareWorkerChild } from "../tools/child-launch.ts";
-import { createToolRegistry } from "../tools/registry.ts";
-import { policyFor } from "./projections.ts";
+import { workerCompiler } from "./worker-compiler.ts";
 
+const high = { id: "high", default: true, env: { EFFORT: "high" } };
 const interactive = { kind: "interactive", memberId: "member" } as const;
 function ids(integrationPrincipalId: string | null = "member") {
   return {
@@ -81,6 +73,7 @@ function fixture() {
     integrationConnections: [
       { id: "catalog", alias: "catalog", provider: "docs", displayName: "Docs", config: {} },
       { id: "issues", alias: "issues", provider: "linear", displayName: "Issues", config: {} },
+      { id: "router", alias: "router", provider: "openrouter", displayName: "Router", config: {} },
     ],
   });
   const descriptor: HarnessDescriptorView = {
@@ -97,51 +90,9 @@ function fixture() {
       allowHostPatterns: ["*.native.example.test"],
     },
   };
-  const model = {
-    routerId: "openrouter",
-    modelId: "chosen",
-    canonicalSlug: "chosen",
-    name: "Chosen",
-    author: null,
-    description: null,
-    contextLength: 1000,
-    promptPrice: null,
-    completionPrice: null,
-    inputModalities: ["text"],
-    outputModalities: ["text"],
-    supportedParameters: ["reasoning"],
-    huggingFaceId: null,
-    upstream: {},
-    available: true,
-    enabled: true,
-    userEnabled: true,
-    updatedAt: new Date(0),
-  };
-  const deps = {
-    toolRegistry: createToolRegistry(),
-    images: {
-      listEnabledImages: mock(async () => ({ images: [{ id: "image", imageUri: "image:1" }] })),
-    },
-    harnessCatalog: {
-      listHarnesses: mock(async () => ({ harnesses: [{ name: "agent", descriptor }] })),
-    },
-    oauthSubject: { kind: OauthSubjectKind.USER, id: "member" },
-    resolveUserToken: mock(async () => "live-token"),
-    resolveAllUserTokens: mock(async () => ({ EXTRA: "live-extra" })),
-    hasOAuthCredential: mock(async () => true),
-    listUserConnectorCredentials: mock(async () => []),
-    connectors: { list: mock(async () => [{ provider: docs.provider, config: docs }]) },
-    connections,
-    orgSecret: { listSecrets: mock(async () => ({ secrets: [{ name: "openrouter.api_key" }] })) },
-    modelRouters: {
-      getModel: mock(async () => model),
-      listModels: async () => [],
-      replaceCatalog: async () => ({ markedUnavailable: 0 }),
-      updatePolicy: async () => null,
-      getSyncState: async () => null,
-      recordFailure: async () => {},
-    },
-  } satisfies SessionCompileDeps;
+  const { deps, model } = workerCompiler(descriptor, connections, [
+    { provider: docs.provider, config: docs },
+  ]);
   return { current, deps, model, descriptor };
 }
 
@@ -204,35 +155,12 @@ for (const [source, opts] of [
       });
     }
     const regions = ["eu.openrouter.ai", "us.openrouter.ai"];
-    const router = snapshotConnectionStore({
-      integrationConnections: [
-        {
-          id: "router",
-          alias: "router",
-          provider: "openrouter",
-          displayName: "Router",
-          config: {},
-        },
-      ],
-    });
-    let reads = 0;
-    async function readRouter() {
-      const row = await router.get("router");
-      if (!row) throw new Error("Missing router");
-      const host = regions[reads++ % regions.length];
-      return { ...row, config: { settings: { api_host: host } } };
-    }
-    const { getMany, getDefault } = deps.connections;
-    deps.connections.getDefault = (provider) =>
-      provider === "openrouter" ? readRouter() : getDefault(provider);
-    const batches: string[][] = [];
-    deps.connections.getMany = async (ids) => {
-      batches.push([...ids]);
-      const rows = await getMany(ids);
-      if (ids.includes("router")) rows.push(await readRouter());
-      return rows;
-    };
+    const router = await deps.connections.get("router");
+    if (!router) throw new Error("Missing router");
+    const getMany = spyOn(deps.connections, "getMany");
+    const lookup = spyOn(deps.connections, "getDefault");
     for (const host of regions) {
+      lookup.mockResolvedValueOnce({ ...router, config: { settings: { api_host: host } } });
       const { input, session } = await prepareProfileWorker(current, deps, opts, ids());
       expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe(`https://${host}/api`);
       expect(session.sessionRoute).toMatchObject({
@@ -243,14 +171,15 @@ for (const [source, opts] of [
       });
       expect(session.workerLaunch.policy.network.allow_hosts).toContain(host);
     }
-    expect(reads).toBe(2);
+    expect(lookup.mock.calls).toEqual([["openrouter"], ["openrouter"]]);
+    const batches = getMany.mock.calls.map(([ids]) => ids);
     expect(batches).toEqual(source === "override" ? [] : [["catalog"], ["catalog"]]);
   });
 }
 
 test("a fresh worker rejects an unknown effort override", async () => {
   const { current, deps, descriptor } = fixture();
-  descriptor.effort.push({ id: "high", default: true, env: { EFFORT: "high" } });
+  descriptor.effort.push(high);
   const opts = { effort: "unknown" };
   const live = await compileSessionCreateInput(current, deps, opts);
   expect(live.effort).toBe("unknown");
@@ -265,13 +194,7 @@ test("a fresh worker rejects a profile effort absent from the selected harness",
   current.effort = "high";
   deps.harnessCatalog.listHarnesses.mockResolvedValue({
     harnesses: [
-      {
-        name: "agent",
-        descriptor: {
-          ...descriptor,
-          effort: [{ id: "high", default: true, env: { EFFORT: "high" } }],
-        },
-      },
+      { name: "agent", descriptor: { ...descriptor, effort: [high] } },
       { name: "other", descriptor },
     ],
   });
@@ -372,16 +295,9 @@ test("the interactive owner saves the effective grants and no live secrets", asy
 
 test("ownerless native login adds the organization secret only to the live policy", async () => {
   const { current, deps, descriptor } = fixture();
-  descriptor.effort.push({ id: "high", default: true, env: { EFFORT: "high" } });
-  const { input, session } = await prepareProfileWorker(
-    current,
-    deps,
-    {
-      programmatic: true,
-      execution: interactive,
-    },
-    ids(null),
-  );
+  descriptor.effort.push(high);
+  const opts = { programmatic: true, execution: interactive };
+  const { input, session } = await prepareProfileWorker(current, deps, opts, ids(null));
   expect(deps.resolveUserToken).not.toHaveBeenCalled();
   expect(deps.resolveAllUserTokens).not.toHaveBeenCalled();
   expect(deps.hasOAuthCredential).not.toHaveBeenCalled();
@@ -447,102 +363,3 @@ test("reject secret destinations that replace a login or a worker field", async 
     "Saved worker launch is invalid",
   );
 });
-
-test.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)(
-  "a child uses the later worker's route and limits",
-  async () => {
-    const { current, deps, model } = fixture();
-    const first = await prepareProfileWorker(current, deps, {}, ids());
-    const { taskId } = first.session;
-    const network = {
-      default: "deny" as const,
-      allowHosts: ["limited.example.test"],
-      allowHostPatterns: [],
-    };
-    const limited = effectiveSessionProfile(current, {
-      networkOverride: network,
-      dropProfileSecretsAndEnv: true,
-    });
-    const later = await prepareProfileWorker(
-      limited,
-      deps,
-      {
-        programmatic: true,
-        execution: interactive,
-        capabilityOverride: [],
-        modelRouter: "openrouter",
-        model: "chosen",
-      },
-      { ...ids(null), taskId },
-    );
-    expect(later.session).toMatchObject({
-      integrationPrincipalId: null,
-      capabilities: [],
-      integrationConnections: [],
-      integrationGrants: [],
-      workerLaunch: {
-        audience: "programmatic",
-        execution: "unattended",
-        surfacedCapabilities: [],
-        envVars: {},
-        integrationEnv: {},
-        profileNetwork: network,
-        policy: policyFor([], undefined, { network }),
-        mcpServers: [],
-      },
-    });
-    expect(deps.resolveUserToken).toHaveBeenCalledTimes(1);
-    await getDb().transaction(async (tx) => {
-      expect(
-        await tx.select().from(taskSession).where(eq(taskSession.taskId, taskId)),
-      ).toHaveLength(0);
-      await tx.insert(profile).values({
-        id: current.id,
-        name: current.id,
-        imageId: current.imageId,
-        harness: current.harness,
-      });
-      await tx.insert(task).values({
-        id: taskId,
-        type: "chat",
-        createdByUserId: "member",
-        launchPolicy: first.launchPolicy,
-      });
-      await tx.insert(taskSession).values([first.session, later.session]);
-      for (const { session } of [first, later]) {
-        const {
-          role,
-          sessionRoute: route,
-          workerLaunch: { digest, ...launch },
-          ...columns
-        } = session;
-        const saved = await readWorkerLaunch(taskId, session.sessionId, tx);
-        expect(saved).toStrictEqual({ authority: { ...columns, route }, launch });
-      }
-      await tx
-        .update(profile)
-        .set({ imageId: "changed", envVars: { OTHER: "changed" } })
-        .where(eq(profile.id, current.id));
-      const worker = await readWorkerLaunch(taskId, later.session.sessionId, tx);
-      if (!worker) throw new Error("Missing worker");
-      const child = await prepareWorkerChild(worker, deps, {}, ids());
-      expect(child.session.sessionRoute).toEqual(later.session.sessionRoute);
-      expect(child.session.workerLaunch).toEqual({
-        ...later.session.workerLaunch,
-        digest: expect.any(String),
-      });
-      expect(child.session.capabilities).toEqual([]);
-      expect(child.input.harnessEnv).not.toHaveProperty("PERSONAL_TOKEN");
-      model.modelId = "override";
-      const override = { model: model.modelId };
-      const next = await prepareWorkerChild(worker, deps, override, ids());
-      expect(next.session.sessionRoute.modelId).toBe("override");
-      model.enabled = false;
-      await expect(prepareWorkerChild(worker, deps, override, ids())).rejects.toMatchObject({
-        code: Code.PermissionDenied,
-      });
-      await tx.delete(task).where(eq(task.id, taskId));
-      await tx.delete(profile).where(eq(profile.id, current.id));
-    });
-  },
-);

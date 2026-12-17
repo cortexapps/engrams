@@ -1,12 +1,6 @@
-import { DBOS, type ListWorkflowStepsOptions, type WorkflowStatus } from "@dbos-inc/dbos-sdk";
+import type { DBOSClient, WorkflowStatus } from "@dbos-inc/dbos-sdk";
 
-import { registerEngineBlocks } from "../automations/engine/blocks/index.ts";
-import {
-  type AutomationDefinition,
-  entrypointOf,
-  MAIN_ENTRYPOINT_ID,
-  validateDefinition,
-} from "../automations/engine/definition.ts";
+import { MAIN_ENTRYPOINT_ID } from "../automations/engine/definition.ts";
 import { SNAPSHOT_STEP } from "../automations/engine/step-name.ts";
 import type { AutomationRunRow } from "../db/automations.ts";
 
@@ -15,27 +9,25 @@ export type DecisionRun = Pick<
   "id" | "automationId" | "version" | "entrypointId" | "instanceId"
 >;
 
-interface CheckpointReader {
-  getWorkflowStatus(
+export type DecisionCheckpoint = (run: DecisionRun) => Promise<unknown>;
+
+interface CheckpointReader extends Pick<DBOSClient, "listWorkflowSteps"> {
+  getWorkflow(
     id: string,
-  ): Promise<Pick<WorkflowStatus, "workflowID" | "workflowName" | "input"> | null>;
-  listWorkflowSteps(
-    id: string,
-    options: ListWorkflowStepsOptions,
-  ): ReturnType<typeof DBOS.listWorkflowSteps>;
+  ): Promise<Pick<WorkflowStatus, "workflowID" | "workflowName" | "input"> | undefined>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Read only the graph the interpreter replays for this run. */
+/** Check the DBOS run identity here. All graphs use the same validator during capture and verification. */
 export async function readDecisionCheckpoint(
   run: DecisionRun,
-  reader: CheckpointReader = DBOS,
-): Promise<AutomationDefinition> {
+  reader: CheckpointReader,
+): Promise<unknown> {
   try {
-    const status = await reader.getWorkflowStatus(run.id);
+    const status = await reader.getWorkflow(run.id);
     const input = status?.input?.[0];
     if (
       status?.workflowID !== run.id ||
@@ -72,12 +64,7 @@ export async function readDecisionCheckpoint(
       throw new Error();
     }
 
-    registerEngineBlocks();
-    const original = snapshot.definition;
-    const definition = validateDefinition(original);
-    if (!entrypointOf(definition, run.entrypointId)) throw new Error();
-    // The hash covers the original graph, including fields the validator omits.
-    return original as AutomationDefinition;
+    return snapshot.definition;
   } catch {
     throw new Error("Cannot verify the saved automation decision graph");
   }

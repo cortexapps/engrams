@@ -750,7 +750,7 @@ export function registerAutomations(router: ConnectRouter, deps?: AutomationDeps
         if (!router) {
           invalid("modelRouter", "unknown_router", `model router "${routerId}" is not registered`);
         }
-        if (!selectRouterProtocol(router, descriptor.routerProtocols ?? []) || !router.compileSession) {
+        if (!selectRouterProtocol(router, descriptor.routerProtocols ?? [])) {
           invalid("modelRouter", "unsupported_router", `harness "${harness}" does not support model router "${routerId}"`);
         }
         const target = modelId ?? (known ? router.defaultModel : undefined);

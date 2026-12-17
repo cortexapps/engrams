@@ -1,19 +1,34 @@
 import { isDeepStrictEqual } from "node:util";
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
+import type { DecisionCheckpoint } from "../workflows/decision-checkpoint.ts";
 import type { getDb } from "./client.ts";
-import { makeLegacyDecisionGrantStore } from "./legacy-decision-grants.ts";
-import { type DecisionCheckpoint, scanLegacyDecisions } from "./legacy-decision-sources.ts";
+import { scanLegacyDecisions } from "./legacy-decision-sources.ts";
 import { readLegacyOpenRouter } from "./legacy-openrouter.ts";
-import { integrationConnection as connection, legacyDecisionCapture as control } from "./schema.ts";
+import {
+  integrationConnection as connection,
+  legacyDecisionCapture as control,
+  legacyDecisionGrant as grant,
+} from "./schema.ts";
 
 type Database = ReturnType<typeof getDb>;
 
-async function originalDecisions(
+export type Mode = "capture" | "verify";
+
+export function checkedControl(rows: (typeof control.$inferSelect)[], mode: Mode) {
+  const [row] = rows;
+  if (rows.length !== 1 || row.singleton !== true || typeof row.closed !== "boolean")
+    throw new Error();
+  if (mode === "capture" && row.closed) throw new Error();
+  return row;
+}
+
+/** Pass the root database handle so the scan releases its connection before checkpoint reads. */
+export async function migrateWorkflow(
+  mode: Mode,
   automationId: string,
   db: Database,
   checkpoint: DecisionCheckpoint,
-  mode: "capture" | "verify",
 ) {
   try {
     const original = await readLegacyOpenRouter(db);
@@ -28,11 +43,7 @@ async function originalDecisions(
           .select()
           .from(control)
           .for(mode === "capture" ? "update" : "share");
-        const [row] = controls;
-        if (controls.length !== 1 || row.singleton !== true || typeof row.closed !== "boolean") {
-          throw new Error();
-        }
-        if (mode === "capture" && row.closed) throw new Error();
+        const row = checkedControl(controls, mode);
         if (!isDeepStrictEqual(original, await readLegacyOpenRouter(tx))) throw new Error();
         await scan.checkState(tx);
 
@@ -43,16 +54,23 @@ async function originalDecisions(
           throw new Error();
         }
 
-        const grants = makeLegacyDecisionGrantStore(tx);
         let total = 0;
-        for (const { source, count } of scan.selections) {
-          if (mode === "capture") {
-            // The store verifies each insert, including conflicts, in this transaction.
-            await grants.capture(source);
-          } else if ((await grants.read(source)).length !== count) {
-            throw new Error();
-          }
-          total += count;
+        for (const decisions of scan.selections) {
+          if (mode === "capture") await tx.insert(grant).values(decisions).onConflictDoNothing();
+          // Compare all fields, including the revision, even on conflict.
+          const { version, definitionHash } = decisions[0];
+          const stored = await tx
+            .select()
+            .from(grant)
+            .where(
+              and(
+                eq(grant.automationId, automationId),
+                eq(grant.version, version),
+                eq(grant.definitionHash, definitionHash),
+              ),
+            );
+          if (!isDeepStrictEqual(new Set(stored), new Set(decisions))) throw new Error();
+          total += decisions.length;
         }
         return total;
       },
@@ -61,22 +79,4 @@ async function originalDecisions(
   } catch {
     throw new Error("Cannot confirm the original automation decisions.");
   }
-}
-
-/** Pass the root database handle so the scan releases its connection before checkpoint reads. */
-export function captureLegacyDecisions(
-  automationId: string,
-  db: Database,
-  checkpoint: DecisionCheckpoint,
-) {
-  return originalDecisions(automationId, db, checkpoint, "capture");
-}
-
-/** Pass the root database handle so the scan releases its connection before checkpoint reads. */
-export function verifyLegacyDecisions(
-  automationId: string,
-  db: Database,
-  checkpoint: DecisionCheckpoint,
-) {
-  return originalDecisions(automationId, db, checkpoint, "verify");
 }

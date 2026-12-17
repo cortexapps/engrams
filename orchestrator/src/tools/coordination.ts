@@ -17,10 +17,12 @@ import { getDb } from "../db/client.ts";
 import { makeConnectorStore } from "../db/connectors.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import {
+  operationKey,
   recheckSpawn,
   resolveSpawn,
   spawnParent,
   type CommittedSpawn,
+  type OperationKey,
 } from "../db/spawn-session.ts";
 import { makeUserSecretStore } from "../db/user-secrets.ts";
 import { readUserIdentity } from "../db/users.ts";
@@ -329,11 +331,6 @@ async function createChild(input: SessionCreateInput, spawn: CommittedSpawn) {
     throw new Error("Cannot verify the new child session");
 }
 
-async function recompileWorker(worker: Worker) {
-  const { owner, deps } = await workerDependencies(worker);
-  return compileWorkerChild(worker, deps, { owner });
-}
-
 async function resumeChild(spawn: CommittedSpawn) {
   const { ids, child, reservation } = spawn;
   try {
@@ -343,9 +340,14 @@ async function resumeChild(spawn: CommittedSpawn) {
     if (!(error instanceof ConnectError && error.code === Code.NotFound)) throw error;
   }
   if (await recheckSpawn(spawn)) return;
-  const { input } = child.worker
-    ? await recompileWorker(child.worker)
-    : await compileLegacyInput(child.launchPolicy, reservation.parent.createdByUserId, {});
+  let input: SessionCreateInput;
+  if (child.worker) {
+    const { owner, deps } = await workerDependencies(child.worker);
+    input = (await compileWorkerChild(child.worker, deps, { owner })).input;
+  } else {
+    input = (await compileLegacyInput(child.launchPolicy, reservation.parent.createdByUserId, {}))
+      .input;
+  }
   if (await recheckSpawn(spawn)) return;
   await createChild({ ...input, requestedSessionId: ids.sessionId }, spawn);
 }
@@ -381,16 +383,16 @@ async function spawnSession(ctx: ToolContext, args: SpawnArgs) {
     }
     if (await recheckSpawn(decision, "prompt")) return decision.result;
     await sessions.sendPrompt({ sessionId, text: args.message, promptId });
-    await finish(ctx, "spawn_session", args.idempotency_key, decision.result);
+    await finish(operation, decision.result);
     return decision.result;
   } catch (error) {
     if (!parent.worker) {
-      await fail(ctx, "spawn_session", args.idempotency_key, error).catch(() => {});
+      await fail(operation, error).catch(() => {});
       throw error;
     }
     // The tool reply and the ledger are both visible outside the launch path.
     const message = "Child session launch failed";
-    await fail(ctx, "spawn_session", args.idempotency_key, message).catch(() => {});
+    await fail(operation, message).catch(() => {});
     throw new ConnectError(message, error instanceof ConnectError ? error.code : Code.Internal);
   }
 }
@@ -404,30 +406,18 @@ async function reserve(
 ) {
   const db = getDb();
   const hash = requestHash(request);
+  const key = { callerSessionId: ctx.sessionId, operation, idempotencyKey };
   await db
     .insert(coordinationOperation)
     .values({
-      callerSessionId: ctx.sessionId,
-      operation,
-      idempotencyKey,
+      ...key,
       requestHash: hash,
       reservedTaskId: ids.taskId,
       reservedSessionId: ids.sessionId,
       promptId: ids.promptId,
     })
     .onConflictDoNothing();
-  const rows = await db
-    .select()
-    .from(coordinationOperation)
-    .where(
-      and(
-        eq(coordinationOperation.callerSessionId, ctx.sessionId),
-        eq(coordinationOperation.operation, operation),
-        eq(coordinationOperation.idempotencyKey, idempotencyKey),
-      ),
-    )
-    .limit(1);
-  const row = rows[0];
+  const [row] = await db.select().from(coordinationOperation).where(operationKey(key));
   if (!row) throw new Error("coordination operation reservation disappeared");
   if (row.requestHash !== hash) {
     throw new ConnectError(
@@ -438,38 +428,23 @@ async function reserve(
   return row;
 }
 
-async function finish(
-  ctx: ToolContext,
-  operation: string,
-  idempotencyKey: string,
-  result: Record<string, unknown>,
-) {
+async function finish(key: OperationKey, result: Record<string, unknown>) {
   await getDb()
     .update(coordinationOperation)
-    .set({ status: "complete", result, error: null, updatedAt: new Date() })
-    .where(
-      and(
-        eq(coordinationOperation.callerSessionId, ctx.sessionId),
-        eq(coordinationOperation.operation, operation),
-        eq(coordinationOperation.idempotencyKey, idempotencyKey),
-      ),
-    );
+    .set({ status: "complete", result, error: null })
+    .where(operationKey(key));
 }
 
-async function fail(ctx: ToolContext, operation: string, idempotencyKey: string, error: unknown) {
+async function fail(key: OperationKey, error: unknown) {
   await getDb()
     .update(coordinationOperation)
-    .set({
-      status: "failed",
-      error: error instanceof Error ? error.message : String(error),
-      updatedAt: new Date(),
-    })
+    .set({ status: "failed", error: error instanceof Error ? error.message : String(error) })
     .where(
       and(
-        operation === "spawn_session" ? ne(coordinationOperation.status, "complete") : undefined,
-        eq(coordinationOperation.callerSessionId, ctx.sessionId),
-        eq(coordinationOperation.operation, operation),
-        eq(coordinationOperation.idempotencyKey, idempotencyKey),
+        operationKey(key),
+        key.operation === "spawn_session"
+          ? ne(coordinationOperation.status, "complete")
+          : undefined,
       ),
     );
 }
@@ -601,10 +576,10 @@ export function registerCoordinationTools(registry: ToolRegistry): void {
         });
         await getDb().update(task).set({ status: "working" }).where(eq(task.id, target.id));
         const result = { session_id: args.session_id, accepted: true };
-        await finish(ctx, "send_session_message", args.idempotency_key, result);
+        await finish(operation, result);
         return result;
       } catch (error) {
-        await fail(ctx, "send_session_message", args.idempotency_key, error).catch(() => {});
+        await fail(operation, error).catch(() => {});
         throw error;
       }
     },

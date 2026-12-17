@@ -2,25 +2,16 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq, notInArray } from "drizzle-orm";
 import { z } from "zod";
 
-import { registerEngineBlocks } from "../automations/engine/blocks/index.ts";
-import {
-  type AutomationDefinition,
-  entrypointOf,
-  validateDefinition,
-} from "../automations/engine/definition.ts";
 import { RUN_TERMINAL_STATUSES } from "../automations/engine/interpreter.ts";
-import { legacyDecisions, type LegacyDecisionSource } from "../automations/legacy-decisions.ts";
-import { resolveIntegrationHost } from "../integrations/run-op.ts";
-import { getModelRouterDefinition, isSessionIdentifier } from "../model-routers/registry.ts";
-import { type DecisionRun, readDecisionCheckpoint } from "../workflows/decision-checkpoint.ts";
+import { legacyDecisions, type LegacyDecision } from "../automations/legacy-decisions.ts";
+import type { DecisionCheckpoint } from "../workflows/decision-checkpoint.ts";
 import { definitionOf, effectiveDefinition } from "./automations.ts";
-import { getDb } from "./client.ts";
+import type { getDb } from "./client.ts";
 import { automation, automationRun, automationVersion } from "./schema.ts";
 
 const overrideSchema = z.record(z.string(), z.record(z.string(), z.unknown()));
 
 type Database = ReturnType<typeof getDb>;
-export type DecisionCheckpoint = (run: DecisionRun) => Promise<AutomationDefinition>;
 
 async function readState(automationId: string, tx: Database) {
   const [head] = await tx
@@ -80,24 +71,21 @@ export async function scanLegacyDecisions(
   const current = versions.at(-1);
   if (!current || versions.length !== head.currentVersion) throw new Error();
 
-  registerEngineBlocks();
-  const sources = new Map<string, { source: LegacyDecisionSource; count: number }>();
-  function add(version: number, definition: AutomationDefinition, entrypointId?: string) {
-    const validated = validateDefinition(definition);
-    if (entrypointId !== undefined && !entrypointOf(validated, entrypointId)) throw new Error();
-    const source = { automationId, version, builtinKey, configurationRevision, definition };
-    const decisions = legacyDecisions(source);
-    const [decision] = decisions;
-    if (decision) {
-      sources.set(`${version}:${decision.definitionHash}`, { source, count: decisions.length });
-    }
+  const sources = new Map<string, LegacyDecision[]>();
+  function add(version: number, definition: unknown, entrypointId?: string) {
+    const decisions = legacyDecisions(
+      { automationId, version, builtinKey, configurationRevision, definition },
+      entrypointId,
+    );
+    if (decisions.length) sources.set(`${version}:${decisions[0].definitionHash}`, decisions);
   }
 
   for (const [index, row] of versions.entries()) {
     if (row.version !== index + 1) throw new Error();
     add(row.version, definitionOf(row));
   }
-  add(current.version, effectiveDefinition(current, blockOverrides));
+  if (Object.keys(blockOverrides).length)
+    add(current.version, effectiveDefinition(current, blockOverrides));
 
   for (const { status, startedAt, endedAt, ...run } of runs) {
     const pinned = versions[run.version - 1];
@@ -112,41 +100,9 @@ export async function scanLegacyDecisions(
   }
 
   return {
-    selections: [...sources.values()],
+    selections: sources.values(),
     async checkState(tx: Database) {
       if (!isDeepStrictEqual(state, await readState(automationId, tx))) throw new Error();
     },
   };
-}
-
-/** Return migration candidates only. If supplied, `db` must be the root database handle. */
-export async function readLegacyDecisionSources(
-  automationId: string,
-  db?: Database,
-  deps?: {
-    checkpoint?: DecisionCheckpoint;
-    host?: () => Promise<string>;
-  },
-): Promise<LegacyDecisionSource[]> {
-  try {
-    const database = db ?? getDb();
-    const router = getModelRouterDefinition("openrouter");
-    if (!router) throw new Error();
-    const readHost = deps?.host ?? (() => resolveIntegrationHost(router.catalog.provider));
-    const host = await readHost();
-    if (!isSessionIdentifier(host)) throw new Error();
-    const configurationRevision = router.catalog.configurationRevision(host);
-
-    const scan = await scanLegacyDecisions(
-      automationId,
-      database,
-      configurationRevision,
-      deps?.checkpoint ?? readDecisionCheckpoint,
-    );
-    await database.transaction(scan.checkState, snapshot);
-    if (host !== (await readHost())) throw new Error();
-    return scan.selections.map(({ source }) => source);
-  } catch {
-    throw new Error("Cannot determine the original automation decisions");
-  }
 }

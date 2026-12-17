@@ -93,13 +93,23 @@ export function profileWorkerFixture() {
     const db = drizzle(pool, { schema });
     const profiles = makeProfileStore(db);
     const calls: string[] = [];
+    function reply<T>(name: string, value: T) {
+      return async () => {
+        calls.push(name);
+        return structuredClone(value);
+      };
+    }
+    const descriptor = {
+      auth: { userEnv: "TOKEN" },
+      routerProtocols: ["anthropic_messages"],
+      models: [{ id: "model", default: true, env: {} }],
+      modes: [{ id: "plan", default: true }],
+      effort: [],
+    };
     const deps: CreateTaskDeps = {
       modelRouters: makeModelRouterStore(db),
       orgSecret: {
-        async listSecrets() {
-          calls.push("router-key");
-          return { secrets: [{ name: "openrouter.api_key" }] };
-        },
+        listSecrets: reply("router-key", { secrets: [{ name: "openrouter.api_key" }] }),
       },
       db,
       newTaskId: () => "task",
@@ -112,56 +122,17 @@ export function profileWorkerFixture() {
         },
       },
       users: {
-        async getIdentity() {
-          calls.push("owner");
-          return null;
-        },
-        async getIdentities() {
-          calls.push("identities");
-          return new Map();
-        },
+        getIdentity: reply("owner", null),
+        getIdentities: reply("identities", new Map()),
       },
       images: {
-        async listEnabledImages() {
-          calls.push("images");
-          return { images: [{ id: "image", imageUri: "image-uri" }] };
-        },
+        listEnabledImages: reply("images", { images: [{ id: "image", imageUri: "image-uri" }] }),
       },
-      connectors: {
-        async list() {
-          calls.push("connectors");
-          return [];
-        },
-      },
+      connectors: { list: reply("connectors", []) },
       harnessCatalog: {
-        async listHarnesses() {
-          calls.push("catalog");
-          return {
-            harnesses: [
-              {
-                name: "agent",
-                descriptor: {
-                  auth: { userEnv: "TOKEN" },
-                  routerProtocols: ["anthropic_messages"],
-                  models: [{ id: "model", default: true, env: {} }],
-                  modes: [{ id: "plan", default: true }],
-                  effort: [],
-                },
-              },
-            ],
-          };
-        },
+        listHarnesses: reply("catalog", { harnesses: [{ name: "agent", descriptor }] }),
       },
-      secrets: {
-        async get() {
-          calls.push("secret");
-          return "live-token";
-        },
-        async getAll() {
-          calls.push("secrets");
-          return {};
-        },
-      },
+      secrets: { get: reply("secret", "live-token"), getAll: reply("secrets", {}) },
       sessions: {
         async createSession(input) {
           calls.push("boot");
@@ -176,4 +147,47 @@ export function profileWorkerFixture() {
 
     return { pool, observer, deps, calls, setMinimum };
   };
+}
+
+/** While a worker insert waits, readers can share the control but a writer must wait. */
+export async function expectAdmissionLock(
+  pool: Pool,
+  observer: PoolClient,
+  launch: () => Promise<unknown>,
+  blockInsert: (blocker: PoolClient) => Promise<unknown>,
+) {
+  const blocker = await pool.connect();
+  let pending;
+  try {
+    await blocker.query("BEGIN");
+    await blockInsert(blocker);
+    const { rows } = await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+    pending = Promise.allSettled([launch()]);
+    const deadline = performance.now() + 3000;
+    while (true) {
+      const waiting = await observer.query(
+        `SELECT 1 FROM pg_stat_activity
+         WHERE datname = current_database() AND query LIKE 'insert into "task_session"%'
+           AND $1 = ANY(pg_blocking_pids(pid))`,
+        [rows[0].pid],
+      );
+      if (waiting.rowCount) break;
+      if (performance.now() >= deadline) throw new Error("Worker insert did not wait");
+    }
+    expect(
+      (await observer.query("SELECT singleton FROM session_route_rollout FOR SHARE NOWAIT"))
+        .rowCount,
+    ).toBe(1);
+    await expect(observer.query(lockControl)).rejects.toMatchObject({ code: "55P03" });
+  } finally {
+    try {
+      await blocker.query("ROLLBACK");
+    } finally {
+      blocker.release();
+    }
+    if (pending) {
+      const [result] = await pending;
+      if (result.status === "rejected") throw result.reason;
+    }
+  }
 }

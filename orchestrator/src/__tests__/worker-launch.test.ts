@@ -16,18 +16,21 @@ const profileNetwork = {
   allowHostPatterns: ["*.example.org"],
 };
 
-async function worker(visible = true) {
+async function worker(mode: "visible" | "hidden" | "human-api" | "automation" = "visible") {
+  const visible = mode !== "hidden";
+  const human = mode !== "automation";
+  const apiOnly = mode === "human-api" || mode === "automation";
   const grant: ProfileIntegrationGrant = {
     connectionId: "issues",
     operation: "org:read",
-    surface: "both",
+    surface: apiOnly ? "cli" : "both",
     credentialScope: "user",
     resourceConstraints: [],
   };
   const { policy, mcp, bindings } = await sessionFor(
     [{ ...grant, provider: "linear", visible }],
     undefined,
-    { userSubjectId: "U1", network: structuredClone(profileNetwork) },
+    { userSubjectId: human ? "U1" : undefined, network: structuredClone(profileNetwork) },
     async () => ({ id: "binding", revision: "r1", ownerKind: "user", method: "authorization_code" }),
   );
   const connection: IntegrationConnectionSnapshot = {
@@ -36,14 +39,14 @@ async function worker(visible = true) {
     alias: "issues",
     displayName: "Issue tracker",
     config: { options: { labels: ["a", null, 3], enabled: true } },
-    ...(visible ? { mcpPowers: mcp.powers.get("issues") } : {}),
-    mcpBinding: bindings.get("issues"),
+    ...(mcp.powers.has("issues") ? { mcpPowers: mcp.powers.get("issues") } : {}),
+    ...(bindings.has("issues") ? { mcpBinding: bindings.get("issues") } : {}),
   };
   const authority: WorkerAuthority = {
     taskId: "task",
     sessionId: "worker",
     profileId: "profile",
-    integrationPrincipalId: "U1",
+    integrationPrincipalId: human ? "U1" : "automation",
     integrationGrants: [grant],
     integrationConnections: [connection],
     integrationSnapshotHash: "",
@@ -59,12 +62,12 @@ async function worker(visible = true) {
   };
   const launch: WorkerLaunch = {
     version: 1,
-    audience: "human",
-    execution: "interactive",
+    audience: human ? "human" : "programmatic",
+    execution: apiOnly ? "unattended" : "interactive",
     profileNetwork: structuredClone(profileNetwork),
     imageUri: "image:1",
     effort: null,
-    includeUserTokens: true,
+    includeUserTokens: human,
     envVars: { MODE: "build" },
     skills: ["base", "search"],
     integrationEnv: { EXAMPLE: "value" },
@@ -75,37 +78,19 @@ async function worker(visible = true) {
   return { authority, launch };
 }
 
-async function apiWorker(audience: WorkerLaunch["audience"]) {
-  const { authority, launch } = await worker();
-  const connection = authority.integrationConnections[0];
-  delete connection.mcpBinding;
-  delete connection.mcpPowers;
-  authority.integrationGrants[0].surface = "cli";
-  authority.integrationPrincipalId = audience === "human" ? "U1" : "automation";
-  launch.audience = audience;
-  launch.execution = "unattended";
-  launch.includeUserTokens = audience === "human";
-  launch.policy = policyFor(
-    [{ ...authority.integrationGrants[0], provider: connection.provider }],
-    undefined,
-    { network: launch.profileNetwork, userSubjectId: audience === "human" ? "U1" : undefined },
-  );
-  launch.mcpServers = [];
-  return { authority, launch };
-}
-
 function save(authority: WorkerAuthority, launch: WorkerLaunch) {
   authority.integrationSnapshotHash = integrationSnapshotHash(authority);
   return { ...launch, digest: workerLaunchDigest(authority, launch) };
 }
 
 test("the row contains the exact worker and no aliases", async () => {
-  for (const { authority, launch } of [
-    await worker(),
-    await worker(false),
-    await apiWorker("programmatic"),
-  ]) {
+  for (const mode of ["visible", "hidden", "automation"] as const) {
+    const { authority, launch } = await worker(mode);
     authority.integrationSnapshotHash = integrationSnapshotHash(authority);
+    if (mode === "hidden") {
+      expect(launch.mcpServers).toEqual([]);
+      expect(launch.policy.mcp_injects?.length).toBeGreaterThan(0);
+    }
     const original = structuredClone({ authority, launch });
     const digest = workerLaunchDigest(authority, launch);
     const row = encodeWorkerSession(authority, launch, "reviewer");
@@ -149,13 +134,6 @@ test("a worker keeps its own principal and effective grants", async () => {
   });
 });
 
-test("a hidden power can use a native binding without a published server", async () => {
-  const { authority, launch } = await worker(false);
-  expect(launch.mcpServers).toEqual([]);
-  expect(launch.policy.mcp_injects?.length).toBeGreaterThan(0);
-  expect(await decodeWorkerLaunch(authority, save(authority, launch))).toEqual({ authority, launch });
-});
-
 test("an MCP power needs one complete visible grant on its own connection", async () => {
   const { authority, launch } = await worker();
   const grant = authority.integrationGrants[0];
@@ -194,7 +172,7 @@ test("a public stdio server has no account binding", async () => {
 });
 
 test("an unattended human can use a personal API credential beside organization grants", async () => {
-  const { authority, launch } = await apiWorker("human");
+  const { authority, launch } = await worker("human-api");
   authority.integrationConnections.push({
     id: "docs", alias: "docs", provider: "docs", displayName: "Docs", config: {},
     genericOidcIssuer: true,
@@ -228,7 +206,7 @@ test("an unattended human can use a personal API credential beside organization 
 });
 
 test("an automation can use organization credentials or have no grants or principal", async () => {
-  const { authority, launch } = await apiWorker("programmatic");
+  const { authority, launch } = await worker("automation");
   expect(launch.policy.injects[0].mint_source).toHaveProperty("oauth_connector");
   expect(await decodeWorkerLaunch(authority, save(authority, launch))).toEqual({ authority, launch });
   authority.integrationPrincipalId = null;
@@ -268,6 +246,11 @@ test("reject a changed, incomplete or inconsistent record", async () => {
   await invalid(authority, { ...launch, digest: workerLaunchDigest(authority, launch) });
 });
 
+const exchange = {
+  exchange: "token_exchange", tokenUrl: "https://auth.example.org/token",
+  audience: "docs", subjectScope: "profile", scopes: [],
+} satisfies NonNullable<IntegrationConnectionSnapshot["federated"]>;
+
 const malformed: Record<string, (a: WorkerAuthority, l: WorkerLaunch) => void> = {
   "missing human": (a) => { a.integrationPrincipalId = null; },
   "different owner": (a) => { a.integrationPrincipalId = "U2"; },
@@ -300,15 +283,11 @@ const malformed: Record<string, (a: WorkerAuthority, l: WorkerLaunch) => void> =
   },
   "credentials in a federated token URL": (a) => {
     a.integrationConnections[0].federated = {
-      exchange: "token_exchange", tokenUrl: "https://user:marker@auth.example.org/token",
-      audience: "docs", subjectScope: "profile", scopes: [],
+      ...exchange, tokenUrl: "https://user:marker@auth.example.org/token",
     };
   },
   "missing exchange scopes": (a) => {
-    a.integrationConnections[0].federated = {
-      exchange: "token_exchange", tokenUrl: "https://auth.example.org/token",
-      audience: "docs", subjectScope: "profile", scopes: [],
-    };
+    a.integrationConnections[0].federated = { ...exchange };
     Reflect.deleteProperty(a.integrationConnections[0].federated, "scopes");
   },
   "non-JSON config": (a) => { a.integrationConnections[0].config = { setting: new Date(0) }; },

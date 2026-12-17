@@ -1,50 +1,61 @@
-import { expect, mock, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { Code } from "@connectrpc/connect";
 import { eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 
 import { policyFor } from "../../__tests__/projections.ts";
+import { workerCompiler } from "../../__tests__/worker-compiler.ts";
 import { getDb } from "../../db/client.ts";
 import { profile, task, taskSession } from "../../db/schema.ts";
 import { readWorkerLaunch } from "../../db/session-routes.ts";
-import { OauthSubjectKind } from "../../gen/engram/app/v1/oauth_pb.ts";
 import { integrationSnapshotHash, snapshotConnectionStore } from "../../integrations/grants.ts";
 import {
   decodeWorkerLaunch,
   workerLaunchDigest,
-  type WorkerAuthority,
   type WorkerLaunch,
 } from "../../integrations/worker-launch.ts";
-import { resolveSessionRoute } from "../../model-routers/session.ts";
-import type { SessionCompileDeps } from "../../rpc/task-create.ts";
 import { prepareWorkerChild } from "../child-launch.ts";
-import { createToolRegistry } from "../registry.ts";
+import { catalogWorker, network } from "./catalog-worker.ts";
 
 const ids = () => ({ taskId: crypto.randomUUID(), sessionId: crypto.randomUUID() });
 const owner = { name: "Member", email: "member@example.test" };
 
 async function fixture(audience: WorkerLaunch["audience"]) {
   const human = audience === "human";
-  const snapshot = {
-    profileId: crypto.randomUUID(),
-    integrationGrants: ["read", "write"].map((operation) => ({
-      connectionId: "catalog",
-      operation,
-      resourceConstraints: [],
-    })),
-    integrationConnections: [
-      {
-        id: "catalog",
-        alias: "catalog",
-        provider: "catalog",
-        displayName: "Catalog",
-        config: { limited: true },
-      },
-    ],
+  const { authority, launch } = catalogWorker(
+    {
+      ...ids(),
+      profileId: crypto.randomUUID(),
+      integrationPrincipalId: human ? "member" : "automation",
+    },
+    {
+      id: "catalog",
+      alias: "catalog",
+      provider: "catalog",
+      displayName: "Catalog",
+      config: { limited: true },
+    },
+    human ? null : "original",
+    ["read", "write"],
+  );
+  const descriptor = {
+    auth: { userEnv: "PERSONAL_TOKEN", orgEnv: "ORG_KEY" },
+    models: [{ id: "native", default: true, env: {} }],
+    routerProtocols: ["anthropic_messages"],
+    effort: [{ id: "high", default: false, env: { EFFORT: "high" } }],
   };
-  const toolRegistry = createToolRegistry();
+  const { deps, model } = workerCompiler(descriptor, snapshotConnectionStore(authority), []);
+  deps.modelRouters.getModel.mockImplementation(async (routerId, modelId) => ({
+    ...model,
+    routerId,
+    modelId,
+    canonicalSlug: modelId,
+    name: modelId,
+    enabled: modelId !== "denied",
+    userEnabled: false,
+  }));
   for (const name of ["read", "write", "ask_user_question"]) {
-    toolRegistry.register({
+    deps.toolRegistry.register({
       name,
       description: name,
       input: z.object({}),
@@ -55,93 +66,17 @@ async function fixture(audience: WorkerLaunch["audience"]) {
       capability: name === "ask_user_question" ? undefined : `catalog:${name}`,
     });
   }
-  const descriptor = {
-    auth: { userEnv: "PERSONAL_TOKEN", orgEnv: "ORG_KEY" },
-    models: [{ id: "native", default: true, env: {} }],
-    routerProtocols: ["anthropic_messages"],
-    effort: [{ id: "high", default: false, env: { EFFORT: "high" } }],
-  };
-  const deps = {
-    toolRegistry,
-    images: { listEnabledImages: async () => ({ images: [] }) },
-    harnessCatalog: {
-      listHarnesses: mock(async () => ({ harnesses: [{ name: "agent", descriptor }] })),
-    },
-    oauthSubject: { kind: OauthSubjectKind.USER, id: "member" },
-    resolveUserToken: mock(async () => "synthetic-personal"),
-    resolveAllUserTokens: mock(async () => ({ EXTRA: "synthetic-extra" })),
-    connectors: { list: async () => [] },
-    connections: snapshotConnectionStore(snapshot),
-    orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
-    modelRouters: {
-      getModel: async (routerId, modelId) => ({
-        routerId,
-        modelId,
-        canonicalSlug: modelId,
-        name: modelId,
-        author: null,
-        description: null,
-        contextLength: 1000,
-        promptPrice: null,
-        completionPrice: null,
-        inputModalities: ["text"],
-        outputModalities: ["text"],
-        supportedParameters: ["reasoning"],
-        huggingFaceId: null,
-        upstream: {},
-        available: true,
-        enabled: modelId !== "denied",
-        userEnabled: false,
-        updatedAt: new Date(0),
-      }),
-      listModels: async () => [],
-      replaceCatalog: async () => ({ markedUnavailable: 0 }),
-      updatePolicy: async () => null,
-      getSyncState: async () => null,
-      recordFailure: async () => {},
-    },
-  } satisfies SessionCompileDeps;
-  const { binding } = await resolveSessionRoute(
-    {
-      harness: "agent",
-      nativeModels: descriptor.models,
-      protocols: descriptor.routerProtocols,
-      human,
-      ...(human ? {} : { routerId: "openrouter", modelId: "original" }),
-    },
-    deps,
-  );
-  const authority: WorkerAuthority = {
-    ...ids(),
-    ...snapshot,
-    route: binding,
-    integrationPrincipalId: human ? "member" : "automation",
-    integrationSnapshotHash: integrationSnapshotHash(snapshot),
-    capabilities: ["catalog:read", "catalog:write"],
-  };
-  const network = {
-    default: "deny" as const,
-    allowHosts: ["worker.example.test"],
-    allowHostPatterns: [],
-  };
-  const launch: WorkerLaunch = {
-    version: 1,
-    audience,
-    execution: human ? "interactive" : "unattended",
-    profileNetwork: network,
-    imageUri: "image:saved",
-    effort: null,
-    includeUserTokens: true,
-    envVars: { MODE: "limited" },
-    skills: ["search"],
-    integrationEnv: { CATALOG: "limited" },
-    surfacedCapabilities: ["catalog:read"],
-    mcpServers: [],
-    policy: policyFor([], undefined, {
-      network,
-      secrets: [{ ref: "shared", envVar: "SHARED", mode: "literal" }],
-    }),
-  };
+  launch.imageUri = "image:saved";
+  launch.includeUserTokens = true;
+  launch.envVars = { MODE: "limited" };
+  launch.skills = ["search"];
+  launch.integrationEnv = { CATALOG: "limited" };
+  launch.surfacedCapabilities = ["catalog:read"];
+  launch.profileNetwork = network;
+  launch.policy = policyFor([], undefined, {
+    network,
+    secrets: [{ ref: "shared", envVar: "SHARED", mode: "literal" }],
+  });
   const worker = await decodeWorkerLaunch(authority, {
     ...launch,
     digest: workerLaunchDigest(authority, launch),
@@ -264,11 +199,11 @@ test("only the live native input contains personal credentials", async () => {
   const { worker, deps } = await fixture("human");
   const { input, session, launchPolicy } = await prepareWorkerChild(worker, deps, { owner }, ids());
   expect(input.harnessEnv).toMatchObject({
-    PERSONAL_TOKEN: "synthetic-personal",
-    EXTRA: "synthetic-extra",
+    PERSONAL_TOKEN: "live-token",
+    EXTRA: "live-extra",
     ENGRAM_USER_NAME: owner.name,
   });
-  expect(JSON.stringify({ session, launchPolicy })).not.toContain("synthetic-");
+  expect(JSON.stringify({ session, launchPolicy })).not.toContain("live-");
   expect(session.workerLaunch.effort).toBeNull();
   expect(launchPolicy).not.toHaveProperty("effort");
 });

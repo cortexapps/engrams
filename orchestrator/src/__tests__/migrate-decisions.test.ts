@@ -5,10 +5,7 @@ import { resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
 
 import { SLACK_BRAIN_BUILTIN_KEY } from "../automations/builtins/slack-brain.ts";
-import { registerEngineBlocks } from "../automations/engine/blocks/index.ts";
-import { validateDefinition } from "../automations/engine/definition.ts";
 import { makeAutomationStore } from "../db/automations.ts";
-import type { getDb } from "../db/client.ts";
 import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import {
   automationRun,
@@ -18,7 +15,15 @@ import {
   legacyDecisionGrant as grant,
   routerModelPolicy,
 } from "../db/schema.ts";
-import { withDecisions } from "./decision-database.ts";
+import {
+  withDecisions,
+  create,
+  workflow as base,
+  type Database,
+  revision,
+  addRun,
+  waiter,
+} from "./decision-database.ts";
 
 const usage = {
   code: 1,
@@ -129,14 +134,8 @@ test("the command hides the password file path and exits when SCRAM lacks a pass
   }
 }, 15_000);
 
-type Database = ReturnType<typeof getDb>;
-const revision = "openrouter:v1:openrouter.ai";
-registerEngineBlocks();
-const workflow = validateDefinition({
-  engine: 1,
-  trigger: { kind: "manual" },
-  inputsSchema: [],
-  settings: { endSessionsOnFinish: false },
+const workflow = {
+  ...base,
   blocks: [
     {
       id: "route",
@@ -149,23 +148,7 @@ const workflow = validateDefinition({
       },
     },
   ],
-});
-
-function create(db: Database, id: string, builtinKey?: string, definition = workflow) {
-  return makeAutomationStore(db).create(
-    {
-      id,
-      name: "Workflow",
-      description: "",
-      enabled: false,
-      definition,
-      nextFireAt: null,
-      builtinKey,
-      kind: builtinKey ? "builtin" : "user",
-    },
-    null,
-  );
-}
+};
 
 // Block the first grant read or write after the command has read the graph.
 async function changeDuringPass(
@@ -177,18 +160,9 @@ async function changeDuringPass(
   const { result } = await db.transaction(async (tx) => {
     await tx.execute(sql`LOCK TABLE ${grant} IN ACCESS EXCLUSIVE MODE`);
     const result = run(url, [verb]);
-    const deadline = performance.now() + 3000;
-    while (performance.now() < deadline) {
-      const waits = await tx.execute<{ pid: number }>(sql`
-        SELECT pid FROM pg_locks
-        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
-      `);
-      if (waits.rows.length) {
-        await change(tx, waits.rows[0].pid);
-        return { result };
-      }
-    }
-    throw new Error("The command did not reach the grant table.");
+    const blocker = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+    await change(tx, await waiter(tx, blocker.rows[0].pid, 3000));
+    return { result };
   });
   return result;
 }
@@ -196,7 +170,7 @@ async function changeDuringPass(
 describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration command", () => {
   test("configuration and connection errors leave the control open and unpinned", async () => {
     await withDecisions(async (db, _pool, url) => {
-      await create(db, "private-id");
+      await create(db, workflow, "private-id");
       expect(await run(url, ["capture"], { ORCHESTRATOR_PORT: "private-port" })).toEqual(failure);
       const unavailable = new URL(url);
       unavailable.searchParams.set(
@@ -222,7 +196,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
 
   test("a lost connection during a transaction reports only the fixed error", async () => {
     await withDecisions(async (db, _pool, url) => {
-      await create(db, "private-id");
+      await create(db, workflow, "private-id");
       const child = new URL(url);
       const name = `private-${crypto.randomUUID()}`;
       child.searchParams.set("application_name", name);
@@ -263,16 +237,11 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
   test("captures disabled, archived and built-in workflows and a pending run, preserving revocation", async () => {
     await withDecisions(async (db, _pool, url) => {
       const store = makeAutomationStore(db);
-      await create(db, "builtin", SLACK_BRAIN_BUILTIN_KEY);
-      await create(db, "disabled");
-      await create(db, "archived");
+      await create(db, workflow, "builtin", SLACK_BRAIN_BUILTIN_KEY);
+      await create(db, workflow, "disabled");
+      await create(db, workflow, "archived");
       await store.archive("archived");
-      await db.insert(automationRun).values({
-        id: "private-run",
-        automationId: "disabled",
-        status: "pending",
-        trigger: { source: "manual" },
-      });
+      await addRun(db, "disabled", "private-run", "pending");
       await store.saveVersion("disabled", workflow, null);
       await store.setBlockOverrides("disabled", { route: { state: "new" } });
       await db.insert(backgroundModelGrant).values({
@@ -311,16 +280,10 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
 
   test("a missing checkpoint stops the pass after the first commit and permits a retry", async () => {
     await withDecisions(async (db, _pool, url) => {
-      await create(db, "z-private");
-      await create(db, "a-first");
+      await create(db, workflow, "z-private");
+      await create(db, workflow, "a-first");
       const id = "private-checkpoint-" + crypto.randomUUID();
-      await db.insert(automationRun).values({
-        id,
-        automationId: "z-private",
-        status: "waiting",
-        startedAt: new Date(),
-        trigger: { source: "manual" },
-      });
+      await addRun(db, "z-private", id, "waiting");
       expect(await run(url, ["capture"])).toEqual(failure);
       expect(await db.select({ id: grant.automationId }).from(grant)).toEqual([{ id: "a-first" }]);
       await db.update(automationRun).set({ status: "completed", endedAt: new Date() });
@@ -332,7 +295,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
 
   test("a workflow without decisions pins a host, respects closure and detects host drift", async () => {
     await withDecisions(async (db, _pool, url) => {
-      await create(db, "private-id", undefined, { ...workflow, blocks: [] });
+      await create(db, { ...workflow, blocks: [] }, "private-id");
       expect(await run(url, ["capture"])).toEqual(verified);
       expect(await db.select().from(grant)).toEqual([]);
       expect(await db.select().from(control)).toEqual([
@@ -356,9 +319,9 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
   for (const verb of ["capture", "verify"] as const) {
     test(`a copy during ${verb} requires another pass`, async () => {
       await withDecisions(async (db, _pool, url) => {
-        await create(db, "first");
+        await create(db, workflow, "first");
         if (verb === "verify") expect(await run(url, ["capture"])).toEqual(verified);
-        const result = await changeDuringPass(db, url, verb, () => create(db, "copy"));
+        const result = await changeDuringPass(db, url, verb, () => create(db, workflow, "copy"));
         expect(result).toEqual(failure);
         expect(await db.select({ id: grant.automationId }).from(grant)).toEqual([{ id: "first" }]);
         expect(await run(url, ["capture"])).toEqual(verified);
@@ -369,7 +332,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
 
   test("an older writer can add a version after the first read", async () => {
     await withDecisions(async (db, _pool, url) => {
-      await create(db, "first");
+      await create(db, workflow, "first");
       const result = await changeDuringPass(db, url, "capture", () =>
         makeAutomationStore(db).saveVersion("first", workflow, null),
       );
@@ -382,7 +345,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
 
   test("a smaller count fails even if all remaining decisions verify", async () => {
     await withDecisions(async (db, _pool, url) => {
-      await create(db, "first");
+      await create(db, workflow, "first");
       const store = makeAutomationStore(db);
       await store.setBlockOverrides("first", { route: { state: "new" } });
       const result = await changeDuringPass(db, url, "capture", () =>

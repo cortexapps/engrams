@@ -5,14 +5,14 @@ import {
   completion,
   key,
   original,
+  safe,
   selection,
-  target,
+  skip,
   title,
   withTitleProvider,
   type TitleFixture,
 } from "../../__tests__/title-provider.ts";
 import { readTitleChoice } from "../../db/background-routes.ts";
-import { makeIntegrationConnectionStore } from "../../db/integration-connections.ts";
 import { captureLegacyTitle } from "../../db/legacy-title-binding.ts";
 import { task, taskSession, titleEventRoute, titleRouteRollout } from "../../db/schema.ts";
 import { makeProductionTitleConsumer } from "../title-consumer.ts";
@@ -24,8 +24,6 @@ const event = {
   idx: 9007199254740992n,
   payloadJson: JSON.stringify({ role: "user", text: prompt + "private suffix" }),
 };
-const skip = { version: 1, kind: "skip", purpose: "title" } as const;
-const safe = /^Could not generate a task title\.$/;
 const open = { active: true, minimumReader: 1, admissionOpen: true };
 const lockControl = "SELECT singleton FROM title_route_rollout FOR NO KEY UPDATE NOWAIT";
 
@@ -39,6 +37,14 @@ async function setup(fixture: TitleFixture) {
   return {
     ...fixture,
     consumer: makeProductionTitleConsumer(db),
+    beforeMetadata(change: () => Promise<unknown>) {
+      const metadata = fixture.list.getMockImplementation();
+      if (!metadata) throw new Error("Missing metadata fixture");
+      fixture.list.mockImplementationOnce(async () => {
+        await change();
+        return metadata({});
+      });
+    },
     async activate() {
       await captureLegacyTitle(db);
       await db.update(titleRouteRollout).set(open);
@@ -50,10 +56,6 @@ async function setup(fixture: TitleFixture) {
         .from(task);
       return row;
     },
-    async allowTextTarget() {
-      await fixture.grants.compareAndSet(selection, null, "granted");
-      await fixture.inventory.publish(selection, [target], new Date(1));
-    },
     saveChoice(choice: unknown) {
       return db
         .insert(titleEventRoute)
@@ -61,6 +63,10 @@ async function setup(fixture: TitleFixture) {
         .returning();
     },
   };
+}
+
+async function expectRetries(consumer: ReturnType<typeof makeProductionTitleConsumer>, count = 7) {
+  for (let i = 0; i < count; i++) await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
 }
 
 function listenerTest(
@@ -140,9 +146,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
       await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
       expect(await choice()).toBeNull();
       await pool.query("ALTER TABLE title_event_route ADD CONSTRAINT unavailable CHECK (false)");
-      for (let attempt = 2; attempt < 8; attempt++) {
-        await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
-      }
+      await expectRetries(consumer, 6);
       expect(await choice()).toBeNull();
       expect(requests).toHaveLength(0);
       await pool.query("ALTER TABLE title_event_route DROP CONSTRAINT unavailable");
@@ -155,11 +159,10 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
   for (const change of ["closure", "disable", "regrant", "host change", "competing skip"]) {
     listenerTest(
       `the listener checks for changes after readiness (${change})`,
-      async ({ db, pool, activate, choice, list, grants, consumer, requests, state }) => {
+      async (fixture) => {
+        const { db, pool, activate, choice, list, grants, consumer, requests, state, setHost, beforeMetadata } = fixture;
         await activate();
-        const metadata = list.getMockImplementation();
-        if (!metadata) throw new Error("Missing metadata fixture");
-        list.mockImplementationOnce(async () => {
+        beforeMetadata(async () => {
           await pool.query(lockControl);
           expect(await choice()).toBeNull();
           if (change === "closure")
@@ -174,12 +177,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
             await grants.compareAndSet(key, 1, "revoked");
             await grants.compareAndSet(key, 2, "granted");
           }
-          if (change === "host change") {
-            const store = makeIntegrationConnectionStore(db);
-            const connection = await store.ensureDefault(key.routerId, "Router");
-            await store.setConfig(connection.id, { settings: { api_host: "eu.openrouter.ai" } });
-          }
-          return metadata({});
+          if (change === "host change") await setHost("eu.openrouter.ai");
         });
         await consumer.handle(event, ctx);
         expect(list).toHaveBeenCalledTimes(change === "competing skip" ? 2 : 1);
@@ -192,22 +190,14 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
   for (const stage of ["initial check", "transaction"]) {
     listenerTest(
       `a route committed before admission closes still dispatches (${stage})`,
-      async ({ db, activate, allowTextTarget, list, saveChoice, consumer, choice, requests }) => {
+      async ({ db, activate, allowTextTarget, beforeMetadata, saveChoice, consumer, choice, requests }) => {
         await activate();
         await allowTextTarget();
         const { handling } = await db.transaction(async (tx) => {
           const blocker = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
           const close = () => tx.update(titleRouteRollout).set({ admissionOpen: false });
-          if (stage === "initial check") {
-            await close();
-          } else {
-            const metadata = list.getMockImplementation();
-            if (!metadata) throw new Error("Missing metadata fixture");
-            list.mockImplementationOnce(async () => {
-              await close();
-              return metadata({});
-            });
-          }
+          if (stage === "initial check") await close();
+          else beforeMetadata(close);
           const handling = consumer.handle(event, ctx);
           // Commit the competing route while the listener waits for the controls.
           const deadline = performance.now() + 1000;
@@ -289,9 +279,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
       await db.update(titleRouteRollout).set({ active: true, minimumReader: 2 });
       await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
       await db.delete(titleRouteRollout);
-      for (let attempt = 2; attempt < 8; attempt++) {
-        await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
-      }
+      await expectRetries(consumer, 6);
       await consumer.handle(event, ctx);
       await consumer.handle(event, ctx);
       expect(list).not.toHaveBeenCalled();
@@ -481,9 +469,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
     "a failed write cannot expose the title or cause unlimited calls",
     async ({ pool, consumer, requests, titles }) => {
       await pool.query("ALTER TABLE task ADD CHECK (suggested_title IS NULL)");
-      for (let call = 1; call < 8; call++) {
-        await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
-      }
+      await expectRetries(consumer);
       await consumer.handle(event, ctx);
       expect(await titles()).toEqual({ suggested: null, custom: null });
       expect(requests).toHaveLength(8);
@@ -507,9 +493,7 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
       await saveChoice(selection);
       state.reply = () =>
         Response.json({ error: { code: 429, message: "private details" } }, { status: 429 });
-      for (let call = 1; call < 8; call++) {
-        await expect(consumer.handle(event, ctx)).rejects.toThrow(safe);
-      }
+      await expectRetries(consumer);
       const restarted = makeProductionTitleConsumer(db);
       await expect(restarted.handle(event, ctx)).rejects.toThrow(safe);
       await grants.compareAndSet(selection, 1, "revoked");
@@ -524,14 +508,10 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
   for (const reason of ["revocation", "host change", "missing key"]) {
     listenerTest(
       `a queued title without a saved route stops after ${reason}`,
-      async ({ db, state, grants, consumer, requests, resolve, titles }) => {
+      async ({ db, state, grants, consumer, requests, resolve, titles, setHost }) => {
         await captureLegacyTitle(db);
         if (reason === "revocation") await grants.compareAndSet(key, 1, "revoked");
-        if (reason === "host change") {
-          const store = makeIntegrationConnectionStore(db);
-          const connection = await store.ensureDefault(key.routerId, "Router");
-          await store.setConfig(connection.id, { settings: { api_host: "eu.openrouter.ai" } });
-        }
+        if (reason === "host change") await setHost("eu.openrouter.ai");
         if (reason === "missing key") state.connected = false;
         await consumer.handle(event, ctx);
         expect(resolve).not.toHaveBeenCalled();

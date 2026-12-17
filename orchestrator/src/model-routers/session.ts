@@ -4,7 +4,7 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { storedSettingsOf, type CustomConnectorSource, type IntegrationSecretJson } from "../connectors/registry.ts";
 import { orgSecret } from "../control-plane/client.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
-import { makeModelRouterStore, type ModelRouterStore, type RouterModelRow } from "../db/model-routers.ts";
+import { makeModelRouterStore, type ModelRouterStore } from "../db/model-routers.ts";
 import type { SessionRouteBinding } from "../db/session-routes.ts";
 import { resolveIntegrationHost } from "../integrations/run-op.ts";
 import { log as rootLog } from "../log.ts";
@@ -13,6 +13,7 @@ import {
   getModelRouterDefinition,
   isSessionIdentifier,
   selectRouterProtocol,
+  supportsReasoning,
   type RouterProtocol,
   type SecretNameClient,
 } from "./registry.ts";
@@ -64,21 +65,10 @@ export interface SessionRouteDeps {
   orgSecret?: SecretNameClient;
 }
 
-export interface SessionRouteInput {
-  routerId: string;
-  modelId: string;
-  host: string;
-  protocol: RouterProtocol;
-  basePath: string;
-  credentialSecret: string;
-  model: RouterModelRow;
-}
-
 export interface CompiledSessionRoute {
   routerId: string;
   modelId: string;
   host: string;
-  protocol: RouterProtocol;
   supportsEffort: boolean;
   harnessEnv: {
     ENGRAM_MODEL_ROUTER_ID: string;
@@ -170,7 +160,7 @@ export async function resolveSessionRoute(
     throw new ConnectError("This model router is not permitted for sessions.", Code.PermissionDenied);
   }
   const adapter = selectRouterProtocol(definition, protocols);
-  if (!adapter || !definition.compileSession) {
+  if (!adapter) {
     throw new ConnectError(
       `harness \`${harness}\` has no protocol adapter for model router \`${routerId}\``,
       Code.FailedPrecondition,
@@ -210,27 +200,27 @@ export async function resolveSessionRoute(
   } satisfies SessionRouteBinding;
   checkExpectedRoute(binding, expectedRoute);
 
-  const route = definition.compileSession({ routerId, modelId, host, protocol, basePath, credentialSecret, model });
-  const env = route.harnessEnv;
-  if (
-    route.routerId !== routerId ||
-    route.modelId !== modelId ||
-    route.host !== host ||
-    route.protocol !== protocol ||
-    env.ENGRAM_MODEL_ROUTER_ID !== routerId ||
-    env.ENGRAM_MODEL_ROUTER_MODEL !== modelId ||
-    env.ENGRAM_MODEL_ROUTER_PROTOCOL !== protocol ||
-    env.ENGRAM_MODEL_ROUTER_BASE_URL !== `https://${host}${basePath}` ||
-    !isDeepStrictEqual(route.grant, {
+  const { pricing } = model.upstream;
+  const route: CompiledSessionRoute = {
+    routerId,
+    modelId,
+    host,
+    supportsEffort: supportsReasoning(model.supportedParameters),
+    harnessEnv: {
+      ENGRAM_MODEL_ROUTER_ID: routerId,
+      ENGRAM_MODEL_ROUTER_MODEL: modelId,
+      ENGRAM_MODEL_ROUTER_BASE_URL: `https://${host}${basePath}`,
+      ENGRAM_MODEL_ROUTER_PROTOCOL: protocol,
+      ...(pricing && typeof pricing === "object" ? { ENGRAM_MODEL_ROUTER_PRICING: JSON.stringify(pricing) } : {}),
+    },
+    grant: {
       secret_ref: credentialSecret,
       env_var: routerKeyEnv,
       mode: "broker",
       allow_hosts: [host],
       allow_host_patterns: [],
-    })
-  ) {
-    throw inconsistentRoute();
-  }
+    },
+  };
   log.info(
     { routerId, modelId, harness, principal: audience },
     "model router authorization passed",

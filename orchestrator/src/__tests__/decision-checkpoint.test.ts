@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 
-import type { RunSnapshot } from "../automations/engine/context.ts";
 import { SNAPSHOT_STEP } from "../automations/engine/step-name.ts";
 import { readDecisionCheckpoint, type DecisionRun } from "../workflows/decision-checkpoint.ts";
+import { workflow } from "./decision-database.ts";
 
 const run: DecisionRun = {
   id: "run",
@@ -17,42 +17,16 @@ const status = {
   workflowName: "AutomationRunWorkflow",
   input: [input],
 };
-const definition = {
-  engine: 1,
-  trigger: { kind: "manual" },
-  blocks: [],
-  entrypoints: [
-    {
-      id: "followup",
-      trigger: { kind: "manual" },
-      blocks: [
-        {
-          id: "pick",
-          type: "decide",
-          config: {
-            state: "text",
-            questions: { keep: { type: "yes_no", instructions: "Keep?" } },
-            model: { $ref: "inputs.model" },
-          },
-        },
-      ],
-    },
-  ],
-  inputsSchema: [{ key: "model", type: "string", label: "Model" }],
-  settings: { endSessionsOnFinish: false, instance: { keyTemplate: "thread" } },
-} satisfies RunSnapshot["definition"];
-
-const savedDefinition = { ...definition, savedField: "keep" };
 const snapshot = {
   automationId: run.automationId,
-  automationName: "Example",
   version: run.version,
-  definition: savedDefinition,
+  definition: {
+    ...workflow,
+    savedField: "keep",
+    entrypoints: [{ id: run.entrypointId, trigger: { kind: "manual" }, blocks: [] }],
+  },
   inputs: { model: "private-input" },
-  trigger: { kind: "manual", receivedAt: "2026-01-01", payload: { value: "private-trigger" } },
-  aliases: [],
-  startedAtMs: 1,
-} satisfies RunSnapshot;
+};
 const saved = { ...snapshot, entrypointId: run.entrypointId, instanceId: run.instanceId };
 const step = {
   functionID: 0,
@@ -61,14 +35,10 @@ const step = {
   childWorkflowID: null,
   error: null,
 };
-type Reader = NonNullable<Parameters<typeof readDecisionCheckpoint>[1]>;
+type Reader = Parameters<typeof readDecisionCheckpoint>[1];
 const reader: Reader = {
-  async getWorkflowStatus() {
-    return status;
-  },
-  async listWorkflowSteps() {
-    return [step];
-  },
+  getWorkflow: async () => status,
+  listWorkflowSteps: async () => [step],
 };
 
 test("a saved graph survives a later edit", async () => {
@@ -76,9 +46,9 @@ test("a saved graph survives a later edit", async () => {
   const statuses: string[] = [];
   const current = structuredClone(saved.definition);
   const checkpoint = { ...saved, definition: structuredClone(current) };
-  current.entrypoints[0].blocks[0].config.model.$ref = "inputs.replacement";
+  current.blocks[0].config.source = 'export default () => "a/replacement"';
   const result = await readDecisionCheckpoint(run, {
-    async getWorkflowStatus(id) {
+    async getWorkflow(id) {
       statuses.push(id);
       return status;
     },
@@ -96,9 +66,7 @@ test("a saved graph survives a later edit", async () => {
 function withOutput(output: unknown): Reader {
   return {
     ...reader,
-    async listWorkflowSteps() {
-      return [{ ...step, output }];
-    },
+    listWorkflowSteps: async () => [{ ...step, output }],
   };
 }
 
@@ -115,7 +83,7 @@ async function rejects(candidate: Reader, expectedRun = run) {
 }
 
 for (const [name, workflow] of Object.entries({
-  "missing status": null,
+  "missing status": undefined,
   "wrong workflow ID": { ...status, workflowID: "other" },
   "wrong workflow name": { ...status, workflowName: "OtherWorkflow" },
   "missing input": { ...status, input: [] },
@@ -126,9 +94,7 @@ for (const [name, workflow] of Object.entries({
   test(`rejects workflow with ${name}`, () =>
     rejects({
       ...reader,
-      async getWorkflowStatus() {
-        return workflow;
-      },
+      getWorkflow: async () => workflow,
     }));
 }
 
@@ -144,9 +110,7 @@ for (const [name, steps] of Object.entries({
   test(`rejects ${name}`, () =>
     rejects({
       ...reader,
-      async listWorkflowSteps() {
-        return steps;
-      },
+      listWorkflowSteps: async () => steps,
     }));
 }
 
@@ -160,12 +124,6 @@ for (const [name, output] of Object.entries({
   "wrong instance": { ...saved, instanceId: "" },
   "absent entrypoint on a secondary run": { ...snapshot, instanceId: run.instanceId },
   "absent instance on a bound run": { ...snapshot, entrypointId: run.entrypointId },
-  "missing definition": { ...saved, definition: undefined },
-  "missing saved entrypoint": { ...saved, definition: { ...definition, entrypoints: [] } },
-  "invalid block": {
-    ...saved,
-    definition: { ...definition, blocks: [{ id: "bad", type: "private", config: {} }] },
-  },
 })) {
   test(`rejects snapshot with ${name}`, () => rejects(withOutput(output)));
 }
@@ -181,6 +139,6 @@ test("hides SDK failures from either read", async () => {
   async function fail(): Promise<never> {
     throw new Error("private SDK details");
   }
-  await rejects({ ...reader, getWorkflowStatus: fail });
+  await rejects({ ...reader, getWorkflow: fail });
   await rejects({ ...reader, listWorkflowSteps: fail });
 });

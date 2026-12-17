@@ -4,7 +4,14 @@ import { canonicalHash } from "../integrations/grants.ts";
 import { backgroundIdentifier } from "../model-routers/background.ts";
 import { SLACK_BRAIN_BUILTIN_KEY } from "./builtins/slack-brain.ts";
 import { DEFAULT_DECISION_MODEL } from "./engine/blocks/decide.ts";
-import { isValueRef, overrideTargets, type AutomationDefinition } from "./engine/definition.ts";
+import { registerEngineBlocks } from "./engine/blocks/index.ts";
+import {
+  type AutomationDefinition,
+  entrypointOf,
+  isValueRef,
+  overrideTargets,
+  validateDefinition,
+} from "./engine/definition.ts";
 import { isSafePath } from "./paths.ts";
 
 const identity = z.object({
@@ -15,7 +22,7 @@ const identity = z.object({
 });
 
 export type LegacyDecisionSource = z.infer<typeof identity> & {
-  definition: AutomationDefinition;
+  definition: unknown;
 };
 
 type Selection =
@@ -49,16 +56,21 @@ function selection(config: Record<string, unknown>): Selection {
 }
 
 /** Identify selections in a stored effective definition or run checkpoint. */
-export function legacyDecisions(source: LegacyDecisionSource): LegacyDecision[] {
+export function legacyDecisions(
+  source: LegacyDecisionSource,
+  entrypointId?: string,
+): LegacyDecision[] {
   const { builtinKey, ...scope } = identity.parse(source);
-  const definitionHash = canonicalHash(source.definition);
-  const seen = new Set<string>();
+  registerEngineBlocks();
+  const checked = validateDefinition(source.definition);
+  if (entrypointId !== undefined && !entrypointOf(checked, entrypointId)) throw new Error();
+  // Validation checks the graph shape but can omit keys. A whole-config reference
+  // depends on the exact keys the interpreter sees in the saved graph.
+  const definition = source.definition as AutomationDefinition;
+  const definitionHash = canonicalHash(definition);
   const decisions: LegacyDecision[] = [];
-  for (const block of overrideTargets(source.definition)) {
-    const blockId = backgroundIdentifier.parse(block.id);
-    if (seen.has(blockId)) throw new Error("Duplicate block ID");
-    seen.add(blockId);
-    if (block.type !== "decide") continue;
+  for (const { id: blockId, type, config } of overrideTargets(definition)) {
+    if (type !== "decide") continue;
     decisions.push({
       ...scope,
       blockId,
@@ -68,7 +80,7 @@ export function legacyDecisions(source: LegacyDecisionSource): LegacyDecision[] 
           : "decision",
       routerId: "openrouter",
       definitionHash,
-      ...selection(block.config),
+      ...selection(config),
     });
   }
   return decisions;

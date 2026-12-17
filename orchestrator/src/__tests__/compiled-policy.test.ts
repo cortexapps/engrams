@@ -131,7 +131,10 @@ test("the policy preserves gates, MCP observations, services and tunnel configur
 
 for (const list of ["injects", "mcp_injects"] as const) {
   const entry = list === "injects" ? { ...inject, mcp_tool: "" } : inject;
-  const policyWithSource = (secret_ref: string, mint_source: IntegrationInjectJson["mint_source"]) => ({
+  const policyWithSource = (
+    secret_ref: string,
+    mint_source: IntegrationInjectJson["mint_source"],
+  ) => ({
     ...empty,
     [list]: [{ ...entry, secret_ref, mint_source }],
   });
@@ -160,22 +163,24 @@ function without(value: object, key: string) {
 const marker = "private-marker";
 const proto = JSON.parse('{"__proto__":"private-marker"}');
 const binding = { revision: "r1", provider: "catalog", endpoint: "https://tools.example.org/mcp" };
-const invalidSources = {
-  "empty user": { oauth_user: { ...identity, user_id: "" } },
-  "empty revision": { oauth_binding: { ...binding, revision: "" } },
-  "empty endpoint": { oauth_binding: { ...binding, endpoint: "" } },
-  "empty binding provider": { oauth_binding: { ...binding, provider: "" } },
-  "empty connection": { connection: { ...identity, connection_id: "" } },
-  "empty provider": { oauth_connector: { ...identity, provider: "" } },
-  "missing user": { oauth_user: identity },
-  "missing endpoint": { oauth_binding: { revision: "r1", provider: "catalog" } },
-  "missing connection": { oauth_connector: { provider: "catalog" } },
-  "missing provider": { federated: { connection_id: "tools" } },
+const invalidSources: Record<string, unknown> = {
   "two tags": { connection: identity, federated: identity },
   "unknown tag": { other: identity },
   "extra identity field": { connection: { ...identity, extra: marker } },
   "nested prototype in identity": { connection: { ...identity, ...proto } },
 };
+for (const [tag, fields] of Object.entries({
+  oauth_user: { ...identity, user_id: "U1" },
+  oauth_binding: binding,
+  connection: identity,
+  oauth_connector: identity,
+  federated: identity,
+})) {
+  for (const key of Object.keys(fields)) {
+    invalidSources[`${tag} missing ${key}`] = { [tag]: without(fields, key) };
+    invalidSources[`${tag} empty ${key}`] = { [tag]: { ...fields, [key]: "" } };
+  }
+}
 const invalid: [string, unknown][] = [
   ["null", null],
   ["array", []],
@@ -194,11 +199,11 @@ const invalid: [string, unknown][] = [
   ["secret hosts", { ...empty, secrets: [without(secret, "allow_hosts")] }],
   ["secret patterns", { ...empty, secrets: [without(secret, "allow_host_patterns")] }],
   ["service kind", { ...empty, guest_services: [{}] }],
-  ["tunnel id", { ...empty, tunnels: [without(tunnel, "id")] }],
-  ["tunnel connector", { ...empty, tunnels: [without(tunnel, "connector")] }],
-  ["tunnel config", { ...empty, tunnels: [without(tunnel, "config_json")] }],
+  ...Object.keys(tunnel).map((key): [string, unknown] => [
+    `tunnel missing ${key}`,
+    { ...empty, tunnels: [without(tunnel, key)] },
+  ]),
   ["parsed tunnel config", { ...empty, tunnels: [{ ...tunnel, config_json: {} }] }],
-  ["tunnel source", { ...empty, tunnels: [without(tunnel, "mint_source")] }],
   ["short tuple", { ...empty, observes: [{ ...observation, data: [["id"]] }] }],
   [
     "long tuple",

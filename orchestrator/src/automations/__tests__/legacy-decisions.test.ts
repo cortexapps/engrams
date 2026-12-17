@@ -6,20 +6,21 @@ import {
   SLACK_BRAIN_DEFINITION,
   SLACK_BRAIN_DEFINITION_VERSION,
 } from "../builtins/slack-brain.ts";
-import { registerEngineBlocks } from "../engine/blocks/index.ts";
-import { applyBlockOverrides, validateDefinition, type BlockDef } from "../engine/definition.ts";
+import {
+  applyBlockOverrides,
+  type AutomationDefinition,
+  type BlockDef,
+} from "../engine/definition.ts";
 import { legacyDecisions, type LegacyDecisionSource } from "../legacy-decisions.ts";
 
-registerEngineBlocks();
-
 const pin = "typesafe/jev-1.13";
-const slack: LegacyDecisionSource = {
+const slack = {
   automationId: "original",
   version: SLACK_BRAIN_DEFINITION_VERSION,
   builtinKey: SLACK_BRAIN_BUILTIN_KEY,
   definition: SLACK_BRAIN_DEFINITION,
   configurationRevision: "Rev-2",
-};
+} satisfies LegacyDecisionSource;
 
 function decide(id: string, config: Record<string, unknown> = {}): BlockDef {
   return {
@@ -33,7 +34,9 @@ function decide(id: string, config: Record<string, unknown> = {}): BlockDef {
   };
 }
 
-function workflow(...blocks: BlockDef[]): LegacyDecisionSource {
+function workflow(
+  ...blocks: BlockDef[]
+): LegacyDecisionSource & { definition: AutomationDefinition } {
   return {
     automationId: "workflow",
     version: 2,
@@ -93,8 +96,7 @@ test("each decision keeps its exact selection", () => {
       block: decide("last", { model: "provider/${{ inputs.name }}" }),
     },
   ];
-  const definition = validateDefinition(source.definition);
-  expect(legacyDecisions({ ...source, definition })).toMatchObject([
+  expect(legacyDecisions(source)).toMatchObject([
     { blockId: "implicit", selectionKind: "omitted", modelId: pin },
     { blockId: "explicit", selectionKind: "literal", modelId: pin },
     { blockId: "computed", selectionKind: "reference", modelId: null },
@@ -102,7 +104,7 @@ test("each decision keeps its exact selection", () => {
   ]);
   const model = "a/Mixed:2-𐀀";
   expect(legacyDecisions(workflow(decide("pick", { model })))[0]?.modelId).toBe(model);
-  expect(legacyDecisions(workflow({ id: "other", type: "code", config: {} }))).toEqual([]);
+  expect(legacyDecisions(workflow())).toEqual([]);
 });
 
 test("a reference to the whole decision config can supply a model", () => {
@@ -115,8 +117,7 @@ test("a reference to the whole decision config can supply a model", () => {
     },
     { id: "pick", type: "decide", config: { $ref: "steps.choose.value" } },
   );
-  const definition = validateDefinition(source.definition);
-  expect(legacyDecisions({ ...source, definition })).toMatchObject([
+  expect(legacyDecisions(source)).toMatchObject([
     { blockId: "pick", selectionKind: "reference", modelId: null },
   ]);
 });
@@ -126,11 +127,16 @@ test("an extra $ref field leaves the decision model unchanged", () => {
     decide("implicit", { $ref: "inputs.config" }),
     decide("explicit", { $ref: "inputs.config", model: "a/first" }),
   );
-  const definition = validateDefinition(source.definition);
-  expect(legacyDecisions({ ...source, definition })).toMatchObject([
+  expect(legacyDecisions(source)).toMatchObject([
     { blockId: "implicit", selectionKind: "omitted", modelId: pin },
     { blockId: "explicit", selectionKind: "literal", modelId: "a/first" },
   ]);
+});
+
+test("a saved extra key prevents a whole-config reference even when validation omits it", () => {
+  const config = JSON.parse('{"$ref":"inputs.config","__proto__":{}}');
+  const source = workflow({ id: "pick", type: "decide", config });
+  expect(legacyDecisions(source)).toMatchObject([{ selectionKind: "omitted", modelId: pin }]);
 });
 
 test("invalid references to the whole decision config cannot claim the default model", () => {
@@ -175,7 +181,12 @@ test("invalid identifiers and versions cannot identify a decision", () => {
 });
 
 test("a nested block and a finalize hook cannot share an ID", () => {
-  const source = workflow({ id: "loop", type: "for_each", config: {}, body: [decide("pick")] });
+  const source = workflow({
+    id: "gate",
+    type: "branch",
+    config: { conditions: { mode: "all", conditions: [{ path: "inputs.on", op: "is_true" }] } },
+    then: [decide("pick")],
+  });
   source.definition.settings.onFinalize = [
     { when: ["failed"], block: { id: "pick", type: "code", config: {} } },
   ];

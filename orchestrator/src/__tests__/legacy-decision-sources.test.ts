@@ -1,354 +1,128 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { describe, expect, test } from "bun:test";
+import { eq, sql } from "drizzle-orm";
 
-import { SLACK_BRAIN_BUILTIN_KEY } from "../automations/builtins/slack-brain.ts";
-import { registerEngineBlocks } from "../automations/engine/blocks/index.ts";
-import { validateDefinition, type AutomationDefinition } from "../automations/engine/definition.ts";
 import { RUN_TERMINAL_STATUSES } from "../automations/engine/interpreter.ts";
-import { legacyDecisions, type LegacyDecisionSource } from "../automations/legacy-decisions.ts";
-import { definitionOf, effectiveDefinition, makeAutomationStore } from "../db/automations.ts";
-import { getDb } from "../db/client.ts";
-import { readLegacyDecisionSources } from "../db/legacy-decision-sources.ts";
-import {
-  automation,
-  automationRun,
-  automationVersion,
-  backgroundModelGrant,
-  legacyDecisionGrant,
-  routerModel,
-  routerModelPolicy,
-} from "../db/schema.ts";
+import { makeAutomationStore } from "../db/automations.ts";
+import { migrateWorkflow } from "../db/legacy-decision-capture.ts";
+import { automation, automationVersion, legacyDecisionGrant as grant } from "../db/schema.ts";
+import { canonicalHash } from "../integrations/grants.ts";
 import type { DecisionRun } from "../workflows/decision-checkpoint.ts";
+import {
+  addRun,
+  create,
+  noCheckpoint,
+  overrides,
+  rejected,
+  withDecisions,
+  workflow,
+} from "./decision-database.ts";
 
-const ids: string[] = [];
-const host = async () => "eu.openrouter.ai";
-const configurationRevision = "openrouter:v1:eu.openrouter.ai";
-const modelId = `provider/${crypto.randomUUID()}`;
-const overrides = { choose: { source: 'export default () => "a/current"' } };
-
-registerEngineBlocks();
-
-const questions = { keep: { type: "yes_no", instructions: "Keep?" } };
-const workflow = validateDefinition({
-  engine: 1,
-  trigger: { kind: "manual" },
-  inputsSchema: [],
-  settings: { endSessionsOnFinish: false },
-  blocks: [
-    {
-      id: "choose",
-      type: "code",
-      config: { source: 'export default () => "a/first"', mode: "value" },
-      tunable: ["source"],
-    },
-    { id: "route", type: "decide", config: { state: "text", questions } },
-    { id: "literal", type: "decide", config: { state: "text", questions, model: modelId } },
-    {
-      id: "computed",
-      type: "decide",
-      config: { state: "text", questions, model: { $ref: "steps.choose.value" } },
-    },
-  ],
-});
-
-async function create(definition = workflow, builtinKey?: string) {
-  const row = await makeAutomationStore().create(
-    {
-      name: "Workflow",
-      description: "",
-      enabled: false,
-      definition,
-      nextFireAt: null,
-      builtinKey,
-      kind: builtinKey ? "builtin" : "user",
-    },
-    null,
-  );
-  ids.push(row.id);
-  return row;
-}
-
-async function createThreeVersions() {
-  const { id } = await create();
-  const store = makeAutomationStore();
-  await store.saveVersion(id, workflow, null);
-  const head = await store.saveVersion(id, workflow, null);
-  expect(head?.currentVersion).toBe(3);
-  return id;
-}
-
-async function deleteVersion(id: string, version: number) {
-  await getDb()
-    .delete(automationVersion)
-    .where(and(eq(automationVersion.automationId, id), eq(automationVersion.version, version)));
-}
-
-async function run(
-  automationId: string,
-  status: string,
-  fields: Partial<typeof automationRun.$inferInsert> = {},
-) {
-  const id = `${status}:${crypto.randomUUID()}`;
-  await getDb()
-    .insert(automationRun)
-    .values({
-      id,
-      automationId,
-      status,
-      startedAt: status === "pending" ? null : new Date(),
-      trigger: { source: "manual" },
-      ...fields,
-    });
-  return id;
-}
-
-async function rejected(
-  id: string,
-  checkpoint: (run: DecisionRun) => Promise<AutomationDefinition> = async () => workflow,
-  readHost = host,
-) {
-  const error = await readLegacyDecisionSources(id, getDb(), { checkpoint, host: readHost }).catch(
-    (error: unknown) => error,
-  );
-  expect(error).toBeInstanceOf(Error);
-  if (error instanceof Error) {
-    expect(error.message).toBe("Cannot determine the original automation decisions");
-    expect(error.cause).toBeUndefined();
-  }
-}
-
-afterAll(async () => {
-  if (!ids.length) return;
-  const db = getDb();
-  await db.delete(automation).where(inArray(automation.id, ids));
-  await db.delete(backgroundModelGrant).where(eq(backgroundModelGrant.modelId, modelId));
-  await db.delete(routerModel).where(eq(routerModel.modelId, modelId));
-});
-
-describe.skipIf(!process.env["ORCHESTRATOR_DATABASE_URL"])(
-  "original decision sources with live Postgres",
-  () => {
-    test("an override applies to current and pending versions", async () => {
-      const db = getDb();
-      const store = makeAutomationStore();
-      const first = await create();
-      const { id } = first;
-      await run(id, "pending");
-      const second = await store.saveVersion(id, workflow, null);
-      const third = await store.saveVersion(
-        id,
-        {
-          ...workflow,
-          blocks: workflow.blocks.slice(0, 2),
-        },
-        null,
-      );
-      if (!second || !third) throw new Error("Missing saved version");
-      const earlier = effectiveDefinition(first.version, {
-        choose: { source: 'export default () => "a/earlier"' },
-      });
-      const waiting = [await run(id, "waiting"), await run(id, "waiting")].sort();
+describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("original decision sources", () => {
+  test("a started run contributes only its exact checkpoint and terminal runs add nothing", async () => {
+    await withDecisions(async (db) => {
+      const { id } = await create(db);
+      const store = makeAutomationStore(db);
+      await store.saveVersion(id, workflow, null);
       await store.setBlockOverrides(id, overrides);
-      await store.archive(id);
-
-      const calls: string[] = [];
-      const checkpoint = async (run: DecisionRun) => {
-        calls.push(run.id);
-        return earlier;
-      };
-      const source = (version: number, definition: AutomationDefinition): LegacyDecisionSource => ({
-        automationId: id,
-        version,
-        builtinKey: null,
-        configurationRevision,
-        definition,
-      });
-      const expected = [
-        source(1, definitionOf(first.version)),
-        source(2, definitionOf(second.version)),
-        source(3, definitionOf(third.version)),
-        source(3, effectiveDefinition(third.version, overrides)),
-        source(1, effectiveDefinition(first.version, overrides)),
-        source(1, earlier),
-      ];
-
-      const sources = await readLegacyDecisionSources(id, db, { host, checkpoint });
-      expect(await readLegacyDecisionSources(id, db, { host, checkpoint })).toEqual(sources);
-      expect(calls).toEqual([...waiting, ...waiting]);
-      expect(sources).toEqual(expected);
-      expect(sources.flatMap(legacyDecisions)).toEqual(expected.flatMap(legacyDecisions));
-      const copy = await create();
-      expect(await readLegacyDecisionSources(copy.id, db, { host })).toEqual([
-        { ...expected[0], automationId: copy.id },
-      ]);
-    });
-
-    test("a started run adds only its checkpoint and terminal runs add nothing", async () => {
-      const { id } = await create();
-      await makeAutomationStore().saveVersion(id, workflow, null);
-      await makeAutomationStore().setBlockOverrides(id, overrides);
-      const running = await run(id, "running", { instanceId: "bound" });
-      for (const status of RUN_TERMINAL_STATUSES) await run(id, status, { version: 9 });
+      await addRun(db, id, "running", "running", { instanceId: "bound" });
+      for (const status of RUN_TERMINAL_STATUSES)
+        await addRun(db, id, status, status, { version: 9 });
       const saved = { ...workflow, extra: true };
       const calls: DecisionRun[] = [];
-      const sources = await readLegacyDecisionSources(id, getDb(), {
-        host,
-        checkpoint: async (run) => {
+      expect(
+        await migrateWorkflow("capture", id, db, async (run) => {
           calls.push(run);
           return saved;
-        },
-      });
+        }),
+      ).toBe(16);
       expect(calls).toEqual([
-        { id: running, automationId: id, version: 1, entrypointId: "main", instanceId: "bound" },
+        { id: "running", automationId: id, version: 1, entrypointId: "main", instanceId: "bound" },
       ]);
-      expect(sources.filter((s) => s.version === 1).map((s) => s.definition)).toEqual([
-        workflow,
-        saved,
-      ]);
-    });
-
-    test("the scan preserves the builtin key, grants, revocations and session policy", async () => {
-      const builtinKey = crypto.randomUUID();
-      const { id } = await create(workflow, builtinKey);
-      const db = getDb();
-      const key = { routerId: "openrouter", modelId };
-      await db.insert(routerModel).values({ ...key, canonicalSlug: modelId, name: "Model" });
-      await db.insert(routerModelPolicy).values({ ...key, enabled: true, userEnabled: false });
-      await db.insert(backgroundModelGrant).values([
-        { ...key, configurationRevision, purpose: "decision", state: "revoked", revision: 2 },
-        { ...key, configurationRevision, purpose: "slack_routing", state: "granted", revision: 1 },
-      ]);
-      const policy = async () => ({
-        legacy: await db
-          .select()
-          .from(legacyDecisionGrant)
-          .where(eq(legacyDecisionGrant.automationId, id)),
-        grants: await db
-          .select()
-          .from(backgroundModelGrant)
-          .where(eq(backgroundModelGrant.modelId, modelId))
-          .orderBy(backgroundModelGrant.purpose),
-        session: await db
-          .select()
-          .from(routerModelPolicy)
-          .where(eq(routerModelPolicy.modelId, modelId)),
-      });
-      const before = await policy();
-      const sources = await readLegacyDecisionSources(id, db, { host });
-      expect(sources.map((source) => source.builtinKey)).toEqual([builtinKey]);
-      expect(legacyDecisions({ ...sources[0], builtinKey: SLACK_BRAIN_BUILTIN_KEY })).toMatchObject(
-        [
-          { purpose: "slack_routing", selectionKind: "omitted" },
-          { purpose: "decision", selectionKind: "literal" },
-          { purpose: "decision", selectionKind: "reference" },
-        ],
+      const rows = await db
+        .selectDistinct({ hash: grant.definitionHash })
+        .from(grant)
+        .where(eq(grant.version, 1));
+      expect(new Set(rows.map((row) => row.hash))).toEqual(
+        new Set([canonicalHash(workflow), canonicalHash(saved)]),
       );
-      expect(await policy()).toEqual(before);
     });
+  });
 
-    test("a graph without decisions needs no source", async () => {
-      const { id } = await create({ ...workflow, blocks: workflow.blocks.slice(0, 1) });
-      expect(await readLegacyDecisionSources(id, getDb(), { host })).toEqual([]);
+  test("a checkpoint needs a valid graph and the run's entrypoint", async () => {
+    await withDecisions(async (db) => {
+      const { id } = await create(db);
+      await addRun(db, id, "waiting", "waiting", { entrypointId: "followup" });
+      for (const saved of [
+        undefined,
+        workflow,
+        {
+          ...workflow,
+          entrypoints: [
+            {
+              id: "followup",
+              trigger: { kind: "manual" },
+              blocks: [{ id: "other", type: "unknown", config: {} }],
+            },
+          ],
+        },
+      ]) {
+        await rejected(migrateWorkflow("capture", id, db, async () => saved));
+      }
+      expect(await db.select().from(grant)).toEqual([]);
     });
+  });
 
-    test("a missing automation or head rejects the scan", async () => {
-      await rejected(crypto.randomUUID());
-      const { id } = await create();
-      await deleteVersion(id, 1);
-      await rejected(id);
+  test("an automation needs every version through the current head", async () => {
+    await withDecisions(async (db) => {
+      await rejected(migrateWorkflow("capture", "missing", db, noCheckpoint));
+      const { id } = await create(db);
+      const check = () => rejected(migrateWorkflow("capture", id, db, noCheckpoint));
+      const store = makeAutomationStore(db);
+      await store.saveVersion(id, workflow, null);
+      await store.saveVersion(id, workflow, null);
+      await db.update(automation).set({ currentVersion: 2 });
+      await check();
+      // The count matches but the middle version is absent.
+      await db.delete(automationVersion).where(eq(automationVersion.version, 2));
+      await check();
+      await db.update(automation).set({ currentVersion: 3 });
+      await check();
+      await db.delete(automationVersion);
+      await check();
+      expect(await db.select().from(grant)).toEqual([]);
     });
+  });
 
-    test("a missing unpinned middle version rejects the scan", async () => {
-      const id = await createThreeVersions();
-      await deleteVersion(id, 2);
-      await rejected(id);
-    });
-
-    test("a version past the head rejects the scan even when the row count matches", async () => {
-      const id = await createThreeVersions();
-      await getDb().update(automation).set({ currentVersion: 2 }).where(eq(automation.id, id));
-      await rejected(id);
-      await deleteVersion(id, 1);
-      await rejected(id);
-    });
-
-    test("a bad override or an invalid saved graph rejects the scan", async () => {
-      const { id } = await create();
-      await makeAutomationStore().setBlockOverrides(id, { route: { model: "private" } });
-      await rejected(id);
-      await getDb()
-        .update(automation)
-        .set({ blockOverrides: sql`'{"choose":[]}'::jsonb` })
-        .where(eq(automation.id, id));
-      await rejected(id);
-      const invalid = await create({
+  test("invalid overrides or a corrupt saved graph stop capture", async () => {
+    await withDecisions(async (db) => {
+      const { id } = await create(db);
+      await makeAutomationStore(db).setBlockOverrides(id, { route: { model: "private" } });
+      await rejected(migrateWorkflow("capture", id, db, noCheckpoint));
+      await db.update(automation).set({ blockOverrides: sql`'{"choose":[]}'::jsonb` });
+      await rejected(migrateWorkflow("capture", id, db, noCheckpoint));
+      const invalid = await create(db, {
         ...workflow,
         blocks: [{ id: "other", type: "unknown", config: {} }],
       });
-      await rejected(invalid.id);
+      await rejected(migrateWorkflow("capture", invalid.id, db, noCheckpoint));
     });
+  });
 
-    for (const [status, fields] of [
-      ["pending", { version: 9 }],
-      ["waiting", { version: 9 }],
-      ["pending", { startedAt: new Date() }],
-      ["pending", { entrypointId: "missing" }],
-      ["running", { startedAt: null }],
-      ["waiting", { endedAt: new Date() }],
-      ["unrecognized", {}],
-    ] as const) {
-      test(`reject ${status} run with invalid ${Object.keys(fields)[0] ?? "status"}`, async () => {
-        const { id } = await create();
-        await run(id, status, fields);
-        await rejected(id);
+  for (const [status, fields] of [
+    ["pending", { version: 9 }],
+    ["waiting", { version: 9 }],
+    ["pending", { startedAt: new Date() }],
+    ["pending", { entrypointId: "missing" }],
+    ["running", { startedAt: null }],
+    ["waiting", { endedAt: new Date() }],
+    ["unrecognized", {}],
+  ] as const) {
+    test(`reject ${status} run with invalid ${Object.keys(fields)[0] ?? "status"}`, async () => {
+      await withDecisions(async (db) => {
+        const { id } = await create(db);
+        await addRun(db, id, "run", status, fields);
+        await rejected(migrateWorkflow("capture", id, db, async () => workflow));
       });
-    }
-
-    test("host and checkpoint failures do not expose saved values or identifiers", async () => {
-      const { id } = await create();
-      await run(id, "running");
-      const unavailable = async () => {
-        throw new Error(id);
-      };
-      await rejected(id, unavailable);
-      await rejected(id, undefined, unavailable);
-      await rejected(id, undefined, async () => "");
     });
-
-    for (const change of ["override", "version", "pending run", "host"]) {
-      test(`reject a changed ${change} during a checkpoint read`, async () => {
-        const { id } = await create();
-        const pending = await run(id, "pending");
-        await run(id, "waiting");
-        let currentHost = await host();
-        let called = false;
-        await rejected(
-          id,
-          async () => {
-            switch (change) {
-              case "override":
-                await makeAutomationStore().setBlockOverrides(id, overrides);
-                break;
-              case "version":
-                await makeAutomationStore().saveVersion(id, workflow, null);
-                break;
-              case "pending run":
-                await getDb()
-                  .update(automationRun)
-                  .set({ instanceId: "changed" })
-                  .where(eq(automationRun.id, pending));
-                break;
-              case "host":
-                currentHost = "us.openrouter.ai";
-                break;
-            }
-            called = true;
-            return workflow;
-          },
-          async () => currentHost,
-        );
-        expect(called).toBe(true);
-      });
-    }
-  },
-);
+  }
+});
