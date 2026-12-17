@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 
 import { SLACK_BRAIN_BUILTIN_KEY } from "../automations/builtins/slack-brain.ts";
 import { registerEngineBlocks } from "../automations/engine/blocks/index.ts";
@@ -66,6 +66,21 @@ async function create(definition = workflow, builtinKey?: string) {
   );
   ids.push(row.id);
   return row;
+}
+
+async function createThreeVersions() {
+  const { id } = await create();
+  const store = makeAutomationStore();
+  await store.saveVersion(id, workflow, null);
+  const head = await store.saveVersion(id, workflow, null);
+  expect(head?.currentVersion).toBe(3);
+  return id;
+}
+
+async function deleteVersion(id: string, version: number) {
+  await getDb()
+    .delete(automationVersion)
+    .where(and(eq(automationVersion.automationId, id), eq(automationVersion.version, version)));
 }
 
 async function run(
@@ -192,8 +207,9 @@ describe.skipIf(!process.env["ORCHESTRATOR_DATABASE_URL"])(
       ]);
     });
 
-    test("the scan preserves Slack scope, grants, revocations and session policy", async () => {
-      const { id } = await create(workflow, SLACK_BRAIN_BUILTIN_KEY);
+    test("the scan preserves the builtin key, grants, revocations and session policy", async () => {
+      const builtinKey = crypto.randomUUID();
+      const { id } = await create(workflow, builtinKey);
       const db = getDb();
       const key = { routerId: "openrouter", modelId };
       await db.insert(routerModel).values({ ...key, canonicalSlug: modelId, name: "Model" });
@@ -219,11 +235,14 @@ describe.skipIf(!process.env["ORCHESTRATOR_DATABASE_URL"])(
       });
       const before = await policy();
       const sources = await readLegacyDecisionSources(id, db, { host });
-      expect(sources.flatMap(legacyDecisions)).toMatchObject([
-        { purpose: "slack_routing", selectionKind: "omitted" },
-        { purpose: "decision", selectionKind: "literal" },
-        { purpose: "decision", selectionKind: "reference" },
-      ]);
+      expect(sources.map((source) => source.builtinKey)).toEqual([builtinKey]);
+      expect(legacyDecisions({ ...sources[0], builtinKey: SLACK_BRAIN_BUILTIN_KEY })).toMatchObject(
+        [
+          { purpose: "slack_routing", selectionKind: "omitted" },
+          { purpose: "decision", selectionKind: "literal" },
+          { purpose: "decision", selectionKind: "reference" },
+        ],
+      );
       expect(await policy()).toEqual(before);
     });
 
@@ -235,7 +254,21 @@ describe.skipIf(!process.env["ORCHESTRATOR_DATABASE_URL"])(
     test("a missing automation or head rejects the scan", async () => {
       await rejected(crypto.randomUUID());
       const { id } = await create();
-      await getDb().delete(automationVersion).where(eq(automationVersion.automationId, id));
+      await deleteVersion(id, 1);
+      await rejected(id);
+    });
+
+    test("a missing unpinned middle version rejects the scan", async () => {
+      const id = await createThreeVersions();
+      await deleteVersion(id, 2);
+      await rejected(id);
+    });
+
+    test("a version past the head rejects the scan even when the row count matches", async () => {
+      const id = await createThreeVersions();
+      await getDb().update(automation).set({ currentVersion: 2 }).where(eq(automation.id, id));
+      await rejected(id);
+      await deleteVersion(id, 1);
       await rejected(id);
     });
 

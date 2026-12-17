@@ -84,9 +84,8 @@ export async function readLegacyDecisionSources(
     const { head, versions, runs } = state;
     const { builtinKey, blockOverrides } = head;
     overrideSchema.parse(blockOverrides);
-    const byVersion = new Map(versions.map((row) => [row.version, row]));
-    const current = byVersion.get(head.currentVersion);
-    if (!current) throw new Error();
+    const current = versions.at(-1);
+    if (!current || versions.length !== head.currentVersion) throw new Error();
 
     registerEngineBlocks();
     const sources = new Map<string, LegacyDecisionSource>();
@@ -98,12 +97,15 @@ export async function readLegacyDecisionSources(
       if (decision) sources.set(`${version}:${decision.definitionHash}`, source);
     }
 
-    for (const row of versions) add(row.version, definitionOf(row));
+    for (const [index, row] of versions.entries()) {
+      if (row.version !== index + 1) throw new Error();
+      add(row.version, definitionOf(row));
+    }
     add(current.version, effectiveDefinition(current, blockOverrides));
 
     const checkpoint = deps?.checkpoint ?? readDecisionCheckpoint;
     for (const { status, startedAt, endedAt, ...run } of runs) {
-      const pinned = byVersion.get(run.version);
+      const pinned = versions[run.version - 1];
       if (!pinned || endedAt !== null) throw new Error();
       if (status === "pending" && startedAt === null) {
         add(run.version, effectiveDefinition(pinned, blockOverrides), run.entrypointId);
