@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
 
@@ -30,6 +32,16 @@ const failure = {
 };
 const verified = { code: 0, stdout: "Verified the original automation decisions.\n", stderr: "" };
 const empty = { code: 0, stdout: "No automations to check.\n", stderr: "" };
+const tlsWarning = `(node:PID) Warning: SECURITY WARNING: The SSL modes 'prefer', 'require', and 'verify-ca' are treated as aliases for 'verify-full'.
+In the next major version (pg-connection-string v3.0.0 and pg v9.0.0), these modes will adopt standard libpq semantics, which have weaker security guarantees.
+
+To prepare for this change:
+- If you want the current behavior, explicitly use 'sslmode=verify-full'
+- If you want libpq compatibility now, use 'uselibpqcompat=true&sslmode=require'
+
+See https://www.postgresql.org/docs/current/libpq-ssl.html for libpq SSL mode definitions.
+(Use \`bun --trace-warnings ...\` to show where the warning was created)
+`;
 
 async function run(url: string, args: string[], env: Record<string, string> = {}) {
   const child = Bun.spawn(
@@ -63,6 +75,58 @@ test("a missing database or an invalid URL gives a fixed error", async () => {
   expect(await run("postgres://a:private-password@127.0.0.1:invalid/db", ["verify"])).toEqual(
     failure,
   );
+}, 15_000);
+
+test("the command hides the password file path and exits when SCRAM lacks a password", async () => {
+  function authentication(code: number, data: string) {
+    const message = Buffer.alloc(9 + data.length);
+    message.write("R");
+    message.writeUInt32BE(message.length - 1, 1);
+    message.writeUInt32BE(code, 5);
+    message.write(data, 9);
+    return message;
+  }
+
+  // Leave the socket open while the driver checks for a password.
+  let challenges = 0;
+  using server = Bun.listen<Buffer>({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket, data) {
+        const message = socket.data ? Buffer.concat([socket.data, data]) : data;
+        // Only the startup packet has no type byte before the length.
+        const offset = message[0] === 0 ? 0 : 1;
+        if (message.length < offset + 4 || message.length < offset + message.readUInt32BE(offset)) {
+          socket.data = message;
+          return;
+        }
+        socket.data = Buffer.alloc(0);
+        if (offset === 0) {
+          socket.write(authentication(10, "SCRAM-SHA-256\0\0"));
+        } else {
+          const nonce = message.toString().split("r=")[1];
+          challenges++;
+          socket.write(authentication(11, `r=${nonce}server,s=c2FsdA==,i=4096`));
+        }
+      },
+    },
+  });
+  const dir = await mkdtemp(resolve(tmpdir(), "private-"));
+  try {
+    const file = resolve(dir, "private-password-file");
+    await writeFile(file, "*:*:*:*:private-password\n");
+    await chmod(file, 0o644);
+    const url = `postgres://test@127.0.0.1:${server.port}/test`;
+    expect(await run(url, ["verify"], { PGPASSFILE: file })).toEqual({
+      ...failure,
+      stderr: "Warning: Cannot use the database password file.\n" + failure.stderr,
+    });
+    expect(await run(url, ["verify"], { PGPASSFILE: file + ".missing" })).toEqual(failure);
+    expect(challenges).toBe(2);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
 }, 15_000);
 
 type Database = ReturnType<typeof getDb>;
@@ -144,13 +208,10 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
       unavailable.searchParams.set("sslmode", "require");
       unavailable.password = "private-password";
       const tls = await run(unavailable.toString(), ["verify"]);
-      expect(tls.code).toBe(failure.code);
-      expect(tls.stdout).toBe("");
-      expect(tls.stderr.endsWith(failure.stderr)).toBe(true);
-      if (tls.stderr !== failure.stderr) {
-        expect(tls.stderr).toMatch(/^\(node:\d+\) Warning: SECURITY WARNING: The SSL modes /);
-      }
-      expect(tls.stderr).not.toMatch(/postgres(ql)?:\/\/|private|title_binding_/);
+      expect({ ...tls, stderr: tls.stderr.replace(/^\(node:\d+\)/, "(node:PID)") }).toEqual({
+        ...failure,
+        stderr: tlsWarning + failure.stderr,
+      });
       expect(await run(url.replace(/^postgres(ql)?:/, "https:"), ["capture"])).toEqual(failure);
       expect(await db.select().from(control)).toEqual([
         { singleton: true, closed: false, configurationRevision: null },

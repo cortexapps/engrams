@@ -1,3 +1,4 @@
+import { Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import type { DBOSClient } from "@dbos-inc/dbos-sdk";
 
@@ -56,6 +57,16 @@ async function migrate(verb: Verb) {
 
   const sdk = await import("@dbos-inc/dbos-sdk");
   const { readDecisionCheckpoint } = await import("../workflows/decision-checkpoint.ts");
+  // pgpass writes file paths and read errors directly to its warning stream.
+  const pgpass: { warnTo(stream: Writable): Writable } = require("pgpass");
+  pgpass.warnTo(
+    new Writable({
+      write(_chunk, _encoding, done) {
+        console.error("Warning: Cannot use the database password file.");
+        done();
+      },
+    }),
+  );
   const pool = getPool();
   let connectionError: Error | undefined;
   function recordError(error: Error) {
@@ -80,7 +91,11 @@ async function migrate(verb: Verb) {
     if (connectionError) throw connectionError;
     return result;
   } finally {
-    await Promise.all([client?.destroy(), pool.end()]);
+    try {
+      await client?.destroy();
+    } finally {
+      await pool.end();
+    }
   }
 }
 
@@ -93,6 +108,7 @@ if (extra.length || (verb !== "capture" && verb !== "verify")) {
     console.log(await migrate(verb));
   } catch {
     console.error("Cannot confirm the original automation decisions.");
-    process.exitCode = 1;
+    // A failed SCRAM exchange can leave a socket outside the pool.
+    process.exit(1);
   }
 }
