@@ -51,9 +51,9 @@ fi
 
 # Pinned Alpine packages layered onto the tree (an .apk is a tar.gz):
 # iptables + its libs, so the live e2e can exercise the ADR 0096 D6
-# in-guest egress redirect (the init shim degrades to a warning when
-# an image carries no iptables). Musl-linked — fine here, the tree IS
-# an Alpine userland.
+# in-guest egress redirect (the init shim stops the boot when the host
+# sets ENGRAM_EGRESS and the image has no iptables). Musl-linked — fine
+# here, the tree IS an Alpine userland.
 APKS="iptables-1.8.11-r1 libxtables-1.8.11-r1 libip4tc-1.8.11-r1 libmnl-1.0.5-r2 libnftnl-1.2.9-r0"
 apk_sha() {
     case "$1" in
