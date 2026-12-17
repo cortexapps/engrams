@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 
+import * as registry from "../../model-routers/registry.ts";
 import { compileToolManifest } from "../manifest.ts";
 import { createToolRegistry, type ToolContext } from "../registry.ts";
 import {
@@ -133,12 +134,16 @@ function harness(current: AutomationRow | null, options: { raceToVersion?: numbe
   return { deps, saved, meta };
 }
 
-async function call(deps: AutomationDraftToolDeps, toolName: string, input: object) {
+function toolHandler(deps: AutomationDraftToolDeps, toolName: string) {
   const registry = createToolRegistry();
   registerAutomationDraftTools(registry, deps);
   const tool = registry.get(toolName);
   if (tool?.handling !== "handled") throw new Error(`${toolName} is not a handled tool`);
-  return tool.handler(context(toolName), tool.input.parse(input) as never);
+  return (input: object) => tool.handler(context(toolName), tool.input.parse(input) as never);
+}
+
+async function call(deps: AutomationDraftToolDeps, toolName: string, input: object) {
+  return toolHandler(deps, toolName)(input);
 }
 
 describe("automation draft tools", () => {
@@ -366,21 +371,65 @@ describe("automation_read patterns", () => {
 });
 
 describe("draftBlockCatalog", () => {
-  test("a router-backed block is offered only while its router has a key", () => {
-    registerEngineBlocks();
-    const types = (routers: string[]) =>
-      (draftBlockCatalog(new Set(routers)) as { blocks: Array<{ type: string }>; notes: string[] }).blocks.map(
-        (b) => b.type,
-      );
-    expect(types([])).not.toContain("decide");
-    expect(types(["openrouter"])).toContain("decide");
-    const notes = (draftBlockCatalog() as { notes: string[] }).notes;
-    expect(notes.some((n) => n.startsWith("decide "))).toBe(false);
+  const router = registry.getModelRouterDefinition("openrouter");
+  if (!router) throw new Error("OpenRouter definition is missing");
+
+  async function expectDecision(read: ReturnType<typeof toolHandler>, available: boolean) {
+    const { content } = (await read({ part: "catalog" })) as {
+      content: { blocks: Array<{ type: string }>; notes: string[] };
+    };
+    expect(content.blocks.some((block) => block.type === "decide")).toBe(available);
+    expect(content.notes.some((note) => note.startsWith("decide "))).toBe(available);
+  }
+
+  test("the catalog hides Decide by default", () => {
+    expect(draftBlockCatalog().blocks).not.toContainEqual(expect.objectContaining({ type: "decide" }));
+  });
+
+  test("the catalog and decision note follow each readiness check", async () => {
+    const { deps } = harness(row(definition()));
+    let connected = true;
+    deps.routerConnected = async () => connected;
+    const read = toolHandler(deps, "automation_read");
+    await expectDecision(read, true);
+    connected = false;
+    await expectDecision(read, false);
+  });
+
+  test("only a bound client with a declared decision operation needs a readiness check", async () => {
+    const list = spyOn(registry, "listModelRouterDefinitions").mockReturnValue([
+      { ...router, id: "other" },
+      { ...router, operations: ["session", "generate_text"] },
+    ]);
+    try {
+      const { deps } = harness(row(definition()));
+      const checks: string[] = [];
+      deps.routerConnected = async (id) => {
+        checks.push(id);
+        return true;
+      };
+      await expectDecision(toolHandler(deps, "automation_read"), false);
+      expect(checks).toEqual([]);
+    } finally {
+      list.mockRestore();
+    }
+  });
+
+  test("a failed lookup hides Decide with the default readiness check", async () => {
+    const check = spyOn(router, "checkReadiness").mockRejectedValue(new Error("lookup failed"));
+    try {
+      const { deps } = harness(row(definition()));
+      delete deps.routerConnected;
+      await expectDecision(toolHandler(deps, "automation_read"), false);
+      expect(check).toHaveBeenCalledTimes(1);
+    } finally {
+      check.mockRestore();
+    }
   });
 
   test("golden: every user block type projects with a real JSON schema", () => {
     registerEngineBlocks();
-    const catalog = draftBlockCatalog(new Set(["openrouter"])) as {
+    const catalog = draftBlockCatalog(new Set(["decide"])) as {
       blocks: Array<{ type: string; config_schema: unknown }>;
     };
     // A registry change (new block, renamed type) must be a visible diff here.

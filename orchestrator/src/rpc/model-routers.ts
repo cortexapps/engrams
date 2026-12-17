@@ -15,6 +15,7 @@ import {
   RouterModelAudience,
   type ModelRouterCapabilities,
 } from "../gen/engram/app/v1/model_router_pb.ts";
+import { supportedOperations } from "../model-routers/operations.ts";
 import { refreshRouterCatalog } from "../model-routers/catalog.ts";
 import {
   getModelRouterDefinition,
@@ -94,7 +95,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
             description: definition.description,
             protocols: ROUTER_PROTOCOLS.filter((protocol) => definition.protocols[protocol]),
             credentialSecret: setup?.case === "apiKeySecret" ? setup.value : "",
-            capabilities: { operations: [...definition.operations], setup },
+            capabilities: { operations: supportedOperations(definition), setup },
             egressHosts: [host],
             credentialConfigured,
             lastSuccessfulSyncAt: state?.lastSuccessfulSyncAt?.toISOString(),

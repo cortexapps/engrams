@@ -352,6 +352,21 @@ describe("ModelRouterService policy audiences", () => {
     }
   }
 
+  test("a declared operation requires a bound decision client", async () => {
+    const [other, executor] = await listAsAdmin([
+      { ...base, id: "other", operations: ["session", "decide", "generate_text"] },
+      { ...base, operations: ["session"] },
+    ]);
+    expect(other.credentialConfigured).toBe(true);
+    expect(other.capabilities?.operations).toEqual(["session", "generate_text"]);
+    expect(executor.capabilities?.operations).toEqual(["session"]);
+  });
+
+  test("the router list reports a readiness failure", async () => {
+    const checkReadiness = async () => { throw new Error("lookup failed"); };
+    await expect(listAsAdmin([{ ...base, checkReadiness }])).rejects.toMatchObject({ code: Code.Internal });
+  });
+
   test("lists only installed adapters in broker order", async () => {
     const protocols = { openai_responses: { basePath: "/api/v1" }, anthropic_messages: { basePath: "/api" } };
     const routers = await listAsAdmin([

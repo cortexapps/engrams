@@ -11,6 +11,7 @@
  * reject the WHOLE tools/list.
  */
 
+import { connectedBlockOperations } from "../model-routers/operations.ts";
 import { isRouterConnected } from "../model-routers/connected.ts";
 import { z } from "zod";
 
@@ -47,8 +48,7 @@ export interface AutomationDraftToolDeps {
   >;
   profiles: Pick<ProfileStore, "getActive" | "list">;
   events: DraftEventCatalogDeps;
-  /** Whether a model router has a key (default: isRouterConnected). The
-   * catalog offers router-backed blocks only when it does. */
+  /** Check current readiness on each catalog read. */
   routerConnected?: (routerId: string) => Promise<boolean>;
   now?: () => Date;
 }
@@ -190,7 +190,7 @@ export function registerAutomationDraftTools(
           return {
             part: args.part,
             content: draftBlockCatalog(
-              new Set((await (deps.routerConnected ?? isRouterConnected)("openrouter")) ? ["openrouter"] : []),
+              await connectedBlockOperations(deps.routerConnected ?? isRouterConnected),
             ),
           };
         case "patterns":

@@ -210,7 +210,7 @@ describe("state + probe blocks in the palette (ADR 0119 D10/D11)", () => {
   });
 
   it("groups the insertable kinds by purpose, the internals under Advanced; the agent is not a block", () => {
-    const groups = groupedBlockKinds(new Set(["openrouter"]));
+    const groups = groupedBlockKinds(new Set(["decide"]));
     expect(groups.map((g) => g.id)).toEqual(["flow", "sessions", "integrations", "advanced"]);
     expect(groups.flatMap((g) => g.kinds.map((k) => k.kind))).not.toContain("run_agent");
     const advanced = groups.find((g) => g.id === "advanced")!.kinds.map((k) => k.kind);
@@ -220,20 +220,23 @@ describe("state + probe blocks in the palette (ADR 0119 D10/D11)", () => {
     // Every insertable kind is in exactly one group.
     const all = groups.flatMap((g) => g.kinds.map((k) => k.kind));
     expect(new Set(all).size).toBe(all.length);
-    expect(all.length).toBe(insertableBlockKinds(new Set(["openrouter"])).length);
+    expect(all.filter((kind) => kind === "decide")).toHaveLength(1);
+    expect(all.length).toBe(insertableBlockKinds(new Set(["decide"])).length);
   });
 
-  it("a router-backed kind is insertable only while its router has a key", () => {
-    expect(insertableBlockKinds(new Set()).some((s) => s.kind === "decide")).toBe(false);
-    expect(insertableBlockKinds(new Set(["openrouter"])).some((s) => s.kind === "decide")).toBe(
-      true,
-    );
+  it("Decide requires the decision operation", () => {
+    for (const operations of [[], ["session", "generate_text"], ["openrouter"]]) {
+      expect(insertableBlockKinds(new Set(operations)).some((s) => s.kind === "decide")).toBe(
+        false,
+      );
+    }
+    expect(insertableBlockKinds(new Set(["decide"])).some((s) => s.kind === "decide")).toBe(true);
     // An existing block still renders with its own inspector.
     expect(blockKind("decide").inspector).toBe("decide");
   });
 
   it("defaults satisfy the summary renderers", () => {
-    for (const spec of insertableBlockKinds(new Set(["openrouter"]))) {
+    for (const spec of insertableBlockKinds(new Set(["decide"]))) {
       expect(() => spec.summary(spec.defaults())).not.toThrow();
     }
   });
