@@ -85,6 +85,7 @@ import { assertSweepPoliciesExhaustive } from "./sweep/policy.ts";
 import { assertBlockRegistryComplete } from "./automations/engine/blocks/index.ts";
 import { makeSweepRuntime } from "./sweep/production.ts";
 import { getDb, getPool } from "./db/client.ts";
+import { readSessionRollout } from "./db/session-route-rollout.ts";
 import { resolveDraftingSpec, resolveSpecMembership } from "./authz/resolve.ts";
 import { makePapercutStore } from "./db/papercuts.ts";
 import { makeReviewStore } from "./db/reviews.ts";
@@ -163,6 +164,8 @@ import { retireProviderWebhookSchemes } from "./automations/retire-provider-webh
 import { makeAutomationStore } from "./db/automations.ts";
 import { makeGithubReviewPoster } from "./reviews/github-review.ts";
 import { DEFAULT_TARGET_HYDRATOR_CONFIG, TargetHydrator } from "./reviews/target-hydrator.ts";
+
+await readSessionRollout();
 
 const app = new Hono();
 const warnSpecDocument = (message: string) => log.warn({ message }, "spec document warning");

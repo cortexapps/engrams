@@ -230,6 +230,25 @@ export const pendingToolCall = pgTable(
 // Recursive session coordination (ADR 0113)
 // ---------------------------------------------------------------------------
 
+/** Closing admission keeps the reader requirement for saved workers. */
+export const sessionRouteRollout = pgTable(
+  "session_route_rollout",
+  {
+    singleton: boolean("singleton").primaryKey(),
+    active: boolean("active").notNull(),
+    admissionOpen: boolean("admission_open").notNull(),
+    minimumReader: integer("minimum_reader").notNull(),
+  },
+  (t) => [
+    check("session_route_rollout_singleton", sql`${t.singleton}`),
+    check("session_route_rollout_admission", sql`${t.active} OR NOT ${t.admissionOpen}`),
+    check(
+      "session_route_rollout_reader",
+      sql`(${t.active} AND ${t.minimumReader} >= 1) OR (NOT ${t.active} AND ${t.minimumReader} = 0)`,
+    ),
+  ],
+);
+
 export const coordinationOperation = pgTable(
   "coordination_operation",
   {
