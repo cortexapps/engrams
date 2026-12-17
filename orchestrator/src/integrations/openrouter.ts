@@ -1,30 +1,61 @@
-/**
- * OpenRouter Mode B client (ADR 0106): the coordinator unseals the org secret
- * `openrouter.api_key` (declared in connectors/openrouter.json) and this
- * adapter maps it onto the Vercel AI SDK provider (chat models) and the
- * Decisions API client (System One models). clients.ts caches both and picks
- * up a key rotation without a restart.
- */
+/** The chat and Decisions clients share one OpenRouter credential and host. */
 
 import { Code, ConnectError } from "@connectrpc/connect";
 import { createOpenRouter, type OpenRouterProvider } from "@openrouter/ai-sdk-provider";
 
+import { orgSecret } from "../control-plane/client.ts";
+import { getModelRouterDefinition, type SecretNameClient } from "../model-routers/registry.ts";
 import { asBearer, getIntegrationClient, registerIntegrationClient } from "./clients.ts";
-import { DecisionsApiError, makeDecisionsClient, type DecisionsClient } from "./openrouter-decisions.ts";
+import {
+  DecisionsApiError,
+  makeDecisionsClient,
+  type DecisionsClient,
+} from "./openrouter-decisions.ts";
+import type { RunOpDeps } from "./run-op.ts";
 
 interface OpenRouterClients {
   sdk: OpenRouterProvider;
   decisions: DecisionsClient;
 }
 
+interface OpenRouterDeps extends RunOpDeps {
+  secrets?: SecretNameClient;
+}
+
 registerIntegrationClient("openrouter", (cred, host): OpenRouterClients => {
   const apiKey = asBearer(cred);
-  return { sdk: createOpenRouter({ apiKey, baseURL: `https://${host}/api/v1` }), decisions: makeDecisionsClient({ apiKey, host }) };
+  if (!apiKey.trim()) throw new Error("The OpenRouter key is empty.");
+  return {
+    sdk: createOpenRouter({ apiKey, baseURL: `https://${host}/api/v1` }),
+    decisions: makeDecisionsClient({ apiKey, host }),
+  };
 });
 
-/** A ready OpenRouter AI-SDK provider, authenticated with the org key. */
-export async function getOpenRouterClient(): Promise<OpenRouterProvider> {
-  return (await getIntegrationClient<OpenRouterClients>("openrouter")).sdk;
+const LOOKUP_ERROR = "Could not get the OpenRouter client.";
+
+function getOpenRouterClients(
+  expectedConfigurationRevision?: string,
+  { secrets = orgSecret, ...deps }: OpenRouterDeps = {},
+): Promise<OpenRouterClients> {
+  const router = getModelRouterDefinition("openrouter");
+  if (!router) throw new Error(LOOKUP_ERROR);
+  return getIntegrationClient<OpenRouterClients>(router.catalog.provider, deps, {
+    expectedConfigurationRevision,
+    configurationRevision: router.catalog.configurationRevision,
+    metadataSource: secrets,
+    checkReadiness: () => router.checkReadiness(secrets),
+  });
+}
+
+export async function getOpenRouterClient(
+  expectedConfigurationRevision?: string,
+  deps?: OpenRouterDeps,
+): Promise<OpenRouterProvider> {
+  try {
+    return (await getOpenRouterClients(expectedConfigurationRevision, deps)).sdk;
+  } catch {
+    throw new Error(LOOKUP_ERROR);
+  }
 }
 
 /** Control-plane codes a credential lookup can recover from on a retry. */
@@ -36,17 +67,14 @@ const TRANSIENT_LOOKUP_CODES = new Set([
   Code.Internal,
 ]);
 
-/** A ready Decisions API client, authenticated with the org key. A
- * transient failure to resolve the key (the control plane briefly
- * unreachable) is a retryable DecisionsApiError, so the decide block's
- * retry applies; a missing or rejected key stays permanent. */
-export async function getOpenRouterDecisions(): Promise<DecisionsClient> {
+export async function getOpenRouterDecisions(
+  expectedConfigurationRevision?: string,
+  deps?: OpenRouterDeps,
+): Promise<DecisionsClient> {
   try {
-    return (await getIntegrationClient<OpenRouterClients>("openrouter")).decisions;
+    return (await getOpenRouterClients(expectedConfigurationRevision, deps)).decisions;
   } catch (error) {
-    if (error instanceof ConnectError && TRANSIENT_LOOKUP_CODES.has(error.code)) {
-      throw new DecisionsApiError(`resolve the OpenRouter key: ${error.rawMessage}`, null, true);
-    }
-    throw error;
+    const retryable = error instanceof ConnectError && TRANSIENT_LOOKUP_CODES.has(error.code);
+    throw new DecisionsApiError(LOOKUP_ERROR, null, retryable);
   }
 }
