@@ -233,7 +233,7 @@ export async function resolveSessionRoute(
   }
   log.info(
     { routerId, modelId, harness, principal: audience },
-    "model router launch accepted",
+    "model router authorization passed",
   );
   return { binding, route };
 }
