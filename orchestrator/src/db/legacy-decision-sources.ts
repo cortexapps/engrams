@@ -62,7 +62,11 @@ async function readState(automationId: string, tx: Database) {
 
 const snapshot = { isolationLevel: "repeatable read", accessMode: "read only" } as const;
 
-/** Resolve checkpoints between snapshots. The caller checks the state in its final transaction. */
+/**
+ * Pass the root database handle. A nested transaction uses a savepoint, inherits the
+ * outer isolation level, and holds the connection during checkpoint reads.
+ * The caller checks the state in its final transaction.
+ */
 export async function scanLegacyDecisions(
   automationId: string,
   db: Database,
@@ -115,7 +119,7 @@ export async function scanLegacyDecisions(
   };
 }
 
-/** Return migration candidates only. This scan does not grant access. */
+/** Return migration candidates only. If supplied, `db` must be the root database handle. */
 export async function readLegacyDecisionSources(
   automationId: string,
   db?: Database,

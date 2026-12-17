@@ -63,6 +63,7 @@ async function originalDecisions(
   }
 }
 
+/** Pass the root database handle so the scan releases its connection before checkpoint reads. */
 export function captureLegacyDecisions(
   automationId: string,
   db: Database,
@@ -71,6 +72,7 @@ export function captureLegacyDecisions(
   return originalDecisions(automationId, db, checkpoint, "capture");
 }
 
+/** Pass the root database handle so the scan releases its connection before checkpoint reads. */
 export function verifyLegacyDecisions(
   automationId: string,
   db: Database,
