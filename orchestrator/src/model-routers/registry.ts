@@ -23,6 +23,12 @@ export interface RouterDiscovery {
   generateText?(): InventoryTarget[];
 }
 
+interface SessionAdapter {
+  basePath: string;
+  apiOperation: string;
+  adapterVersion: string;
+}
+
 export interface ModelRouterDefinition {
   id: string;
   label: string;
@@ -32,7 +38,7 @@ export interface ModelRouterDefinition {
   setupUrl?: string;
   modelUrl?(modelId: string): string;
   checkReadiness(client: SecretNameClient): Promise<RouterConnection | null>;
-  protocols: Readonly<Partial<Record<RouterProtocol, { basePath: string }>>>;
+  protocols: Readonly<Partial<Record<RouterProtocol, SessionAdapter>>>;
   defaultModel: string;
   compileSession?(input: import("./session.ts").SessionRouteInput): import("./session.ts").CompiledSessionRoute;
   catalog: {
@@ -67,8 +73,8 @@ const OPENROUTER: ModelRouterDefinition = {
     };
   },
   protocols: {
-    anthropic_messages: { basePath: "/api" },
-    openai_responses: { basePath: "/api/v1" },
+    anthropic_messages: { basePath: "/api", apiOperation: "messages", adapterVersion: "1" },
+    openai_responses: { basePath: "/api/v1", apiOperation: "responses", adapterVersion: "1" },
   },
   defaultModel: "deepseek/deepseek-v4-pro-0813",
   compileSession({ routerId, modelId, host, protocol, basePath, credentialSecret, model }) {
@@ -130,14 +136,15 @@ export function routerKeyName(router: ModelRouterDefinition): string | undefined
 export function selectRouterProtocol(
   router: ModelRouterDefinition,
   harnessProtocols: readonly string[],
-): { protocol: RouterProtocol; basePath: string; credentialSecret: string } | null {
+): (SessionAdapter & { protocol: RouterProtocol; credentialSecret: string }) | null {
   const credentialSecret = routerKeyName(router);
   if (!router.operations.includes("session") || !credentialSecret) return null;
   for (const protocol of ROUTER_PROTOCOLS) {
     const adapter = router.protocols[protocol];
-    if (adapter && harnessProtocols.includes(protocol)) {
-      return { protocol, basePath: adapter.basePath, credentialSecret };
-    }
+    if (!adapter || !harnessProtocols.includes(protocol)) continue;
+    const { basePath, apiOperation, adapterVersion } = adapter;
+    if (![basePath, apiOperation, adapterVersion].every(isSessionIdentifier)) return null;
+    return { protocol, basePath, apiOperation, adapterVersion, credentialSecret };
   }
   return null;
 }

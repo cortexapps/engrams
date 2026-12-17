@@ -69,10 +69,11 @@ describe("OpenRouter readiness", () => {
   const lookupError = new Error("Secret metadata unavailable");
 
   test("selects only a supported broker adapter in stable order", () => {
-    const single = { ...router, protocols: { anthropic_messages: { basePath: "/api" } } };
+    const single = { ...router, protocols: { anthropic_messages: router.protocols.anthropic_messages } };
     expect(selectRouterProtocol(single, ["openai_responses"])).toBeNull();
     expect(selectRouterProtocol(single, ["anthropic_messages"])).toEqual({
       protocol: "anthropic_messages", basePath: "/api", credentialSecret: "openrouter.api_key",
+      apiOperation: "messages", adapterVersion: "1",
     });
     expect(selectRouterProtocol(router, ["openai_responses", "anthropic_messages"])?.protocol)
       .toBe("anthropic_messages");
@@ -84,7 +85,19 @@ describe("OpenRouter readiness", () => {
     const definition = { ...router, compileSession: undefined };
     expect(selectRouterProtocol(definition, ["openai_responses"])).toEqual({
       protocol: "openai_responses", basePath: "/api/v1", credentialSecret: "openrouter.api_key",
+      apiOperation: "responses", adapterVersion: "1",
     });
+  });
+
+  test.each(["", " ", " padded", "padded "])("rejects invalid adapter identifiers (%#)", (invalid) => {
+    for (const field of ["apiOperation", "adapterVersion", "basePath"]) {
+      const protocols = {
+        ...router.protocols,
+        anthropic_messages: { ...router.protocols.anthropic_messages!, [field]: invalid },
+      };
+      expect(selectRouterProtocol({ ...router, protocols }, ["anthropic_messages", "openai_responses"]))
+        .toBeNull();
+    }
   });
 
   test.each(invalidKeyNames)("rejects blank or padded broker key names (%#)", (credentialSecret) => {
@@ -368,7 +381,10 @@ describe("ModelRouterService policy audiences", () => {
   });
 
   test("lists only installed adapters in broker order", async () => {
-    const protocols = { openai_responses: { basePath: "/api/v1" }, anthropic_messages: { basePath: "/api" } };
+    const protocols = {
+      openai_responses: base.protocols.openai_responses,
+      anthropic_messages: base.protocols.anthropic_messages,
+    };
     const routers = await listAsAdmin([
       { ...base, protocols: { ...protocols, anthropic_messages: undefined } },
       { ...base, id: "fixture", protocols },

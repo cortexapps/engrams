@@ -78,6 +78,38 @@ export function integrationSnapshotHash(snapshot: IntegrationSnapshot): string {
   });
 }
 
+/** A read-only view of the connections saved at launch. */
+export function snapshotConnectionStore(
+  policy: Pick<IntegrationSnapshot, "integrationConnections">,
+): IntegrationConnectionStore {
+  const rows: IntegrationConnectionRow[] = policy.integrationConnections.map((connection) => ({
+    ...connection,
+    genericOidcIssuer: connection.genericOidcIssuer ?? false,
+    isDefault: false,
+    enabled: true,
+    testedAt: null,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  }));
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const unsupported = async (): Promise<never> => {
+    throw new Error("launch snapshot connection store is read-only");
+  };
+  return {
+    list: async () => rows,
+    get: async (id) => byId.get(id) ?? null,
+    getMany: async (ids) => ids.flatMap((id) => byId.get(id) ?? []),
+    getDefault: async (provider) => rows.find((row) => row.provider === provider) ?? null,
+    create: unsupported,
+    update: unsupported,
+    delete: unsupported,
+    markTested: unsupported,
+    setEnabled: unsupported,
+    setConfig: unsupported,
+    ensureDefault: unsupported,
+  };
+}
+
 /**
  * Wrap a connection store with a per-request memo so one create resolves each
  * connection id (and each provider default) at most once. Hand the SAME

@@ -1,6 +1,6 @@
 /** Compile task sessions and persist their authorization snapshots before boot. */
 
-import { restoreIntegrations } from "../integrations/snapshot.ts";
+import { restoreIntegrations, restoreWorkerIntegrations } from "../integrations/snapshot.ts";
 import { planIntegrations, type IntegrationOptions } from "../integrations/launch.ts";
 import type { ExecutionIdentity } from "../auth/execution.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
@@ -10,6 +10,14 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { errorMessage, log as rootLog } from "../log.ts";
 import type { ProfileRow, ProfileStore } from "../db/profiles.ts";
 import { makeUserIdentityStore, type UserIdentityStore } from "../db/users.ts";
+import {
+  checkWorkerSecrets,
+  workerEffort,
+  workerFields,
+  workerSession,
+  type ChildOverrides,
+  type Worker,
+} from "./worker-session.ts";
 import { isServiceAccountEmail } from "./api-key.ts";
 import {
   makeSessionAppStore,
@@ -43,6 +51,7 @@ import {
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
+import type { SessionRouteBinding } from "../db/session-routes.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 import type { SecretNameClient } from "../model-routers/registry.ts";
 import {
@@ -50,6 +59,7 @@ import {
   isRouterEnv,
   normalizeSessionSelection,
   resolveSessionRoute,
+  savedRouteUnavailable,
   type SessionRouteDeps,
 } from "../model-routers/session.ts";
 
@@ -212,6 +222,8 @@ export interface SessionCompileOpts extends IntegrationOptions {
    *  direct human interaction tool (ADR 0113). */
   excludeHumanInteractionTools?: boolean;
   snapshot?: schema.TaskLaunchPolicy;
+  /** The saved selection for an inherited launch. */
+  expectedRoute?: SessionRouteBinding;
 }
 
 /** The deployment's fallback harness when neither the session nor the profile
@@ -252,12 +264,23 @@ export async function compileSessionCreateInput(
   deps: SessionCompileDeps,
   opts: SessionCompileOpts = {},
 ): Promise<SessionCreateInput> {
-  // The catalogs are independent. Read both at once to reduce launch latency.
-  const [catalog, { harnesses }] = await Promise.all([
-    deps.images.listEnabledImages({}),
-    deps.harnessCatalog.listHarnesses({}),
-  ]);
-  // Resolve image_id → current image_uri (defense in depth behind DisableImage).
+  return (await compileSession({ profile, opts }, deps)).input;
+}
+
+/** Compile from the calling worker. The saved launch excludes the new login grant. */
+export async function compileWorkerChild(
+  worker: Worker,
+  deps: SessionCompileDeps,
+  overrides: ChildOverrides,
+) {
+  const source = workerSession(worker, deps.oauthSubject, overrides);
+  const { input, route } = await compileSession(source, deps);
+  const launch = structuredClone({ ...worker.launch, effort: input.effort ?? null });
+  return { input, route, launch };
+}
+
+async function enabledImageUri(profile: ProfileRow, deps: SessionCompileDeps) {
+  const catalog = await deps.images.listEnabledImages({});
   const image = catalog.images.find((i) => i.id === profile.imageId);
   if (!image) {
     throw new ConnectError(
@@ -265,35 +288,58 @@ export async function compileSessionCreateInput(
       Code.FailedPrecondition,
     );
   }
+  return image.imageUri;
+}
 
+type SessionSource =
+  | { profile: ProfileRow; opts: SessionCompileOpts; worker?: never }
+  | ReturnType<typeof workerSession>;
+
+async function compileSession(
+  source: SessionSource,
+  deps: SessionCompileDeps,
+): Promise<{ input: SessionCreateInput; route: SessionRouteBinding }> {
+  const { profile, worker } = source;
+  const opts: SessionCompileOpts = source.opts;
+  // The legacy policy already specifies the broker and host.
+  if (opts.expectedRoute !== undefined && opts.snapshot !== undefined)
+    throw savedRouteUnavailable();
+
+  const [imageUri, { harnesses }] = await Promise.all([
+    worker ? worker.launch.imageUri : enabledImageUri(source.profile, deps),
+    deps.harnessCatalog.listHarnesses({}),
+  ]);
   const selectedHarness = opts.harness ?? profile.harness ?? DEFAULT_HARNESS;
   const descriptor = harnesses.find((h) => h.name === selectedHarness)?.descriptor;
   if (!descriptor) {
-    throw new ConnectError(`harness \`${selectedHarness}\` is not in the catalog`, Code.FailedPrecondition);
+    throw new ConnectError(
+      `harness \`${selectedHarness}\` is not in the catalog`,
+      Code.FailedPrecondition,
+    );
   }
   const isHuman = !opts.programmatic;
-  const { routerId, modelId: selectedModel } = normalizeSessionSelection(profile, opts);
-  const router = routerId
-    ? await resolveSessionRoute({
-        routerId,
-        modelId: selectedModel,
-        harness: selectedHarness,
-        protocols: descriptor.routerProtocols ?? [],
-        human: isHuman,
-      }, deps)
-    : null;
-  const modelId =
-    router?.modelId ??
-    selectedModel ??
-    descriptor.models.find((m) => m.default)?.id ??
-    descriptor.models[0]?.id;
+  const selection = normalizeSessionSelection(profile, opts);
+  const { binding, route: router } = await resolveSessionRoute(
+    {
+      ...selection,
+      harness: selectedHarness,
+      protocols: descriptor.routerProtocols ?? [],
+      human: isHuman,
+      nativeModels: descriptor.models,
+      expectedRoute: opts.expectedRoute,
+    },
+    deps,
+  );
+  const { modelId } = binding;
   const modelOption = router ? undefined : descriptor.models.find((m) => m.id === modelId);
-  if (!router && modelId && !modelOption) {
-    throw new ConnectError(`model \`${modelId}\` is not valid for harness \`${selectedHarness}\``, Code.InvalidArgument);
-  }
-  const effortId = router && !router.supportsEffort
-    ? undefined
-    : opts.effort ?? profile.effort ?? descriptor.effort.find((e) => e.default)?.id ?? descriptor.effort[0]?.id;
+  const effortId = worker
+    ? workerEffort(profile.effort, opts.effort, descriptor.effort, router?.supportsEffort ?? true)
+    : router && !router.supportsEffort
+      ? undefined
+      : (opts.effort ??
+        profile.effort ??
+        descriptor.effort.find((e) => e.default)?.id ??
+        descriptor.effort[0]?.id);
   const effortOption = descriptor.effort.find((e) => e.id === effortId);
 
   // ADR 0107: a create-time session mode must be one the harness declares.
@@ -313,9 +359,19 @@ export async function compileSessionCreateInput(
   const userEnv = descriptor.auth?.userEnv;
   const userOauth = descriptor.auth?.userOauth;
   const orgEnv = descriptor.auth?.orgEnv;
+  const nativeHuman = isHuman && !router;
+  // A native model can set org_env to an empty string to disable the credential.
+  const orgLogin =
+    !isHuman && !router && orgEnv && !Object.hasOwn(modelOption?.env ?? {}, orgEnv)
+      ? orgEnv
+      : undefined;
+  if (worker) checkWorkerSecrets(worker, descriptor.auth, nativeHuman ? userEnv : orgLogin);
+  const projection = worker
+    ? { integrations: await restoreWorkerIntegrations(worker, deps) }
+    : { profile: source.profile };
   let humanUserToken: string | undefined;
   let oauthCredential: SessionCreateInput["oauthCredential"];
-  if (isHuman && !router) {
+  if (nativeHuman) {
     if (userEnv) {
       checkCredentialDestination(userEnv);
       const userToken = await deps.resolveUserToken(userEnv);
@@ -343,17 +399,22 @@ export async function compileSessionCreateInput(
           Code.FailedPrecondition,
         );
       }
-      oauthCredential = { subject: deps.oauthSubject, provider: userOauth.provider };
+      const { kind, id } = deps.oauthSubject;
+      oauthCredential = { subject: { kind, id }, provider: userOauth.provider };
     }
     // The profile toggle additionally carries the user's OTHER saved tokens
     // (credentials for other harnesses / tools) into the sandbox.
     if (profile.includeUserTokens) {
-      for (const [k, v] of Object.entries(await deps.resolveAllUserTokens())) harness[k] = v;
+      for (const [name, token] of Object.entries(await deps.resolveAllUserTokens())) {
+        if (!worker || !workerFields.has(name)) harness[name] = token;
+      }
     }
   }
-  const integrations = opts.snapshot
-    ? await restoreIntegrations(opts.snapshot, deps)
-    : await planIntegrations(profile, deps, opts);
+  const integrations =
+    projection.integrations ??
+    (opts.snapshot
+      ? await restoreIntegrations(opts.snapshot, deps)
+      : await planIntegrations(projection.profile, deps, opts));
   const { integrationEnv, policy, capabilities, surfacedCapabilities, droppedIntegrations } =
     integrations;
   Object.assign(harness, integrationEnv);
@@ -370,12 +431,9 @@ export async function compileSessionCreateInput(
           baseToolRegistry.complete(sessionId, toolCallId, result),
       }
     : baseToolRegistry;
-  const toolManifest = compileToolManifest(
-    manifestRegistry,
-    surfacedCapabilities,
-    opts.taskType,
-  );
-  if (toolManifest.length > 0) harness.ENGRAM_TOOLS = JSON.stringify(toolManifest);
+  const toolManifest = compileToolManifest(manifestRegistry, surfacedCapabilities, opts.taskType);
+  const tools = toolManifest.length > 0 ? JSON.stringify(toolManifest) : undefined;
+  if (!worker && tools) harness.ENGRAM_TOOLS = tools;
   for (const [k, v] of Object.entries(profile.envVars)) harness[k] = v;
   // Native credential names are principal-authoritative, so erase anything
   // carried by user tokens, CLI dummy env, or profile env before descriptor
@@ -389,9 +447,11 @@ export async function compileSessionCreateInput(
   // carried separately in the integration policy.
   for (const [k, v] of Object.entries(modelOption?.env ?? {})) harness[k] = v;
   for (const [k, v] of Object.entries(effortOption?.env ?? {})) harness[k] = v;
-  // ADR 0031 §7: git commit attribution — the initiating human authors the
-  // in-session commits (the guest turns these into /etc/gitconfig's [user]
-  // block). Orchestrator-authoritative, so it beats profile env_vars.
+  // Only a human owner can supply a worker child's git attribution.
+  if (worker) {
+    delete harness.ENGRAM_USER_NAME;
+    delete harness.ENGRAM_USER_EMAIL;
+  }
   if (opts.owner) {
     harness.ENGRAM_USER_NAME = opts.owner.name;
     harness.ENGRAM_USER_EMAIL = opts.owner.email;
@@ -411,7 +471,12 @@ export async function compileSessionCreateInput(
   else delete harness.ENGRAM_BROWSER_VIEW_ENABLED;
 
   // Only the principal can supply the native user credential.
-  if (isHuman && !router && userEnv && humanUserToken !== undefined) harness[userEnv] = humanUserToken;
+  if (userEnv && humanUserToken !== undefined) harness[userEnv] = humanUserToken;
+  // A saved environment cannot publish hidden tools or restore human interaction.
+  if (worker) {
+    if (tools) harness.ENGRAM_TOOLS = tools;
+    else delete harness.ENGRAM_TOOLS;
+  }
   delete harness.ENGRAM_MCP_SERVERS;
   if (integrations.mcpServersJson) harness.ENGRAM_MCP_SERVERS = integrations.mcpServersJson;
   applySessionRoute(harness, router);
@@ -423,12 +488,11 @@ export async function compileSessionCreateInput(
     for (const secret of policy.secrets) checkCredentialDestination(secret.env_var);
     if (router) {
       policy.secrets.push(router.grant);
-    } else if (!isHuman && orgEnv && !Object.hasOwn(modelOption?.env ?? {}, orgEnv)) {
-      // A native model can set org_env to an empty string to disable the credential.
-      checkCredentialDestination(orgEnv);
+    } else if (orgLogin) {
+      checkCredentialDestination(orgLogin);
       policy.secrets.push({
-        secret_ref: orgEnv,
-        env_var: orgEnv,
+        secret_ref: orgLogin,
+        env_var: orgLogin,
         mode: "literal",
         allow_hosts: [],
         allow_host_patterns: [],
@@ -445,8 +509,8 @@ export async function compileSessionCreateInput(
     integrationPolicyJson = policyHasContent(policy) ? JSON.stringify(policy) : undefined;
   }
 
-  return {
-    imageUri: image.imageUri,
+  const input: SessionCreateInput = {
+    imageUri,
     mode: "agent",
     harness: selectedHarness,
     ...(router ? { modelRouter: router.routerId } : {}),
@@ -462,8 +526,11 @@ export async function compileSessionCreateInput(
     ...(surfacedCapabilities.length !== capabilities.length ? { surfacedCapabilities } : {}),
     integrationGrants: integrations.integrationGrants,
     integrationConnections: integrations.integrationConnections,
-    ...(integrations.integrationGrants.length ? { integrationEnv: withoutRouterEnv(integrationEnv) } : {}),
+    ...(integrations.integrationGrants.length
+      ? { integrationEnv: withoutRouterEnv(integrationEnv) }
+      : {}),
   };
+  return { input, route: binding };
 }
 
 // ---------------------------------------------------------------------------
