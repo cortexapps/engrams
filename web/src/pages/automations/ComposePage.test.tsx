@@ -1,10 +1,24 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { create, fromBinary, toBinary, type MessageInitShape } from "@bufbuild/protobuf";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { TaskComposerState } from "@/components/composer/TaskComposer";
+import type { TaskComposerProps, TaskComposerState } from "@/components/composer/TaskComposer";
+
+import {
+  DraftAutomationRequestSchema,
+  type DraftAutomationResponseSchema,
+} from "@/gen/engram/app/v1/automation_pb";
+
+let harnessOverride: TaskComposerState["harnessOverride"];
 
 const navigate = vi.hoisted(() => vi.fn());
-const mutateAsync = vi.hoisted(() => vi.fn());
+const mutateAsync = vi.hoisted(() =>
+  vi.fn<
+    (
+      request: MessageInitShape<typeof DraftAutomationRequestSchema>,
+    ) => Promise<MessageInitShape<typeof DraftAutomationResponseSchema>>
+  >(),
+);
 const duplicate = vi.hoisted(() => vi.fn());
 const editorState = vi.hoisted(() => ({ automation: undefined as unknown }));
 const builtinState = vi.hoisted(() => ({ automation: undefined as unknown }));
@@ -52,13 +66,7 @@ vi.mock("@/components/composer/TaskComposer", () => ({
     disabled,
     pending,
     submitLabel,
-  }: {
-    onSubmit: (state: TaskComposerState) => void;
-    initialPrompt?: string;
-    disabled?: boolean;
-    pending: boolean;
-    submitLabel: string;
-  }) => (
+  }: TaskComposerProps) => (
     <button
       type="button"
       data-testid="composer-stub"
@@ -70,13 +78,7 @@ vi.mock("@/components/composer/TaskComposer", () => ({
         onSubmit({
           prompt: initialPrompt ?? "When a PR opens, run the tests",
           profileId: "prof-1",
-          harnessOverride: {
-            harness: null,
-            model: null,
-            modelRouter: null,
-            effort: null,
-            mode: "plan",
-          } as never,
+          harnessOverride,
           valid: true,
         })
       }
@@ -90,6 +92,7 @@ import { ComposePage } from "./ComposePage";
 
 describe("ComposePage", () => {
   beforeEach(() => {
+    harnessOverride = { harness: null, model: null, effort: null, mode: "plan" };
     navigate.mockReset();
     mutateAsync.mockReset();
     duplicate.mockReset();
@@ -97,6 +100,37 @@ describe("ComposePage", () => {
     builtinState.automation = undefined;
     mutateAsync.mockResolvedValue({ automationId: "auto-9", sessionId: "sess-9", created: true });
     duplicate.mockResolvedValue({ automation: { id: "copy-1" } });
+  });
+
+  it.each([
+    { choice: "missing route", route: undefined, model: null },
+    { choice: "Profile", route: null, model: null },
+    { choice: "Direct", route: "", model: null },
+    { choice: "Direct with a model", route: "", model: "opus" },
+    { choice: "a routed model", route: "openrouter", model: "a/Mixed:2" },
+  ])("preserves $choice in the draft request", async ({ route, model }) => {
+    if (route !== undefined) harnessOverride.modelRouter = route;
+    harnessOverride.model = model;
+    render(<ComposePage />);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("composer-stub"));
+    });
+
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    const [[request]] = mutateAsync.mock.calls;
+    expect(Object.hasOwn(request, "modelRouter")).toBe(route != null);
+    expect(request).toStrictEqual({
+      prompt: "When a PR opens, run the tests",
+      profileId: "prof-1",
+      harnessMode: "plan",
+      idempotencyKey: expect.stringMatching(/.+/),
+      ...(route != null ? { modelRouter: route } : {}),
+      ...(model != null ? { model } : {}),
+    });
+    const schema = DraftAutomationRequestSchema;
+    const decoded = fromBinary(schema, toBinary(schema, create(schema, request)));
+    expect(decoded.modelRouter).toBe(route ?? undefined);
+    expect(decoded.model).toBe(model ?? undefined);
   });
 
   it("locks the composer while the draft starts and opens the Builder once the row exists", async () => {

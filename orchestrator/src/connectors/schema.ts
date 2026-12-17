@@ -765,8 +765,9 @@ export function policyHasContent(p: IntegrationPolicyJson): boolean {
     p.network.allow_hosts.length > 0 ||
     p.network.allow_host_patterns.length > 0 ||
     p.network.default === "allow" ||
-    p.guest_services.length > 0 ||
-    p.tunnels.length > 0
+    // A restored policy can omit both lists.
+    !!p.guest_services?.length ||
+    !!p.tunnels?.length
   );
 }
 

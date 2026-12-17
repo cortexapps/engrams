@@ -80,6 +80,13 @@ describe("OpenRouter readiness", () => {
     expect(selectRouterProtocol({ ...single, credentialSecret: undefined }, ["anthropic_messages"])).toBeNull();
   });
 
+  test("protocol selection is independent of session compilation", () => {
+    const definition = { ...router, compileSession: undefined };
+    expect(selectRouterProtocol(definition, ["openai_responses"])).toEqual({
+      protocol: "openai_responses", basePath: "/api/v1", credentialSecret: "openrouter.api_key",
+    });
+  });
+
   test.each(invalidKeyNames)("rejects blank or padded broker key names (%#)", (credentialSecret) => {
     expect(selectRouterProtocol({ ...router, credentialSecret }, ["anthropic_messages"])).toBeNull();
   });
