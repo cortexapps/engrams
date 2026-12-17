@@ -179,7 +179,9 @@ The CLI has two channels. **stable** is the release above. **nightly** is
 `.github/workflows/nightly.yml`: each night with a new commit on main it builds the CLI
 (`build-cli.yml`, the build that `bake-images.yml` also uses) and publishes the prerelease
 `v<next>-rc.<n>` — `<next>` is the next stable version, `<n>` counts up — with the three
-binaries and `SHA256SUMS`. It publishes prerelease tags only; a tag with no `-rc.` suffix
+binaries, both Helm packages, `images.tsv`, and `SHA256SUMS`. The packaged
+charts pin each image to the build SHA and manifest digest from the release planner. Nightly
+does not write GHCR tags. It publishes prerelease tags only; a tag with no `-rc.` suffix
 comes from the Release workflow and nothing else. Both workflows end by writing the Homebrew
 formula (`scripts/homebrew-tap.sh`: `engrams` stable, `engrams-nightly`) to the tap
 repository with the `HOMEBREW_TAP_TOKEN` secret. The installer at `site/public/install.sh`

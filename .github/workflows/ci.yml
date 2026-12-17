@@ -211,6 +211,9 @@ jobs:
         run: |
           helm version
           terraform version
+          yq --version
+      - name: Test nightly chart packaging
+        run: bash deploy/helm/test-nightly.sh
       # The charts fail-fast on required deployment values by design
       # (bucket, KMS resource, CA secret paths), so bare defaults never
       # render. Each chart ships `ci/render-values.yaml` — the minimum

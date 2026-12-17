@@ -17,12 +17,12 @@ For each artifact this script:
      failed, or was cancelled. The release stops: a version tag on a stale
      build is worse than no release.
 
-The output is one `<artifact>\t<sha>` line per artifact, which release.yml
-reads to do the promotion.
+Stable releases promote the selected builds. Nightly charts pin the six
+image builds directly and use a separate CLI build.
 
 Usage (CI):   release-plan.py --repo cortexapps/engrams --sha "$SHA" --out plan.tsv
 Usage (test): release-plan.py --repo o/r --sha HEAD --tags-json tags.json --out plan.tsv
-              where tags.json is {"<artifact>": ["<sha>", ...], ...}
+              where tags.json maps artifacts to SHA-to-digest maps or stable SHA lists.
 """
 
 import argparse
@@ -51,15 +51,20 @@ def git(*args):
     return subprocess.check_output(["git", *args]).decode().strip()
 
 
-def published_shas(repo, artifact):
-    """Every full-SHA tag of one GHCR package."""
+def published_builds(repo, artifact):
+    """Map each build tag to its GHCR manifest digest."""
     owner, name = repo.split("/", 1)
     out = subprocess.check_output([
         "gh", "api", "--paginate",
         f"/orgs/{owner}/packages/container/{name}%2F{artifact}/versions?per_page=100",
-        "--jq", ".[] | .metadata.container.tags[]?",
+        "--jq", ".[] | .name as $digest | .metadata.container.tags[]? | select(length == 40) | [., $digest] | @tsv",
     ]).decode()
-    return {t for t in out.split() if SHA_RE.match(t)}
+    builds = {}
+    for line in out.splitlines():
+        tag, digest = line.split("\t")
+        if SHA_RE.fullmatch(tag) and builds.setdefault(tag, digest) != digest:
+            raise ValueError(f"{artifact}: conflicting manifests for {tag}")
+    return builds
 
 
 def nearest_build(history, shas):
@@ -84,18 +89,20 @@ def main():
     ap.add_argument("--sha", required=True, help="the commit to release")
     ap.add_argument("--out", required=True, help="where to write the plan")
     ap.add_argument("--tags-json", help="read SHA tags from a file, not GHCR (testing)")
+    ap.add_argument("--images-only", action="store_true", help="omit the separately built nightly CLI")
     args = ap.parse_args()
+    artifacts = [a for a in ARTIFACTS if not args.images_only or a != "cli-tools"]
 
     release = git("rev-parse", f"{args.sha}^{{commit}}")
     history = git("rev-list", "--first-parent", release).split("\n")
 
     if args.tags_json:
-        tags = {k: set(v) for k, v in json.loads(Path(args.tags_json).read_text()).items()}
+        tags = json.loads(Path(args.tags_json).read_text())
     else:
-        tags = {a: published_shas(args.repo, a) for a in ARTIFACTS}
+        tags = {a: published_builds(args.repo, a) for a in artifacts}
 
     plan, errors = {}, []
-    for artifact in ARTIFACTS:
+    for artifact in artifacts:
         build = nearest_build(history, tags.get(artifact, set()))
         if build is None:
             errors.append(f"{artifact}: no published build at or before {release[:12]}")
@@ -123,15 +130,25 @@ def main():
 
     if errors:
         for e in errors:
-            print(f"::error::{e}", file=sys.stderr)
+            print(e if args.images_only else f"::error::{e}", file=sys.stderr)
         print(
             "The registry is behind the release commit. Wait for the 'Bake container "
             "images' run of that commit to finish. If the run failed or was cancelled, "
             "start that workflow by hand on main, then start the release again.",
             file=sys.stderr)
-        return 1
+        return 75 if args.images_only else 1
 
-    Path(args.out).write_text("".join(f"{a}\t{plan[a]}\n" for a in ARTIFACTS))
+    rows = []
+    for artifact, sha in plan.items():
+        row = [artifact, sha]
+        if args.images_only:
+            builds = tags[artifact]
+            digest = builds[sha] if isinstance(builds, dict) else None
+            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                sys.exit(f"{artifact}: expected a manifest digest for {sha}")
+            row.append(digest)
+        rows.append("\t".join(row))
+    Path(args.out).write_text("\n".join(rows) + "\n")
     return 0
 
 

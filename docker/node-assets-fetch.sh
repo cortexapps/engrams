@@ -78,8 +78,7 @@ file "$OUT/vmlinux" | grep -q "ELF 64-bit" || { echo "kernel is not an ELF binar
 # them out of this image. ADR 0055: skills are profile-selected per session — the
 # coord resolves a session's selected_skills names against this stamp and
 # patch_drives each into a reserved dyn-* slot. Pull the published OCI artifacts
-# (the publish-bundles job) at :main so a node-assets bake always carries the
-# current fleet bundles. Needs `oras` + GHCR auth.
+# at the supplied build SHA. Use :main when the bundle job skipped this bake.
 BUNDLE_REPO="${ENGRAM_BUNDLE_REPO:-ghcr.io/cortexapps/engrams}"
 BUNDLE_TAG="${ENGRAM_BUNDLE_TAG:-main}"
 BUNDLES_OUT="$OUT/bundles"
