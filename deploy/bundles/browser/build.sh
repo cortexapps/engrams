@@ -243,18 +243,17 @@ build_tree() {
         find /usr/share/fonts -type f \
             \( -name "*.ttf" -o -name "*.otf" -o -name "*.ttc" -o -name "*.otc" \) \
             -exec cp -n {} /out/fonts/ \;
-        # The old copy ended in `|| true`, so a packaging move that emptied the
-        # source dir would have shipped a fontless bundle silently. Assert
-        # instead: liberation for metric compatibility, CJK and emoji because
-        # they are the coverage most likely to be dropped by a repackaging.
-        font_count="$(find /out/fonts -type f | wc -l)"
+        # Read the full list once. An early grep exit on a pipe can
+        # give the producer SIGPIPE and fail a successful check.
+        fonts=$(find /out/fonts -type f)
+        font_count=$(wc -l <<< "$fonts")
         [ "$font_count" -ge 100 ] \
             || { echo "FATAL: only $font_count fonts collected (expected >=100)" >&2; exit 1; }
-        ls /out/fonts | grep -qi liberation \
+        grep -qi liberation <<< "$fonts" \
             || { echo "FATAL: liberation faces missing from the bundle" >&2; exit 1; }
-        ls /out/fonts | grep -qi "NotoSansCJK" \
+        grep -qi "NotoSansCJK" <<< "$fonts" \
             || { echo "FATAL: Noto CJK missing — the browser would render tofu for CJK" >&2; exit 1; }
-        ls /out/fonts | grep -qi "NotoColorEmoji" \
+        grep -qi "NotoColorEmoji" <<< "$fonts" \
             || { echo "FATAL: Noto Color Emoji missing — the browser would render tofu for emoji" >&2; exit 1; }
         echo "fonts collected: $font_count faces"
         cat > /out/fonts.conf <<"FONTS"

@@ -70,11 +70,7 @@ impl HarnessSupervisor {
         crate::clock::sync_now();
         let argv0 = req.argv[0].clone();
 
-        // ADR 0021 P1.4: the harness binary is baked into the rootfs
-        // at /opt/engram/harness/ (per the [harness] block in the
-        // image manifest). No drive mount on the spawn path; just
-        // exec the argv the host computed from the
-        // manifest's resolved `exec` + `args`.
+        // The host selects the executable from a mounted bundle or the image.
         let mut cmd = Command::new(&argv0);
         cmd.args(&req.argv[1..]);
         // Base: the durable session env (image `[env]`, secrets, PATH,
@@ -195,8 +191,21 @@ impl HarnessSupervisor {
         // reaper does NOT collect it if it exits early; only the
         // supervisor's own `try_wait()` above may observe (and reap) it, and
         // the reaper must never race that.
-        let child = crate::reaper::spawn_tracked(&mut cmd)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("spawn {:?}: {e}", argv0)))?;
+        let child = crate::reaper::spawn_tracked(&mut cmd).map_err(|e| {
+            // Both chdir and exec can return ENOENT. Probe only on failure.
+            let detail = if e.kind() != std::io::ErrorKind::NotFound {
+                ""
+            } else if harness_cwd.is_some_and(|dir| !std::path::Path::new(dir).is_dir()) {
+                " (working directory unavailable)"
+            } else if std::path::Path::new(&argv0).is_absolute()
+                && !std::path::Path::new(&argv0).is_file()
+            {
+                " (executable unavailable)"
+            } else {
+                ""
+            };
+            std::io::Error::new(e.kind(), format!("spawn {argv0:?}{detail}: {e}"))
+        })?;
         let pid = child.id();
         tracing::info!(pid = ?pid, argv0 = %argv0, argc = req.argv.len(), "harness child running");
         guard.current_child = Some(child);
@@ -306,6 +315,31 @@ mod tests {
         let logged = std::fs::read_to_string(&log_path).unwrap();
         assert!(logged.contains("out-line"), "stdout missing: {logged:?}");
         assert!(logged.contains("err-line"), "stderr missing: {logged:?}");
+    }
+
+    #[tokio::test]
+    async fn spawn_distinguishes_missing_cwd_from_missing_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent").display().to_string();
+        for (executable, cwd, detail) in [
+            ("/bin/sh", missing.as_str(), "working directory unavailable"),
+            (missing.as_str(), "/", "executable unavailable"),
+        ] {
+            let err = HarnessSupervisor::default()
+                .spawn(SpawnHarnessRequest {
+                    argv: vec![executable.into()],
+                    env: HashMap::from([(
+                        engram_harness_proto::HARNESS_CWD_ENV.into(),
+                        cwd.into(),
+                    )]),
+                    session_env: HashMap::new(),
+                    host_ca_pem: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert!(err.to_string().contains(detail), "{err}");
+        }
     }
 
     #[tokio::test]
