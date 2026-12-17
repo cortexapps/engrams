@@ -51,6 +51,7 @@ import {
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
+import { decodeWorkerLaunch, encodeWorkerSession } from "../integrations/worker-launch.ts";
 import type { SessionRouteBinding } from "../db/session-routes.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 import type { SecretNameClient } from "../model-routers/registry.ts";
@@ -267,6 +268,88 @@ export async function compileSessionCreateInput(
   return (await compileSession({ profile, opts }, deps)).input;
 }
 
+/** Prepare a fresh worker from the profile after the caller applies its limits. */
+export async function prepareProfileWorker(
+  profile: ProfileRow,
+  deps: SessionCompileDeps,
+  opts: Omit<SessionCompileOpts, "snapshot" | "expectedRoute">,
+  {
+    taskId,
+    sessionId,
+    role,
+    integrationPrincipalId,
+  }: CreatedTask & {
+    role: string;
+    integrationPrincipalId: string | null;
+  },
+) {
+  if ("snapshot" in opts || "expectedRoute" in opts) throw savedRouteUnavailable();
+  const audience = opts.programmatic ? "programmatic" : "human";
+  if (
+    audience === "human" &&
+    (deps.oauthSubject?.kind !== OauthSubjectKind.USER ||
+      deps.oauthSubject.id !== integrationPrincipalId)
+  ) {
+    throw new Error("The worker principal must match the user who starts the session.");
+  }
+
+  // The route and the integration plan must see the same connector definitions.
+  let definitions: ReturnType<CustomConnectorSource["list"]> | undefined;
+  const connectors = { list: () => (definitions ??= deps.connectors.list()) };
+  const { input, route, integrations, auth, activeLogin, imageUri, effort, selectedSkills } =
+    await compileSession({ profile, opts }, { ...deps, connectors });
+  if (!("mcpServers" in integrations)) throw savedRouteUnavailable();
+  const { capabilities, integrationGrants, integrationConnections } = integrations;
+  const snapshot = { profileId: profile.id, integrationGrants, integrationConnections };
+  const authority = {
+    ...snapshot,
+    taskId,
+    sessionId,
+    integrationPrincipalId,
+    integrationSnapshotHash: integrationSnapshotHash(snapshot),
+    capabilities,
+    route,
+  };
+  const session = encodeWorkerSession(
+    authority,
+    {
+      version: 1,
+      audience,
+      execution: integrations.execution,
+      profileNetwork: profile.network,
+      imageUri,
+      effort,
+      includeUserTokens: profile.includeUserTokens,
+      envVars: workerEnvironment(profile.envVars, auth),
+      skills: selectedSkills,
+      integrationEnv: workerEnvironment(integrations.integrationEnv, auth),
+      surfacedCapabilities: integrations.surfacedCapabilities,
+      mcpServers: integrations.mcpServers,
+      policy: integrations.policy,
+    },
+    role,
+  );
+  const worker = await decodeWorkerLaunch(authority, session.workerLaunch);
+  checkWorkerSecrets(worker, auth, activeLogin);
+  return {
+    input: { ...input, requestedSessionId: sessionId },
+    session,
+    launchPolicy: structuredClone(buildLaunchPolicy(profile, input)),
+  };
+}
+
+function workerEnvironment(env: Record<string, string>, auth: HarnessDescriptorView["auth"]) {
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        !workerFields.has(name) &&
+        !isRouterEnv(name) &&
+        name !== auth?.userEnv &&
+        name !== auth?.orgEnv,
+    ),
+  );
+}
+
 /** Compile from the calling worker. The saved launch excludes the new login grant. */
 export async function compileWorkerChild(
   worker: Worker,
@@ -274,8 +357,8 @@ export async function compileWorkerChild(
   overrides: ChildOverrides,
 ) {
   const source = workerSession(worker, deps.oauthSubject, overrides);
-  const { input, route } = await compileSession(source, deps);
-  const launch = structuredClone({ ...worker.launch, effort: input.effort ?? null });
+  const { input, route, effort } = await compileSession(source, deps);
+  const launch = structuredClone({ ...worker.launch, effort });
   return { input, route, launch };
 }
 
@@ -295,10 +378,7 @@ type SessionSource =
   | { profile: ProfileRow; opts: SessionCompileOpts; worker?: never }
   | ReturnType<typeof workerSession>;
 
-async function compileSession(
-  source: SessionSource,
-  deps: SessionCompileDeps,
-): Promise<{ input: SessionCreateInput; route: SessionRouteBinding }> {
+async function compileSession(source: SessionSource, deps: SessionCompileDeps) {
   const { profile, worker } = source;
   const opts: SessionCompileOpts = source.opts;
   // The legacy policy already specifies the broker and host.
@@ -365,7 +445,8 @@ async function compileSession(
     !isHuman && !router && orgEnv && !Object.hasOwn(modelOption?.env ?? {}, orgEnv)
       ? orgEnv
       : undefined;
-  if (worker) checkWorkerSecrets(worker, descriptor.auth, nativeHuman ? userEnv : orgLogin);
+  const activeLogin = nativeHuman ? userEnv : orgLogin;
+  if (worker) checkWorkerSecrets(worker, descriptor.auth, activeLogin);
   const projection = worker
     ? { integrations: await restoreWorkerIntegrations(worker, deps) }
     : { profile: source.profile };
@@ -415,8 +496,7 @@ async function compileSession(
     (opts.snapshot
       ? await restoreIntegrations(opts.snapshot, deps)
       : await planIntegrations(projection.profile, deps, opts));
-  const { integrationEnv, policy, capabilities, surfacedCapabilities, droppedIntegrations } =
-    integrations;
+  const { integrationEnv, capabilities, surfacedCapabilities, droppedIntegrations } = integrations;
   Object.assign(harness, integrationEnv);
   const baseToolRegistry = deps.toolRegistry ?? productionTools;
   const manifestRegistry: ToolRegistry = opts.excludeHumanInteractionTools
@@ -478,13 +558,24 @@ async function compileSession(
     else delete harness.ENGRAM_TOOLS;
   }
   delete harness.ENGRAM_MCP_SERVERS;
-  if (integrations.mcpServersJson) harness.ENGRAM_MCP_SERVERS = integrations.mcpServersJson;
+  if ("mcpServers" in integrations) {
+    if (integrations.mcpServers.length)
+      harness.ENGRAM_MCP_SERVERS = JSON.stringify(integrations.mcpServers);
+  } else if (integrations.mcpServersJson) {
+    harness.ENGRAM_MCP_SERVERS = integrations.mcpServersJson;
+  }
   applySessionRoute(harness, router);
   const harnessEnv = Object.keys(harness).length > 0 ? harness : undefined;
 
   // A saved policy can include the parent's broker. Even an empty string is authoritative.
   let integrationPolicyJson = opts.snapshot?.integrationPolicyJson;
   if (integrationPolicyJson == null) {
+    // Login and route egress apply only to the live policy.
+    const policy = {
+      ...integrations.policy,
+      network: { ...integrations.policy.network },
+      secrets: [...integrations.policy.secrets],
+    };
     for (const secret of policy.secrets) checkCredentialDestination(secret.env_var);
     if (router) {
       policy.secrets.push(router.grant);
@@ -530,7 +621,16 @@ async function compileSession(
       ? { integrationEnv: withoutRouterEnv(integrationEnv) }
       : {}),
   };
-  return { input, route: binding };
+  return {
+    input,
+    route: binding,
+    integrations,
+    auth: descriptor.auth,
+    activeLogin,
+    imageUri,
+    effort: effortId ?? null,
+    selectedSkills,
+  };
 }
 
 // ---------------------------------------------------------------------------

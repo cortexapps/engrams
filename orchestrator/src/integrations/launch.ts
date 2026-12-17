@@ -172,6 +172,7 @@ export async function assessIntegrations(
     ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
   });
   return {
+    execution: execution?.kind ?? ("unattended" as const),
     projection: { ...projection, bindings: accounts },
     plan,
     unavailable,
@@ -190,6 +191,7 @@ export async function planIntegrations(
   opts: IntegrationOptions,
 ) {
   const {
+    execution,
     projection,
     unavailable,
     registry,
@@ -212,10 +214,10 @@ export async function planIntegrations(
     capabilities,
     surfacedCapabilities,
     droppedIntegrations,
-    mcpServersJson: mcpPlan.servers.length ? JSON.stringify(mcpPlan.servers) : undefined,
+    execution,
+    mcpServers: mcpPlan.servers,
 
-    // The snapshot records the authority the session ACTUALLY holds — a
-    // dropped user-scoped integration leaves no grant behind.
+    // A dropped integration leaves no grant in the snapshot.
     integrationGrants: activeResolvedGrants.map(({ grant }) => grant),
     integrationConnections: [
       ...new Map(
