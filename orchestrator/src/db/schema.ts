@@ -1068,6 +1068,20 @@ export const consumerCursor = pgTable(
   (t) => [primaryKey({ columns: [t.sessionId, t.consumer] })],
 );
 
+/** Title choices follow source events independently of cursor progress. */
+export const titleEventRoute = pgTable(
+  "title_event_route",
+  {
+    sessionId: text("session_id").notNull(),
+    eventIdx: bigint("event_idx", { mode: "bigint" }).notNull(),
+    choice: jsonb("choice").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.sessionId, t.eventIdx] }),
+    check("title_event_route_index", sql`${t.eventIdx} >= 0`),
+    check("title_event_route_choice", sql`jsonb_typeof(${t.choice}) = 'object'`),
+  ],
+);
 
 // ---------------------------------------------------------------------------
 // DBOS orphan sweep (ADR 0104)
@@ -1638,6 +1652,22 @@ export const automationRun = pgTable(
     index("automation_run_automation_created_idx").on(t.automationId, t.createdAt),
     index("automation_run_lease_idx").on(t.leaseExpiresAt),
     index("automation_run_concurrency_idx").on(t.automationId, t.concurrencyKey, t.status),
+  ],
+);
+
+/** All attempts at a frame in one run share its decision route. */
+export const decisionStepRoute = pgTable(
+  "decision_step_route",
+  {
+    runId: text("run_id")
+      .notNull()
+      .references(() => automationRun.id, { onDelete: "cascade" }),
+    framePath: text("frame_path").notNull(),
+    choice: jsonb("choice").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.runId, t.framePath] }),
+    check("decision_step_route_choice", sql`jsonb_typeof(${t.choice}) = 'object'`),
   ],
 );
 
