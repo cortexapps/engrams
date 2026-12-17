@@ -26,7 +26,7 @@ export async function prepareWorkerChild(
       harness: route.harness,
       includeUserTokens: launch.includeUserTokens,
       envVars: launch.envVars,
-      network: structuredClone(launch.profileNetwork),
+      network: launch.profileNetwork,
       secrets: [],
       repos: [],
       apps: [],
@@ -34,5 +34,9 @@ export async function prepareWorkerChild(
     // The live request omits the integration environment when there are no grants.
     { ...input, integrationEnv: launch.integrationEnv },
   );
-  return { input: { ...input, requestedSessionId: sessionId }, session, launchPolicy };
+  return {
+    input: { ...input, requestedSessionId: sessionId },
+    session,
+    launchPolicy: structuredClone(launchPolicy),
+  };
 }

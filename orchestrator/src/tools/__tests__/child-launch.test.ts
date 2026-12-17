@@ -250,6 +250,16 @@ test.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)(
   },
 );
 
+test("changes to the live child input leave both saved records intact", async () => {
+  const { worker, deps } = await fixture("human");
+  const { input, session, launchPolicy } = await prepareWorkerChild(worker, deps, {}, ids());
+  const saved = structuredClone({ session, launchPolicy });
+  input.integrationGrants![0].resourceConstraints.push("changed");
+  input.integrationConnections![0].config.limited = false;
+  input.surfacedCapabilities!.pop();
+  expect({ session, launchPolicy }).toStrictEqual(saved);
+});
+
 test("only the live native input contains personal credentials", async () => {
   const { worker, deps } = await fixture("human");
   const { input, session, launchPolicy } = await prepareWorkerChild(worker, deps, { owner }, ids());
