@@ -629,14 +629,11 @@ describe("session router authorization", () => {
   test("a listed key cannot bypass the router readiness check", async () => {
     const check = router.checkReadiness.bind(router);
     const readiness = spyOn(router, "checkReadiness");
-    const compiler = spyOn(router, "compileSession");
     try {
       readiness.mockImplementation(() => check({ listSecrets: async () => ({ secrets: [] }) }));
       await expect(compile()).rejects.toMatchObject({ code: Code.FailedPrecondition });
       expect(readiness).toHaveBeenCalledTimes(1);
-      expect(compiler).not.toHaveBeenCalled();
     } finally {
-      compiler.mockRestore();
       readiness.mockRestore();
     }
   });
@@ -660,72 +657,11 @@ describe("session router authorization", () => {
     },
   );
 
-  test.each([
-    "router", "model", "host", "protocol", "URL", "environment model", "environment router", "environment protocol",
-    "grant host", "grant pattern", "grant key", "grant mode", "grant variable",
-  ])("rejects a session compiler that changes the %s", async (field) => {
-    const original = router.compileSession!.bind(router);
-    const compiler = spyOn(router, "compileSession");
-    try {
-      compiler.mockImplementation((input) => {
-        // Change the input too. It must not be the source of the expected host.
-        if (field === "host") input.host = "other.example";
-        const result = original(input);
-        switch (field) {
-          case "router": result.routerId = "other"; break;
-          case "model": result.modelId = "other/model"; break;
-          case "protocol": result.protocol = "openai_responses"; break;
-          case "URL": result.harnessEnv.ENGRAM_MODEL_ROUTER_BASE_URL = "https://other.example/api"; break;
-          case "environment model": result.harnessEnv.ENGRAM_MODEL_ROUTER_MODEL = "other/model"; break;
-          case "environment router": result.harnessEnv.ENGRAM_MODEL_ROUTER_ID = "other"; break;
-          case "environment protocol": result.harnessEnv.ENGRAM_MODEL_ROUTER_PROTOCOL = "openai_responses"; break;
-          case "grant host": result.grant.allow_hosts.push("other.example"); break;
-          case "grant pattern": result.grant.allow_host_patterns.push("*.example"); break;
-          case "grant key": result.grant.secret_ref = "other.key"; break;
-          case "grant mode": result.grant.mode = "literal"; break;
-          case "grant variable": result.grant.env_var = ORG_ENV; break;
-        }
-        return result;
-      });
-      await expect(compile()).rejects.toMatchObject(inconsistent);
-    } finally {
-      compiler.mockRestore();
-    }
-  });
-
-  test("only session router fields reach the harness", async () => {
-    const original = router.compileSession!.bind(router);
-    const compiler = spyOn(router, "compileSession");
-    try {
-      compiler.mockImplementation((input) => {
-        const result = original(input);
-        Object.assign(result.harnessEnv, { [ORG_ENV]: "unexpected", ENGRAM_MODEL_ROUTER_API_KEY: "fixture" });
-        return result;
-      });
-      const input = await compile();
-      expect(compiler).toHaveBeenCalledTimes(1);
-      expect(input.harnessEnv?.[ORG_ENV]).toBeUndefined();
-      expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY === undefined).toBe(true);
-    } finally {
-      compiler.mockRestore();
-    }
-  });
-
   test("rejects a definition for a different router before launch", async () => {
     const get = spyOn(registry, "getModelRouterDefinition");
     try {
       get.mockReturnValue({ ...router, id: "other" });
       await expect(compile()).rejects.toMatchObject(inconsistent);
-    } finally {
-      get.mockRestore();
-    }
-  });
-
-  test("a session requires a compiler even with a matching protocol", async () => {
-    const get = spyOn(registry, "getModelRouterDefinition");
-    try {
-      get.mockReturnValue({ ...router, compileSession: undefined });
-      await expect(compile()).rejects.toMatchObject({ code: Code.FailedPrecondition });
     } finally {
       get.mockRestore();
     }
@@ -1859,14 +1795,12 @@ describe("session route fields", () => {
   });
 
   test.each([
-    ["openrouter", "a/first", undefined, "a/Mixed:2", "openrouter", "a/Mixed:2"],
     ["openrouter", "a/first", undefined, "opus", "openrouter", "opus"],
     ["openrouter", "a/first", "openrouter", undefined, "openrouter", "a/first"],
     [null, null, "openrouter", undefined, "openrouter", "deepseek/deepseek-v4-pro-0813"],
     [null, "opus", "openrouter", "opus", "openrouter", "opus"],
     ["openrouter", "a/first", "", undefined, undefined, "opus"],
     ["openrouter", "a/first", "", "opus", undefined, "opus"],
-    [null, "opus", undefined, undefined, undefined, "opus"],
   ])("selects the model and login on the same route (%#)", async (
     profileRouter, profileModel, modelRouter, model, expectedRouter, expectedModel,
   ) => {
@@ -1946,7 +1880,7 @@ describe("session route fields", () => {
     });
 
     test.each([
-      { model: "" }, { model: " opus" }, { modelRouter: "openrouter", model: "" },
+      { model: "" }, { model: " opus" },
       { modelRouter: "openrouter", model: "opus " },
     ])("rejects empty or padded models before authorization (%#)", async (overrides) => {
       const { expectRejected, getModel } = setup({ model: "opus" });

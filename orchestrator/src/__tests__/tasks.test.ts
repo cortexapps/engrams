@@ -755,8 +755,6 @@ function listSessionRef(
     integrationConnections: null,
     integrationPrincipalId: null,
     integrationSnapshotHash: null,
-    sessionRoute: null,
-    workerLaunch: null,
     createdAt: new Date(createdAt),
   };
 }

@@ -34,13 +34,16 @@ export interface ModelRouterDefinition {
   checkReadiness(client: SecretNameClient): Promise<RouterConnection | null>;
   protocols: Readonly<Partial<Record<RouterProtocol, { basePath: string }>>>;
   defaultModel: string;
-  compileSession?(input: import("./session.ts").SessionRouteInput): import("./session.ts").CompiledSessionRoute;
   catalog: {
     provider: string;
     discover(get: (path: string) => Promise<IntegrationOpResult>): Promise<RouterDiscovery>;
     configurationRevision(host: string): string;
     refreshIntervalMs: number;
   };
+}
+
+export function supportsReasoning(parameters: readonly string[]): boolean {
+  return parameters.includes("reasoning") || parameters.includes("reasoning_effort");
 }
 
 const OPENROUTER: ModelRouterDefinition = {
@@ -58,8 +61,8 @@ const OPENROUTER: ModelRouterDefinition = {
     return {
       async isCurrent() {
         // The sealing key can stay the same when the saved value changes.
-        const current = await client.listSecrets({});
         if (!createdAt?.trim() || !updatedAt?.trim()) return false;
+        const current = await client.listSecrets({});
         return current.secrets.some((secret) =>
           secret.name === name && secret.createdAt === createdAt && secret.updatedAt === updatedAt
         );
@@ -71,34 +74,6 @@ const OPENROUTER: ModelRouterDefinition = {
     openai_responses: { basePath: "/api/v1" },
   },
   defaultModel: "deepseek/deepseek-v4-pro-0813",
-  compileSession({ routerId, modelId, host, protocol, basePath, credentialSecret, model }) {
-    const { supportedParameters } = model;
-    const { pricing } = model.upstream;
-    return {
-      routerId,
-      modelId,
-      host,
-      protocol,
-      supportsEffort:
-        supportedParameters.includes("reasoning") || supportedParameters.includes("reasoning_effort"),
-      harnessEnv: {
-        ENGRAM_MODEL_ROUTER_ID: routerId,
-        ENGRAM_MODEL_ROUTER_MODEL: modelId,
-        ENGRAM_MODEL_ROUTER_BASE_URL: `https://${host}${basePath}`,
-        ENGRAM_MODEL_ROUTER_PROTOCOL: protocol,
-        ...(pricing && typeof pricing === "object"
-          ? { ENGRAM_MODEL_ROUTER_PRICING: JSON.stringify(pricing) }
-          : {}),
-      },
-      grant: {
-        secret_ref: credentialSecret,
-        env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
-        mode: "broker",
-        allow_hosts: [host],
-        allow_host_patterns: [],
-      },
-    };
-  },
   catalog: {
     provider: "openrouter",
     discover: discoverOpenRouter,
@@ -106,6 +81,13 @@ const OPENROUTER: ModelRouterDefinition = {
     refreshIntervalMs: 6 * 60 * 60 * 1000,
   },
 };
+
+// Only OpenRouter has a decision client in the automation runtime.
+export const DECISION_ROUTER_ID = OPENROUTER.id;
+
+export function supportedOperations(router: ModelRouterDefinition): RouterOperation[] {
+  return router.operations.filter((op) => op !== "decide" || router.id === DECISION_ROUTER_ID);
+}
 
 const REGISTRY = new Map([[OPENROUTER.id, OPENROUTER]]);
 

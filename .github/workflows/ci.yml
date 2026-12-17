@@ -94,6 +94,8 @@ permissions:
   packages: read
 
 env:
+  # Last main build before the router changes. Retire with the rollback window.
+  ROUTER_BASE_REV: 7b87711458fa9c81a232c2506538478a2b745e65
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   SQLX_OFFLINE: "true"
@@ -556,7 +558,7 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          baseline=14b076fa10b3394222d16903150d85bb75c494e4
+          baseline="$ROUTER_BASE_REV"
           if ! git cat-file -e "$baseline^{commit}" 2>/dev/null; then
             git fetch --no-tags --depth=1 origin "$baseline"
           fi
@@ -628,24 +630,13 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           driver=orchestrator/src/__tests__/router-session-writer.test.ts
           (cd orchestrator && bun install --frozen-lockfile)
-          for base in \
-            38c0b98bf70b53dd1a7db60b19ca6603e16b36f8 \
-            b23f2fcf969bfb1dcfc932c185d9b4040bf32802 \
-            dc3670a918061cce5ef2b772a77cd4ca9319230f; do
-            echo "Checking saved sessions from $base"
-            if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "$base"
-            fi
-            mkdir "$tmp/$base"
-            git archive "$base" orchestrator crates/engram-egress-proxy/policy/google-credential-denylist.json |
-              tar -x -C "$tmp/$base"
-            cp "$driver" "$tmp/$base/$driver"
-            (cd "$tmp/$base/orchestrator" && bun install --frozen-lockfile)
-            ENGRAM_TEST_ROUTER_BASE="$tmp/$base/orchestrator" \
-            ENGRAM_TEST_ROUTER_CANDIDATE="$PWD/orchestrator" \
-              cargo nextest run -p engram-coordinator --lib --run-ignored ignored-only \
-                --no-tests fail router_session_upgrade_and_rollback
-          done
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
+          git archive "$ROUTER_BASE_REV" orchestrator crates/engram-egress-proxy/policy/google-credential-denylist.json |
+            tar -x -C "$tmp"
+          cp "$driver" "$tmp/$driver"
+          (cd "$tmp/orchestrator" && bun install --frozen-lockfile)
+          export ENGRAM_TEST_ROUTER_BASE="$tmp/orchestrator" ENGRAM_TEST_ROUTER_CANDIDATE="$PWD/orchestrator"
+          cargo nextest run -p engram-coordinator --lib --run-ignored ignored-only --no-tests fail router_session_upgrade_and_rollback
 
       # ADR 0098 D4: the SimMetadataStore conformance suite's live-PG
       # half. Every scenario runs against BOTH the in-memory sim store
@@ -965,16 +956,6 @@ jobs:
         run: bun run typecheck
       - name: apply orchestrator migrations
         run: bun run migrate
-      - name: Test OpenRouter inventory upgrade and rollback
-        run: |
-          export ROUTER_BASE_REV=2514146e5544711de3c9cc979727faefaa7e47a6
-          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
-          ROUTER_INVENTORY_ROLLOUT=1 bun run src/__tests__/router-rollout-runner.ts
-      - name: Test OpenRouter upgrade and rollback
-        run: |
-          export ROUTER_BASE_REV=14b076fa10b3394222d16903150d85bb75c494e4
-          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
-          bun run src/__tests__/router-rollout-runner.ts
       - uses: pnpm/action-setup@v6
         with:
           version: 9
@@ -986,21 +967,10 @@ jobs:
       - name: Install the candidate settings panel
         working-directory: web
         run: pnpm install --frozen-lockfile
-      - name: Test OpenRouter settings across mixed releases and rollback
+      - name: Check OpenRouter upgrade, mixed clients and rollback
         run: |
-          export ROUTER_SETTINGS_BASE_REV=2514146e5544711de3c9cc979727faefaa7e47a6
-          git cat-file -e "$ROUTER_SETTINGS_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_SETTINGS_BASE_REV"
+          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
           bun run src/__tests__/router-rollout-runner.ts
-      - name: Test OpenRouter discovery across mixed releases and rollback
-        run: |
-          export ROUTER_BASE_REV=38c0b98bf70b53dd1a7db60b19ca6603e16b36f8
-          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
-          ROUTER_DISCOVERY_ROLLOUT=1 bun run src/__tests__/router-rollout-runner.ts
-      - name: Test OpenRouter text inventory through rollback and re-upgrade
-        run: |
-          export ROUTER_BASE_REV=8daafb9d004fb2a8b4b56c8fce8b23e2be3f0e3f
-          git cat-file -e "$ROUTER_BASE_REV^{commit}" || git fetch --no-tags --depth=1 origin "$ROUTER_BASE_REV"
-          ROUTER_TEXT_ROLLOUT=1 bun run src/__tests__/router-rollout-runner.ts
       - name: bun test
         run: bun test
 

@@ -50,8 +50,7 @@ import { makeIntegrationActionRuntime } from "../automations/actions/runtime.ts"
 import { makeAutomationInstanceStore } from "../db/automation-instances.ts";
 import { makeSessionRelayStore } from "../db/session-relays.ts";
 import { sessionRelayDeps } from "../automations/session-relay.ts";
-import { connectedBlockOperations } from "../model-routers/operations.ts";
-import { isRouterConnected } from "../model-routers/connected.ts";
+import { decisionsConnected } from "../model-routers/connected.ts";
 import { getOpenRouterDecisions } from "../integrations/openrouter.ts";
 import { loadProfileCards } from "../automations/profile-cards.ts";
 
@@ -292,7 +291,7 @@ function productionEngineDeps(): EngineDeps {
     },
     integrationActions: makeIntegrationActionRuntime(),
     decisions: {
-      connected: async () => (await connectedBlockOperations(isRouterConnected)).has("decide"),
+      connected: () => decisionsConnected(),
       decide: async (request) => (await getOpenRouterDecisions()).decide(request),
     },
     profileCards: () => loadProfileCards(),

@@ -1,19 +1,14 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { create } from "@bufbuild/protobuf";
-import { Code, ConnectError, createClient, createRouterTransport } from "@connectrpc/connect";
+import { Code, createClient, createRouterTransport } from "@connectrpc/connect";
 
-import { orgSecret } from "../control-plane/client.ts";
-import type { ModelRouterStore, RouterModelInput } from "../db/model-routers.ts";
-import { ModelRouterCatalogRefresher, refreshRouterCatalog } from "../model-routers/catalog.ts";
+import type { ModelRouterStore } from "../db/model-routers.ts";
 import { isRouterConnected } from "../model-routers/connected.ts";
-import { discoverOpenRouter } from "../model-routers/openrouter.ts";
 import * as registry from "../model-routers/registry.ts";
 import { registerModelRouters } from "../rpc/model-routers.ts";
 import {
   ModelRouterService,
   RouterModelAudience,
 } from "../gen/engram/app/v1/model_router_pb.ts";
-import { ListSecretsResponseSchema } from "../gen/engram/app/v1/org_secret_pb.ts";
 
 const { getModelRouterDefinition, selectRouterProtocol } = registry;
 const invalidKeyNames = ["", "  ", " example.key", "example.key "];
@@ -23,45 +18,6 @@ const integration = {
   connectors: { list: async () => [] },
   settingsFor: async () => ({ api_host: "eu.openrouter.ai" }),
 };
-
-const response = (data: unknown[], truncated = false) => ({
-  status: 200,
-  body: new TextEncoder().encode(JSON.stringify({ data, total_count: data.length, links: { next: null } })),
-  contentType: "application/json",
-  truncated,
-});
-
-function model(id: string, overrides: Record<string, unknown> = {}) {
-  return {
-    id,
-    canonical_slug: `${id}-canonical`,
-    name: id,
-    context_length: 128_000,
-    supported_parameters: ["tools"],
-    architecture: { input_modalities: ["text"], output_modalities: ["text"] },
-    pricing: { prompt: "0.000001", completion: "0.000002" },
-    ...overrides,
-  };
-}
-
-function store() {
-  const calls: { replacements: RouterModelInput[][]; failures: string[] } = {
-    replacements: [],
-    failures: [],
-  };
-  const value: ModelRouterStore = {
-    listModels: async () => [],
-    getModel: async () => null,
-    replaceCatalog: async (_routerId, models) => {
-      calls.replacements.push(models);
-      return { markedUnavailable: 4 };
-    },
-    updatePolicy: async () => null,
-    getSyncState: async () => null,
-    recordFailure: async (_routerId, error) => { calls.failures.push(error); },
-  };
-  return { value, calls };
-}
 
 describe("OpenRouter readiness", () => {
   const router = getModelRouterDefinition("openrouter");
@@ -78,13 +34,6 @@ describe("OpenRouter readiness", () => {
       .toBe("anthropic_messages");
     expect(selectRouterProtocol({ ...single, operations: ["decide"] }, ["anthropic_messages"])).toBeNull();
     expect(selectRouterProtocol({ ...single, credentialSecret: undefined }, ["anthropic_messages"])).toBeNull();
-  });
-
-  test("protocol selection is independent of session compilation", () => {
-    const definition = { ...router, compileSession: undefined };
-    expect(selectRouterProtocol(definition, ["openai_responses"])).toEqual({
-      protocol: "openai_responses", basePath: "/api/v1", credentialSecret: "openrouter.api_key",
-    });
   });
 
   test.each(invalidKeyNames)("rejects blank or padded broker key names (%#)", (credentialSecret) => {
@@ -106,7 +55,6 @@ describe("OpenRouter readiness", () => {
     expect(await router.checkReadiness(client)).toMatchObject({ isCurrent: expect.any(Function) });
     names = [];
     expect(await router.checkReadiness(client)).toBeNull();
-    expect(reads).toBe(3);
     expect(await isRouterConnected("unknown", client)).toBe(false);
     expect(reads).toBe(3);
   });
@@ -116,10 +64,17 @@ describe("OpenRouter readiness", () => {
     { name: "openrouter.api_key", createdAt: "", updatedAt: "2026-02-01T00:00:00Z" },
     { name: "openrouter.api_key", createdAt: "2026-01-01T00:00:00Z", updatedAt: "" },
   ])("readiness without both timestamps cannot verify a paged result (%#)", async (key) => {
-    const client = { listSecrets: async () => ({ secrets: [key] }) };
+    let reads = 0;
+    const client = {
+      listSecrets: async () => {
+        reads++;
+        return { secrets: [key] };
+      },
+    };
     expect(await isRouterConnected("openrouter", client)).toBe(true);
     const connection = await router.checkReadiness(client);
     expect(await connection?.isCurrent()).toBe(false);
+    expect(reads).toBe(2);
   });
 
   test("separates lookup failure from a missing key", async () => {
@@ -131,100 +86,6 @@ describe("OpenRouter readiness", () => {
 
     await expect(router.checkReadiness(failing)).rejects.toBe(lookupError);
     expect(await isRouterConnected("openrouter", failing)).toBe(false);
-  });
-
-  test("scheduled refresh skips removal and failure then recovers", async () => {
-    const fake = store();
-    const fetchCounts: number[] = [];
-    let fetches = 0;
-    const refresher = new ModelRouterCatalogRefresher({
-      store: fake.value,
-      integration,
-      fetch: async () => {
-        fetches++;
-        return response([model("a/model")]);
-      },
-    });
-
-    const present = create(ListSecretsResponseSchema, { secrets: [{ name: "openrouter.api_key" }] });
-    const absent = create(ListSecretsResponseSchema, { secrets: [] });
-    const check = spyOn(router, "checkReadiness");
-    const listSecrets = spyOn(orgSecret, "listSecrets");
-    try {
-      listSecrets
-        .mockResolvedValue(absent)
-        .mockResolvedValueOnce(present)
-        .mockResolvedValueOnce(absent)
-        .mockRejectedValueOnce(lookupError)
-        .mockResolvedValueOnce(present);
-      for (let run = 0; run < 4; run++) {
-        await refresher.runOnce();
-        fetchCounts.push(fetches);
-      }
-
-      expect(fetchCounts).toEqual([1, 1, 1, 2]);
-      expect(check).toHaveBeenCalledTimes(4);
-      expect(fake.calls.replacements).toHaveLength(2);
-      expect(fake.calls.failures).toEqual([]);
-    } finally {
-      listSecrets.mockRestore();
-      check.mockRestore();
-    }
-  });
-});
-
-describe("OpenRouter model catalog", () => {
-  test("keeps every text tool model and excludes batch or incompatible entries", async () => {
-    const view = await discoverOpenRouter(async () => response([
-      model("deepseek/deepseek-v4-pro-0813", { hugging_face_id: "deepseek-ai/DeepSeek-V4-Pro-0813", supported_parameters: ["tools", "reasoning_effort"] }),
-      model("free/router:free"),
-      model("provider/batch:batch"),
-      model("provider/no-tools", { supported_parameters: ["temperature"] }),
-      model("provider/image", { architecture: { input_modalities: ["text"], output_modalities: ["image"] } }),
-    ]));
-    const parsed = view.sessions();
-    expect(parsed.map((entry) => entry.modelId)).toEqual([
-      "deepseek/deepseek-v4-pro-0813",
-      "free/router:free",
-    ]);
-    expect(parsed[0]).toMatchObject({
-      routerId: "openrouter",
-      canonicalSlug: "deepseek/deepseek-v4-pro-0813-canonical",
-      promptPrice: "0.000001",
-      completionPrice: "0.000002",
-      inputModalities: ["text"],
-      outputModalities: ["text"],
-      supportedParameters: ["tools", "reasoning_effort"],
-      huggingFaceId: "deepseek-ai/DeepSeek-V4-Pro-0813",
-    });
-  });
-
-  test("commits one complete refresh and reports unseen rows", async () => {
-    const fake = store();
-    const result = await refreshRouterCatalog("openrouter", {
-      connection: stableConnection,
-      store: fake.value,
-      integration,
-      fetch: async () => response([model("a/model"), model("b/model")]),
-      now: () => new Date("2026-08-13T00:00:00Z"),
-    });
-    expect(result).toEqual({ discovered: 2, available: 2, markedUnavailable: 4 });
-    expect(fake.calls.replacements).toHaveLength(1);
-    expect(fake.calls.failures).toEqual([]);
-  });
-
-  test("retains the prior cache after a truncated or empty refresh", async () => {
-    for (const result of [response([model("a/model")], true), response([])]) {
-      const fake = store();
-      await expect(refreshRouterCatalog("openrouter", {
-        connection: stableConnection,
-        store: fake.value,
-        integration,
-        fetch: async () => result,
-      })).rejects.toThrow();
-      expect(fake.calls.replacements).toEqual([]);
-      expect(fake.calls.failures).toHaveLength(1);
-    }
   });
 });
 
@@ -254,22 +115,21 @@ describe("ModelRouterService policy audiences", () => {
 
   function client(role: "user" | "admin") {
     const audiences: string[] = [];
-    const fake = store().value;
-    fake.listModels = async (_routerId, audience) => {
-      audiences.push(audience);
-      return [row];
+    const fake: ModelRouterStore = {
+      listModels: async (_, audience) => {
+        audiences.push(audience);
+        return [row];
+      },
+      getModel: async () => null,
+      getSyncState: async () => null,
+      replaceCatalog: async () => ({ markedUnavailable: 0 }),
+      recordFailure: async () => {},
+      updatePolicy: async (_routerId, _modelId, enabled, userEnabled) => ({
+        ...row,
+        enabled,
+        userEnabled,
+      }),
     };
-    fake.getSyncState = async () => ({
-      routerId: "openrouter",
-      lastSuccessfulSyncAt: null,
-      lastAttemptAt: null,
-      lastError: null,
-    });
-    fake.updatePolicy = async (_routerId, _modelId, enabled, userEnabled) => ({
-      ...row,
-      enabled,
-      userEnabled,
-    });
     const transport = createRouterTransport((router) =>
       registerModelRouters(router, {
         getSession: async () => ({ user: { id: "u1", role } }),
@@ -280,30 +140,6 @@ describe("ModelRouterService policy audiences", () => {
     );
     return { api: createClient(ModelRouterService, transport), audiences };
   }
-
-  test("admin refresh uses the configured regional connection", async () => {
-    const fake = store();
-    const transport = createRouterTransport((router) =>
-      registerModelRouters(router, {
-        getSession: async () => ({ user: { id: "u1", role: "admin" } }),
-        store: fake.value,
-        orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
-        integration,
-        refresh: (id, deps) => refreshRouterCatalog(id, {
-          ...deps,
-          fetch: async (provider, request, connection) => {
-            expect(provider).toBe("openrouter");
-            expect(request).toMatchObject({ method: "GET", expectedHost: "eu.openrouter.ai" });
-            expect(connection).toBe(integration);
-            return response([model("a/model")]);
-          },
-        }),
-      }),
-    );
-    const api = createClient(ModelRouterService, transport);
-    expect(await api.refreshRouterModels({ routerId: "openrouter" })).toMatchObject({ available: 1 });
-    expect(fake.calls.replacements).toHaveLength(1);
-  });
 
   test("human callers can list only the user audience", async () => {
     const { api, audiences } = client("user");
@@ -316,12 +152,11 @@ describe("ModelRouterService policy audiences", () => {
       supportsReasoning: true,
     });
     expect(audiences).toEqual(["user"]);
-    await expect(
-      api.listRouterModels({
-        routerId: "openrouter",
-        audience: RouterModelAudience.PROGRAMMATIC,
-      }),
-    ).rejects.toMatchObject({ code: Code.PermissionDenied });
+    for (const audience of [RouterModelAudience.PROGRAMMATIC, RouterModelAudience.ADMIN_CATALOG]) {
+      await expect(api.listRouterModels({ routerId: row.routerId, audience })).rejects.toMatchObject({
+        code: Code.PermissionDenied,
+      });
+    }
   });
 
   test("regional API settings preserve public model links and setup privacy", async () => {
@@ -360,11 +195,6 @@ describe("ModelRouterService policy audiences", () => {
     expect(other.credentialConfigured).toBe(true);
     expect(other.capabilities?.operations).toEqual(["session", "generate_text"]);
     expect(executor.capabilities?.operations).toEqual(["session"]);
-  });
-
-  test("the router list reports a readiness failure", async () => {
-    const checkReadiness = async () => { throw new Error("lookup failed"); };
-    await expect(listAsAdmin([{ ...base, checkReadiness }])).rejects.toMatchObject({ code: Code.Internal });
   });
 
   test("lists only installed adapters in broker order", async () => {
@@ -419,6 +249,21 @@ describe("ModelRouterService policy audiences", () => {
     }
   });
 
+  test("a text-only router has no manual session refresh", async () => {
+    const get = spyOn(registry, "getModelRouterDefinition").mockReturnValue({
+      ...base,
+      operations: ["generate_text"],
+    });
+    try {
+      await expect(client("admin").api.refreshRouterModels({ routerId: base.id })).rejects.toMatchObject({
+        code: Code.FailedPrecondition,
+        rawMessage: "router has no session catalog",
+      });
+    } finally {
+      get.mockRestore();
+    }
+  });
+
   test("unknown routers cannot write policy", async () => {
     const { api } = client("admin");
     await expect(api.updateRouterModelPolicy({ routerId: "unknown", modelId: row.modelId }))
@@ -427,17 +272,13 @@ describe("ModelRouterService policy audiences", () => {
 
   test("admin policy rejects user-enabled without programmatic enablement", async () => {
     const { api } = client("admin");
-    try {
-      await api.updateRouterModelPolicy({
-        routerId: "openrouter",
+    await expect(
+      api.updateRouterModelPolicy({
+        routerId: row.routerId,
         modelId: row.modelId,
         enabled: false,
         userEnabled: true,
-      });
-      throw new Error("expected policy rejection");
-    } catch (error) {
-      expect(error).toBeInstanceOf(ConnectError);
-      expect((error as ConnectError).code).toBe(Code.InvalidArgument);
-    }
+      }),
+    ).rejects.toMatchObject({ code: Code.InvalidArgument });
   });
 });

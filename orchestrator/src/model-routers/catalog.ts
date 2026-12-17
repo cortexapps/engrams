@@ -8,7 +8,6 @@ import {
 } from "../integrations/run-op.ts";
 import { errorMessage, log } from "../log.ts";
 import {
-  getModelRouterDefinition,
   listModelRouterDefinitions,
   type ModelRouterDefinition,
   type RouterConnection,
@@ -25,20 +24,14 @@ export interface RouterCatalogRefreshResult {
 type TextWriter = Pick<ReturnType<typeof makeRouterInventoryStore>, "publish" | "recordFailure">;
 
 export interface RouterCatalogDeps {
-  store: ModelRouterStore;
+  store: Pick<ModelRouterStore, "replaceCatalog" | "recordFailure">;
   textInventory?: TextWriter;
   now?: () => Date;
   fetch?: typeof runIntegrationOp;
   integration?: RunOpDeps;
 }
 
-type DiscoveryDeps = Omit<RouterCatalogDeps, "store" | "textInventory"> & { connection: RouterConnection };
-
-function getRouter(routerId: string) {
-  const router = getModelRouterDefinition(routerId);
-  if (!router) throw new Error(`unknown model router "${routerId}"`);
-  return router;
-}
+type RefreshDeps = RouterCatalogDeps & { connection: RouterConnection };
 
 function resolveHost(provider: string, integration?: RunOpDeps) {
   return resolveIntegrationHost(provider, integration).catch(() => {
@@ -49,7 +42,7 @@ function resolveHost(provider: string, integration?: RunOpDeps) {
 async function discover(
   { catalog }: ModelRouterDefinition,
   expectedHost: string,
-  { integration, connection, fetch = runIntegrationOp }: DiscoveryDeps,
+  { integration, connection, fetch = runIntegrationOp }: RefreshDeps,
 ): Promise<RouterDiscovery> {
   const { provider } = catalog;
   let pages = 0;
@@ -70,38 +63,31 @@ async function discover(
   return discovery;
 }
 
-interface RefreshAttempt {
-  router: ModelRouterDefinition;
-  startedAt: Date;
-  expectedHost: string;
-  discovery: Promise<RouterDiscovery>;
-}
-
-async function beginRefresh(router: ModelRouterDefinition, deps: DiscoveryDeps, startedAt: Date): Promise<RefreshAttempt> {
-  const expectedHost = await resolveHost(router.catalog.provider, deps.integration);
-  return { router, startedAt, expectedHost, discovery: discover(router, expectedHost, deps) };
-}
-
 async function publishText(
-  { router, startedAt, expectedHost, discovery }: RefreshAttempt,
+  router: ModelRouterDefinition,
+  host: Promise<string>,
+  discovery: Promise<RouterDiscovery>,
   writer: TextWriter,
+  startedAt: Date,
 ): Promise<void> {
+  const view = await discovery.catch(() => null);
   const key = {
     routerId: router.id,
-    configurationRevision: router.catalog.configurationRevision(expectedHost),
+    configurationRevision: router.catalog.configurationRevision(await host),
     operation: "generate_text",
   };
-  async function fail(code: "discovery_failed" | "invalid_text_metadata" | "inventory_write_failed"): Promise<never> {
+  async function fail(code: "discovery_failed" | "invalid_text_metadata" | "inventory_write_failed") {
+    // Provider and database exceptions can contain private values.
+    log.warn({ routerId: router.id, code }, "model router text inventory refresh failed");
     try {
       await writer.recordFailure(key, code, startedAt);
     } catch {
       log.warn({ routerId: router.id, code }, "could not record the text inventory failure");
     }
-    log.warn({ routerId: router.id, code }, "model router text inventory refresh failed");
     throw new Error(code);
   }
 
-  const view = await discovery.catch(() => fail("discovery_failed"));
+  if (!view) return fail("discovery_failed");
   if (!view.generateText) return fail("invalid_text_metadata");
   let targets: InventoryTarget[];
   try {
@@ -116,49 +102,50 @@ async function publishText(
   }
 }
 
-export async function refreshRouterTextInventory(
-  routerId: string,
-  deps: DiscoveryDeps & { textInventory: TextWriter },
-): Promise<void> {
-  const router = getRouter(routerId);
-  if (!router.operations.includes("generate_text")) throw new Error("router does not support text generation");
-  const attempt = await beginRefresh(router, deps, deps.now?.() ?? new Date());
-  await publishText(attempt, deps.textInventory);
-}
-
-async function publishSessions(
-  { router: { id: routerId }, discovery, startedAt }: RefreshAttempt,
-  store: ModelRouterStore,
-): Promise<RouterCatalogRefreshResult> {
-  const models = (await discovery).sessions();
-  const { markedUnavailable } = await store.replaceCatalog(routerId, models, startedAt).catch(() => {
-    throw new Error("could not save the catalog");
-  });
-  log.info({ routerId, discovered: models.length, markedUnavailable }, "model router catalog refreshed");
-  return { discovered: models.length, available: models.length, markedUnavailable };
-}
-
 export async function refreshRouterCatalog(
-  routerId: string,
-  deps: RouterCatalogDeps & { connection: RouterConnection },
+  router: ModelRouterDefinition,
+  deps: RefreshDeps,
 ): Promise<RouterCatalogRefreshResult> {
-  const router = getRouter(routerId);
+  const { id: routerId, operations } = router;
+  const { store } = deps;
+  const sessions = operations.includes("session");
+  const textInventory = operations.includes("generate_text") && deps.textInventory;
+  if (!sessions && !textInventory) throw new Error("router has no catalog to refresh");
   const startedAt = deps.now?.() ?? new Date();
-  const attempt = beginRefresh(router, deps, startedAt);
-  const sessions = attempt.then(scan => publishSessions(scan, deps.store)).catch(async error => {
-    const message = errorMessage(error);
+  const host = resolveHost(router.catalog.provider, deps.integration);
+  const discovery = host.then((expectedHost) => discover(router, expectedHost, deps));
+
+  async function publishSessions(): Promise<RouterCatalogRefreshResult> {
     try {
-      await deps.store.recordFailure(routerId, message, startedAt);
-    } catch {
-      log.warn({ routerId }, "could not record the session catalog failure");
+      const models = (await discovery).sessions();
+      let markedUnavailable: number;
+      try {
+        ({ markedUnavailable } = await store.replaceCatalog(routerId, models, startedAt));
+      } catch {
+        throw new Error("could not save the catalog");
+      }
+      log.info({ routerId, discovered: models.length, markedUnavailable }, "model router catalog refreshed");
+      return { discovered: models.length, available: models.length, markedUnavailable };
+    } catch (error) {
+      const message = errorMessage(error);
+      log.warn({ routerId, err: message }, "model router catalog refresh failed");
+      try {
+        await store.recordFailure(routerId, message, startedAt);
+      } catch {
+        log.warn({ routerId }, "could not record the session catalog failure");
+      }
+      throw error;
     }
-    log.warn({ routerId, err: message }, "model router catalog refresh failed");
-    throw error;
-  });
-  const { textInventory } = deps;
-  if (!textInventory || !router.operations.includes("generate_text")) return sessions;
-  const text = attempt.then(scan => publishText(scan, textInventory));
-  const [result] = await Promise.allSettled([sessions, text]);
+  }
+
+  if (!textInventory) return publishSessions();
+  const text = publishText(router, host, discovery, textInventory, startedAt);
+  if (!sessions) {
+    await text;
+    return { discovered: 0, available: 0, markedUnavailable: 0 };
+  }
+  // Each operation records its own result even if the other fails or stalls.
+  const [result] = await Promise.allSettled([publishSessions(), text]);
   if (result.status === "rejected") throw result.reason;
   return result.value;
 }
@@ -171,16 +158,15 @@ export class ModelRouterCatalogRefresher {
   async runOnce(): Promise<void> {
     await Promise.allSettled(
       listModelRouterDefinitions().map(async (router) => {
-        const connection = await getRouterConnection(router.id);
+        const connection = await getRouterConnection(router);
         if (!connection) return;
-        return refreshRouterCatalog(router.id, { ...this.deps, connection });
+        return refreshRouterCatalog(router, { ...this.deps, connection });
       }),
     );
   }
 
   start(): void {
-    // Catalog availability must not delay readiness. The seeded or stale cache
-    // remains usable while the first refresh runs.
+    // The cached catalog stays available during the first refresh.
     void this.runOnce();
     const interval = Math.min(
       ...listModelRouterDefinitions().map((router) => router.catalog.refreshIntervalMs),

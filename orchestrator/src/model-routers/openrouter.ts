@@ -65,7 +65,7 @@ function modelInput(raw: z.infer<typeof OpenRouterModelSchema>): RouterModelInpu
   };
 }
 
-export async function discoverOpenRouterModels(get: GetPage): Promise<RouterModelInput[]> {
+export async function discoverOpenRouter(get: GetPage): Promise<RouterDiscovery> {
   const byId = new Map<string, RouterModelInput>();
   let total: number | undefined;
   for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
@@ -83,7 +83,14 @@ export async function discoverOpenRouterModels(get: GetPage): Promise<RouterMode
     if (byId.size > total || (page.links.next === null) !== complete) {
       throw new Error("catalog pagination does not match the total");
     }
-    if (complete) return [...byId.values()];
+    if (complete) {
+      if (!byId.size) throw new Error(NO_ELIGIBLE_MODELS);
+      const models = [...byId.values()];
+      return {
+        sessions: () => sessionModels(models),
+        generateText: () => textTargets(models),
+      };
+    }
     if (!page.data.length) throw new Error("catalog page made no progress");
   }
   throw new Error(`catalog exceeds the ${MAX_PAGES}-page limit`);
@@ -120,13 +127,4 @@ function textTargets(models: RouterModelInput[]): InventoryTarget[] {
     }
   }
   return targets;
-}
-
-export async function discoverOpenRouter(get: GetPage): Promise<RouterDiscovery> {
-  const models = await discoverOpenRouterModels(get);
-  if (!models.length) throw new Error(NO_ELIGIBLE_MODELS);
-  return {
-    sessions: () => sessionModels(models),
-    generateText: () => textTargets(models),
-  };
 }

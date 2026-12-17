@@ -15,13 +15,14 @@ import {
   RouterModelAudience,
   type ModelRouterCapabilities,
 } from "../gen/engram/app/v1/model_router_pb.ts";
-import { supportedOperations } from "../model-routers/operations.ts";
 import { refreshRouterCatalog } from "../model-routers/catalog.ts";
 import {
   getModelRouterDefinition,
   listModelRouterDefinitions,
   ROUTER_PROTOCOLS,
   routerKeyName,
+  supportedOperations,
+  supportsReasoning,
   type SecretNameClient,
   type ModelRouterDefinition,
 } from "../model-routers/registry.ts";
@@ -33,6 +34,12 @@ export interface ModelRouterServiceDeps {
   store?: ModelRouterStore;
   orgSecret?: SecretNameClient;
   refresh?: typeof refreshRouterCatalog;
+}
+
+function requireRouter(id: string) {
+  const router = getModelRouterDefinition(id);
+  if (!router) throw new ConnectError("model router not found", Code.NotFound);
+  return router;
 }
 
 function setupFor(definition: ModelRouterDefinition): ModelRouterCapabilities["setup"] {
@@ -62,9 +69,7 @@ function modelToProto(row: RouterModelRow, definition: ModelRouterDefinition) {
     userEnabled: row.userEnabled,
     upstreamUrl: definition.modelUrl?.(row.modelId) ?? "",
     updatedAt: row.updatedAt.toISOString(),
-    supportsReasoning:
-      row.supportedParameters.includes("reasoning") ||
-      row.supportedParameters.includes("reasoning_effort"),
+    supportsReasoning: supportsReasoning(row.supportedParameters),
   };
 }
 
@@ -112,10 +117,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
 
     async listRouterModels(req, ctx) {
       const user = await requireUser(ctx, getSession);
-      const definition = getModelRouterDefinition(req.routerId);
-      if (!definition) {
-        throw new ConnectError("model router not found", Code.NotFound);
-      }
+      const definition = requireRouter(req.routerId);
       // A cached router ID gives no access after key removal.
       if (user.role !== "admin" && !(await definition.checkReadiness(secrets))) {
         throw new ConnectError("model router not found", Code.NotFound);
@@ -123,12 +125,9 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
       let audience: StoreAudience;
       switch (req.audience) {
         case RouterModelAudience.ADMIN_CATALOG:
-          if (user.role !== "admin") throw new ConnectError("forbidden", Code.PermissionDenied);
-          audience = "admin";
-          break;
         case RouterModelAudience.PROGRAMMATIC:
           if (user.role !== "admin") throw new ConnectError("forbidden", Code.PermissionDenied);
-          audience = "programmatic";
+          audience = req.audience === RouterModelAudience.ADMIN_CATALOG ? "admin" : "programmatic";
           break;
         case RouterModelAudience.UNSPECIFIED:
         case RouterModelAudience.USER:
@@ -143,9 +142,9 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
 
     async refreshRouterModels(req, ctx) {
       await requireAdmin(ctx, getSession);
-      const definition = getModelRouterDefinition(req.routerId);
-      if (!definition) {
-        throw new ConnectError("model router not found", Code.NotFound);
+      const definition = requireRouter(req.routerId);
+      if (!definition.operations.includes("session")) {
+        throw new ConnectError("router has no session catalog", Code.FailedPrecondition);
       }
       const connection = await definition.checkReadiness(secrets);
       if (!connection) {
@@ -157,7 +156,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
         );
       }
       try {
-        return await refresh(req.routerId, { store, connection, integration: deps?.integration });
+        return await refresh(definition, { store, connection, integration: deps?.integration });
       } catch (error) {
         throw new ConnectError(
           `router catalog refresh failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -171,8 +170,7 @@ export function registerModelRouters(router: ConnectRouter, deps?: ModelRouterSe
       if (req.userEnabled && !req.enabled) {
         throw new ConnectError("available to users requires enabled", Code.InvalidArgument);
       }
-      const definition = getModelRouterDefinition(req.routerId);
-      if (!definition) throw new ConnectError("model router not found", Code.NotFound);
+      const definition = requireRouter(req.routerId);
       const model = await store.updatePolicy(req.routerId, req.modelId, req.enabled, req.userEnabled);
       if (!model) throw new ConnectError("router model not found", Code.NotFound);
       return { model: modelToProto(model, definition) };
