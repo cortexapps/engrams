@@ -26,7 +26,14 @@ registerIntegrationClient("openrouter", (cred, host): OpenRouterClients => {
   const apiKey = asBearer(cred);
   if (!apiKey.trim()) throw new Error("The OpenRouter key is empty.");
   return {
-    sdk: createOpenRouter({ apiKey, baseURL: `https://${host}/api/v1` }),
+    sdk: createOpenRouter({
+      apiKey,
+      baseURL: `https://${host}/api/v1`,
+      fetch: Object.assign(
+        (url: URL | RequestInfo, init?: RequestInit) => fetch(url, { ...init, redirect: "error" }),
+        { preconnect: fetch.preconnect },
+      ),
+    }),
     decisions: makeDecisionsClient({ apiKey, host }),
   };
 });

@@ -27,13 +27,13 @@ async function originalTitle(db: Database | undefined, mode: "capture" | "verify
       };
       const grants = makeBackgroundModelGrantStore(tx);
       const expected = { singleton: true, ...key };
-      let rows = await tx.select().from(binding);
-      if (mode === "capture" && rows.length === 0) {
+      let row = await readLegacyTitleBinding(tx);
+      if (mode === "capture" && !row) {
         await grants.compareAndSet(key, null, "granted");
         await tx.insert(binding).values(expected).onConflictDoNothing();
-        rows = await tx.select().from(binding);
+        row = await readLegacyTitleBinding(tx);
       }
-      if (!isDeepStrictEqual(rows, [expected])) throw new Error();
+      if (!isDeepStrictEqual(row, expected)) throw new Error();
       const grant = await grants.read(key);
       if (!grant) throw new Error();
       return { key, ...grant };
@@ -49,4 +49,11 @@ export function captureLegacyTitle(db?: Database) {
 
 export function verifyLegacyTitle(db?: Database) {
   return originalTitle(db, "verify");
+}
+
+/** Dispatch reads the singleton without the migration's lock on connection changes. */
+export async function readLegacyTitleBinding(db: Database) {
+  const rows = await db.select().from(binding);
+  if (rows.length > 1) throw new Error("Invalid original title binding.");
+  return rows[0] ?? null;
 }

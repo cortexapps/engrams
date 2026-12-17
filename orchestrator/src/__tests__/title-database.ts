@@ -11,7 +11,12 @@ export async function withTitleDatabase(run: (pool: Pool, url: string) => Promis
   try {
     await pool.query(`CREATE SCHEMA ${name}`);
     try {
-      for (const table of ["connector", "integration_connection", "router_model_policy"]) {
+      for (const table of [
+        "connector",
+        "integration_connection",
+        "router_model_policy",
+        "router_inventory",
+      ]) {
         await pool.query(`CREATE TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
       }
       for (const migration of ["0111_background_model_grant", "0115_legacy_title_binding"]) {

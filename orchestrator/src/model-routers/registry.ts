@@ -1,7 +1,11 @@
+import type { z } from "zod";
+import type { getDb } from "../db/client.ts";
 import type { RouterModelInput } from "../db/model-routers.ts";
 import type { InventoryTarget } from "../db/router-inventory.ts";
 import type { IntegrationOpResult } from "../integrations/run-op.ts";
 import { discoverOpenRouter } from "./openrouter.ts";
+
+export const allowedRouters = Object.freeze(["openrouter"]);
 
 export const ROUTER_PROTOCOLS = ["anthropic_messages", "openai_responses"] as const;
 export type RouterProtocol = (typeof ROUTER_PROTOCOLS)[number];
@@ -29,6 +33,34 @@ interface SessionAdapter {
   adapterVersion: string;
 }
 
+export interface TextInput<T extends object> {
+  system: string;
+  prompt: string;
+  schema: z.ZodType<T>;
+}
+
+interface TextRequest<T extends object> extends TextInput<T> {
+  db: ReturnType<typeof getDb>;
+  modelId: string;
+  configurationRevision: string;
+  /** Call after credential lookup, before sending the prompt. */
+  canSend(): Promise<boolean>;
+}
+
+export type TextResult<T> =
+  | { ok: true; object: T; usage: { inputTokens?: number; outputTokens?: number }; cost?: number }
+  | { ok: false; retryable: boolean };
+
+export interface TextAdapter {
+  protocol: string;
+  apiOperation: string;
+  adapterVersion: string;
+  requiredFeatures: readonly string[];
+  configurationRevision(db: ReturnType<typeof getDb>): Promise<string>;
+  supportsOriginalTitle?(modelId: string): boolean;
+  generate<T extends object>(request: TextRequest<T>): Promise<TextResult<T>>;
+}
+
 export interface ModelRouterDefinition {
   id: string;
   label: string;
@@ -39,6 +71,7 @@ export interface ModelRouterDefinition {
   modelUrl?(modelId: string): string;
   checkReadiness(client: SecretNameClient): Promise<RouterConnection | null>;
   protocols: Readonly<Partial<Record<RouterProtocol, SessionAdapter>>>;
+  text?(): Promise<TextAdapter>;
   defaultModel: string;
   compileSession?(input: import("./session.ts").SessionRouteInput): import("./session.ts").CompiledSessionRoute;
   catalog: {
@@ -76,6 +109,7 @@ const OPENROUTER: ModelRouterDefinition = {
     anthropic_messages: { basePath: "/api", apiOperation: "messages", adapterVersion: "1" },
     openai_responses: { basePath: "/api/v1", apiOperation: "responses", adapterVersion: "1" },
   },
+  text: async () => (await import("./openrouter-text.ts")).openRouterText,
   defaultModel: "deepseek/deepseek-v4-pro-0813",
   compileSession({ routerId, modelId, host, protocol, basePath, credentialSecret, model }) {
     const { supportedParameters } = model;

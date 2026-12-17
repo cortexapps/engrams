@@ -114,6 +114,7 @@ test("chat and Decisions use the current region and key on each acquisition", as
     Object.assign(
       async (input: URL | RequestInfo, init?: RequestInit) => {
         const request = new Request(input, init);
+        if (request.url.endsWith("/chat/completions")) expect(request.redirect).toBe("error");
         requests.push([request.url, request.headers.get("Authorization")]);
         return Response.json({
           id: "reply",
