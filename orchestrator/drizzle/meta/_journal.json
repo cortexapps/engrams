@@ -813,6 +813,13 @@
       "when": 1797287000000,
       "tag": "0115_legacy_title_binding",
       "breakpoints": true
+    },
+    {
+      "idx": 116,
+      "version": "7",
+      "when": 1797287100000,
+      "tag": "0116_legacy_decision_capture",
+      "breakpoints": true
     }
   ]
 }

@@ -1583,6 +1583,26 @@ export const automationVersion = pgTable(
   (t) => [primaryKey({ columns: [t.automationId, t.version] })],
 );
 
+export const legacyDecisionCapture = pgTable(
+  "legacy_decision_capture",
+  {
+    singleton: boolean("singleton").primaryKey(),
+    closed: boolean("closed").notNull(),
+    configurationRevision: text("configuration_revision"),
+  },
+  (t) => [
+    check("legacy_decision_capture_singleton", sql`${t.singleton}`),
+    check(
+      "legacy_decision_capture_closed",
+      sql`NOT ${t.closed} OR ${t.configurationRevision} IS NOT NULL`,
+    ),
+    check(
+      "legacy_decision_capture_configuration",
+      sql`${t.configurationRevision} <> '' AND ${t.configurationRevision} = btrim(${t.configurationRevision}, ${identifierPadding})`,
+    ),
+  ],
+);
+
 export const legacyDecisionGrant = pgTable(
   "legacy_decision_grant",
   {
