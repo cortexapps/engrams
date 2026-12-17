@@ -108,19 +108,19 @@ async function changeDuringPass(
   db: Database,
   url: string,
   verb: "capture" | "verify",
-  change: () => Promise<unknown>,
+  change: (tx: Database, pid: number) => Promise<unknown>,
 ) {
   const { result } = await db.transaction(async (tx) => {
     await tx.execute(sql`LOCK TABLE ${grant} IN ACCESS EXCLUSIVE MODE`);
     const result = run(url, [verb]);
     const deadline = performance.now() + 3000;
     while (performance.now() < deadline) {
-      const waits = await tx.execute(sql`
-        SELECT 1 FROM pg_locks
+      const waits = await tx.execute<{ pid: number }>(sql`
+        SELECT pid FROM pg_locks
         WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
       `);
       if (waits.rows.length) {
-        await change();
+        await change(tx, waits.rows[0].pid);
         return { result };
       }
     }
@@ -152,6 +152,28 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("decision migration comm
       }
       expect(tls.stderr).not.toMatch(/postgres(ql)?:\/\/|private|title_binding_/);
       expect(await run(url.replace(/^postgres(ql)?:/, "https:"), ["capture"])).toEqual(failure);
+      expect(await db.select().from(control)).toEqual([
+        { singleton: true, closed: false, configurationRevision: null },
+      ]);
+      expect(await db.select().from(grant)).toEqual([]);
+    });
+  }, 15_000);
+
+  test("a lost connection during a transaction reports only the fixed error", async () => {
+    await withDecisions(async (db, _pool, url) => {
+      await create(db, "private-id");
+      const child = new URL(url);
+      const name = `private-${crypto.randomUUID()}`;
+      child.searchParams.set("application_name", name);
+      const result = await changeDuringPass(db, child.toString(), "capture", async (tx, pid) => {
+        const stopped = await tx.execute(sql`
+          SELECT pg_terminate_backend(pid) AS terminated FROM pg_stat_activity
+          WHERE datname = current_database() AND application_name = ${name}
+            AND pid = ${pid} AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+        `);
+        expect(stopped.rows).toEqual([{ terminated: true }]);
+      });
+      expect(result).toEqual(failure);
       expect(await db.select().from(control)).toEqual([
         { singleton: true, closed: false, configurationRevision: null },
       ]);

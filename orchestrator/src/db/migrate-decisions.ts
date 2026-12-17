@@ -57,10 +57,13 @@ async function migrate(verb: Verb) {
   const sdk = await import("@dbos-inc/dbos-sdk");
   const { readDecisionCheckpoint } = await import("../workflows/decision-checkpoint.ts");
   const pool = getPool();
-  let idleError: Error | undefined;
-  pool.on("error", (error) => {
-    idleError = error;
-  });
+  let connectionError: Error | undefined;
+  function recordError(error: Error) {
+    connectionError = error;
+  }
+  // The pool removes its own error listener while a transaction holds the client.
+  pool.on("error", recordError);
+  pool.on("connect", (connection) => connection.on("error", recordError));
   let client: DBOSClient | undefined;
   try {
     const result = await scan(verb, async (run) => {
@@ -74,7 +77,7 @@ async function migrate(verb: Verb) {
         listWorkflowSteps: (id, opts) => reader.listWorkflowSteps(id, opts),
       });
     });
-    if (idleError) throw idleError;
+    if (connectionError) throw connectionError;
     return result;
   } finally {
     await Promise.all([client?.destroy(), pool.end()]);
