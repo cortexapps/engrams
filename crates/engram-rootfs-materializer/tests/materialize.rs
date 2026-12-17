@@ -446,14 +446,16 @@ async fn materialize_is_deterministic_and_scrubs_scratch() {
     assert_eq!(
         first.disk_manifest.to_string(),
         PINNED_ARM64_DISK_MANIFEST,
-        "the packed output changed: increase memo::LAYOUT_VERSION, then update the pin"
+        "the packed output changed: update the pin, and increase memo::LAYOUT_VERSION \
+         when the packer changed (the memo key already covers the init shim)"
     );
 }
 
-/// The disk manifest of the arm64 fixture. A memo hit returns the
-/// output of an earlier materialize, so a change to the packed bytes
-/// must come with a new `memo::LAYOUT_VERSION`.
-const PINNED_ARM64_DISK_MANIFEST: &str = "e23f6cc8-e0aa-8a55-814c-b7cf9b2d7fa7@v1";
+/// The disk manifest of the arm64 fixture, init shim included. A memo
+/// hit returns the output of an earlier materialize, so a change to the
+/// packer must come with a new `memo::LAYOUT_VERSION`. A change to the
+/// shim alone changes the memo key and needs only a new pin.
+const PINNED_ARM64_DISK_MANIFEST: &str = "4cb17183-0288-89aa-986e-1b288eb80953@v1";
 
 /// A second materialize of unchanged layers into the same store reads
 /// the memo: the same result, and no layer blob is downloaded.

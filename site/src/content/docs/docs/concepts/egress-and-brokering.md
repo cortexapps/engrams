@@ -17,6 +17,12 @@ redirects every VM's TLS on port 443 and its DNS to the proxy, and drops everyth
 other ports, other VMs, and the private address ranges. A session's policy is registered
 with the proxy before its agent starts, so no request can slip out ahead of it.
 
+On the Apple Virtualization backend, which runs sessions on a Mac for development, the host
+cannot filter a VM's traffic. The VM's init adds the redirect inside the VM with `iptables`
+instead, so the image must contain it. A VM that cannot add the redirect stops at boot, and
+its session does not start; it never runs with open egress. A root process in the VM can
+remove the redirect, so this is not isolation. Production isolation is Firecracker.
+
 For a DNS query outside the allow-list the proxy answers as if the name did not exist. For a
 TLS connection to a host that is not allowed, it closes the connection without sending a
 byte, so a blocked call never looks like a success to the agent; `curl` reports an empty

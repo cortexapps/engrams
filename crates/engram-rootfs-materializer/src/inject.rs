@@ -278,43 +278,45 @@ mark bundles_mounted
 # design: the guest is root and can flush these rules; macOS NAT
 # stays open underneath (isolation remains FC-only). The gateway is
 # derived from the default route, not hardcoded — Apple assigns it.
-# An image without iptables logs and stays open-egress.
+# Once ENGRAM_EGRESS is set the redirect is mandatory: without it the
+# guest reaches the internet directly, so the network policy, the
+# credential injection and the brokered-secret substitution do not
+# apply. A guest that cannot install it stops here (PID 1 exits, as for
+# a missing agentd bundle below) and names the reason on the console.
 if [ -n "${ENGRAM_EGRESS:-}" ]; then
     # PID 1 has no PATH yet (the full export happens below, before
     # exec) — set it here so `command -v` and the tool itself resolve.
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     export PATH
-    egress_ok=""
-    if command -v iptables >/dev/null 2>&1; then
-        gw_hex=""
-        if [ -r /proc/net/route ]; then
-            while read -r _rt_if rt_dest rt_gw _rt_rest; do
-                if [ "$rt_dest" = "00000000" ]; then
-                    gw_hex="$rt_gw"
-                    break
-                fi
-            done < /proc/net/route
-        fi
-        if [ -n "$gw_hex" ]; then
-            # Gateway hex is the network-order address printed
-            # little-endian: "0140A8C0" -> 192.168.64.1.
-            gw="$((0x$(echo "$gw_hex" | cut -c7-8))).$((0x$(echo "$gw_hex" | cut -c5-6))).$((0x$(echo "$gw_hex" | cut -c3-4))).$((0x$(echo "$gw_hex" | cut -c1-2)))"
-            ep="${ENGRAM_EGRESS%%:*}"
-            egress_rest="${ENGRAM_EGRESS#*:}"
-            ed="${egress_rest%%:*}"
-            eg="${ENGRAM_EGRESS##*:}"
-            if iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination "$gw:$ep" 2>/dev/null \
-               && iptables -t nat -A OUTPUT -p udp --dport 53 -j DNAT --to-destination "$gw:$ed" 2>/dev/null \
-               && iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination "$gw:$ed" 2>/dev/null \
-               && iptables -t nat -A OUTPUT -p tcp -d 169.254.169.254 --dport 80 -j DNAT --to-destination "$gw:$eg" 2>/dev/null; then
-                egress_ok=1
-                echo "engram-init: egress steering active -> $gw:$ep (443) / $gw:$ed (53) / $gw:$eg (guest gateway)" >&2
+    egress_fatal() {
+        echo "engram-init: FATAL: cannot redirect egress to the egress proxy: $1. The guest stops and does not run with open egress." >&2
+        exit 1
+    }
+    command -v iptables >/dev/null 2>&1 \
+        || egress_fatal "the image has no iptables binary; install the iptables package in the image"
+    gw_hex=""
+    if [ -r /proc/net/route ]; then
+        while read -r _rt_if rt_dest rt_gw _rt_rest; do
+            if [ "$rt_dest" = "00000000" ]; then
+                gw_hex="$rt_gw"
+                break
             fi
-        fi
+        done < /proc/net/route
     fi
-    if [ -z "$egress_ok" ]; then
-        echo "engram-init: WARN: ENGRAM_EGRESS set but steering not installed (no iptables in image, or no default route) — open egress" >&2
-    fi
+    [ -n "$gw_hex" ] || egress_fatal "the guest has no default route"
+    # Gateway hex is the network-order address printed
+    # little-endian: "0140A8C0" -> 192.168.64.1.
+    gw="$((0x$(echo "$gw_hex" | cut -c7-8))).$((0x$(echo "$gw_hex" | cut -c5-6))).$((0x$(echo "$gw_hex" | cut -c3-4))).$((0x$(echo "$gw_hex" | cut -c1-2)))"
+    ep="${ENGRAM_EGRESS%%:*}"
+    egress_rest="${ENGRAM_EGRESS#*:}"
+    ed="${egress_rest%%:*}"
+    eg="${ENGRAM_EGRESS##*:}"
+    iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination "$gw:$ep" \
+        && iptables -t nat -A OUTPUT -p udp --dport 53 -j DNAT --to-destination "$gw:$ed" \
+        && iptables -t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination "$gw:$ed" \
+        && iptables -t nat -A OUTPUT -p tcp -d 169.254.169.254 --dport 80 -j DNAT --to-destination "$gw:$eg" \
+        || egress_fatal "iptables did not add the nat redirect rules"
+    echo "engram-init: egress steering active -> $gw:$ep (443) / $gw:$ed (53) / $gw:$eg (guest gateway)" >&2
 fi
 mark egress_steered
 export ENGRAM_TRANSPORT=__TRANSPORT__
@@ -570,6 +572,177 @@ mod tests {
         assert!(DEFAULT_INIT_SHIM
             .contains("-d 169.254.169.254 --dport 80 -j DNAT --to-destination \"$gw:$eg\""));
         assert!(!DEFAULT_INIT_SHIM.contains("-p tcp --dport 80 -j DNAT"));
+    }
+
+    /// The outcome of the shim's egress block run under `/bin/sh`.
+    struct EgressRun {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        iptables_calls: Vec<String>,
+    }
+
+    /// Run the shim's egress block (from the `ENGRAM_EGRESS` test up to
+    /// `mark egress_steered`) under `/bin/sh -e`. The block's fixed PATH
+    /// points at a directory that holds only `cut` and, when
+    /// `iptables_exit` is set, an `iptables` stub that records its
+    /// arguments and exits with that code. `/proc/net/route` points at a
+    /// fake table that has a default route via 192.168.64.1 when
+    /// `default_route` is set.
+    fn run_egress_block(
+        egress: Option<&str>,
+        iptables_exit: Option<i32>,
+        default_route: bool,
+    ) -> EgressRun {
+        use std::os::unix::fs::PermissionsExt;
+        const PATH_LINE: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        let start = DEFAULT_INIT_SHIM
+            .find("if [ -n \"${ENGRAM_EGRESS:-}\" ]; then")
+            .expect("egress block start");
+        let end = DEFAULT_INIT_SHIM
+            .find("mark egress_steered")
+            .expect("egress block end");
+        let block = &DEFAULT_INIT_SHIM[start..end];
+        assert_eq!(block.matches(PATH_LINE).count(), 1, "one PATH line");
+        assert_eq!(
+            block.matches("/proc/net/route").count(),
+            2,
+            "the route table is read by one `-r` test and one `<` redirect"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let cut = ["/usr/bin/cut", "/bin/cut"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("cut on the test host");
+        std::os::unix::fs::symlink(cut, bin.join("cut")).unwrap();
+        let calls = dir.path().join("iptables.calls");
+        if let Some(exit) = iptables_exit {
+            let stub = bin.join("iptables");
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\nexit {exit}\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let route = dir.path().join("route");
+        let mut table = String::from(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             eth0\t0040A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+        );
+        if default_route {
+            table.push_str("eth0\t00000000\t0140A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n");
+        }
+        std::fs::write(&route, table).unwrap();
+
+        let script = format!(
+            "{}echo REACHED_END\n",
+            block
+                .replace(PATH_LINE, &format!("PATH={}", bin.display()))
+                .replace("/proc/net/route", &route.display().to_string())
+        );
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-e").arg("-c").arg(script).env_clear();
+        if let Some(egress) = egress {
+            cmd.env("ENGRAM_EGRESS", egress);
+        }
+        let out = cmd.output().expect("run /bin/sh");
+        EgressRun {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            iptables_calls: std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// Without `ENGRAM_EGRESS` (Firecracker, or VZ without egress ports)
+    /// the block does nothing, so an image without iptables still boots.
+    #[test]
+    fn init_shim_egress_block_is_a_no_op_without_engram_egress() {
+        let run = run_egress_block(None, None, false);
+        assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+        assert!(run.stdout.contains("REACHED_END"));
+        assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
+        assert!(run.iptables_calls.is_empty());
+    }
+
+    #[test]
+    fn init_shim_egress_block_installs_the_redirect() {
+        let run = run_egress_block(Some("8443:5353:3338"), Some(0), true);
+        assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+        assert!(run.stdout.contains("REACHED_END"));
+        assert_eq!(
+            run.iptables_calls,
+            [
+                "-t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination 192.168.64.1:8443",
+                "-t nat -A OUTPUT -p udp --dport 53 -j DNAT --to-destination 192.168.64.1:5353",
+                "-t nat -A OUTPUT -p tcp --dport 53 -j DNAT --to-destination 192.168.64.1:5353",
+                "-t nat -A OUTPUT -p tcp -d 169.254.169.254 --dport 80 -j DNAT \
+                 --to-destination 192.168.64.1:3338",
+            ]
+        );
+        assert!(
+            run.stderr
+                .contains("egress steering active -> 192.168.64.1:8443"),
+            "stderr: {}",
+            run.stderr
+        );
+    }
+
+    /// A guest that cannot redirect its egress must stop, never boot
+    /// with open egress: the policy, the credential injection and the
+    /// brokered-secret substitution all depend on the proxy.
+    #[test]
+    fn init_shim_egress_block_stops_the_boot_without_iptables() {
+        let run = run_egress_block(Some("8443:5353:3338"), None, true);
+        assert_eq!(run.code, Some(1), "stderr: {}", run.stderr);
+        assert!(!run.stdout.contains("REACHED_END"));
+        assert!(
+            run.stderr.contains("engram-init: FATAL:")
+                && run.stderr.contains("the image has no iptables binary"),
+            "stderr: {}",
+            run.stderr
+        );
+    }
+
+    #[test]
+    fn init_shim_egress_block_stops_the_boot_without_a_default_route() {
+        let run = run_egress_block(Some("8443:5353:3338"), Some(0), false);
+        assert_eq!(run.code, Some(1), "stderr: {}", run.stderr);
+        assert!(!run.stdout.contains("REACHED_END"));
+        assert!(
+            run.stderr.contains("engram-init: FATAL:")
+                && run.stderr.contains("the guest has no default route"),
+            "stderr: {}",
+            run.stderr
+        );
+        assert!(run.iptables_calls.is_empty());
+    }
+
+    #[test]
+    fn init_shim_egress_block_stops_the_boot_when_iptables_fails() {
+        let run = run_egress_block(Some("8443:5353:3338"), Some(1), true);
+        assert_eq!(run.code, Some(1), "stderr: {}", run.stderr);
+        assert!(!run.stdout.contains("REACHED_END"));
+        assert!(
+            run.stderr.contains("engram-init: FATAL:")
+                && run
+                    .stderr
+                    .contains("iptables did not add the nat redirect rules"),
+            "stderr: {}",
+            run.stderr
+        );
+        assert_eq!(run.iptables_calls.len(), 1, "stops at the first failure");
     }
 
     /// The default injection substitutes both placeholders and lands the
