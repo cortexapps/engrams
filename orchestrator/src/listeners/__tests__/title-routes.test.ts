@@ -185,6 +185,33 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title listener routes",
   );
 
   listenerTest(
+    "a rejected redirect retries only the saved host within eight attempts",
+    async ({ db, saveChoice, consumer, state, requests, titles }) => {
+      await captureLegacyTitle(db);
+      await saveChoice(original);
+      state.reply = () => {
+        throw new TypeError("fetch failed", {
+          cause: new Error("Redirect to https://other.invalid/"),
+        });
+      };
+      for (let call = 1; call < 8; call++) {
+        const error = await consumer.handle(event, ctx).catch((err: unknown) => err);
+        expect(String(error)).toBe("Error: Could not generate a task title.");
+        expect(error).not.toHaveProperty("cause");
+        expect(requests).toHaveLength(call);
+      }
+      await consumer.handle(event, ctx);
+      await consumer.handle(event, ctx);
+      expect(requests).toHaveLength(8);
+      for (const request of requests) {
+        expect(request.redirect).toBe("error");
+        expect(request.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+      }
+      expect(await titles()).toEqual({ suggested: null, custom: null });
+    },
+  );
+
+  listenerTest(
     "a failed write cannot expose the title or cause unlimited calls",
     async ({ pool, consumer, requests, titles }) => {
       await pool.query("ALTER TABLE task ADD CHECK (suggested_title IS NULL)");

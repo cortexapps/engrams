@@ -6,6 +6,19 @@ import { getOpenRouterClient } from "../integrations/openrouter.ts";
 import { OPENROUTER_TITLE_MODEL } from "./background.ts";
 import { getModelRouterDefinition, type TextAdapter } from "./registry.ts";
 
+function retryableApiError(error: APICallError): boolean {
+  // For an error inside HTTP 200, the SDK puts the provider error in data.
+  if (error.statusCode !== 200) return error.isRetryable;
+  const { data } = error;
+  if (!data || typeof data !== "object" || !("code" in data)) return false;
+  const { code } = data;
+  // Match the SDK retry policy only for exact HTTP status codes.
+  return (
+    (typeof code === "string" || typeof code === "number") &&
+    /^(?:408|409|429|5[0-9]{2})$/.test(String(code))
+  );
+}
+
 export const openRouterText: TextAdapter = {
   protocol: "openai_chat_completions",
   apiOperation: "chat.completions",
@@ -48,7 +61,7 @@ export const openRouterText: TextAdapter = {
       };
     } catch (error) {
       const retryable = APICallError.isInstance(error)
-        ? error.isRetryable
+        ? retryableApiError(error)
         : !NoObjectGeneratedError.isInstance(error);
       return { ok: false, retryable };
     }

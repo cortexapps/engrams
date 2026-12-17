@@ -289,26 +289,36 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
   );
 
   routingTest(
-    "each attempt makes one exchange and returns only a safe error",
+    "HTTP and embedded errors make one exchange per attempt and return only a safe error",
     async ({ db, generate, state, requests }) => {
       await captureLegacyTitle(db);
-      const failure = (status: number) =>
-        Response.json(
-          { error: { code: status, message: "private prompt private-token" } },
-          { status },
-        );
-      state.reply = () => failure(429);
-      const error = await generate(original).catch((err: unknown) => err);
-      expect(error).toBeInstanceOf(Error);
-      expect(String(error)).toBe("Error: Could not generate a task title.");
-      expect(error).not.toHaveProperty("cause");
-      expect(requests).toHaveLength(1);
-      state.reply = () => failure(401);
-      expect(await generate(original)).toBeNull();
-      state.reply = () => Response.redirect("https://other.invalid/", 307);
-      expect(await generate(original)).toBeNull();
-      expect(requests).toHaveLength(3);
-      expect(requests[2].redirect).toBe("error");
+      const attempt = async (status: number, code: string | number) => {
+        state.reply = () =>
+          Response.json({ error: { code, message: "private prompt private-token" } }, { status });
+        const before = requests.length;
+        const result = await generate(original).catch((err: unknown) => err);
+        expect(requests).toHaveLength(before + 1);
+        return result;
+      };
+      for (const [status, code] of [
+        [429, 429],
+        [200, 429],
+        [200, 503],
+        [200, "429"],
+        [200, "503"],
+        [200, 408],
+        [200, 409],
+      ] as const) {
+        const error = await attempt(status, code);
+        expect(error).toBeInstanceOf(Error);
+        expect(String(error)).toBe("Error: Could not generate a task title.");
+        expect(error).not.toHaveProperty("cause");
+      }
+      expect(await attempt(401, 401)).toBeNull();
+      expect(await attempt(401, 503)).toBeNull();
+      for (const code of [401, "401", " 503", "503x", "5e2", "503.0", 503.5, 600]) {
+        expect(await attempt(200, code)).toBeNull();
+      }
     },
   );
 });
