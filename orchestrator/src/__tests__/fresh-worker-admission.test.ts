@@ -115,7 +115,10 @@ describe.skipIf(!database)("fresh profile workers", () => {
               calls.push("owner");
               return null;
             },
-            getIdentities: async () => new Map(),
+            async getIdentities() {
+              calls.push("identities");
+              return new Map();
+            },
           },
           images: {
             async listEnabledImages() {
@@ -123,7 +126,12 @@ describe.skipIf(!database)("fresh profile workers", () => {
               return { images: [{ id: "image", imageUri: "image-uri" }] };
             },
           },
-          connectors: { list: async () => [] },
+          connectors: {
+            async list() {
+              calls.push("connectors");
+              return [];
+            },
+          },
           harnessCatalog: {
             async listHarnesses() {
               calls.push("catalog");
@@ -147,7 +155,10 @@ describe.skipIf(!database)("fresh profile workers", () => {
               calls.push("secret");
               return "token";
             },
-            getAll: async () => ({}),
+            async getAll() {
+              calls.push("secrets");
+              return {};
+            },
           },
           sessions: {
             async createSession(input) {
