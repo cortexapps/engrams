@@ -7,7 +7,7 @@ import { ConnectError, Code } from "@connectrpc/connect";
 import { and, eq, isNull } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 
-import { errorMessage, log as rootLog } from "../log.ts";
+import { log as rootLog } from "../log.ts";
 import type { ProfileRow, ProfileStore } from "../db/profiles.ts";
 import { makeUserIdentityStore, type UserIdentityStore } from "../db/users.ts";
 import {
@@ -269,20 +269,19 @@ export async function compileSessionCreateInput(
   return (await compileSession({ profile, opts }, deps)).input;
 }
 
+type ProfileWorkerIdentity = CreatedTask & {
+  role: string;
+  integrationPrincipalId: string | null;
+};
+
+type ProfileWorkerOptions = Omit<SessionCompileOpts, "snapshot" | "expectedRoute">;
+
 /** Prepare a fresh worker from the profile after the caller applies its limits. */
 export async function prepareProfileWorker(
   profile: ProfileRow,
   deps: SessionCompileDeps,
-  opts: Omit<SessionCompileOpts, "snapshot" | "expectedRoute">,
-  {
-    taskId,
-    sessionId,
-    role,
-    integrationPrincipalId,
-  }: CreatedTask & {
-    role: string;
-    integrationPrincipalId: string | null;
-  },
+  opts: ProfileWorkerOptions,
+  { taskId, sessionId, role, integrationPrincipalId }: ProfileWorkerIdentity,
 ) {
   if ("snapshot" in opts || "expectedRoute" in opts) throw savedRouteUnavailable();
   const audience = opts.programmatic ? "programmatic" : "human";
@@ -774,7 +773,7 @@ function withoutRouterEnv(env: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !isRouterEnv(name)));
 }
 
-/** Child sessions use the frozen launch policy even after profile edits. */
+/** Legacy children use the first task policy even after profile edits. */
 export function buildLaunchPolicy(
   profile: Pick<
     ProfileRow,
@@ -819,15 +818,136 @@ export function effectiveSessionProfile(
   };
 }
 
-/** This reader cannot save a fresh worker route, even when admission is open. */
-async function checkFreshWorkerAdmission(db: Db) {
-  const { minimumReader } = await readSessionRollout(db);
-  if (minimumReader >= FRESH_WORKER_READER_LEVEL) {
+type ProfileLaunchMode = "legacy" | "bound";
+
+/** In the insert transaction, hold the control lock for the mode we prepared. */
+async function checkFreshWorkerAdmission(
+  db: Db,
+  expected?: ProfileLaunchMode,
+): Promise<ProfileLaunchMode> {
+  const { minimumReader, admissionOpen } = await readSessionRollout(db);
+  const mode = minimumReader === FRESH_WORKER_READER_LEVEL ? "bound" : "legacy";
+  if ((mode === "bound" && !admissionOpen) || (expected !== undefined && expected !== mode)) {
     throw new ConnectError(
       "You cannot start a new session from a profile.",
       Code.FailedPrecondition,
     );
   }
+  return mode;
+}
+
+async function prepareFreshWorker(
+  mode: ProfileLaunchMode,
+  profile: ProfileRow,
+  deps: SessionCompileDeps,
+  opts: ProfileWorkerOptions,
+  identity: ProfileWorkerIdentity,
+) {
+  if (mode === "legacy") {
+    const input = await compileSessionCreateInput(profile, deps, opts);
+    const { integrationPrincipalId, ...reservation } = identity;
+    input.requestedSessionId = reservation.sessionId;
+    const snapshot = {
+      profileId: profile.id,
+      integrationGrants: input.integrationGrants ?? [],
+      integrationConnections: input.integrationConnections ?? [],
+    };
+    return {
+      input,
+      launchPolicy: buildLaunchPolicy(profile, input),
+      session: {
+        ...reservation,
+        ...(integrationPrincipalId ? { integrationPrincipalId } : {}),
+        ...snapshot,
+        capabilities: input.capabilities ?? [],
+        integrationSnapshotHash: integrationSnapshotHash(snapshot),
+      },
+    };
+  }
+
+  const prepared = await prepareProfileWorker(profile, deps, opts, identity);
+  const { sessionRoute, workerLaunch } = prepared.session;
+  if (sessionRoute.kind === "routed") {
+    // Check the exact destination with fresh settings outside the insert transaction.
+    const { harnesses } = await deps.harnessCatalog.listHarnesses({});
+    const descriptor = harnesses.find((h) => h.name === sessionRoute.harness)?.descriptor;
+    if (!descriptor) throw savedRouteUnavailable();
+    const { route } = await resolveSessionRoute(
+      {
+        harness: sessionRoute.harness,
+        routerId: sessionRoute.routerId,
+        modelId: sessionRoute.modelId,
+        protocols: descriptor.routerProtocols ?? [],
+        nativeModels: descriptor.models,
+        human: workerLaunch.audience === "human",
+        expectedRoute: sessionRoute,
+      },
+      deps,
+    );
+    const { effort } = workerLaunch;
+    if (
+      effort !== null &&
+      (!route?.supportsEffort || !descriptor.effort.some((e) => e.id === effort))
+    ) {
+      throw savedRouteUnavailable();
+    }
+  }
+  return prepared;
+}
+
+async function sessionAuthor(deps: CreateSessionForExistingTaskDeps, userId?: string) {
+  if (userId === undefined) return;
+  try {
+    const identity = await (deps.users ?? makeUserIdentityStore(deps.db)).getIdentity(userId);
+    if (identity && !isServiceAccountEmail(identity.email)) return identity;
+  } catch {
+    log.warn("task-create: owner identity lookup failed — booting without git attribution");
+  }
+}
+
+function profileCompileDeps(
+  deps: CreateSessionForExistingTaskDeps,
+  userId?: string,
+): SessionCompileDeps {
+  const common = {
+    images: deps.images,
+    connectors: deps.connectors,
+    harnessCatalog: deps.harnessCatalog,
+    connections: deps.connections ?? makeIntegrationConnectionStore(deps.db),
+    modelRouters: deps.modelRouters,
+    orgSecret: deps.orgSecret,
+  };
+  if (userId === undefined) {
+    return {
+      ...common,
+      resolveUserToken: async () => null,
+      resolveAllUserTokens: async () => ({}),
+    };
+  }
+  const oauthSubject = { kind: OauthSubjectKind.USER, id: userId };
+  return {
+    ...common,
+    resolveUserToken: (envVar) => deps.secrets.get(userId, envVar),
+    resolveAllUserTokens: () => deps.secrets.getAll(userId),
+    oauthSubject,
+    hasOAuthCredential: async (provider) => {
+      const response = await (deps.oauth ?? defaultOAuthCredential).listCredentials({
+        subject: oauthSubject,
+      });
+      return response.credentials.some(
+        (credential) => credential.provider === provider && credential.connected,
+      );
+    },
+    listUserConnectorCredentials: async () => {
+      const response = await (deps.oauth ?? defaultOAuthCredential).listCredentials({
+        subject: { kind: OauthSubjectKind.USER_CONNECTOR, id: userId },
+      });
+      return response.credentials.map((credential) => ({
+        provider: credential.provider,
+        status: credential.status,
+      }));
+    },
+  };
 }
 
 /** Attach a worker session to an existing task. Listener registration is optional. */
@@ -835,72 +955,24 @@ export async function createSessionForExistingTask(
   deps: CreateSessionForExistingTaskDeps,
   params: CreateSessionForExistingTaskParams,
 ): Promise<{ sessionId: string }> {
-  await checkFreshWorkerAdmission(deps.db);
+  const mode = await checkFreshWorkerAdmission(deps.db);
   const activeProfile = await deps.profiles.getActive(params.profileId);
   if (!activeProfile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
   }
   const profile = effectiveSessionProfile(activeProfile, params);
-  const integrationPrincipalId = params.ownerUserId ?? params.integrationPrincipalId;
-
-  let owner: { name: string; email: string } | undefined;
-  if (params.ownerUserId !== undefined) {
-    try {
-      const identity = await (deps.users ?? makeUserIdentityStore(deps.db)).getIdentity(
-        params.ownerUserId,
-      );
-      if (identity && !isServiceAccountEmail(identity.email)) owner = identity;
-    } catch (err) {
-      log.warn(
-        { userId: params.ownerUserId, err },
-        "task-create: owner identity lookup failed — booting without git attribution",
-      );
-    }
-  }
-
-  const sessionInput = await compileSessionCreateInput(
+  const owner = await sessionAuthor(deps, params.ownerUserId);
+  const sessionId = deps.newSessionId?.() ?? crypto.randomUUID();
+  const {
+    input: sessionInput,
+    launchPolicy,
+    session,
+  } = await prepareFreshWorker(
+    mode,
     profile,
+    profileCompileDeps(deps, params.ownerUserId),
     {
-      images: deps.images,
-      connectors: deps.connectors,
-      harnessCatalog: deps.harnessCatalog,
-      resolveUserToken: (envVar) =>
-        params.ownerUserId === undefined
-          ? Promise.resolve(null)
-          : deps.secrets.get(params.ownerUserId, envVar),
-      resolveAllUserTokens: () =>
-        params.ownerUserId === undefined
-          ? Promise.resolve({})
-          : deps.secrets.getAll(params.ownerUserId),
-      ...(params.ownerUserId === undefined
-        ? {}
-        : {
-            oauthSubject: { kind: OauthSubjectKind.USER, id: params.ownerUserId },
-            hasOAuthCredential: async (provider: string) => {
-              const response = await (deps.oauth ?? defaultOAuthCredential).listCredentials({
-                subject: { kind: OauthSubjectKind.USER, id: params.ownerUserId! },
-              });
-              return response.credentials.some(
-                (credential) => credential.provider === provider && credential.connected,
-              );
-            },
-            listUserConnectorCredentials: async () => {
-              const response = await (deps.oauth ?? defaultOAuthCredential).listCredentials({
-                subject: { kind: OauthSubjectKind.USER_CONNECTOR, id: params.ownerUserId! },
-              });
-              return response.credentials.map((credential) => ({
-                provider: credential.provider,
-                status: credential.status,
-              }));
-            },
-          }),
-      connections: deps.connections ?? makeIntegrationConnectionStore(deps.db),
-      modelRouters: deps.modelRouters,
-      orgSecret: deps.orgSecret,
-    },
-    {
-      // An automation-owned review task has no human token; use the harness's
-      // programmatic credential while still creating the session promptless.
+      // An ownerless worker uses the organization login.
       ...(params.ownerUserId === undefined ? { programmatic: true } : {}),
       ...(params.taskType !== undefined ? { taskType: params.taskType } : {}),
       ...(params.prompt != null ? { prompt: params.prompt } : {}),
@@ -918,34 +990,21 @@ export async function createSessionForExistingTask(
         : {}),
       ...(owner ? { owner } : {}),
     },
-  );
-
-  // ADR 0109: publish the immutable authorization snapshot before coordinator
-  // boot. The host-side token broker can now authorize the first VM request.
-  const sessionId = deps.newSessionId?.() ?? crypto.randomUUID();
-  sessionInput.requestedSessionId = sessionId;
-  await deps.db.transaction(async (tx) => {
-    await checkFreshWorkerAdmission(tx);
-    // The first worker sets the task's launch policy for child sessions.
-    await tx
-      .update(taskTable)
-      .set({ launchPolicy: buildLaunchPolicy(profile, sessionInput) })
-      .where(and(eq(taskTable.id, params.taskId), isNull(taskTable.launchPolicy)));
-    await tx.insert(taskSessionTable).values({
+    {
       taskId: params.taskId,
       sessionId,
       role: params.role,
-      profileId: profile.id,
-      capabilities: sessionInput.capabilities ?? [],
-      integrationGrants: sessionInput.integrationGrants ?? [],
-      integrationConnections: sessionInput.integrationConnections ?? [],
-      integrationSnapshotHash: integrationSnapshotHash({
-        profileId: profile.id,
-        integrationGrants: sessionInput.integrationGrants ?? [],
-        integrationConnections: sessionInput.integrationConnections ?? [],
-      }),
-      ...(integrationPrincipalId ? { integrationPrincipalId } : {}),
-    });
+      integrationPrincipalId: params.ownerUserId ?? params.integrationPrincipalId ?? null,
+    },
+  );
+
+  await deps.db.transaction(async (tx) => {
+    await checkFreshWorkerAdmission(tx, mode);
+    await tx
+      .update(taskTable)
+      .set({ launchPolicy })
+      .where(and(eq(taskTable.id, params.taskId), isNull(taskTable.launchPolicy)));
+    await tx.insert(taskSessionTable).values(session);
   });
 
   let createdSessionId: string | undefined;
@@ -1003,7 +1062,7 @@ export async function createTaskWithSession(
   deps: CreateTaskDeps,
   params: CreateTaskParams,
 ): Promise<CreatedTask> {
-  await checkFreshWorkerAdmission(deps.db);
+  const mode = await checkFreshWorkerAdmission(deps.db);
   const profile = await deps.profiles.getActive(params.profileId);
   if (!profile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
@@ -1014,54 +1073,17 @@ export async function createTaskWithSession(
       Code.PermissionDenied,
     );
   }
-  // ADR 0031 §7: resolve the owner's identity for git commit attribution.
-  // Service-account owners (API-key creates) are skipped — their synthetic
-  // `apikey+…@service.local` email is not a valid commit author (GitHub
-  // rejects it on squash-merge). Best-effort: a lookup failure boots the
-  // session unattributed rather than failing the create.
-  let owner: { name: string; email: string } | undefined;
-  try {
-    const identity = await (deps.users ?? makeUserIdentityStore(deps.db)).getIdentity(
-      params.ownerUserId,
-    );
-    if (identity && !isServiceAccountEmail(identity.email)) owner = identity;
-  } catch (err) {
-    log.warn(
-      { userId: params.ownerUserId, err },
-      "task-create: owner identity lookup failed — booting without git attribution",
-    );
-  }
-
-  const sessionInput = await compileSessionCreateInput(
+  const owner = await sessionAuthor(deps, params.ownerUserId);
+  const taskId = deps.newTaskId?.() ?? crypto.randomUUID();
+  const sessionId = deps.newSessionId?.() ?? crypto.randomUUID();
+  const {
+    input: sessionInput,
+    launchPolicy,
+    session,
+  } = await prepareFreshWorker(
+    mode,
     profile,
-    {
-      images: deps.images,
-      connectors: deps.connectors,
-      harnessCatalog: deps.harnessCatalog,
-      resolveUserToken: (envVar) => deps.secrets.get(params.ownerUserId, envVar),
-      resolveAllUserTokens: () => deps.secrets.getAll(params.ownerUserId),
-      oauthSubject: { kind: OauthSubjectKind.USER, id: params.ownerUserId },
-      hasOAuthCredential: async (provider: string) => {
-        const response = await (deps.oauth ?? defaultOAuthCredential).listCredentials({
-          subject: { kind: OauthSubjectKind.USER, id: params.ownerUserId },
-        });
-        return response.credentials.some(
-          (credential) => credential.provider === provider && credential.connected,
-        );
-      },
-      listUserConnectorCredentials: async () => {
-        const response = await (deps.oauth ?? defaultOAuthCredential).listCredentials({
-          subject: { kind: OauthSubjectKind.USER_CONNECTOR, id: params.ownerUserId },
-        });
-        return response.credentials.map((credential) => ({
-          provider: credential.provider,
-          status: credential.status,
-        }));
-      },
-      connections: deps.connections ?? makeIntegrationConnectionStore(deps.db),
-      modelRouters: deps.modelRouters,
-      orgSecret: deps.orgSecret,
-    },
+    profileCompileDeps(deps, params.ownerUserId),
     {
       taskType: params.type,
       execution: params.execution ?? { kind: "unattended" },
@@ -1076,17 +1098,13 @@ export async function createTaskWithSession(
       ...(params.extraHarnessEnv ? { extraHarnessEnv: params.extraHarnessEnv } : {}),
       ...(owner ? { owner } : {}),
     },
+    { taskId, sessionId, role: "primary", integrationPrincipalId: params.ownerUserId },
   );
 
   if (params.deferInitialPrompt) {
     delete sessionInput.prompt;
     delete sessionInput.harnessMode;
   }
-
-  const taskId = deps.newTaskId?.() ?? crypto.randomUUID();
-  const sessionId = deps.newSessionId?.() ?? crypto.randomUUID();
-  sessionInput.requestedSessionId = sessionId;
-  const launchPolicy = buildLaunchPolicy(profile, sessionInput);
 
   // ADR 0118: the apps this session hosts. A malformed declaration is DROPPED,
   // not fatal — one bad app must never stop a session booting — and logged so
@@ -1101,7 +1119,7 @@ export async function createTaskWithSession(
   // ADR 0109: the broker must see this snapshot before the VM can make its
   // first credentialed request. Listener registration remains post-boot.
   await deps.db.transaction(async (tx) => {
-    await checkFreshWorkerAdmission(tx);
+    await checkFreshWorkerAdmission(tx, mode);
     await tx.insert(taskTable).values({
       id: taskId,
       type: params.type,
@@ -1109,8 +1127,7 @@ export async function createTaskWithSession(
       status: "open",
       createdByUserId: params.ownerUserId,
       source: params.source ?? {},
-      // ADR 0063 B2 echo: persist the EFFECTIVE selection (already resolved by
-      // compileSessionCreateInput) so reads can show what this task runs with.
+      // The task displays the primary worker's effective selection.
       harness: sessionInput.harness ?? null,
       modelRouter: sessionInput.modelRouter ?? null,
       model: sessionInput.model ?? null,
@@ -1118,21 +1135,7 @@ export async function createTaskWithSession(
       rootTaskId: taskId,
       launchPolicy,
     });
-    await tx.insert(taskSessionTable).values({
-      taskId,
-      sessionId,
-      role: "primary",
-      profileId: profile.id,
-      capabilities: sessionInput.capabilities ?? [],
-      integrationGrants: sessionInput.integrationGrants ?? [],
-      integrationConnections: sessionInput.integrationConnections ?? [],
-      integrationSnapshotHash: integrationSnapshotHash({
-        profileId: profile.id,
-        integrationGrants: sessionInput.integrationGrants ?? [],
-        integrationConnections: sessionInput.integrationConnections ?? [],
-      }),
-      integrationPrincipalId: params.ownerUserId,
-    });
+    await tx.insert(taskSessionTable).values(session);
     // Reserve hostnames before the session starts so its environment can use them.
     if (appSpecs.length > 0) {
       const store = deps.sessionApps ?? makeSessionAppStore(deps.db);
