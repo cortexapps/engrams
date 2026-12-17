@@ -49,7 +49,7 @@ settings change is not a rebuild.
 | Image env | Non-secret environment variables for every session of this image. The Dockerfile's `ENV` is read at enable time and merged underneath, so a key here overrides the same key in the image, and a value the session supplies overrides both. |
 | Workdir | The working directory for the harness and for `engrams session exec`. Defaults to the Dockerfile's `WORKDIR`, then to `/`. The directory must exist in the image. |
 | vCPUs | Required. Placement reserves it against a host's CPU budget. |
-| Memory MiB, Disk GiB, Swap MiB | The guest's memory, the session's disk budget, and an ephemeral swap device that is discarded at every snapshot. Swap of 0 means none; a good default is a quarter of memory, clamped between 1 GiB and 8 GiB. |
+| Memory MiB, Disk GiB, Swap MiB | The guest's memory, the session's disk budget, and a chunked swap device that is preserved across snapshots, resumes, and live moves (base captures omit swap). Swap of 0 means none; a good default is a quarter of memory, clamped between 1 GiB and 8 GiB. |
 | Warm capture hook | A command run once at enable time, with its own timeout, working directory, capture-time environment, and network policy. See [Authoring a warm hook](../../guides/warm-hooks/). |
 
 The CLI covers the fields a script needs. The warm hook is set in the dashboard.
@@ -60,7 +60,10 @@ engrams image enable --uri registry.example.com/team/api:warm-1 --name team-api 
 
 Enabling is the expensive step. engrams pulls the image, writes it as chunks into the blob
 store, boots a capture VM on the fleet, runs the warm hook, and freezes the result as the
-image's base snapshot. Sessions boot from that snapshot in under a second, with whatever the
+image's base snapshot. By default, the coordinator and hosts refuse registries whose names
+resolve to loopback, private (RFC 1918, CGNAT), link-local, or metadata addresses; set
+`ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on both if your registry sits behind a private
+endpoint. Sessions boot from that snapshot in under a second, with whatever the
 warm hook left running still running. The Images page shows the capture as it happens, and
 so does `engrams image jobs`.
 
@@ -88,10 +91,11 @@ sessions a person starts, it uses that person's Claude Code token, which you pas
 Settings once (`claude setup-token` prints it). For sessions started by Slack, cron, or the
 API, it uses an org secret named `ANTHROPIC_API_KEY`.
 
-**Codex** runs OpenAI's agent. It offers the GPT-5 family, the same Build and Plan modes, and
-four effort levels. Personal sessions use a ChatGPT connection made in Settings, which the
-harness refreshes from inside the VM; programmatic sessions use an org secret named
-`CODEX_API_KEY`.
+**Codex** runs OpenAI's agent. It offers the GPT-5 family, the same Build and Plan modes
+(with native plan mode and MCP tool support), and four effort levels. Personal sessions use
+a ChatGPT connection made in Settings, refreshed through the host channel without placing a
+broker token in the guest (on the local Process backend there is no host proxy, so Codex
+sign-in refresh is unavailable); programmatic sessions use an org secret named `CODEX_API_KEY`.
 
 Either harness can be pointed at a model router instead of the provider's own API. OpenRouter
 is built in; an admin connects it under Settings → Model routers, and its models appear in the

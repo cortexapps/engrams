@@ -36,7 +36,7 @@ name a version that is not released.
 
 ```sh
 git clone https://github.com/cortexapps/engrams.git && cd engrams
-git checkout "$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+git checkout "$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)"
 ```
 
 To move to a later release afterwards, see
@@ -213,7 +213,11 @@ wall is the auth door. Every sign-in setting is in the chart's
 Sessions need an enabled image (a base snapshot baked on this
 fleet). From Settings → Images (or the `engrams` CLI), register your
 registry if it's private and enable an image — `eclipse-temurin:21-jre`
-is a good first pick. **Use a glibc-based image**: Alpine/musl images
+is a good first pick. If your registry resolves to a private address
+(for example Artifact Registry through Private Service Connect), set
+`ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on both the coordinator and
+the host agents (`extraEnv` in both charts); public registries such as
+`pkg.dev` and `ghcr.io` need no change. **Use a glibc-based image**: Alpine/musl images
 are not yet supported by the built-in harnesses (the bundled agent
 CLI is a glibc binary; on a musl guest it exits immediately and the
 session hangs at "delivering…"). The enable pipeline materializes

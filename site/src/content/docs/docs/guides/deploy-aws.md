@@ -48,7 +48,7 @@ the images of that release; a checkout of `main` can name a version that is not 
 
 ```sh
 git clone https://github.com/cortexapps/engrams.git && cd engrams
-git checkout "$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+git checkout "$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)"
 ```
 
 To move to a later release afterwards, see [Upgrade engrams](../upgrade/).
@@ -246,8 +246,11 @@ preflights and WebSockets. The orchestrator's login wall is the door; point
 `orchestrator.auth.oauth` at the Cognito user pool instead.
 
 Enable a first image. `eclipse-temurin:21-jre` is a good first pick; use a glibc-based image,
-because the built-in harnesses do not run on Alpine. Add your model credentials under Settings,
-or connect OpenRouter under Settings → Model routers, and create a session against the image.
+because the built-in harnesses do not run on Alpine. If your image registry resolves to a
+private address (for example an ECR VPC endpoint with private DNS), set
+`ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on both the coordinator and the host agents
+(`extraEnv` in both charts). Add your model credentials under Settings,
+or connect OpenRouter under Settings → Model routers, and create a session against it.
 The agent's first reply is the end-to-end proof.
 
 ⚡ If you are reusing images enabled on a GCP fleet, the default platforms do not match (m8i

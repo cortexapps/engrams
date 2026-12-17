@@ -38,11 +38,12 @@ Langfuse upserts them. A plain collector pipeline without id-based dedup can sho
 spans after an orchestrator restart mid-turn; that is the documented trade for never losing
 one.
 
-**There is no pricing table.** Cost is passthrough: the Claude Code harness reports its own
-per-turn cost in micro-dollars, and Codex reports none. Backends that price from model and
-token counts, like Langfuse, work either way. Token counts carry each provider's own
-accounting; Anthropic excludes cache reads from `input_tokens` and OpenAI includes them, and
-the cache counts ride as separate attributes.
+**Normalized tokens and cost.** `gen_ai.usage.input_tokens` always reports total input
+tokens, including cached tokens, with cache read and creation counts exported in their own
+attributes. For direct provider calls, cost is passthrough: Claude Code reports its per-turn
+cost in micro-dollars, and Codex reports none. For sessions using a model router such as
+OpenRouter, engrams computes cost from the router's catalog prices. Backends that price from
+model and token counts, like Langfuse, work either way.
 
 ## Configuration
 
@@ -119,4 +120,5 @@ orchestrator's log for it. Sessions that do not belong to a task export nothing.
 **A sink stopped advancing.** The exporter retries each event with backoff up to eight times,
 then drops that flush and moves on, with a warning in the log. Check the sink's availability.
 
-**Cost is missing.** Only the Claude Code harness reports cost.
+**Cost is missing.** On direct provider calls, only the Claude Code harness reports cost;
+Codex sessions report cost only when routed through a model router with catalog prices.

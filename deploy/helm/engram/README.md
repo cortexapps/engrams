@@ -1,9 +1,10 @@
 # engram Helm chart
 
-Deploys the engrams coordinator (always) plus an optional nginx web
-frontend (default on) to any K8s cluster. The chart is cloud-agnostic
-— cloud-specific bindings (Workload Identity, KMS, LB annotations)
-live in the `values-*.yaml.example` overlays.
+Deploys the engrams control plane — the coordinator, the orchestrator,
+and the nginx web frontend (optional, default on) — to any K8s
+cluster. The chart is cloud-agnostic — cloud-specific bindings
+(Workload Identity, KMS, LB annotations) live in the
+`values-*.yaml.example` overlays.
 
 ## What this chart deploys
 
@@ -11,40 +12,47 @@ live in the `values-*.yaml.example` overlays.
 
 - A stateless `Deployment` (`<release>-coordinator`).
 - A `ClusterIP` `Service` (`<release>-coordinator`) for in-cluster
-  traffic — the web nginx pod proxies browser API calls here.
-- A `LoadBalancer` `Service` (`<release>-coordinator-internal`) with
-  cloud internal-LB annotations, for the FC host MIG dialing in over
-  WS from a sibling MIG. Pin `serviceInternal.loadBalancerIP` to a
-  Terraform-reserved VPC address so the MIG's `coordinator_endpoint`
-  can be plumbed before Helm installs.
+  traffic — host agents register and heartbeat here over HTTP POST,
+  and the orchestrator calls the coordinator's `appGrpc` port here.
+- An optional `LoadBalancer` `Service` (`<release>-coordinator-internal`,
+  `serviceInternal.enabled: false` in the cloud overlays) for
+  out-of-cluster host agents that cannot reach the in-cluster
+  `ClusterIP`.
 - A `ServiceAccount` (`<release>-coordinator`) with annotations for
   cloud-native identity (Workload Identity on GKE, IRSA on EKS).
 - A `ConfigMap` (`<release>-coordinator-config`) carrying non-secret
   env vars.
+- A pre-upgrade drain `Job` (`upgradeDrain`, default on) that cordons
+  hosts and checkpoints sessions when a release raises the host
+  reattach generation.
 - Optional `Ingress` (off by default — see invariant below),
   `HorizontalPodAutoscaler`, `PodDisruptionBudget`, `NetworkPolicy`.
 
-**Web (gated by `web.enabled`, default true):**
+**Orchestrator and web (gated by `web.enabled` / `orchestrator.enabled`, default true):**
 
+- A `Deployment` (`<release>-orchestrator`) running the Bun/Hono
+  orchestrator, which owns human sign-in (`orchestrator.auth`),
+  automations, integrations, and the public API, and talks to the
+  coordinator over `appGrpc`. A pre-upgrade `Job` runs its database
+  migrations before pods roll.
 - A `Deployment` of nginx (`<release>-web`) serving the React SPA
-  bundled into the web image and reverse-proxying `/v1/*`, `/api/*`,
-  `/events` to the coord ClusterIP. WS upgrade + SSE both pass
-  through.
+  bundled into the web image and reverse-proxying API, SSE, and
+  WebSocket traffic to the orchestrator `ClusterIP`.
 - A `ClusterIP` `Service` (`<release>-web`) — the target of the
   public Ingress.
 - Optional `Ingress` (`web.ingress.enabled`) — the **only** public
   surface of the deployment. The orchestrator's sign-in door
-  (`orchestrator.auth`, see [Sign-in](#sign-in)) is what stands
-  between it and the app.
+  (`orchestrator.auth`, see [Sign-in](#sign-in)) stands between it
+  and the app.
 - A `ConfigMap` (`<release>-web-config`) carrying the nginx server
-  block (SPA routing + coord reverse proxy).
+  block.
 
 **Public-surface invariant.** The coord has no public IP. Browsers
-reach the SPA via the public HTTPS LB → nginx → in-cluster
-ClusterIP. Host-agents reach the coord at a VPC-only internal LB.
-Set `web.enabled=false` only if you're running a CLI-only deploy and
-have an alternative auth-gated path to the coord; never enable the
-coord `ingress` without an auth proxy in front.
+reach the SPA via the public HTTPS LB → nginx → orchestrator →
+coordinator. Host agents in the same cluster reach the coordinator at
+its `ClusterIP` Service. Set `web.enabled=false` only if you run a
+headless coordinator-only deploy; never enable the coord `ingress`
+without an auth proxy in front.
 
 ## What this chart does NOT deploy
 
@@ -90,14 +98,17 @@ kind create cluster
 helm install pg bitnami/postgresql --set auth.postgresPassword=test
 kubectl create secret generic engram-coordinator-secrets \
   --from-literal=DATABASE_URL='postgres://postgres:test@pg-postgresql.default:5432/postgres' \
-  --from-literal=ENGRAM_KEK_MASTER_KEY="$(head -c 32 /dev/urandom | base64)"
+  --from-literal=ENGRAM_KEK_MASTER_KEY="$(head -c 32 /dev/urandom | base64)" \
+  --from-literal=ENGRAM_AUTH_TOKENS="$(openssl rand -hex 32)"
 
 helm install engram ./deploy/helm/engram \
   --set blob.backend=local \
   --set blob.gcs.bucket="" \
   --set kek.provider=env-var \
   --set secrets.backend=env \
-  --set web.enabled=false
+  --set auth.existingSecret=engram-coordinator-secrets \
+  --set web.enabled=false \
+  --set orchestrator.enabled=false
 
 kubectl port-forward svc/engram-coordinator 8080:8080
 curl localhost:8080/healthz
@@ -139,9 +150,11 @@ helm install engram ./deploy/helm/engram -f my-values.yaml
 The coord is stateless. `helm upgrade` triggers a rolling restart of
 whichever component's pod template actually changed (Helm doesn't
 roll Deployments whose hash is unchanged). Active sessions live on
-FC hosts; their state is untouched by coord recycles. SSE clients
-reconnect via `Last-Event-ID` automatically; WS dialer connections
-from host-agents reconnect on the existing backoff schedule.
+FC hosts; on compatible releases their state is untouched by coord
+recycles, and SSE clients reconnect via `Last-Event-ID`. When a
+release raises the host reattach generation, the `upgradeDrain` hook
+checkpoints running sessions first (pass `--timeout 65m` or longer
+with the default 1-hour drain timeout).
 
 Bump web (e.g. SPA tweaks) without rolling coord: `helm upgrade
 --set web.image.tag=NEW`. Bump coord without rolling web:
@@ -167,18 +180,20 @@ common knobs:
 | `image.repository` | `ghcr.io/cortexapps/engrams/coordinator` | Set to your registry. |
 | `image.tag` | `""` → `Chart.AppVersion` | Pin a specific version. |
 | `mode` | `coordinator` | `all` is dev-only. |
-| `blob.backend` | `gcs` | `local` for dev; `s3` reserved. |
+| `blob.backend` | `gcs` | `gcs`, `s3`, or `local` (dev). |
 | `blob.gcs.bucket` | `""` | Required for `gcs`. |
-| `kek.provider` | `gcp-kms` | `env-var` for dev. |
+| `kek.provider` | `gcp-kms` | `env-var`, `aws-kms`, or `gcp-kms`. |
 | `kek.gcpResource` | `""` | Required for `gcp-kms`. |
-| `secrets.backend` | `gcp` | `env` for dev. |
+| `secrets.backend` | `gcp` | `gcp`, `aws`, or `env` (dev). |
 | `secrets.gcpProjectId` | `""` | Required for `gcp`. |
 | `database.existingSecret` | `engram-coordinator-secrets` | |
 | `auth.existingSecret` | `""` | Required for internal HTTP access. Without tokens, requests fail authentication. |
+| `appGrpc.tokensSecret` | `""` | Optional separate Secret for `ENGRAM_APP_GRPC_TOKENS`; defaults to `auth.existingSecret`. |
+| `upgradeDrain.enabled` | `true` | Pre-upgrade hook that cordons and checkpoints hosts when reattach generation increases (`timeoutSeconds: 3600`). |
+| `orchestrator.connectionBrokerSecret` | `{existingSecret: "", key: "CONNECTION_BROKER_BEARER"}` | Dedicated bearer for the connection credential broker (falls back to `CONTROL_PLANE_BEARER` when unset; a later release will require it). |
 | `serviceAccount.annotations` | `{}` | Per-cloud identity binding. |
 | `service.type` | `ClusterIP` | Keep as ClusterIP — in-cluster path only. Out-of-cluster reach is `serviceInternal`. |
-| `serviceInternal.loadBalancerIP` | `""` | VPC-internal IP for FC host dial-in. Pin to a `google_compute_address`/equivalent reservation. |
-| `serviceInternal.annotations` | `{}` | Cloud-specific internal-LB annotations (see `values-gcp.yaml.example`). |
+| `serviceInternal.enabled` | `true` (`false` in cloud overlays) | Optional internal LB for out-of-cluster hosts. |
 | `ingress.enabled` | `false` | Leave off — coord must not be public. |
 | `hpa.enabled` | `true` | Stateless coord scales on CPU. |
 | `pdb.minAvailable` | `1` | Lift to `2` in prod. |

@@ -57,7 +57,7 @@ name a version that is not released.
 
 ```sh
 git clone https://github.com/cortexapps/engrams.git && cd engrams
-git checkout "$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+git checkout "$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)"
 ```
 
 To move to a later release afterwards, see
@@ -269,7 +269,10 @@ CORS preflights and WebSockets the same way IAP does — point
 
 Then enable a first image — `eclipse-temurin:21-jre` is a
 good first pick; **use a glibc-based image** (Alpine/musl images are
-not yet supported by the built-in harnesses), and add your model
+not yet supported by the built-in harnesses). If your image registry
+resolves to a private address (for example an ECR VPC endpoint with
+private DNS), set `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES=1` on both the
+coordinator and the host agents (`extraEnv` in both charts). Add your model
 credentials (Settings → Harness environment, or connect OpenRouter
 under Settings → Model routers) — and create a session against it:
 the agent's first reply is the end-to-end proof.

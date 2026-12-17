@@ -32,15 +32,25 @@ Everything runs in one Kubernetes cluster, two Helm releases:
 - **FC host fleet** — a privileged DaemonSet (`hostNetwork`,
   `hostPID`) on a dedicated **Intel nested-virt node pool**, in a
   namespace enforcing the `privileged` Pod Security level. A
-  node-prep DaemonSet loads the NBD module, sets the sysctls, and
-  mounts the substrate tmpfs; a node-assets init container stages
-  firecracker + the guest kernel + the RO session bundles.
+  node-prep init container loads `dm_thin_pool` and `ublk_drv`,
+  creates the device-mapper thin pool for session disks (clearing the
+  chunk cache first if less than 15% of the disk would remain free),
+  sets the work-dir disk I/O scheduler (`storage.ioScheduler`, default
+  `none`), sets the sysctls, and mounts the substrate tmpfs; a
+  node-assets init container stages firecracker + the guest kernel +
+  the RO session bundles.
   `updateStrategy: OnDelete` on purpose — Kubernetes never rolls
-  these pods; the **operator** does, drain-gated and node-by-node. Rolls REATTACH to running VMs (the FC processes
-  escape the pod cgroup); they do not evacuate sessions.
+  these pods; the **operator** does, drain-gated and node-by-node.
+  DaemonSet and pod rules live in a namespace-scoped `Role` and
+  `RoleBinding` in the release namespace (a `HostFleet` targeting
+  another namespace gets `Forbidden`). Rolls REATTACH to running VMs
+  (the FC processes escape the pod cgroup) when the reattach
+  generation matches; they do not evacuate sessions.
 - **The operator** (same fleet release) also owns autoscaling: the coordinator's PG-derived demand signal drives
   `set_size` grow / drain-then-`remove_node` shrink through a
-  per-cloud `NodePoolScaler` (`gke` | `asg`). The node pool's size is
+  per-cloud `NodePoolScaler` (`gke` | `asg`). Set
+  `operator.capacityFloor` below the host count (`0` for a single
+  host) so rolls can replace a pod. The node pool's size is
   operator-owned — Terraform seeds it and `ignore_changes` it; never
   attach a cluster autoscaler to the KVM pool.
 - **Egress proxy** — per node: tcp/443 TLS-MITM +
@@ -81,7 +91,7 @@ lands where.
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string (from the coordinator Secret) |
-| `ENGRAM_AUTH_TOKENS` | Comma-separated machine bearer allow-list (host-agents + app-gRPC default). Empty refuses every internal HTTP request |
+| `ENGRAM_AUTH_TOKENS` | Comma-separated machine bearer allow-list (host-agents + app-gRPC default). Empty refuses every internal HTTP request (`ENGRAM_ALLOW_INSECURE_INTERNAL_AUTH=1` disables this for local development only) |
 | `ENGRAM_BLOB_BACKEND` | `gcs` \| `s3` (\| `local` dev) |
 | `ENGRAM_GCS_BUCKET` | gcs: the chunks bucket |
 | `ENGRAM_S3_BUCKET` / `ENGRAM_S3_REGION` / `ENGRAM_S3_ENDPOINT_URL` | s3: bucket, SigV4 region, optional S3-compatible endpoint (MinIO/R2 — flips path-style) |
@@ -90,9 +100,16 @@ lands where.
 | `ENGRAM_KEK_AWS_KEY_ID` | aws-kms provider: the KMS KeyId (ARN preferred) |
 | `ENGRAM_SECRETS_BACKEND` | `gcp` \| `aws` (\| `env` dev) |
 | `ENGRAM_GCP_PROJECT_ID` | gcp secrets backend: the Secret Manager project |
-| `ENGRAM_CHUNK_GC_INTERVAL_SECS` / `ENGRAM_CHUNK_GC_RETAIN_SECS` | chunk-GC cadence / unreferenced retention |
+| `ENGRAM_CHUNK_GC_INTERVAL_SECS` / `ENGRAM_CHUNK_GC_RETAIN_SECS` / `ENGRAM_CHUNK_GC_PIN_SET_BUDGET_MIB` | chunk-GC cadence, unreferenced retention, and pin-set memory limit (default `512` MiB) |
+| `ENGRAM_PLACEMENT_POOL_FLOOR_BYTES` | Minimum thin-pool free data space a host needs for placement (default 16 GiB) |
+| `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES` | Set to `1` to allow image registries that resolve to loopback, private (RFC 1918, CGNAT), link-local, or metadata addresses (also set on host agents; `ENGRAM_OCI_ALLOW_INSECURE_LOOPBACK=1` for plain HTTP loopback in local dev only) |
 | `ENGRAM_APP_GRPC_TOKENS` | The orchestrator's bearer (fail-closed when empty) |
 | `ENGRAM_CONNECTION_BROKER_BEARER` | The bearer for calls to the orchestrator's connection credential broker. Must match the orchestrator's `CONNECTION_BROKER_BEARER`. The chart reads both from `orchestrator.connectionBrokerSecret`; unset, both use `CONTROL_PLANE_BEARER` |
+
+On Linux, the coordinator uses jemalloc, exports allocator stats as
+`engram_coordinator_allocator_*_bytes`, and writes a heap profile to
+`/tmp` on `SIGUSR2`. The orchestrator logs JSON by default; set
+`ENGRAM_LOG_FORMAT=pretty` for human-readable logs.
 
 Cloud credentials are ambient: GKE Workload Identity / EKS IRSA on
 the coordinator's ServiceAccount — no key files.
@@ -104,8 +121,10 @@ the coordinator's ServiceAccount — no key files.
 | `ENGRAM_COORDINATOR_ENDPOINT` | `http://<coord ClusterIP Service>:8080` — registration + heartbeats are HTTP POSTs |
 | `ENGRAM_COORDINATOR_TOKEN` | Must match an `ENGRAM_AUTH_TOKENS` entry |
 | `ENGRAM_SANDBOX_BACKEND=firecracker` | Production backend |
+| `ENGRAM_THIN_POOL` | Device-mapper thin pool for session disks (mandatory on Firecracker; node-prep creates it). Without `/dev/ublk-control`, resumes write each disk in full before starting the VM |
 | `ENGRAM_KERNEL_IMAGE_PATH` | The node-assets-staged vmlinux |
 | `ENGRAM_BLOB_BACKEND` + bucket vars | Must match the coordinator's chunk store |
+| `ENGRAM_OCI_ALLOW_PRIVATE_REGISTRIES` | Set to `1` when pulling images from a private-address registry (matches coordinator) |
 | `ENGRAM_FC_UFFD_BASE_DIR` (+ the lazy-memory knobs) | The memory substrate tmpfs |
 | `ENGRAM_FC_VM_CGROUP_PARENT` | VMs escape the pod cgroup so rolls don't kill them |
 | `ENGRAM_EGRESS_PROXY_PORT` / `ENGRAM_EGRESS_DNS_PORT` / `ENGRAM_GUEST_GATEWAY_PORT` | Mandatory listeners (non-zero; iptables REDIRECT targets) |
@@ -144,10 +163,15 @@ Auth is ambient (WI / IRSA) on the coordinator's ServiceAccount.
 
 ## Egress proxy
 
-The per-node proxy MITMs guest TLS so per-image
-`[network].allow_hosts` gates run; filtering DNS REDIRECTs guest
-udp+tcp/53. It is mandatory — a host that cannot load the
-CA or bind the listeners refuses to start.
+The per-node proxy MITMs guest TLS so per-image `[network].allow_hosts`
+gates, API/MCP tool rules, and credential injection (including
+`github.com` git authentication) run; filtering DNS REDIRECTs guest
+udp+tcp/53. It is mandatory — a host that cannot load the CA or bind
+the listeners refuses to start.
+
+The proxy refuses to connect to any allow-listed hostname that resolves
+to a loopback, private (RFC 1918, CGNAT), link-local, metadata, or
+other reserved address. No setting disables this check.
 
 ### CA distribution — the identity asymmetry that decides the source
 
@@ -238,14 +262,24 @@ To upgrade from one release to the next:
 6. `helm upgrade engram deploy/helm/engram -n engrams -f … -f …`. A
    pre-upgrade job migrates the orchestrator database and stops the
    upgrade if it fails; the coordinator migrates its own database
-   when its new pods start. Sessions live on the hosts and keep
-   running.
+   when its new pods start. On a release that does not change the
+   reattach generation, sessions stay on the hosts and keep running.
 7. `kubectl apply -f deploy/helm/engram-host-fleet/crds/` (Helm never
    updates a CRD), then `helm upgrade hf deploy/helm/engram-host-fleet
    -n engrams-hosts -f … -f …`. The command returns at once. The
    operator then replaces the host pods one node at a time: cordon,
-   delete the pod, wait for the new pod to be ready. The VMs keep
-   running and the new pod reattaches to them.
+   delete the pod, wait for the new pod to be ready. On a compatible
+   release, the VMs keep running and the new pod reattaches to them.
+
+When a release raises the host reattach generation (the release notes
+state this), both charts run a pre-upgrade drain job (`upgradeDrain`)
+before changing anything. It cordons every host and evicts running
+sessions to checkpoints so they resume on the new build when next used.
+Pass a Helm timeout longer than `upgradeDrain.timeoutSeconds` (default
+`3600` s, so `helm upgrade --timeout 65m` or longer). If the drain
+times out or fails, Helm makes no change and hosts stay cordoned;
+inspect the job log, then either retry the upgrade or lift the cordon
+with `engrams host uncordon <host>`.
 
 Do steps 6 and 7 together. The coordinator and the host agents share
 a wire version and refuse to talk across a mismatch, so after a

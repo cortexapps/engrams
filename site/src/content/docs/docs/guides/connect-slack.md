@@ -47,10 +47,15 @@ marked connected. Reconnect from that page at any time forces a fresh consent.
 
 ## Turn on Slack threads
 
-Mentions do nothing until a channel is mapped to a profile. Open Settings → Automations →
-Slack threads → Inputs and add the channel to the `channels` map, choosing the profile
-its sessions run on. A channel that is not in the map is never answered. The other inputs
-are `default_profile` and the smart routing settings. Then enable the automation.
+Open Settings → Automations → Slack threads → Inputs to configure which channels use which
+profile, then enable the automation:
+
+- **`channels`**: maps specific channels to profiles (always takes precedence).
+- **`default_profile`**: fallback profile for channels not in `channels`.
+- **`routing`**: set to `smart` to route mentions in any channel the bot is in to the
+  matching profile (asking the person to pick when unsure).
+
+See [Slack threads](../../platform/slack-threads/) for the full routing behavior.
 
 The bot must be a member of a channel to see messages in it. Public channels can be joined
 by the automation; a private channel needs a person to invite the bot.

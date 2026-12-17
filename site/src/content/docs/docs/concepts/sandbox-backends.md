@@ -16,7 +16,9 @@ nothing at all. The rest of engrams does not know which one is in use. Three shi
 
 Production isolation is always Firecracker. The other two exist so the same code paths can
 be exercised on a laptop; the Apple backend runs the same in-guest daemon and harness bundles
-and the same image pipeline, so a session that works on a Mac works on the fleet.
+and the same image pipeline, so a session that works on a Mac works on the fleet. The Process
+backend has no egress proxy, so sessions on it do not receive proxy-injected git credentials
+or Codex sign-in refresh.
 
 `just dev` picks the backend for the machine it runs on: Firecracker when `/dev/kvm` is
 readable and writable, Apple Virtualization on an Apple Silicon Mac, subprocesses otherwise.
@@ -39,11 +41,16 @@ Kubernetes.
 **Lazy memory paging.** The host agent needs `/dev/userfaultfd` with mode `0666` (a udev
 rule) and the sysctl `vm.unprivileged_userfaultfd = 1`.
 
-**Session disks.** The kernel needs device-mapper thin provisioning (the `dm_thin_pool`
-module, shipped with the Ubuntu cloud image kernel) and the node needs `thin-provisioning-tools`. The node-prep step
-builds a pool from two files on the host's working filesystem and checks it on every boot;
-`ENGRAM_THIN_POOL` gives the host agent the pool's name. A Firecracker host agent refuses to
-start without one.
+**Session disks.** The kernel needs device-mapper thin provisioning (`dm_thin_pool`) and
+`ublk_drv` (both shipped with the Ubuntu cloud image kernel), and the node needs
+`thin-provisioning-tools`. The node-prep step loads both modules, sets the work-dir disk's
+I/O scheduler (`storage.ioScheduler`, default `none`), builds a thin pool from two files on
+the host's working filesystem (clearing the chunk cache first if less than 15% of the disk
+would remain free), and checks the pool on every boot. `ENGRAM_THIN_POOL` gives the host
+agent the pool's name; a Firecracker host agent refuses to start without one. With
+`/dev/ublk-control` available, a resumed VM starts immediately while missing disk blocks
+copy in behind it; without `/dev/ublk-control`, the host writes each resumed disk in full
+before starting the VM.
 
 **The guest kernel and the bundles.** Each host stages a guest kernel and the read-only
 bundles for the in-guest daemon, the harnesses, and the skills. The VM boots with

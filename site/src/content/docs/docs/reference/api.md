@@ -35,20 +35,23 @@ and message, generated from the proto files.
 | Service | What it covers |
 |---|---|
 | `TaskService` | Create, list, get, and delete tasks. |
-| `SessionService` | Create, list, get, and delete sessions; exec; prompt; resume; snapshot; the conversation log. |
+| `SessionService` | Create, list (with `label_selector`), get, and delete sessions; exec; prompt; resume; snapshot; admin `PauseSession` / `ResumeSession`; the conversation log. |
 | `ProfileService` | List and get profiles. |
 | `ImageService` | Enable, update, disable, and refresh images; registry credentials; enable jobs. |
 | `HarnessCatalogService` | The harnesses a deployment offers, with their models, modes, and effort levels. |
 | `FleetService` | Hosts, capacity, drain, cordon, and evacuation. Admin only. |
 | `ApiKeyService` | Global API keys. Admin only. |
-| `IntegrationService` | Connectors, connections, and the integration catalog. |
+| `IntegrationService` | Connectors, connections, federated setup, MCP tool discovery, and the integration catalog. |
 | `OrgSecretService` | Org secrets such as `ANTHROPIC_API_KEY`. Admin only. |
 | `ModelRouterService` | Model routers such as OpenRouter and their model catalogs. |
-| `ReviewService` | Pull request reviews and per-repository enrollment. |
+| `ReviewService` | Pull request reviews and dossiers (repository enrollment lives in the PR review automation's `repos` input). |
 | `AutomationService`, `AutomationRunService`, `WebhookRegistrationService` | Automations, their runs, and inbound webhooks. |
+| `RetentionService` | Retention policy settings for run step details and finished workflows. Admin only. |
+| `SpecService` | Collaborative spec documents on sessions. |
 | `ArtifactService` | Documents published from a session. |
 | `MountCatalogService` | Skills available to profiles. |
-| `OAuthCredentialService` | Per-user OAuth credentials for Claude Code, ChatGPT, Slack, Linear, and GitHub. |
+| `OAuthCredentialService` | Per-user and organization OAuth credentials for harnesses, integrations, and native MCP endpoints. |
+| `ShellRelayService`, `PortRelayService` | Interactive shell and port-forwarding streams into a running sandbox. |
 | `PapercutService`, `PrRefService`, `IntegrationOpService`, `MintService` | Friction reports from agents, pull request references, integration operations, and short-lived credential minting. |
 
 The service definitions are the `.proto` files under

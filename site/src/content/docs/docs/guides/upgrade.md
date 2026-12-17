@@ -29,8 +29,9 @@ git fetch --tags
 git checkout v0.10.0
 ```
 
-Use the tag of the release you are moving to. `git tag --list 'v*' --sort=-v:refname` lists
-the releases, newest first.
+Use the tag of the release you are moving to.
+`git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$'` lists the
+stable releases, newest first (excluding nightly `-rc.` prereleases).
 
 ## 2. Apply Terraform and render the values again
 
@@ -106,8 +107,12 @@ adopt the VMs the old one started. The charts handle that release for you, and b
    session is resumed so it can be evicted. Both charts run this job, so either can go
    first.
 2. If the job cannot evict a session within `upgradeDrain.timeoutSeconds` (an hour by
-   default), it fails and the upgrade stops before any change. The release notes and the
-   job's log name the sessions.
+   default), it fails and the upgrade stops before any change. Pass a Helm timeout longer
+   than `upgradeDrain.timeoutSeconds` (with the default, `helm upgrade --timeout 65m` or
+   longer); Helm's 5-minute default stops the hook before the drain can finish. If the hook
+   fails or times out, Helm changes nothing and the hosts stay cordoned. Check the hook job's
+   log to see which sessions did not evict, then either run the upgrade again or stay on the
+   current release and lift the cordon with `engrams host uncordon <host>`.
 3. After the host fleet chart upgrades, a second job replaces the drained host pods so they
    start the new build; with the operator enabled, the operator does it. When the new build's
    files would leave the disk nearly full, node-prep clears the chunk cache first; it refills
@@ -120,10 +125,25 @@ this also lifts any cordon you placed by hand on the hosts it drains.
 
 ## Run a build that is not a release
 
-Set the image tags to the full commit SHA of a commit on `main`; every build is published
-under that tag. The control-plane chart takes `image.tag`, `web.image.tag`, and
-`orchestrator.image.tag`, and the fleet chart takes `image.tag`, `operator.image.tag`, and
-`nodeAssets.image.tag`. Use the charts from the same commit.
+For a nightly test, download both `.tgz` charts, `images.tsv`, and `SHA256SUMS` from the same
+[prerelease](https://github.com/cortexapps/engrams/releases). Set `version` to the RC number
+without the leading `v` (for example `0.14.0-rc.23`) and verify all three files:
+
+```sh
+for file in "engram-$version.tgz" "engram-host-fleet-$version.tgz" images.tsv; do
+  awk -v file="$file" '$2 == file' SHA256SUMS | sha256sum --check - || exit 1
+done
+```
+
+Check out `v$version` for the matching Terraform files, values examples, and CRDs, then pass
+the two `.tgz` packages in place of the chart directories to `helm upgrade`. Remove image tag
+overrides from your values files: each `.tgz` package pins all six images by commit SHA and
+manifest digest from `images.tsv`.
+
+To test any other commit on `main`, set the image tags to the full commit SHA of that build:
+`image.tag`, `web.image.tag`, and `orchestrator.image.tag` on the control-plane chart, and
+`image.tag`, `operator.image.tag`, and `nodeAssets.image.tag` on the fleet chart. Use the
+charts from the same commit.
 
 **Do not** deploy the `main` tag. It moves, and the charts pull with `IfNotPresent`, so a
 node that already has `main` keeps the build it has while a new node pulls a newer one.

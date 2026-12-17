@@ -43,11 +43,12 @@ A **task** is one unit of agent work. It starts from a profile, gets a prompt, a
 more sessions. Tasks are what you see in the dashboard, in a Slack thread, and in
 `engrams task list`.
 
-An **automation** is a trigger, a tree of blocks, and typed inputs. It starts sessions in
-response to a schedule, a Slack mention, a pull request, a Linear issue, or a webhook, and
-every run keeps a step-by-step record. [Pull request review](../../platform/reviews/) and
-[Slack threads](../../platform/slack-threads/) ship as automations.
-[Automations](../../platform/automations/) has the whole model.
+An **automation** is an agent with ways in: a profile, a prompt, a scope (per event, per
+Slack thread or pull request or issue, or per automation), and triggers with optional steps.
+It runs in response to a schedule, a Slack mention, a pull request, a Linear issue, a Vanta
+event, or a webhook, and every run keeps a step-by-step record. [Pull request
+review](../../platform/reviews/) and [Slack threads](../../platform/slack-threads/) ship as
+automations. [Automations](../../platform/automations/) has the whole model.
 
 A **host** is a Linux machine with KVM that runs microVMs. Hosts dial the coordinator, report
 their capacity, and receive sessions. Hosts never need an inbound port.

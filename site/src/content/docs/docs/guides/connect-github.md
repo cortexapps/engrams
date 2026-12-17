@@ -20,8 +20,9 @@ Settings → Integrations → GitHub walks through four steps.
    `<origin>/api/v1/integrations/github/events`, and marks it private.
 2. **Grant repository permissions.** The minimum is `metadata: read`, `contents: write`, and
    `pull_requests: write`. The panel lists the optional permissions that enable more of the
-   connector's powers, derived from what the connector can do; a session can never do more
-   than the App is granted.
+   connector's powers, derived from what the connector can do — for example, Dependabot
+   alerts (`vulnerability_alerts`) is required for `vulnerability_alerts:read` and
+   `vulnerability_alerts:write`. A session can never do more than the App is granted.
 3. **Add the webhook.** The payload URL is the events URL above. Subscribe to
    `pull_request`, `pull_request_review`, `pull_request_review_comment`, and
    `issue_comment`. Set the webhook secret to the value your deployment configured as the
@@ -34,9 +35,19 @@ The App ID and the key are stored as org secrets; the key is sealed and never re
 
 ## What sessions get
 
-A profile grants GitHub powers, read or write, and each session receives a token minted for
-exactly those powers, valid for that session. The agent uses it to clone, push, and open
-pull requests. The token is not the App's key and is not reusable elsewhere.
+A profile grants GitHub powers, read or write. `metadata:read` covers only the repository
+record and repository metadata endpoints (events, forks, license, stargazers, subscribers,
+stats, rules, rulesets, topics, and languages); paths such as root `contents`, `compare`,
+`assignees`, `environments`, and Dependabot alerts require their own powers (`contents:read`,
+`issues:read`, `actions:read`, `vulnerability_alerts:read`).
+
+The guest never holds a GitHub token or git credential helper. The host egress proxy
+intercepts both the GitHub API host and `github.com`, injecting the session's minted GitHub
+credential on every request. A profile's network allow-list must include `github.com` for
+git to work. If the profile grants no `github` capability or the credential cannot be minted
+(for example, the App is not installed on that owner), requests to `github.com` return HTTP
+`503` (including public clones). Clients that do not use the system trust store (such as a
+JVM) must trust the session CA to reach `github.com`.
 
 ## Review pull requests
 
@@ -63,5 +74,7 @@ every reviewed pull request with its findings and what was posted.
 ## Personal GitHub credentials
 
 A person can add a fine-grained personal access token under Settings → Credentials. A
-profile set to act as the launching person uses it instead of the App token, so commits and
-pull requests carry that person's identity.
+profile set to act as the launching person uses it instead of the App token on both the
+GitHub API and `github.com`, so commits and pull requests carry that person's identity.
+Because git uses that credential directly on `github.com`, git can perform whatever the
+user's token permits on that repository even when the profile's API grants are narrower.
