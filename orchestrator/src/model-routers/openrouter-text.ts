@@ -1,9 +1,10 @@
 import { APICallError, generateObject, NoObjectGeneratedError } from "ai";
 
+import { orgSecret } from "../control-plane/client.ts";
 import { readLegacyOpenRouter } from "../db/legacy-openrouter.ts";
 import { getOpenRouterClient } from "../integrations/openrouter.ts";
 import { OPENROUTER_TITLE_MODEL } from "./background.ts";
-import type { TextAdapter } from "./registry.ts";
+import { getModelRouterDefinition, type TextAdapter } from "./registry.ts";
 
 export const openRouterText: TextAdapter = {
   protocol: "openai_chat_completions",
@@ -19,7 +20,15 @@ export const openRouterText: TextAdapter = {
       const client = await getOpenRouterClient(configurationRevision, {
         connectors: { list: async () => [] },
         settingsFor: async () => ({ api_host: (await readLegacyOpenRouter(db)).host }),
-      });
+      }).catch(() => null);
+      if (!client) {
+        // The client hides lookup failures. Only a confirmed disconnect or host change stops retries.
+        const current = await readLegacyOpenRouter(db);
+        if (current.configurationRevision !== configurationRevision)
+          return { ok: false, retryable: false };
+        const router = getModelRouterDefinition(current.routerId);
+        return { ok: false, retryable: !!(await router?.checkReadiness(orgSecret)) };
+      }
       if (!(await canSend())) return { ok: false, retryable: false };
       const result = await generateObject({
         model: client.chat(modelId),

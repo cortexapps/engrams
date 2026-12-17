@@ -283,6 +283,61 @@ describe.skipIf(!process.env.ORCHESTRATOR_DATABASE_URL)("title dispatch", () => 
   );
 
   routingTest(
+    "key removal during credential lookup skips the title",
+    async ({ db, generate, state, requests }) => {
+      await captureLegacyTitle(db);
+      state.beforeCredential = async () => {
+        state.connected = false;
+      };
+      expect(await generate(original)).toBeNull();
+      expect(requests).toHaveLength(0);
+    },
+  );
+
+  routingTest(
+    "host change during credential lookup skips the title",
+    async ({ db, generate, state, requests }) => {
+      const connections = makeIntegrationConnectionStore(db);
+      const row = await connections.ensureDefault("openrouter", "Router");
+      await captureLegacyTitle(db);
+      state.beforeCredential = async () => {
+        await connections.setConfig(row.id, { settings: { api_host: "us.openrouter.ai" } });
+      };
+      expect(await generate(original)).toBeNull();
+      expect(requests).toHaveLength(0);
+    },
+  );
+
+  routingTest(
+    "key rotation during credential lookup permits a new attempt for the same grant",
+    async ({ db, generate, state, requests }) => {
+      await captureLegacyTitle(db);
+      state.beforeCredential = async () => {
+        state.generation++;
+      };
+      await expect(generate(original)).rejects.toThrow(/^Could not generate a task title\.$/);
+      expect(requests).toHaveLength(0);
+      state.beforeCredential = async () => {};
+      expect(await generate(original)).toBe(title);
+      expect(requests).toHaveLength(1);
+    },
+  );
+
+  routingTest(
+    "unreadable settings during credential lookup return a safe transient error",
+    async ({ db, generate, state, requests }) => {
+      const connections = makeIntegrationConnectionStore(db);
+      const row = await connections.ensureDefault("openrouter", "Router");
+      await captureLegacyTitle(db);
+      state.beforeCredential = async () => {
+        await connections.setConfig(row.id, { settings: { api_host: "private.invalid" } });
+      };
+      await expect(generate(original)).rejects.toThrow(/^Could not generate a task title\.$/);
+      expect(requests).toHaveLength(0);
+    },
+  );
+
+  routingTest(
     "a failed inventory read cannot fall back or expose database details",
     async ({ pool, grants, generate, requests }) => {
       await grants.compareAndSet(selection, null, "granted");
