@@ -21,7 +21,7 @@ import {
   type Db,
 } from "../rpc/task-create.ts";
 import type { ProfileRow, ProfileStore } from "../db/profiles.ts";
-import type { TaskLaunchPolicy } from "../db/schema.ts";
+import { sessionRouteRollout, type TaskLaunchPolicy } from "../db/schema.ts";
 import type {
   SessionAppStore,
   SessionAppSpec,
@@ -1701,10 +1701,22 @@ function recordingDb(
   opts: { deletes?: string[]; failOnDelete?: boolean; updates?: TaskUpdate[] } = {},
 ): Db {
   let insertCount = 0;
+  const select = () => ({
+    from: (table: unknown) => {
+      expect(table).toBe(sessionRouteRollout);
+      return {
+        for: async () => [
+          { singleton: true, active: false, admissionOpen: false, minimumReader: 0 },
+        ],
+      };
+    },
+  });
   return {
+    select,
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
       if (throwOnTx) throw new Error("db boom");
       const tx = {
+        select,
         insert: () => ({
           values: async (v: Record<string, unknown>) => {
             insertCount += 1;
@@ -2962,7 +2974,7 @@ describe("createTaskWithSession", () => {
     expect(sessions.createReqs).toHaveLength(1);
   });
 
-  test("writes the per-session listener row in the task transaction", async () => {
+  test("writes the listener row for the primary session", async () => {
     const records: Record<string, unknown>[] = [];
     await createTaskWithSession(createDeps(fakeSessions(), recordingDb(records)), {
       type: "chat",
@@ -3076,7 +3088,7 @@ describe("createTaskWithSession", () => {
     expect(sessions.deletedIds).toEqual([]);
   });
 
-  test("compensates when listener registration fails inside the task transaction", async () => {
+  test("compensates when listener registration fails after boot", async () => {
     const sessions = fakeSessions();
     await expect(
       createTaskWithSession(createDeps(sessions, recordingDb([], false, 3)), {
@@ -3402,7 +3414,7 @@ describe("createSessionForExistingTask", () => {
     );
   });
 
-  test("registers the listener in the same transaction when requested", async () => {
+  test("registers the listener when requested", async () => {
     const records: Record<string, unknown>[] = [];
 
     await createSessionForExistingTask(createDeps(fakeSessions(), recordingDb(records)), {

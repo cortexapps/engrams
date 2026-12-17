@@ -52,6 +52,7 @@ import {
 } from "../db/integration-connections.ts";
 import { integrationSnapshotHash, withConnectionMemo } from "../integrations/grants.ts";
 import { decodeWorkerLaunch, encodeWorkerSession } from "../integrations/worker-launch.ts";
+import { FRESH_WORKER_READER_LEVEL, readSessionRollout } from "../db/session-route-rollout.ts";
 import type { SessionRouteBinding } from "../db/session-routes.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 import type { SecretNameClient } from "../model-routers/registry.ts";
@@ -747,8 +748,7 @@ export interface CreateSessionForExistingTaskParams {
   networkOverride?: ProfileNetwork;
   dropProfileSecretsAndEnv?: boolean;
   appendSystemPrompt?: string;
-  /** Register the session for terminal/event consumption in the same
-   * transaction as its task_session row. */
+  /** Register the listener after the session starts. */
   registerListener?: boolean;
   /** Optional caller context; the existing task already owns its durable
    *  source metadata, so this path does not insert or update it. */
@@ -819,11 +819,23 @@ export function effectiveSessionProfile(
   };
 }
 
+/** This reader cannot save a fresh worker route, even when admission is open. */
+async function checkFreshWorkerAdmission(db: Db) {
+  const { minimumReader } = await readSessionRollout(db);
+  if (minimumReader >= FRESH_WORKER_READER_LEVEL) {
+    throw new ConnectError(
+      "You cannot start a new session from a profile.",
+      Code.FailedPrecondition,
+    );
+  }
+}
+
 /** Attach a worker session to an existing task. Listener registration is optional. */
 export async function createSessionForExistingTask(
   deps: CreateSessionForExistingTaskDeps,
   params: CreateSessionForExistingTaskParams,
 ): Promise<{ sessionId: string }> {
+  await checkFreshWorkerAdmission(deps.db);
   const activeProfile = await deps.profiles.getActive(params.profileId);
   if (!activeProfile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
@@ -913,6 +925,7 @@ export async function createSessionForExistingTask(
   const sessionId = deps.newSessionId?.() ?? crypto.randomUUID();
   sessionInput.requestedSessionId = sessionId;
   await deps.db.transaction(async (tx) => {
+    await checkFreshWorkerAdmission(tx);
     // The first worker sets the task's launch policy for child sessions.
     await tx
       .update(taskTable)
@@ -985,19 +998,12 @@ export async function createSessionForExistingTask(
   return { sessionId };
 }
 
-/**
- * Create a task and its primary session in one atomic operation. Loads the
- * active profile (NotFound if missing/archived), compiles the CreateSession
- * request, then persists the task and its immutable authorization snapshot
- * before coordinator boot. A failed boot removes both records.
- *
- * This is the SINGLE create path — authorization (who may create) is the
- * caller's concern; this primitive only does the mechanical create + persist.
- */
+/** Commit the task and its primary authorization snapshot together before boot. */
 export async function createTaskWithSession(
   deps: CreateTaskDeps,
   params: CreateTaskParams,
 ): Promise<CreatedTask> {
+  await checkFreshWorkerAdmission(deps.db);
   const profile = await deps.profiles.getActive(params.profileId);
   if (!profile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
@@ -1095,6 +1101,7 @@ export async function createTaskWithSession(
   // ADR 0109: the broker must see this snapshot before the VM can make its
   // first credentialed request. Listener registration remains post-boot.
   await deps.db.transaction(async (tx) => {
+    await checkFreshWorkerAdmission(tx);
     await tx.insert(taskTable).values({
       id: taskId,
       type: params.type,

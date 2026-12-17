@@ -5,7 +5,7 @@
  * run when ORCHESTRATOR_DATABASE_URL points to a reachable database.
  */
 
-import { expect, test, describe, afterAll, beforeAll } from "bun:test";
+import { expect, test, describe, afterAll, beforeAll, mock } from "bun:test";
 import { ConnectError, Code, createRouterTransport } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-node";
 import { createClient } from "@connectrpc/connect";
@@ -35,6 +35,7 @@ import { TaskService } from "../gen/engram/app/v1/task_pb.ts";
 import type { Session } from "../gen/engram/app/v1/session_pb.ts";
 import { checkDb, getDb } from "../db/client.ts";
 import {
+  sessionRouteRollout,
   task as taskTable,
   taskSession as taskSessionTable,
   profile as profileTable,
@@ -408,17 +409,12 @@ function makeGetSession(
   };
 }
 
-/**
- * A fake DB whose write transaction is a no-op and whose subsequent read
- * (loadTask's `.select().from(taskTable)...`) returns one minimal task row so
- * createTask runs to completion. Drizzle's chainable builder is stubbed as a
- * thenable: each builder method returns the same object, awaited as an array.
- */
 interface ListDbFixture {
   tasks: Array<typeof taskTable.$inferSelect>;
   sessionRefs: Array<typeof taskSessionTable.$inferSelect>;
 }
 
+/** Serve inactive controls and task fixtures. Writes have no effect. */
 function okDb(taskId = "fake-task", listFixture?: ListDbFixture): Db {
   const taskRow = {
     id: taskId,
@@ -436,6 +432,9 @@ function okDb(taskId = "fake-task", listFixture?: ListDbFixture): Db {
     let selectedTable: unknown;
     let condition: SQL | undefined;
     const resolveFixtureRows = (): unknown[] => {
+      if (selectedTable === sessionRouteRollout) {
+        return [{ singleton: true, active: false, admissionOpen: false, minimumReader: 0 }];
+      }
       if (!listFixture) return selectedTable === taskTable ? [taskRow] : [];
 
       if (selectedTable === taskTable) {
@@ -517,6 +516,7 @@ function okDb(taskId = "fake-task", listFixture?: ListDbFixture): Db {
         }
         return sql`select ${taskSessionTable.taskId} from ${taskSessionTable} where ${condition}`;
       },
+      for: () => chain,
       limit: () => chain,
       then: (resolve: (v: unknown) => unknown) => resolve(resolveFixtureRows()),
     };
@@ -524,10 +524,10 @@ function okDb(taskId = "fake-task", listFixture?: ListDbFixture): Db {
   };
   return {
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
-      const tx = { insert: () => ({ values: async () => undefined }) };
+      const tx = { select: makeSelectChain, insert: () => ({ values: async () => undefined }) };
       return fn(tx);
     },
-    select: () => makeSelectChain(),
+    select: makeSelectChain,
   } as unknown as Db;
 }
 
@@ -573,10 +573,7 @@ async function spawnServer(deps: TaskDeps): Promise<TestServer> {
   const app = new Hono();
   app.notFound((c) => c.json({ error: "not found" }, 404));
 
-  // Default the harness catalog to a hermetic fake so create-path tests don't
-  // fall through to the real control-plane client, and the identity store to
-  // "unknown user" so the ADR 0031 attribution lookup doesn't consume the
-  // fake DB's select counter (a test may override either).
+  // These fakes keep profile compilation independent of the control plane and user tables.
   const fullDeps: TaskDeps = {
     harnessCatalog: fakeHarnessCatalog(),
     users: makeFakeUsers(),
@@ -1906,10 +1903,8 @@ describe("TaskService — member scoping: orphan sessions excluded from member L
 // 6. Authorization snapshot persistence fails before upstream create
 // ---------------------------------------------------------------------------
 
-const TX_ERROR_MESSAGE = "forced failure to save the authorization snapshot";
-
 describe("TaskService — authorization snapshot persistence", () => {
-  test("DB insert failure prevents upstream session creation", async () => {
+  test("a failed transaction prevents upstream session creation", async () => {
     const fakeSessionId = `comp-sess-${Date.now()}`;
     const fakeSessions = makeFakeSessions({
       created: [
@@ -1925,16 +1920,10 @@ describe("TaskService — authorization snapshot persistence", () => {
       existing: [],
     });
 
-    // Inject a fake DB whose transaction always throws.
-    const fakeDb = {
-      transaction: async (_fn: unknown) => {
-        throw new Error(TX_ERROR_MESSAGE);
-      },
-      // Other methods unused by createTask but present for type compat.
-      select: () => { throw new Error("unreachable"); },
-      insert: () => { throw new Error("unreachable"); },
-      delete: () => { throw new Error("unreachable"); },
-    } as unknown as Db;
+    const fakeDb = okDb();
+    fakeDb.transaction = mock(async () => {
+      throw new Error("forced failure to save the authorization snapshot");
+    });
 
     const srv = await spawnServer({
       getSession: makeGetSession(MEMBER_A),
@@ -1947,31 +1936,11 @@ describe("TaskService — authorization snapshot persistence", () => {
 
     try {
       const client = makeClient(srv.serverUrl);
-      // The request should fail (DB error → rethrown as Internal).
-      let caughtErr: unknown;
-      try {
-        await client.createTask({ type: "chat", profileId: PROFILE_ID });
-        throw new Error("Expected createTask to throw");
-      } catch (err) {
-        caughtErr = err;
-      }
-
-      // The original DB error must surface. Connect serialises non-ConnectErrors
-      // as Code.Internal with the message scrubbed for security, so we assert:
-      //   (a) the error is a ConnectError with Code.Internal, OR
-      //   (b) it's a plain Error whose message contains the original tx message
-      //       (happens when the call is made in-process without HTTP serialisation).
-      expect(caughtErr).toBeDefined();
-      if (caughtErr instanceof ConnectError) {
-        // Connect serialises plain errors as Internal — the code must be Internal,
-        // which proves the original tx error (not some other path) caused the failure.
-        expect(caughtErr.code).toBe(Code.Internal);
-      } else if (caughtErr instanceof Error) {
-        expect(caughtErr.message).toContain(TX_ERROR_MESSAGE);
-      } else {
-        throw new Error(`Unexpected error type: ${String(caughtErr)}`);
-      }
-
+      await expectConnectError(
+        client.createTask({ type: "chat", profileId: PROFILE_ID }),
+        Code.Internal,
+      );
+      expect(fakeDb.transaction).toHaveBeenCalledTimes(1);
       expect(fakeSessions.createReqs).toHaveLength(0);
       expect(fakeSessions.deletedIds).toHaveLength(0);
     } finally {

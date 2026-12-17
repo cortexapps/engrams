@@ -1,9 +1,9 @@
 import { getDb } from "./client.ts";
 import { sessionRouteRollout } from "./schema.ts";
 
-const READER_LEVEL = 1;
+export const FRESH_WORKER_READER_LEVEL = 2;
 
-/** A transaction holds the shared lock until the child selection commits or rolls back. */
+/** A transaction holds the shared lock until commit or rollback. */
 export async function readSessionRollout(db = getDb()) {
   const rows = await db.select().from(sessionRouteRollout).for("share");
   const [row] = rows;
@@ -18,7 +18,7 @@ export async function readSessionRollout(db = getDb()) {
     throw new Error("Session route control is invalid");
   }
   const { active, admissionOpen, minimumReader } = row;
-  if (minimumReader > READER_LEVEL) {
+  if (minimumReader > FRESH_WORKER_READER_LEVEL) {
     throw new Error("Session routes require a newer orchestrator");
   }
   return { active, admissionOpen, minimumReader };

@@ -91,6 +91,20 @@ describe.skipIf(!database)("session route rollout", () => {
     });
   });
 
+  test.each([false, true])("level 2 permits reading with admission_open = %p", async (open) => {
+    await withRollout(async (pool) => {
+      await pool.query(
+        "UPDATE session_route_rollout SET active = true, admission_open = $1, minimum_reader = 2",
+        [open],
+      );
+      expect(await readSessionRollout(drizzle(pool, { schema }))).toEqual({
+        active: true,
+        admissionOpen: open,
+        minimumReader: 2,
+      });
+    });
+  });
+
   test("the reader rejects duplicate and invalid controls without database constraints", async () => {
     await withRollout(async (pool) => {
       const db = drizzle(pool, { schema });
@@ -106,7 +120,7 @@ describe.skipIf(!database)("session route rollout", () => {
 
   test("a future minimum stops the real entry point before work", async () => {
     await withRollout(async (pool, url) => {
-      await pool.query("UPDATE session_route_rollout SET active = true, minimum_reader = 2");
+      await pool.query("UPDATE session_route_rollout SET active = true, minimum_reader = 3");
       const child = Bun.spawnSync([process.execPath, "--no-env-file", "src/index.ts"], {
         cwd: resolve(import.meta.dir, "../.."),
         env: {
