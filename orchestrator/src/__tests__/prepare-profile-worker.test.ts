@@ -187,6 +187,111 @@ for (const allowed of [true, false]) {
   });
 }
 
+for (const [source, opts] of [
+  ["profile", {}],
+  ["extra", { extraCapabilities: ["openrouter:chat:write"] }],
+  ["override", { capabilityOverride: ["openrouter:chat:write"] }],
+] as const) {
+  test(`the route and ${source} grant share one connection per preparation`, async () => {
+    const { current, deps } = fixture();
+    current.modelRouter = "openrouter";
+    current.model = "chosen";
+    if (source === "profile") {
+      current.integrationGrants.push({
+        connectionId: "router",
+        operation: "chat:write",
+        resourceConstraints: [],
+      });
+    }
+    const regions = ["eu.openrouter.ai", "us.openrouter.ai"];
+    const router = snapshotConnectionStore({
+      integrationConnections: [
+        {
+          id: "router",
+          alias: "router",
+          provider: "openrouter",
+          displayName: "Router",
+          config: {},
+        },
+      ],
+    });
+    let reads = 0;
+    async function readRouter() {
+      const row = await router.get("router");
+      if (!row) throw new Error("Missing router");
+      const host = regions[reads++ % regions.length];
+      return { ...row, config: { settings: { api_host: host } } };
+    }
+    const { getMany, getDefault } = deps.connections;
+    deps.connections.getDefault = (provider) =>
+      provider === "openrouter" ? readRouter() : getDefault(provider);
+    const batches: string[][] = [];
+    deps.connections.getMany = async (ids) => {
+      batches.push([...ids]);
+      const rows = await getMany(ids);
+      if (ids.includes("router")) rows.push(await readRouter());
+      return rows;
+    };
+    for (const host of regions) {
+      const { input, session } = await prepareProfileWorker(current, deps, opts, ids());
+      expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe(`https://${host}/api`);
+      expect(session.sessionRoute).toMatchObject({
+        configurationRevision: `openrouter:v1:${host}`,
+      });
+      expect(session.integrationConnections.find((c) => c.id === "router")?.config).toEqual({
+        settings: { api_host: host },
+      });
+      expect(session.workerLaunch.policy.network.allow_hosts).toContain(host);
+    }
+    expect(reads).toBe(2);
+    expect(batches).toEqual(source === "override" ? [] : [["catalog"], ["catalog"]]);
+  });
+}
+
+test("a fresh worker rejects an unknown effort override", async () => {
+  const { current, deps, descriptor } = fixture();
+  descriptor.effort.push({ id: "high", default: true, env: { EFFORT: "high" } });
+  const opts = { effort: "unknown" };
+  const live = await compileSessionCreateInput(current, deps, opts);
+  expect(live.effort).toBe("unknown");
+  expect(live.harnessEnv).not.toHaveProperty("EFFORT");
+  await expect(prepareProfileWorker(current, deps, opts, ids())).rejects.toMatchObject({
+    code: Code.InvalidArgument,
+  });
+});
+
+test("a fresh worker rejects a profile effort absent from the selected harness", async () => {
+  const { current, deps, descriptor } = fixture();
+  current.effort = "high";
+  deps.harnessCatalog.listHarnesses.mockResolvedValue({
+    harnesses: [
+      {
+        name: "agent",
+        descriptor: {
+          ...descriptor,
+          effort: [{ id: "high", default: true, env: { EFFORT: "high" } }],
+        },
+      },
+      { name: "other", descriptor },
+    ],
+  });
+  await expect(
+    prepareProfileWorker(current, deps, { harness: "other" }, ids()),
+  ).rejects.toMatchObject({
+    code: Code.InvalidArgument,
+  });
+});
+
+test("a route without effort support saves no effort", async () => {
+  const { current, deps, model } = fixture();
+  model.supportedParameters = [];
+  current.effort = "high";
+  const opts = { modelRouter: "openrouter", model: "chosen", effort: "unknown" };
+  const { input, session } = await prepareProfileWorker(current, deps, opts, ids());
+  expect(input).not.toHaveProperty("effort");
+  expect(session.workerLaunch.effort).toBeNull();
+});
+
 test("the interactive owner saves the effective grants and no live secrets", async () => {
   const { current, deps } = fixture();
   current.integrationGrants.push({

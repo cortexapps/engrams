@@ -110,12 +110,7 @@ export function snapshotConnectionStore(
   };
 }
 
-/**
- * Wrap a connection store with a per-request memo so one create resolves each
- * connection id (and each provider default) at most once. Hand the SAME
- * wrapper to every resolution step of a request; a fresh wrapper per request
- * keeps rows from leaking across requests.
- */
+/** Share one store per request so grants by ID reuse the default row that selected the route. */
 export function withConnectionMemo(store: IntegrationConnectionStore): IntegrationConnectionStore {
   const byId = new Map<string, IntegrationConnectionRow | null>();
   const defaults = new Map<string, IntegrationConnectionRow | null>();
@@ -137,7 +132,11 @@ export function withConnectionMemo(store: IntegrationConnectionStore): Integrati
         .filter((row): row is IntegrationConnectionRow => row != null);
     },
     async getDefault(provider) {
-      if (!defaults.has(provider)) defaults.set(provider, await store.getDefault(provider));
+      if (!defaults.has(provider)) {
+        const row = await store.getDefault(provider);
+        defaults.set(provider, row);
+        if (row) byId.set(row.id, row);
+      }
       return defaults.get(provider)!;
     },
   };

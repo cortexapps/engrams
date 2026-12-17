@@ -23,7 +23,6 @@ import {
   extensionGrants,
   resolveIntegrationGrants,
   snapshotConnection,
-  withConnectionMemo,
   type ResolvedIntegrationGrant,
 } from "./grants.ts";
 import type { CliIntegrationPlan } from "../connectors/harness.ts";
@@ -45,11 +44,9 @@ export interface IntegrationOptions {
 
 async function resolveLaunchGrants(
   profile: Pick<ProfileRow, "integrationGrants">,
-  deps: LaunchSources,
+  connections: IntegrationConnectionStore,
   opts: IntegrationOptions,
 ) {
-  // Override lookup and profile resolution share one connection snapshot.
-  const connections = withConnectionMemo(deps.connections);
   const overrideGrants = await defaultConnectionGrants(
     opts.capabilityOverride ?? opts.extraCapabilities ?? [],
     connections,
@@ -90,7 +87,7 @@ export async function assessIntegrations(
 ) {
   const isHuman = !opts.programmatic;
   const registry = await loadRegistry(deps.connectors);
-  const resolvedEffectiveGrants = await resolveLaunchGrants(profile, deps, opts);
+  const resolvedEffectiveGrants = await resolveLaunchGrants(profile, deps.connections, opts);
   const plan = selectConnections(resolvedEffectiveGrants, registry);
   const unavailable = new Map<string, IntegrationBlocker>();
   for (const { connection } of resolvedEffectiveGrants) {

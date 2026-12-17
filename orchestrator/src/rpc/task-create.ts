@@ -50,7 +50,7 @@ import {
   makeIntegrationConnectionStore,
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
-import { integrationSnapshotHash } from "../integrations/grants.ts";
+import { integrationSnapshotHash, withConnectionMemo } from "../integrations/grants.ts";
 import { decodeWorkerLaunch, encodeWorkerSession } from "../integrations/worker-launch.ts";
 import type { SessionRouteBinding } from "../db/session-routes.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
@@ -293,11 +293,19 @@ export async function prepareProfileWorker(
     throw new Error("The worker principal must match the user who starts the session.");
   }
 
-  // The route and the integration plan must see the same connector definitions.
+  // The route and grants must use the same connector definitions and connection settings.
   let definitions: ReturnType<CustomConnectorSource["list"]> | undefined;
   const connectors = { list: () => (definitions ??= deps.connectors.list()) };
+  const connections = withConnectionMemo(deps.connections);
+  const compiled = await compileSession({ profile, opts }, { ...deps, connectors, connections });
   const { input, route, integrations, auth, activeLogin, imageUri, effort, selectedSkills } =
-    await compileSession({ profile, opts }, { ...deps, connectors });
+    compiled;
+  if (effort !== null && !compiled.effortOption) {
+    throw new ConnectError(
+      "The selected effort is not available for this session.",
+      Code.InvalidArgument,
+    );
+  }
   if (!("mcpServers" in integrations)) throw savedRouteUnavailable();
   const { capabilities, integrationGrants, integrationConnections } = integrations;
   const snapshot = { profileId: profile.id, integrationGrants, integrationConnections };
@@ -629,6 +637,7 @@ async function compileSession(source: SessionSource, deps: SessionCompileDeps) {
     activeLogin,
     imageUri,
     effort: effortId ?? null,
+    effortOption,
     selectedSkills,
   };
 }
