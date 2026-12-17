@@ -5,16 +5,6 @@
  * ConnectRouter as the generic passthrough, but is NEVER proxied to the
  * control plane. The web client sees one uniform generated API.
  *
- * Session status mapping (control-plane → task status):
- *   pending | created | active | idle | evacuating | evicting
- *     → "working"   (session is alive / in progress)
- *   completed
- *     → "done"      (session ran to completion)
- *   failed | dead | host_lost
- *     → "failed"    (session is unrecoverable)
- *   (unrecognised / blank)
- *     → keep task's own persisted status ("open" at create, unchanged)
- *
  * List semantics (ADR 0087):
  *   Scope, owner, and persisted-task free-text search filters run in SQL; live
  *   display-state filtering, recent-activity ordering, and pagination run after
@@ -66,6 +56,7 @@ import {
   images as defaultImages,
   harnessCatalog as defaultHarnessCatalog,
 } from "../control-plane/client.ts";
+import { sessionStatusToTaskStatus } from "../control-plane/session-status.ts";
 
 const log = rootLog.child({ component: "task" });
 import { makeUserSecretStore, type UserSecretStore } from "../db/user-secrets.ts";
@@ -169,46 +160,6 @@ export interface TaskDeps {
 /** Escape a literal substring for use as a PostgreSQL LIKE/ILIKE pattern. */
 export function searchPattern(q: string): string {
   return `%${q.replace(/[\\%_]/g, "\\$&")}%`;
-}
-
-/**
- * Map a control-plane session status string to a task status string.
- *
- * Session status ∈ { pending, queued, created, active, unreachable, parked,
- *                    idle, evacuating, evicting, completed, failed, dead,
- *                    host_lost }
- *
- * Mapping (documented in module JSDoc above):
- *   pending | queued | created | active | unreachable | parked | idle |
- *     evacuating | evicting → working
- *   completed → done
- *   failed | dead | host_lost → failed
- *   (anything else) → null (caller keeps persisted task status)
- */
-function sessionStatusToTaskStatus(sessionStatus: string): string | null {
-  switch (sessionStatus) {
-    case "pending":
-    // Queued = waiting FIFO for capacity (ADR 0048) — in progress, not open.
-    case "queued":
-    case "created":
-    case "active":
-    // Unreachable = mid-recovery (ADR 0091) — the next prompt/resume
-    // restores from checkpoint; the task is still being worked.
-    case "unreachable":
-    case "parked":
-    case "idle":
-    case "evacuating":
-    case "evicting":
-      return "working";
-    case "completed":
-      return "done";
-    case "failed":
-    case "dead":
-    case "host_lost":
-      return "failed";
-    default:
-      return null;
-  }
 }
 
 /** Max length (code points) of a user-set sticky custom title. */

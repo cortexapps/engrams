@@ -50,7 +50,9 @@ import {
   makeIntegrationConnectionStore,
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
-import { integrationSnapshotHash } from "../integrations/grants.ts";
+import { integrationSnapshotHash, withConnectionMemo } from "../integrations/grants.ts";
+import { decodeWorkerLaunch, encodeWorkerSession } from "../integrations/worker-launch.ts";
+import { FRESH_WORKER_READER_LEVEL, readSessionRollout } from "../db/session-route-rollout.ts";
 import type { SessionRouteBinding } from "../db/session-routes.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 import type { SecretNameClient } from "../model-routers/registry.ts";
@@ -267,6 +269,96 @@ export async function compileSessionCreateInput(
   return (await compileSession({ profile, opts }, deps)).input;
 }
 
+/** Prepare a fresh worker from the profile after the caller applies its limits. */
+export async function prepareProfileWorker(
+  profile: ProfileRow,
+  deps: SessionCompileDeps,
+  opts: Omit<SessionCompileOpts, "snapshot" | "expectedRoute">,
+  {
+    taskId,
+    sessionId,
+    role,
+    integrationPrincipalId,
+  }: CreatedTask & {
+    role: string;
+    integrationPrincipalId: string | null;
+  },
+) {
+  if ("snapshot" in opts || "expectedRoute" in opts) throw savedRouteUnavailable();
+  const audience = opts.programmatic ? "programmatic" : "human";
+  if (
+    audience === "human" &&
+    (deps.oauthSubject?.kind !== OauthSubjectKind.USER ||
+      deps.oauthSubject.id !== integrationPrincipalId)
+  ) {
+    throw new Error("The worker principal must match the user who starts the session.");
+  }
+
+  // The route and grants must use the same connector definitions and connection settings.
+  let definitions: ReturnType<CustomConnectorSource["list"]> | undefined;
+  const connectors = { list: () => (definitions ??= deps.connectors.list()) };
+  const connections = withConnectionMemo(deps.connections);
+  const compiled = await compileSession({ profile, opts }, { ...deps, connectors, connections });
+  const { input, route, integrations, auth, activeLogin, imageUri, effort, selectedSkills } =
+    compiled;
+  if (effort !== null && !compiled.effortOption) {
+    throw new ConnectError(
+      "The selected effort is not available for this session.",
+      Code.InvalidArgument,
+    );
+  }
+  if (!("mcpServers" in integrations)) throw savedRouteUnavailable();
+  const { capabilities, integrationGrants, integrationConnections } = integrations;
+  const snapshot = { profileId: profile.id, integrationGrants, integrationConnections };
+  const authority = {
+    ...snapshot,
+    taskId,
+    sessionId,
+    integrationPrincipalId,
+    integrationSnapshotHash: integrationSnapshotHash(snapshot),
+    capabilities,
+    route,
+  };
+  const session = encodeWorkerSession(
+    authority,
+    {
+      version: 1,
+      audience,
+      execution: integrations.execution,
+      profileNetwork: profile.network,
+      imageUri,
+      effort,
+      includeUserTokens: profile.includeUserTokens,
+      envVars: workerEnvironment(profile.envVars, auth),
+      skills: selectedSkills,
+      integrationEnv: workerEnvironment(integrations.integrationEnv, auth),
+      surfacedCapabilities: integrations.surfacedCapabilities,
+      mcpServers: integrations.mcpServers,
+      policy: integrations.policy,
+    },
+    role,
+  );
+  const worker = await decodeWorkerLaunch(authority, session.workerLaunch);
+  checkWorkerSecrets(worker, auth, activeLogin);
+  return {
+    input: { ...input, requestedSessionId: sessionId },
+    session,
+    launchPolicy: structuredClone(buildLaunchPolicy(profile, input)),
+  };
+}
+
+function workerEnvironment(env: Record<string, string>, auth: HarnessDescriptorView["auth"]) {
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        !workerFields.has(name) &&
+        !isRouterEnv(name) &&
+        name !== auth?.userEnv &&
+        name !== auth?.orgEnv,
+    ),
+  );
+}
+
 /** Compile from the calling worker. The saved launch excludes the new login grant. */
 export async function compileWorkerChild(
   worker: Worker,
@@ -274,8 +366,8 @@ export async function compileWorkerChild(
   overrides: ChildOverrides,
 ) {
   const source = workerSession(worker, deps.oauthSubject, overrides);
-  const { input, route } = await compileSession(source, deps);
-  const launch = structuredClone({ ...worker.launch, effort: input.effort ?? null });
+  const { input, route, effort } = await compileSession(source, deps);
+  const launch = structuredClone({ ...worker.launch, effort });
   return { input, route, launch };
 }
 
@@ -295,10 +387,7 @@ type SessionSource =
   | { profile: ProfileRow; opts: SessionCompileOpts; worker?: never }
   | ReturnType<typeof workerSession>;
 
-async function compileSession(
-  source: SessionSource,
-  deps: SessionCompileDeps,
-): Promise<{ input: SessionCreateInput; route: SessionRouteBinding }> {
+async function compileSession(source: SessionSource, deps: SessionCompileDeps) {
   const { profile, worker } = source;
   const opts: SessionCompileOpts = source.opts;
   // The legacy policy already specifies the broker and host.
@@ -365,7 +454,8 @@ async function compileSession(
     !isHuman && !router && orgEnv && !Object.hasOwn(modelOption?.env ?? {}, orgEnv)
       ? orgEnv
       : undefined;
-  if (worker) checkWorkerSecrets(worker, descriptor.auth, nativeHuman ? userEnv : orgLogin);
+  const activeLogin = nativeHuman ? userEnv : orgLogin;
+  if (worker) checkWorkerSecrets(worker, descriptor.auth, activeLogin);
   const projection = worker
     ? { integrations: await restoreWorkerIntegrations(worker, deps) }
     : { profile: source.profile };
@@ -415,8 +505,7 @@ async function compileSession(
     (opts.snapshot
       ? await restoreIntegrations(opts.snapshot, deps)
       : await planIntegrations(projection.profile, deps, opts));
-  const { integrationEnv, policy, capabilities, surfacedCapabilities, droppedIntegrations } =
-    integrations;
+  const { integrationEnv, capabilities, surfacedCapabilities, droppedIntegrations } = integrations;
   Object.assign(harness, integrationEnv);
   const baseToolRegistry = deps.toolRegistry ?? productionTools;
   const manifestRegistry: ToolRegistry = opts.excludeHumanInteractionTools
@@ -478,13 +567,24 @@ async function compileSession(
     else delete harness.ENGRAM_TOOLS;
   }
   delete harness.ENGRAM_MCP_SERVERS;
-  if (integrations.mcpServersJson) harness.ENGRAM_MCP_SERVERS = integrations.mcpServersJson;
+  if ("mcpServers" in integrations) {
+    if (integrations.mcpServers.length)
+      harness.ENGRAM_MCP_SERVERS = JSON.stringify(integrations.mcpServers);
+  } else if (integrations.mcpServersJson) {
+    harness.ENGRAM_MCP_SERVERS = integrations.mcpServersJson;
+  }
   applySessionRoute(harness, router);
   const harnessEnv = Object.keys(harness).length > 0 ? harness : undefined;
 
   // A saved policy can include the parent's broker. Even an empty string is authoritative.
   let integrationPolicyJson = opts.snapshot?.integrationPolicyJson;
   if (integrationPolicyJson == null) {
+    // Login and route egress apply only to the live policy.
+    const policy = {
+      ...integrations.policy,
+      network: { ...integrations.policy.network },
+      secrets: [...integrations.policy.secrets],
+    };
     for (const secret of policy.secrets) checkCredentialDestination(secret.env_var);
     if (router) {
       policy.secrets.push(router.grant);
@@ -530,7 +630,17 @@ async function compileSession(
       ? { integrationEnv: withoutRouterEnv(integrationEnv) }
       : {}),
   };
-  return { input, route: binding };
+  return {
+    input,
+    route: binding,
+    integrations,
+    auth: descriptor.auth,
+    activeLogin,
+    imageUri,
+    effort: effortId ?? null,
+    effortOption,
+    selectedSkills,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -638,8 +748,7 @@ export interface CreateSessionForExistingTaskParams {
   networkOverride?: ProfileNetwork;
   dropProfileSecretsAndEnv?: boolean;
   appendSystemPrompt?: string;
-  /** Register the session for terminal/event consumption in the same
-   * transaction as its task_session row. */
+  /** Register the listener after the session starts. */
   registerListener?: boolean;
   /** Optional caller context; the existing task already owns its durable
    *  source metadata, so this path does not insert or update it. */
@@ -667,7 +776,10 @@ function withoutRouterEnv(env: Record<string, string>): Record<string, string> {
 
 /** Child sessions use the frozen launch policy even after profile edits. */
 export function buildLaunchPolicy(
-  profile: ProfileRow,
+  profile: Pick<
+    ProfileRow,
+    "id" | "harness" | "includeUserTokens" | "envVars" | "network" | "secrets" | "repos" | "apps"
+  >,
   sessionInput: SessionCreateInput,
 ): schema.TaskLaunchPolicy {
   return {
@@ -707,11 +819,23 @@ export function effectiveSessionProfile(
   };
 }
 
+/** This reader cannot save a fresh worker route, even when admission is open. */
+async function checkFreshWorkerAdmission(db: Db) {
+  const { minimumReader } = await readSessionRollout(db);
+  if (minimumReader >= FRESH_WORKER_READER_LEVEL) {
+    throw new ConnectError(
+      "You cannot start a new session from a profile.",
+      Code.FailedPrecondition,
+    );
+  }
+}
+
 /** Attach a worker session to an existing task. Listener registration is optional. */
 export async function createSessionForExistingTask(
   deps: CreateSessionForExistingTaskDeps,
   params: CreateSessionForExistingTaskParams,
 ): Promise<{ sessionId: string }> {
+  await checkFreshWorkerAdmission(deps.db);
   const activeProfile = await deps.profiles.getActive(params.profileId);
   if (!activeProfile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
@@ -801,6 +925,7 @@ export async function createSessionForExistingTask(
   const sessionId = deps.newSessionId?.() ?? crypto.randomUUID();
   sessionInput.requestedSessionId = sessionId;
   await deps.db.transaction(async (tx) => {
+    await checkFreshWorkerAdmission(tx);
     // The first worker sets the task's launch policy for child sessions.
     await tx
       .update(taskTable)
@@ -873,19 +998,12 @@ export async function createSessionForExistingTask(
   return { sessionId };
 }
 
-/**
- * Create a task and its primary session in one atomic operation. Loads the
- * active profile (NotFound if missing/archived), compiles the CreateSession
- * request, then persists the task and its immutable authorization snapshot
- * before coordinator boot. A failed boot removes both records.
- *
- * This is the SINGLE create path — authorization (who may create) is the
- * caller's concern; this primitive only does the mechanical create + persist.
- */
+/** Commit the task and its primary authorization snapshot together before boot. */
 export async function createTaskWithSession(
   deps: CreateTaskDeps,
   params: CreateTaskParams,
 ): Promise<CreatedTask> {
+  await checkFreshWorkerAdmission(deps.db);
   const profile = await deps.profiles.getActive(params.profileId);
   if (!profile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
@@ -983,6 +1101,7 @@ export async function createTaskWithSession(
   // ADR 0109: the broker must see this snapshot before the VM can make its
   // first credentialed request. Listener registration remains post-boot.
   await deps.db.transaction(async (tx) => {
+    await checkFreshWorkerAdmission(tx);
     await tx.insert(taskTable).values({
       id: taskId,
       type: params.type,
