@@ -19,55 +19,108 @@ import { automation, automationRun, automationVersion } from "./schema.ts";
 
 const overrideSchema = z.record(z.string(), z.record(z.string(), z.unknown()));
 
-async function readState(automationId: string, db: ReturnType<typeof getDb>) {
-  return db.transaction(
-    async (tx) => {
-      const [head] = await tx
-        .select({
-          currentVersion: automation.currentVersion,
-          builtinKey: automation.builtinKey,
-          blockOverrides: automation.blockOverrides,
-        })
-        .from(automation)
-        .where(eq(automation.id, automationId));
-      if (!head) throw new Error();
+type Database = ReturnType<typeof getDb>;
+export type DecisionCheckpoint = (run: DecisionRun) => Promise<AutomationDefinition>;
 
-      const versions = await tx
-        .select()
-        .from(automationVersion)
-        .where(eq(automationVersion.automationId, automationId))
-        .orderBy(automationVersion.version);
-      const runs = await tx
-        .select({
-          id: automationRun.id,
-          automationId: automationRun.automationId,
-          version: automationRun.version,
-          entrypointId: automationRun.entrypointId,
-          instanceId: automationRun.instanceId,
-          status: automationRun.status,
-          startedAt: automationRun.startedAt,
-          endedAt: automationRun.endedAt,
-        })
-        .from(automationRun)
-        .where(
-          and(
-            eq(automationRun.automationId, automationId),
-            notInArray(automationRun.status, [...RUN_TERMINAL_STATUSES]),
-          ),
-        )
-        .orderBy(automationRun.id);
-      return { head, versions, runs };
+async function readState(automationId: string, tx: Database) {
+  const [head] = await tx
+    .select({
+      currentVersion: automation.currentVersion,
+      builtinKey: automation.builtinKey,
+      blockOverrides: automation.blockOverrides,
+    })
+    .from(automation)
+    .where(eq(automation.id, automationId));
+  if (!head) throw new Error();
+
+  const versions = await tx
+    .select()
+    .from(automationVersion)
+    .where(eq(automationVersion.automationId, automationId))
+    .orderBy(automationVersion.version);
+  const runs = await tx
+    .select({
+      id: automationRun.id,
+      automationId: automationRun.automationId,
+      version: automationRun.version,
+      entrypointId: automationRun.entrypointId,
+      instanceId: automationRun.instanceId,
+      status: automationRun.status,
+      startedAt: automationRun.startedAt,
+      endedAt: automationRun.endedAt,
+    })
+    .from(automationRun)
+    .where(
+      and(
+        eq(automationRun.automationId, automationId),
+        notInArray(automationRun.status, [...RUN_TERMINAL_STATUSES]),
+      ),
+    )
+    .orderBy(automationRun.id);
+  return { head, versions, runs };
+}
+
+const snapshot = { isolationLevel: "repeatable read", accessMode: "read only" } as const;
+
+/** Resolve checkpoints between snapshots. The caller checks the state in its final transaction. */
+export async function scanLegacyDecisions(
+  automationId: string,
+  db: Database,
+  configurationRevision: string,
+  checkpoint: DecisionCheckpoint,
+) {
+  const state = await db.transaction((tx) => readState(automationId, tx), snapshot);
+  const { head, versions, runs } = state;
+  const { builtinKey, blockOverrides } = head;
+  overrideSchema.parse(blockOverrides);
+  const current = versions.at(-1);
+  if (!current || versions.length !== head.currentVersion) throw new Error();
+
+  registerEngineBlocks();
+  const sources = new Map<string, { source: LegacyDecisionSource; count: number }>();
+  function add(version: number, definition: AutomationDefinition, entrypointId?: string) {
+    const validated = validateDefinition(definition);
+    if (entrypointId !== undefined && !entrypointOf(validated, entrypointId)) throw new Error();
+    const source = { automationId, version, builtinKey, configurationRevision, definition };
+    const decisions = legacyDecisions(source);
+    const [decision] = decisions;
+    if (decision) {
+      sources.set(`${version}:${decision.definitionHash}`, { source, count: decisions.length });
+    }
+  }
+
+  for (const [index, row] of versions.entries()) {
+    if (row.version !== index + 1) throw new Error();
+    add(row.version, definitionOf(row));
+  }
+  add(current.version, effectiveDefinition(current, blockOverrides));
+
+  for (const { status, startedAt, endedAt, ...run } of runs) {
+    const pinned = versions[run.version - 1];
+    if (!pinned || endedAt !== null) throw new Error();
+    if (status === "pending" && startedAt === null) {
+      add(run.version, effectiveDefinition(pinned, blockOverrides), run.entrypointId);
+    } else if ((status === "running" || status === "waiting") && startedAt !== null) {
+      add(run.version, await checkpoint(run), run.entrypointId);
+    } else {
+      throw new Error();
+    }
+  }
+
+  return {
+    selections: [...sources.values()],
+    async checkState(tx: Database) {
+      if (!isDeepStrictEqual(state, await readState(automationId, tx))) throw new Error();
     },
-    { isolationLevel: "repeatable read", accessMode: "read only" },
-  );
+  };
 }
 
 /** Return migration candidates only. This scan does not grant access. */
 export async function readLegacyDecisionSources(
   automationId: string,
-  db?: ReturnType<typeof getDb>,
+  db?: Database,
   deps?: {
-    checkpoint?: (run: DecisionRun) => Promise<AutomationDefinition>;
+    checkpoint?: DecisionCheckpoint;
     host?: () => Promise<string>;
   },
 ): Promise<LegacyDecisionSource[]> {
@@ -80,50 +133,15 @@ export async function readLegacyDecisionSources(
     if (!isSessionIdentifier(host)) throw new Error();
     const configurationRevision = router.catalog.configurationRevision(host);
 
-    const state = await readState(automationId, database);
-    const { head, versions, runs } = state;
-    const { builtinKey, blockOverrides } = head;
-    overrideSchema.parse(blockOverrides);
-    const current = versions.at(-1);
-    if (!current || versions.length !== head.currentVersion) throw new Error();
-
-    registerEngineBlocks();
-    const sources = new Map<string, LegacyDecisionSource>();
-    function add(version: number, definition: AutomationDefinition, entrypointId?: string) {
-      const validated = validateDefinition(definition);
-      if (entrypointId !== undefined && !entrypointOf(validated, entrypointId)) throw new Error();
-      const source = { automationId, version, builtinKey, configurationRevision, definition };
-      const [decision] = legacyDecisions(source);
-      if (decision) sources.set(`${version}:${decision.definitionHash}`, source);
-    }
-
-    for (const [index, row] of versions.entries()) {
-      if (row.version !== index + 1) throw new Error();
-      add(row.version, definitionOf(row));
-    }
-    add(current.version, effectiveDefinition(current, blockOverrides));
-
-    const checkpoint = deps?.checkpoint ?? readDecisionCheckpoint;
-    for (const { status, startedAt, endedAt, ...run } of runs) {
-      const pinned = versions[run.version - 1];
-      if (!pinned || endedAt !== null) throw new Error();
-      if (status === "pending" && startedAt === null) {
-        add(run.version, effectiveDefinition(pinned, blockOverrides), run.entrypointId);
-      } else if ((status === "running" || status === "waiting") && startedAt !== null) {
-        add(run.version, await checkpoint(run), run.entrypointId);
-      } else {
-        throw new Error();
-      }
-    }
-
-    // Checkpoints can take time. A concurrent edit or run transition invalidates this pass.
-    if (
-      !isDeepStrictEqual(state, await readState(automationId, database)) ||
-      host !== (await readHost())
-    ) {
-      throw new Error();
-    }
-    return [...sources.values()];
+    const scan = await scanLegacyDecisions(
+      automationId,
+      database,
+      configurationRevision,
+      deps?.checkpoint ?? readDecisionCheckpoint,
+    );
+    await database.transaction(scan.checkState, snapshot);
+    if (host !== (await readHost())) throw new Error();
+    return scan.selections.map(({ source }) => source);
   } catch {
     throw new Error("Cannot determine the original automation decisions");
   }
