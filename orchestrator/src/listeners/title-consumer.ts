@@ -29,13 +29,13 @@ import type { CuratedEvent } from "../control-plane/session-events.ts";
 import { getDb } from "../db/client.ts";
 import { task as taskTable, taskSession as taskSessionTable } from "../db/schema.ts";
 import { getOpenRouterClient } from "../integrations/openrouter.ts";
+import { OPENROUTER_TITLE_MODEL } from "../model-routers/background.ts";
 import { isRouterConnected } from "../model-routers/connected.ts";
 import { log as rootLog } from "../log.ts";
 import type { SessionConsumer } from "./consumer.ts";
 
 const log = rootLog.child({ component: "title-consumer" });
 
-const TITLE_MODEL = "deepseek/deepseek-v4-flash";
 /** Bound on the prompt text sent to the titling model. */
 const PROMPT_SLICE_CHARS = 2000;
 
@@ -175,7 +175,7 @@ export function makeProductionTitleConsumer(): SessionConsumer {
     async generateTitle(prompt) {
       const openrouter = await getOpenRouterClient();
       const { object } = await generateObject({
-        model: openrouter.chat(TITLE_MODEL),
+        model: openrouter.chat(OPENROUTER_TITLE_MODEL),
         schema: titleSchema,
         system: TITLE_SYSTEM_PROMPT,
         prompt: prompt.slice(0, PROMPT_SLICE_CHARS),

@@ -2,6 +2,8 @@ import { z } from "zod";
 
 import { isSessionIdentifier } from "./registry.ts";
 
+export const OPENROUTER_TITLE_MODEL = "deepseek/deepseek-v4-flash";
+
 // PostgreSQL text cannot contain NUL. UTF-8 encoding replaces lone surrogates with U+FFFD.
 export const backgroundIdentifier = z
   .string()

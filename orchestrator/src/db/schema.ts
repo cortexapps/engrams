@@ -1434,6 +1434,32 @@ export const backgroundModelGrant = pgTable(
   ],
 );
 
+export const legacyTitleBinding = pgTable(
+  "legacy_title_binding",
+  {
+    singleton: boolean("singleton").primaryKey(),
+    purpose: text("purpose").notNull(),
+    routerId: text("router_id").notNull(),
+    modelId: text("model_id").notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+  },
+  (t) => [
+    check("legacy_title_binding_singleton", sql`${t.singleton}`),
+    check("legacy_title_binding_purpose", sql`${t.purpose} = 'title'`),
+    check("legacy_title_binding_router", sql`${t.routerId} = 'openrouter'`),
+    check("legacy_title_binding_model", sql`${t.modelId} = 'deepseek/deepseek-v4-flash'`),
+    foreignKey({
+      columns: [t.purpose, t.routerId, t.modelId, t.configurationRevision],
+      foreignColumns: [
+        backgroundModelGrant.purpose,
+        backgroundModelGrant.routerId,
+        backgroundModelGrant.modelId,
+        backgroundModelGrant.configurationRevision,
+      ],
+    }).onDelete("restrict"),
+  ],
+);
+
 /** Custom webhook registrations verify with the generic scheme only. The
  * provider schemes (github_hmac_sha256, slack_v0) retired with ADR 0119 D5:
  * provider events arrive on the integration ingress routes, verified by the
