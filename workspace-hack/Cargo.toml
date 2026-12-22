@@ -31,7 +31,7 @@ axum = { version = "0.8", features = ["macros", "ws"] }
 axum-core = { version = "0.5", default-features = false, features = ["tracing"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytes = { version = "1", features = ["serde"] }
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 crypto-common-6f8ce4dd05d13bba = { package = "crypto-common", version = "0.2", default-features = false, features = ["getrandom"] }
@@ -61,6 +61,8 @@ hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "se
 idna = { version = "1" }
 indexmap = { version = "2", features = ["serde"] }
 itertools = { version = "0.14" }
+jiff = { version = "1", features = ["serde"] }
+jiff-core = { version = "1", default-features = false, features = ["std", "tz-fat"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
@@ -121,7 +123,7 @@ zeroize = { version = "1", features = ["derive"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytes = { version = "1", features = ["serde"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 crossbeam-utils = { version = "0.8" }
 crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["std"] }
 derive_more-impl = { version = "2", features = ["from", "is_variant"] }

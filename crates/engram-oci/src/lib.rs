@@ -403,10 +403,10 @@ impl OciClient {
             .push(&reference, &layers, config, &auth, None)
             .await
             .map_err(|e| OciError::Distribution(e.to_string()))?;
-        // PushResponse exposes the manifest_url; we want the digest of
-        // the manifest. oci-client computes it on push and returns it
-        // in the response.
-        Ok(Digest256(resp.manifest_url))
+        // PushResponse carries the client-computed manifest digest;
+        // return that (not the pull URL) so the caller gets a content
+        // address in `sha256:<hex>` form.
+        Ok(Digest256(resp.manifest_digest))
     }
 
     /// Pull a bake image artifact's *metadata* layers to disk:
@@ -517,7 +517,7 @@ impl OciClient {
             .push(&reference, &[layer], config, &auth, None)
             .await
             .map_err(|e| OciError::Distribution(e.to_string()))?;
-        Ok(Digest256(resp.manifest_url))
+        Ok(Digest256(resp.manifest_digest))
     }
 
     /// Pull a harness pack artifact and extract it into `dest`. The
@@ -822,11 +822,11 @@ impl OciClient {
             layers: descriptors,
             ..Default::default()
         };
-        let url = match client
+        let resp = match client
             .push_manifest(&reference, &OciManifest::Image(manifest.clone()))
             .await
         {
-            Ok(url) => url,
+            Ok(resp) => resp,
             Err(oci_client::errors::OciDistributionError::UnauthorizedError { .. }) => {
                 let auth = self.auth_for(&reference).await?;
                 client
@@ -842,7 +842,10 @@ impl OciClient {
             }
             Err(e) => return Err(OciError::Distribution(format!("push manifest: {e}"))),
         };
-        Ok(Digest256(url))
+        // `ManifestPushResponse.digest` is the client-computed digest
+        // of the manifest bytes sent; the `url` field is an opaque pull
+        // location, not a content address.
+        Ok(Digest256(resp.digest))
     }
 }
 
