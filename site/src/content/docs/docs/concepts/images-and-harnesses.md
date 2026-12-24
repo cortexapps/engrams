@@ -23,10 +23,15 @@ docker build -t registry.example.com/team/api:warm-1 .
 docker push registry.example.com/team/api:warm-1
 ```
 
-Two requirements are worth stating. Use a glibc-based image: the bundled harness binaries do
-not run on Alpine, and a session on a musl image never becomes active. And install what your
-agent needs to work: `git`, `curl`, and the like are your workspace's requirements, not the
-platform's, so they go in your Dockerfile.
+Three requirements are worth stating. Use a glibc-based image: the bundled harness binaries
+do not run on Alpine, and a session on a musl image never becomes active. Install `iptables`.
+On the Apple Virtualization backend, which runs sessions on a Mac, the VM's init uses it to
+send the VM's traffic through the egress proxy. Without the proxy, the profile's network
+policy, credentials, and brokered secrets do not apply, so a VM that cannot install the
+redirect stops at boot and its session does not start. Firecracker hosts redirect the
+traffic on the host and do not need it. And install what your agent needs to work: `git`,
+`curl`, and the like are your workspace's requirements, not the platform's, so they go in
+your Dockerfile.
 
 `/workspace` is the working directory. engrams runs no git operations of its own; the
 repositories a profile lists are cloned into it, and the agent takes it from there.
