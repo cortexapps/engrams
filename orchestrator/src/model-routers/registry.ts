@@ -1,25 +1,74 @@
+import type { RouterModelInput } from "../db/model-routers.ts";
+import type { InventoryTarget } from "../db/router-inventory.ts";
+import type { IntegrationOpResult } from "../integrations/run-op.ts";
+import { discoverOpenRouter } from "./openrouter.ts";
+
 export const ROUTER_PROTOCOLS = ["anthropic_messages", "openai_responses"] as const;
 export type RouterProtocol = (typeof ROUTER_PROTOCOLS)[number];
+
+export type RouterOperation = "session" | "generate_text" | "decide";
+
+export interface SecretNameClient {
+  listSecrets(req: Record<string, never>): Promise<{
+    secrets: Array<{ name: string; createdAt?: string; updatedAt?: string }>;
+  }>;
+}
+
+export interface RouterConnection {
+  isCurrent(): Promise<boolean>;
+}
+
+export interface RouterDiscovery {
+  sessions(): RouterModelInput[];
+  generateText?(): InventoryTarget[];
+}
 
 export interface ModelRouterDefinition {
   id: string;
   label: string;
   description: string;
-  credentialSecret: string;
-  protocols: Readonly<Record<RouterProtocol, { basePath: string }>>;
+  operations: readonly RouterOperation[];
+  credentialSecret?: string;
+  setupUrl?: string;
+  modelUrl?(modelId: string): string;
+  checkReadiness(client: SecretNameClient): Promise<RouterConnection | null>;
+  protocols: Readonly<Partial<Record<RouterProtocol, { basePath: string }>>>;
   defaultModel: string;
   catalog: {
     provider: string;
-    path: string;
+    discover(get: (path: string) => Promise<IntegrationOpResult>): Promise<RouterDiscovery>;
+    configurationRevision(host: string): string;
     refreshIntervalMs: number;
   };
+}
+
+export function supportsReasoning(parameters: readonly string[]): boolean {
+  return parameters.includes("reasoning") || parameters.includes("reasoning_effort");
 }
 
 const OPENROUTER: ModelRouterDefinition = {
   id: "openrouter",
   label: "OpenRouter",
   description: "Shared access to tool-capable models through OpenRouter.",
+  operations: ["session", "generate_text", "decide"],
   credentialSecret: "openrouter.api_key",
+  modelUrl: (modelId) => `https://openrouter.ai/${modelId}`,
+  async checkReadiness(client) {
+    const { secrets } = await client.listSecrets({});
+    const key = secrets.find((secret) => secret.name === this.credentialSecret);
+    if (!key) return null;
+    const { name, createdAt, updatedAt } = key;
+    return {
+      async isCurrent() {
+        // The sealing key can stay the same when the saved value changes.
+        if (!createdAt?.trim() || !updatedAt?.trim()) return false;
+        const current = await client.listSecrets({});
+        return current.secrets.some((secret) =>
+          secret.name === name && secret.createdAt === createdAt && secret.updatedAt === updatedAt
+        );
+      },
+    };
+  },
   protocols: {
     anthropic_messages: { basePath: "/api" },
     openai_responses: { basePath: "/api/v1" },
@@ -27,10 +76,18 @@ const OPENROUTER: ModelRouterDefinition = {
   defaultModel: "deepseek/deepseek-v4-pro-0813",
   catalog: {
     provider: "openrouter",
-    path: "/api/v1/models/user?output_modalities=text&supported_parameters=tools&sort=newest",
+    discover: discoverOpenRouter,
+    configurationRevision: host => `openrouter:v1:${host}`,
     refreshIntervalMs: 6 * 60 * 60 * 1000,
   },
 };
+
+// Only OpenRouter has a decision client in the automation runtime.
+export const DECISION_ROUTER_ID = OPENROUTER.id;
+
+export function supportedOperations(router: ModelRouterDefinition): RouterOperation[] {
+  return router.operations.filter((op) => op !== "decide" || router.id === DECISION_ROUTER_ID);
+}
 
 const REGISTRY = new Map([[OPENROUTER.id, OPENROUTER]]);
 
@@ -42,11 +99,27 @@ export function getModelRouterDefinition(id: string): ModelRouterDefinition | nu
   return REGISTRY.get(id) ?? null;
 }
 
+export function isSessionIdentifier(value: string | undefined): value is string {
+  return !!value && value === value.trim();
+}
+
+// The coordinator trims names on write. A padded binding would target a different secret.
+export function routerKeyName(router: ModelRouterDefinition): string | undefined {
+  const name = router.credentialSecret;
+  return isSessionIdentifier(name) ? name : undefined;
+}
+
 export function selectRouterProtocol(
   router: ModelRouterDefinition,
   harnessProtocols: readonly string[],
-): RouterProtocol | null {
-  return ROUTER_PROTOCOLS.find(
-    (protocol) => protocol in router.protocols && harnessProtocols.includes(protocol),
-  ) ?? null;
+): { protocol: RouterProtocol; basePath: string; credentialSecret: string } | null {
+  const credentialSecret = routerKeyName(router);
+  if (!router.operations.includes("session") || !credentialSecret) return null;
+  for (const protocol of ROUTER_PROTOCOLS) {
+    const adapter = router.protocols[protocol];
+    if (adapter && harnessProtocols.includes(protocol)) {
+      return { protocol, basePath: adapter.basePath, credentialSecret };
+    }
+  }
+  return null;
 }

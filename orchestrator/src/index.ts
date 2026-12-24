@@ -107,6 +107,7 @@ import {
 } from "./specs/ticket-tree.ts";
 import { makeProfileStore } from "./db/profiles.ts";
 import { makeModelRouterStore } from "./db/model-routers.ts";
+import { makeRouterInventoryStore } from "./db/router-inventory.ts";
 import { ModelRouterCatalogRefresher } from "./model-routers/catalog.ts";
 import { makeIntegrationConnectionStore } from "./db/integration-connections.ts";
 import { makeIntegrationEventStore } from "./db/integration-events.ts";
@@ -715,6 +716,7 @@ await integrationEventSweeper.start();
 setIntegrationEventDispatch((input) => dispatchIntegrationEvent(input));
 const modelRouterRefresher = new ModelRouterCatalogRefresher({
   store: makeModelRouterStore(getDb()),
+  textInventory: makeRouterInventoryStore(getDb()),
 });
 modelRouterRefresher.start();
 const mcpAccountCleanup = startMcpAccountCleanup();
