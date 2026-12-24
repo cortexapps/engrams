@@ -474,9 +474,8 @@ export interface BlockKindSpec {
     | "integration_action"
     | "decide"
     | "readonly";
-  /** The model router the block calls. It is offered for insertion only
-   * while that router has a key; an existing block still renders. */
-  requiresRouter?: string;
+  /** Only insertion requires the operation. Saved blocks stay editable. */
+  requiresOperation?: "decide";
   /** Whether this kind nests child lists (branch: then/else; loop: body). */
   nests?: "branch" | "loop";
   /** Fresh default config when inserted. */
@@ -1242,10 +1241,10 @@ export const BLOCK_KINDS: readonly BlockKindSpec[] = [
     outputs: ["decided", "answers"],
     label: "Decide",
     description:
-      "Ask a decision model (Jev, through OpenRouter) typed questions about a state: pick an option, rate on levels, or yes / no. Answers carry a calibrated confidence a branch can gate on. Without OpenRouter it outputs decided: false.",
+      "Ask a model to choose an option, give a rating or answer yes or no. A branch can use the confidence of each answer.",
     icon: Scale,
     inspector: "decide",
-    requiresRouter: "openrouter",
+    requiresOperation: "decide",
     summary: (c) => {
       const questions =
         typeof c["questions"] === "object" && c["questions"] !== null
@@ -1372,16 +1371,12 @@ export function blockKind(kind: string): BlockKindSpec {
   };
 }
 
-/** Kinds a user may insert: every kind a hand-built automation may place,
- * except one whose model router has no key (`connectedRouters` = the routers
- * that have one). */
-export function insertableBlockKinds(
-  connectedRouters: ReadonlySet<string>,
-): readonly BlockKindSpec[] {
+/** Blocks available for insertion with the connected operations. */
+export function insertableBlockKinds(operations: ReadonlySet<string>): readonly BlockKindSpec[] {
   return BLOCK_KINDS.filter(
     (spec) =>
       spec.insertable !== false &&
-      (spec.requiresRouter === undefined || connectedRouters.has(spec.requiresRouter)),
+      (spec.requiresOperation === undefined || operations.has(spec.requiresOperation)),
   );
 }
 
@@ -1393,10 +1388,10 @@ const WAIT_KINDS: ReadonlySet<string> = new Set(["wait_session", "wait_event"]);
 /** The insert menu's shape: the insertable kinds by group, in group order,
  * empty groups left out. */
 export function groupedBlockKinds(
-  connectedRouters: ReadonlySet<string>,
+  operations: ReadonlySet<string>,
   options: { withAgent?: boolean } = {},
 ): ReadonlyArray<{ id: BlockGroup; label: string; kinds: readonly BlockKindSpec[] }> {
-  const kinds = insertableBlockKinds(connectedRouters).filter(
+  const kinds = insertableBlockKinds(operations).filter(
     (spec) => !options.withAgent || !WAIT_KINDS.has(spec.kind),
   );
   return BLOCK_GROUPS.map((group) => ({
