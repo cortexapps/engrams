@@ -4,10 +4,9 @@
  * Design choices:
  *  - `pg` Pool so connections are reused across requests and the process can
  *    close cleanly on SIGTERM.
- *  - The module initialises lazily: `getDb()` creates the pool on first call
- *    so the orchestrator boots even when ORCHESTRATOR_DATABASE_URL is unset
- *    (healthz can then report {ok:false, db:false} rather than crashing at
- *    import time).
+ *  - `getDb()` creates the pool on first use. Startup requires
+ *    ORCHESTRATOR_DATABASE_URL to read the session rollout control
+ *    before the orchestrator starts its services.
  *  - `checkDb()` issues a `SELECT 1` inside a transaction with
  *    `SET LOCAL statement_timeout = 2000` so the timeout is scoped to that
  *    transaction only and does not leak onto the pooled connection for

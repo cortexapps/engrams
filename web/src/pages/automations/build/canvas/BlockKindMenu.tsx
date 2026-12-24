@@ -1,7 +1,4 @@
-/** The block kind menu behind every "Insert block here" affordance: the
- * insertable kinds by purpose (Agent, Flow, Sessions, Integrations), with the
- * engine and built-in internals one level down under Advanced. One component
- * so the "+" on an edge and the "Add step" tail offer the same list. */
+/** Edges and the Add step button share this insertion menu. */
 
 import {
   DropdownMenuContent,
@@ -13,7 +10,7 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
 } from "@/components/ui/dropdown-menu";
-import { useConnectedRouters } from "@/hooks/useConnectedRouters";
+import { useConnectedOperations } from "@/hooks/useConnectedRouters";
 import { groupedBlockKinds, type BlockKindSpec } from "@/lib/automation-blocks";
 
 export interface BlockKindMenuProps {
@@ -33,8 +30,8 @@ function KindItem({ spec, onPick }: { spec: BlockKindSpec; onPick: (kind: string
 }
 
 export function BlockKindMenu({ onPick, align = "center", withAgent = false }: BlockKindMenuProps) {
-  const connectedRouters = useConnectedRouters();
-  const groups = groupedBlockKinds(connectedRouters, { withAgent });
+  const operations = useConnectedOperations();
+  const groups = groupedBlockKinds(operations, { withAgent });
   const advanced = groups.find((group) => group.id === "advanced");
   const plain = groups.filter((group) => group.id !== "advanced");
   return (
