@@ -194,7 +194,7 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 clock-steering = "0.4.0"
 # clock-steering moved its time types (Timestamp/Duration) and the Clock
 # trait out into this crate; agentd names them directly.
-statime-base = "0.2.0"
+statime-base = "0.3.0"
 
 # wire codecs
 bincode = "1.3"
