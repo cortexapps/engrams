@@ -129,7 +129,7 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 userfaultfd = { version = "0.9", features = ["linux5_13"] }
 # The ublk device `blk_source` serves; `io-uring` for the eventfd read
 # that wakes its queue thread.
-libublk = "0.4.8"
+libublk = "0.5.1"
 io-uring = "0.7"
 
 [dev-dependencies]
