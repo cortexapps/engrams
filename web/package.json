@@ -80,7 +80,7 @@
     "tailwind-merge": "^3.7.3",
     "tw-animate-css": "^1.5.0",
     "tw-shimmer": "^0.4.15",
-    "vega-embed": "^7.5.0",
+    "vega-embed": "^8.0.0",
     "y-prosemirror": "^1.3.7",
     "y-protocols": "^1.0.7",
     "y-websocket": "^3.1.0",
