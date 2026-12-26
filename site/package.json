@@ -13,10 +13,10 @@
     "gen": "node scripts/gen-api.mjs"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.43.3",
+    "@astrojs/starlight": "^0.43.4",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource-variable/saira": "5.3.1",
-    "astro": "^7.5.2",
+    "astro": "^7.5.3",
     "sharp": "^0.35.6",
     "starlight-links-validator": "^0.27.2"
   },
