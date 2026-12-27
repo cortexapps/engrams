@@ -29,12 +29,8 @@ const mermaidAdapter: SpecBlockRenderAdapter = {
       mermaid.initialize({
         startOnLoad: false,
         securityLevel: "strict",
-        // Both levels: current Mermaid reads the TOP-LEVEL flag for node
-        // labels — with only the flowchart-scoped one it still emits
-        // foreignObject HTML labels, which sanitizeSvg strips, and every
-        // node renders empty. SVG <text> labels survive the sanitizer.
-        htmlLabels: false,
-        flowchart: { htmlLabels: false },
+        // Mermaid 13 removed the htmlLabels flags; labels are always SVG
+        // <text> (never foreignObject HTML), which sanitizeSvg keeps.
       });
       mermaidInitialized = true;
     }
