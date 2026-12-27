@@ -1420,7 +1420,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c30dda40758d9f77dea595f9b3bec2ca21a2028b7fbae76c16bc64ab5adb903"
 dependencies = [
  "libc",
- "statime-base 0.3.0",
+ "statime-base",
 ]
 
 [[package]]
@@ -2267,7 +2267,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "statime-base 0.2.0",
+ "statime-base",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -7961,15 +7961,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "statime-base"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b32db2ed41b61ee78fe29323e7e87d85608751bb1ebd65c8c724ab1fc3e7a1c3"
-dependencies = [
- "libm",
-]
 
 [[package]]
 name = "statime-base"
