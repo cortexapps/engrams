@@ -150,57 +150,6 @@ pub fn quiet_since<'a>(
     (since, Some(kind.to_owned()))
 }
 
-#[cfg(test)]
-mod quiet_since_tests {
-    use super::quiet_since;
-    use chrono::{DateTime, Duration, Utc};
-
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::UNIX_EPOCH + Duration::seconds(secs)
-    }
-
-    #[test]
-    fn no_events_is_quiet_since_creation() {
-        assert_eq!(quiet_since([], at(5)), (at(5), None));
-    }
-
-    #[test]
-    fn a_run_of_one_reannounced_state_counts_from_its_first_event() {
-        let newest_first = [
-            ("harness_idle", at(40)),
-            ("harness_idle", at(30)),
-            ("harness_idle", at(20)),
-            ("run_completed", at(10)),
-        ];
-        assert_eq!(
-            quiet_since(newest_first, at(0)),
-            (at(20), Some("harness_idle".into()))
-        );
-    }
-
-    #[test]
-    fn a_change_of_state_starts_a_new_run() {
-        let newest_first = [
-            ("harness_idle", at(40)),
-            ("harness_busy", at(30)),
-            ("harness_idle", at(20)),
-        ];
-        assert_eq!(
-            quiet_since(newest_first, at(0)),
-            (at(40), Some("harness_idle".into()))
-        );
-    }
-
-    #[test]
-    fn other_kinds_count_from_the_newest_event() {
-        let newest_first = [("agent_message", at(40)), ("agent_message", at(30))];
-        assert_eq!(
-            quiet_since(newest_first, at(0)),
-            (at(40), Some("agent_message".into()))
-        );
-    }
-}
-
 /// ADR 0103: the two durable-exec lifecycle markers in the session event
 /// log. Typed (rather than a raw kind string) so
 /// [`MetadataStore::session_exec_event_at`] can only be asked about
@@ -3879,4 +3828,55 @@ pub struct GcCandidateRow {
     pub content_hash: [u8; 32],
     pub first_seen_at: chrono::DateTime<chrono::Utc>,
     pub last_seen_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[cfg(test)]
+mod quiet_since_tests {
+    use super::quiet_since;
+    use chrono::{DateTime, Duration, Utc};
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + Duration::seconds(secs)
+    }
+
+    #[test]
+    fn no_events_is_quiet_since_creation() {
+        assert_eq!(quiet_since([], at(5)), (at(5), None));
+    }
+
+    #[test]
+    fn a_run_of_one_reannounced_state_counts_from_its_first_event() {
+        let newest_first = [
+            ("harness_idle", at(40)),
+            ("harness_idle", at(30)),
+            ("harness_idle", at(20)),
+            ("run_completed", at(10)),
+        ];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(20), Some("harness_idle".into()))
+        );
+    }
+
+    #[test]
+    fn a_change_of_state_starts_a_new_run() {
+        let newest_first = [
+            ("harness_idle", at(40)),
+            ("harness_busy", at(30)),
+            ("harness_idle", at(20)),
+        ];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(40), Some("harness_idle".into()))
+        );
+    }
+
+    #[test]
+    fn other_kinds_count_from_the_newest_event() {
+        let newest_first = [("agent_message", at(40)), ("agent_message", at(30))];
+        assert_eq!(
+            quiet_since(newest_first, at(0)),
+            (at(40), Some("agent_message".into()))
+        );
+    }
 }

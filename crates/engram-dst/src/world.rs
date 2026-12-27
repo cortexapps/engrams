@@ -1351,7 +1351,7 @@ impl SimWorld {
 /// Poll a future to completion on the CURRENT thread without a nested
 /// runtime — valid because SimMeta never actually suspends.
 fn futures_block<F: std::future::Future<Output = ()>>(f: F) {
-    let mut f = Box::pin(f);
+    let mut f = std::pin::pin!(f);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     for _ in 0..1024 {

@@ -75,6 +75,45 @@ impl Clock for SimClock {
     }
 }
 
+/// A clock advanced synchronously by the test — no tokio pausing
+/// involved. The conformance suite uses this for BOTH stores: driving
+/// real Postgres I/O under a paused tokio runtime trips auto-advance
+/// on the sqlx pool's internal timers, so the suite keeps the runtime
+/// real and moves only the *logical* clock.
+#[derive(Debug)]
+pub struct ManualClock {
+    base_utc: DateTime<Utc>,
+    offset: Mutex<chrono::Duration>,
+}
+
+impl ManualClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base_utc: DateTime::from_timestamp(SIM_EPOCH_UNIX, 0).expect("valid sim epoch"),
+            offset: Mutex::new(chrono::Duration::zero()),
+        })
+    }
+
+    pub fn advance(&self, dur: Duration) {
+        *self.offset.lock() +=
+            chrono::Duration::from_std(dur).unwrap_or_else(|_| chrono::Duration::zero());
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.base_utc + *self.offset.lock()
+    }
+
+    fn now_mono(&self) -> Duration {
+        self.offset.lock().to_std().unwrap_or(Duration::ZERO)
+    }
+
+    fn sleep(&self, dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(tokio::time::sleep(dur))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,44 +168,5 @@ mod tests {
             }
         }
         Once(Some(f)).await
-    }
-}
-
-/// A clock advanced synchronously by the test — no tokio pausing
-/// involved. The conformance suite uses this for BOTH stores: driving
-/// real Postgres I/O under a paused tokio runtime trips auto-advance
-/// on the sqlx pool's internal timers, so the suite keeps the runtime
-/// real and moves only the *logical* clock.
-#[derive(Debug)]
-pub struct ManualClock {
-    base_utc: DateTime<Utc>,
-    offset: Mutex<chrono::Duration>,
-}
-
-impl ManualClock {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            base_utc: DateTime::from_timestamp(SIM_EPOCH_UNIX, 0).expect("valid sim epoch"),
-            offset: Mutex::new(chrono::Duration::zero()),
-        })
-    }
-
-    pub fn advance(&self, dur: Duration) {
-        *self.offset.lock() +=
-            chrono::Duration::from_std(dur).unwrap_or_else(|_| chrono::Duration::zero());
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_utc(&self) -> DateTime<Utc> {
-        self.base_utc + *self.offset.lock()
-    }
-
-    fn now_mono(&self) -> Duration {
-        self.offset.lock().to_std().unwrap_or(Duration::ZERO)
-    }
-
-    fn sleep(&self, dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(tokio::time::sleep(dur))
     }
 }

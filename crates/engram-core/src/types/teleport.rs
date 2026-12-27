@@ -125,65 +125,6 @@ pub struct TeleportRow {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::TeleportPhase::*;
-    use super::*;
-    const ALL: [TeleportPhase; 9] = [
-        Admitted,
-        Captured,
-        Restored,
-        Committed,
-        Attached,
-        Done,
-        RollingBack,
-        Aborted,
-        Failed,
-    ];
-    #[test]
-    fn phase_table() {
-        for from in ALL {
-            for to in ALL {
-                let expected = matches!(
-                    (from, to),
-                    (Admitted, Admitted)
-                        | (Admitted, Captured)
-                        | (Admitted, RollingBack)
-                        | (Captured, Restored)
-                        | (Captured, RollingBack)
-                        | (Restored, Committed)
-                        | (Restored, RollingBack)
-                        | (Committed, Attached)
-                        | (Committed, Failed)
-                        | (Attached, Done)
-                        | (Attached, Failed)
-                        | (RollingBack, Aborted)
-                        | (RollingBack, Failed)
-                );
-                assert_eq!(from.can_transition_to(to), expected, "{from:?} -> {to:?}");
-            }
-        }
-        for phase in ALL {
-            assert_eq!(
-                phase.is_terminal(),
-                matches!(phase, Done | Aborted | Failed)
-            );
-        }
-    }
-    #[test]
-    fn reserving_phases_match() {
-        let sql = TeleportPhase::reserving_phases_sql();
-        let sql_phases: Vec<_> = sql.split(',').map(|s| s.trim_matches('\'')).collect();
-        assert_eq!(sql_phases, TeleportPhase::dest_reserving_phases());
-        for phase in ALL {
-            assert_eq!(
-                sql_phases.contains(&phase.as_str()),
-                matches!(phase, Admitted | Captured | Restored | RollingBack)
-            );
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TeleportOutcome {
@@ -243,4 +184,63 @@ pub struct TeleportSettle {
 pub enum SourceRelease {
     DestroyAcked,
     SourceHostGone,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TeleportPhase::*;
+    use super::*;
+    const ALL: [TeleportPhase; 9] = [
+        Admitted,
+        Captured,
+        Restored,
+        Committed,
+        Attached,
+        Done,
+        RollingBack,
+        Aborted,
+        Failed,
+    ];
+    #[test]
+    fn phase_table() {
+        for from in ALL {
+            for to in ALL {
+                let expected = matches!(
+                    (from, to),
+                    (Admitted, Admitted)
+                        | (Admitted, Captured)
+                        | (Admitted, RollingBack)
+                        | (Captured, Restored)
+                        | (Captured, RollingBack)
+                        | (Restored, Committed)
+                        | (Restored, RollingBack)
+                        | (Committed, Attached)
+                        | (Committed, Failed)
+                        | (Attached, Done)
+                        | (Attached, Failed)
+                        | (RollingBack, Aborted)
+                        | (RollingBack, Failed)
+                );
+                assert_eq!(from.can_transition_to(to), expected, "{from:?} -> {to:?}");
+            }
+        }
+        for phase in ALL {
+            assert_eq!(
+                phase.is_terminal(),
+                matches!(phase, Done | Aborted | Failed)
+            );
+        }
+    }
+    #[test]
+    fn reserving_phases_match() {
+        let sql = TeleportPhase::reserving_phases_sql();
+        let sql_phases: Vec<_> = sql.split(',').map(|s| s.trim_matches('\'')).collect();
+        assert_eq!(sql_phases, TeleportPhase::dest_reserving_phases());
+        for phase in ALL {
+            assert_eq!(
+                sql_phases.contains(&phase.as_str()),
+                matches!(phase, Admitted | Captured | Restored | RollingBack)
+            );
+        }
+    }
 }
