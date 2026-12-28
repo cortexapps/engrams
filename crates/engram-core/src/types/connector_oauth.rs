@@ -151,6 +151,26 @@ pub fn normalize_scope(value: Option<&serde_json::Value>, delimiter: &str) -> Op
     (!joined.is_empty()).then_some(joined)
 }
 
+/// An OAuth client bound to one protected resource.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceClient {
+    pub endpoint: String,
+    pub client_id: String,
+    pub resource: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revocation_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ResourceAuthentication>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceAuthentication {
+    Basic { secret_ref: String },
+    Post { secret_ref: String },
+    Assertion { secret_ref: String, key_id: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,24 +335,4 @@ mod tests {
         assert_eq!(normalize_scope(Some(&serde_json::json!(42)), ","), None);
         assert_eq!(normalize_scope(None, ","), None);
     }
-}
-
-/// An OAuth client bound to one protected resource.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceClient {
-    pub endpoint: String,
-    pub client_id: String,
-    pub resource: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub revocation_endpoint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authentication: Option<ResourceAuthentication>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResourceAuthentication {
-    Basic { secret_ref: String },
-    Post { secret_ref: String },
-    Assertion { secret_ref: String, key_id: String },
 }
