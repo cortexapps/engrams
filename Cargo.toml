@@ -193,8 +193,10 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 # clock (/dev/ptp0) after snapshot/restore. The clock layer behind ntpd-rs.
 clock-steering = "0.4.0"
 # clock-steering moved its time types (Timestamp/Duration) and the Clock
-# trait out into this crate; agentd names them directly.
-statime-base = "0.2.0"
+# trait out into this crate; agentd names them directly. Version bounds track
+# clock-steering's own statime-base requirement (0.4.1 wants 0.3), so the two
+# stay one version and a split does not type-mismatch `UnixClock`.
+statime-base = "0.3.0"
 
 # wire codecs
 bincode = "1.3"
