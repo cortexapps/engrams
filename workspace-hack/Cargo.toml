@@ -188,63 +188,59 @@ winnow = { version = "1" }
 zeroize = { version = "1", features = ["derive"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
-concurrent-queue = { version = "2" }
+event-listener = { version = "5" }
 event-listener-strategy = { version = "0.5" }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", default-features = false, features = ["use_std"] }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 nix-51543b5218fc235c = { package = "nix", version = "0.32", features = ["hostname", "mount", "socket"] }
 nix-5f5a217a62ea0662 = { package = "nix", version = "0.31", features = ["fs", "ioctl", "mount", "sched", "signal", "socket"] }
 nom = { version = "7" }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 prost = { version = "0.14", default-features = false, features = ["no-recursion-limit"] }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "time"] }
+rustix = { version = "1", features = ["event", "fs", "stdio", "termios"] }
 tower = { version = "0.5", default-features = false, features = ["timeout"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
-bindgen = { version = "0.69" }
-concurrent-queue = { version = "2" }
+clang-sys = { version = "1", default-features = false, features = ["clang_11_0", "runtime"] }
+event-listener = { version = "5" }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 nom = { version = "7" }
 prettyplease = { version = "0.2", default-features = false, features = ["verbatim"] }
 prost = { version = "0.14", default-features = false, features = ["no-recursion-limit"] }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "time"] }
+rustix = { version = "1", features = ["event", "fs", "stdio", "termios"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-musl.dependencies]
-concurrent-queue = { version = "2" }
+event-listener = { version = "5" }
 event-listener-strategy = { version = "0.5" }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", default-features = false, features = ["use_std"] }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 nix-51543b5218fc235c = { package = "nix", version = "0.32", features = ["hostname", "mount", "socket"] }
 nix-5f5a217a62ea0662 = { package = "nix", version = "0.31", features = ["fs", "ioctl", "mount", "sched", "signal", "socket"] }
 nom = { version = "7" }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 prost = { version = "0.14", default-features = false, features = ["no-recursion-limit"] }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "time"] }
+rustix = { version = "1", features = ["event", "fs", "stdio", "termios"] }
 tower = { version = "0.5", default-features = false, features = ["timeout"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-musl.build-dependencies]
-bindgen = { version = "0.69" }
-concurrent-queue = { version = "2" }
+clang-sys = { version = "1", default-features = false, features = ["clang_11_0", "runtime"] }
+event-listener = { version = "5" }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 nom = { version = "7" }
 prettyplease = { version = "0.2", default-features = false, features = ["verbatim"] }
 prost = { version = "0.14", default-features = false, features = ["no-recursion-limit"] }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "time"] }
+rustix = { version = "1", features = ["event", "fs", "stdio", "termios"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-apple-darwin.dependencies]

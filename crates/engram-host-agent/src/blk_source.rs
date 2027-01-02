@@ -39,7 +39,7 @@ use engram_host_core::{SourceDevice, SourceServer};
 use io_uring::{opcode, types};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{UblkDev, UblkIOCtx, UblkQueue};
-use libublk::{sys, BufDesc, BufDescList, UblkError, UblkFlags, UblkIORes};
+use libublk::{sys, BufDesc, BufDescList, UblkError, UblkFlags};
 use tokio::sync::{mpsc, oneshot, OnceCell};
 
 /// Region-shaped reads at ascending delta chunks, outside the window,
@@ -156,7 +156,7 @@ impl BlkSource {
                     let ready = Arc::new(Mutex::new(Some(ready)));
                     let queue_fn = {
                         let shared = shared.clone();
-                        move |qid: u16, dev: &UblkDev| {
+                        move |qid: u16, dev: &Arc<UblkDev>| {
                             queue_loop(qid, dev, &shared, &requests, &completions)
                         }
                     };
@@ -655,7 +655,7 @@ async fn dispatch(
 /// stops.
 fn queue_loop(
     qid: u16,
-    dev: &UblkDev,
+    dev: &Arc<UblkDev>,
     shared: &Shared,
     requests: &mpsc::UnboundedSender<Request>,
     completions: &Completions,
@@ -734,9 +734,7 @@ fn queue_loop(
 }
 
 fn complete(queue: &UblkQueue, tag: u16, buf: &[u8], res: i32) {
-    if let Err(e) =
-        queue.complete_io_cmd_unified(tag, BufDesc::Slice(buf), Ok(UblkIORes::Result(res)))
-    {
+    if let Err(e) = queue.complete_io_cmd_unified(tag, BufDesc::Slice(buf), res) {
         tracing::error!(tag, error = %e, "ublk source: completion not submitted");
     }
 }
@@ -748,9 +746,11 @@ fn arm_event(queue: &UblkQueue, event: &File, counter: &mut u64) {
         std::ptr::from_mut(counter).cast::<u8>(),
         std::mem::size_of::<u64>() as u32,
     )
-    .build()
-    .user_data(UblkIOCtx::build_user_data(EVENT_TAG, 0, 0, true));
-    if let Err(e) = queue.ublk_submit_sqe_sync(sqe) {
+    .build();
+    let data = UblkIOCtx::build_user_data(EVENT_TAG, 0, 0, true);
+    // SAFETY: the SQE reads into `counter`, which lives in the queue
+    // thread's stack frame for the whole `wait_and_handle_io` loop.
+    if let Err(e) = unsafe { queue.ublk_submit_sqe_sync(sqe, data) } {
         tracing::error!(error = %e, "ublk source: eventfd read not submitted; completions stall");
     }
 }
