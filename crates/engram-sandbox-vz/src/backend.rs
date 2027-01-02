@@ -607,8 +607,8 @@ fn warn_vz_soft_egress_once(network: &engram_core::types::NetworkPolicy) {
     if restrictive && !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             "VZ enforces manifest.network.allow_hosts only via in-guest \
-             steering: a root guest can bypass it, and images without iptables \
-             get open egress. Use the Firecracker backend on Linux for \
+             steering: a root guest can bypass it, and an image without iptables \
+             does not boot. Use the Firecracker backend on Linux for \
              production isolation."
         );
     }

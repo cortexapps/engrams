@@ -32,10 +32,10 @@ FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bb
 # steers guest egress through the proxy with an IN-GUEST nat DNAT that the
 # engram-init shim installs (`crates/engram-rootfs-materializer/src/inject.rs`),
 # because VZNATNetworkDeviceAttachment admits no host-side filter. Without the
-# binary the shim logs "steering not installed … open egress" and every guest
-# tcp/443 bypasses the proxy — so broker-mode secrets ship their placeholder
-# raw and the upstream 401s. (Firecracker needs nothing here: its REDIRECT is
-# host-side in the netns.) The owned guest kernel carries the matching
+# binary the shim stops the boot with "engram-init: FATAL: cannot redirect
+# egress to the egress proxy" on the guest console, and the session does not
+# start. (Firecracker needs nothing here: its REDIRECT is host-side in the
+# netns.) The owned guest kernel carries the matching
 # CONFIG_IP_NF_NAT / CONFIG_NETFILTER_XT_NAT.
 #
 # The snapshot server throttles busy clients: a request can stall with no
