@@ -327,6 +327,7 @@ export function AgentInspector(props: AgentInspectorProps) {
           <SessionHarnessControls
             harnesses={harnesses.data}
             profileHarness={profile?.harness || undefined}
+            profileModelRouter={profile?.modelRouter || undefined}
             profileModel={profile?.model || undefined}
             value={override}
             onChange={setOverride}

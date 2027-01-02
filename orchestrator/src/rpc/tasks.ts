@@ -5,16 +5,6 @@
  * ConnectRouter as the generic passthrough, but is NEVER proxied to the
  * control plane. The web client sees one uniform generated API.
  *
- * Session status mapping (control-plane → task status):
- *   pending | created | active | idle | evacuating | evicting
- *     → "working"   (session is alive / in progress)
- *   completed
- *     → "done"      (session ran to completion)
- *   failed | dead | host_lost
- *     → "failed"    (session is unrecoverable)
- *   (unrecognised / blank)
- *     → keep task's own persisted status ("open" at create, unchanged)
- *
  * List semantics (ADR 0087):
  *   Scope, owner, and persisted-task free-text search filters run in SQL; live
  *   display-state filtering, recent-activity ordering, and pagination run after
@@ -36,11 +26,8 @@
  *   PermissionDenied) so callers cannot infer whether a given task id exists.
  *   This matches the passthrough gate's convention (ADR §6).
  *
- * Compensation (createTask):
- *   If upstream CreateSession succeeds but the orchestrator DB insert fails,
- *   we delete the upstream session before rethrowing so no orphan sessions
- *   accumulate. This is a best-effort synchronous rollback (chat tasks have no
- *   DBOS; compensating delete failure is logged but not fatal).
+ * Task creation saves the authorization snapshot before boot. A boot
+ * failure triggers cleanup of the session and its task records.
  *
  * Injectable deps:
  *   sessions, secrets, db are injectable for tests. The real singletons are
@@ -69,6 +56,7 @@ import {
   images as defaultImages,
   harnessCatalog as defaultHarnessCatalog,
 } from "../control-plane/client.ts";
+import { sessionStatusToTaskStatus } from "../control-plane/session-status.ts";
 
 const log = rootLog.child({ component: "task" });
 import { makeUserSecretStore, type UserSecretStore } from "../db/user-secrets.ts";
@@ -81,9 +69,10 @@ import {
   makePendingToolCallStore,
   type PendingToolCallStore,
 } from "../tools/pending-tool-calls.ts";
-import { createTaskWithSession, type Db, type HarnessCatalogClient, type OrgSecretNameClient } from "./task-create.ts";
+import { createTaskWithSession, type Db, type HarnessCatalogClient } from "./task-create.ts";
 import { makeConnectorStore } from "../db/connectors.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
+import type { SecretNameClient } from "../model-routers/registry.ts";
 import type { ModelRouterStore } from "../db/model-routers.ts";
 
 // Re-export ImagesClient so downstream modules (image-guard, tests) can import
@@ -157,7 +146,7 @@ export interface TaskDeps {
   users?: UserIdentityStore;
   connections?: IntegrationConnectionStore;
   modelRouters?: ModelRouterStore;
-  orgSecret?: OrgSecretNameClient;
+  orgSecret?: SecretNameClient;
   /** Register a session for stream-listener scanner discovery. */
   db?: Db;
   /** ADR 0107: the pending-tool-call ledger, for the awaiting_review derivation. */
@@ -171,46 +160,6 @@ export interface TaskDeps {
 /** Escape a literal substring for use as a PostgreSQL LIKE/ILIKE pattern. */
 export function searchPattern(q: string): string {
   return `%${q.replace(/[\\%_]/g, "\\$&")}%`;
-}
-
-/**
- * Map a control-plane session status string to a task status string.
- *
- * Session status ∈ { pending, queued, created, active, unreachable, parked,
- *                    idle, evacuating, evicting, completed, failed, dead,
- *                    host_lost }
- *
- * Mapping (documented in module JSDoc above):
- *   pending | queued | created | active | unreachable | parked | idle |
- *     evacuating | evicting → working
- *   completed → done
- *   failed | dead | host_lost → failed
- *   (anything else) → null (caller keeps persisted task status)
- */
-function sessionStatusToTaskStatus(sessionStatus: string): string | null {
-  switch (sessionStatus) {
-    case "pending":
-    // Queued = waiting FIFO for capacity (ADR 0048) — in progress, not open.
-    case "queued":
-    case "created":
-    case "active":
-    // Unreachable = mid-recovery (ADR 0091) — the next prompt/resume
-    // restores from checkpoint; the task is still being worked.
-    case "unreachable":
-    case "parked":
-    case "idle":
-    case "evacuating":
-    case "evicting":
-      return "working";
-    case "completed":
-      return "done";
-    case "failed":
-    case "dead":
-    case "host_lost":
-      return "failed";
-    default:
-      return null;
-  }
 }
 
 /** Max length (code points) of a user-set sticky custom title. */
@@ -831,11 +780,7 @@ export function registerTasks(router: ConnectRouter, deps?: TaskDeps): void {
         throw new ConnectError("profile_id is required", Code.InvalidArgument);
       }
 
-      // Create the task + its primary session via the shared primitive — the
-      // SAME path the external-trigger ThreadControlPlane uses (ADR 0060), so a
-      // UI chat task and a triggered session share one privilege/compensation
-      // path. Throws NotFound (profile missing/archived) or FailedPrecondition
-      // (image disabled); compensates the orphan session on a DB failure.
+      // Interactive and triggered tasks share the same launch checks.
       const { taskId } = await createTaskWithSession(
         {
           profiles,

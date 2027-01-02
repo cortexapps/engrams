@@ -85,6 +85,7 @@ import { assertSweepPoliciesExhaustive } from "./sweep/policy.ts";
 import { assertBlockRegistryComplete } from "./automations/engine/blocks/index.ts";
 import { makeSweepRuntime } from "./sweep/production.ts";
 import { getDb, getPool } from "./db/client.ts";
+import { readSessionRollout, readTitleRollout } from "./db/route-rollout.ts";
 import { resolveDraftingSpec, resolveSpecMembership } from "./authz/resolve.ts";
 import { makePapercutStore } from "./db/papercuts.ts";
 import { makeReviewStore } from "./db/reviews.ts";
@@ -107,6 +108,7 @@ import {
 } from "./specs/ticket-tree.ts";
 import { makeProfileStore } from "./db/profiles.ts";
 import { makeModelRouterStore } from "./db/model-routers.ts";
+import { makeRouterInventoryStore } from "./db/router-inventory.ts";
 import { ModelRouterCatalogRefresher } from "./model-routers/catalog.ts";
 import { makeIntegrationConnectionStore } from "./db/integration-connections.ts";
 import { makeIntegrationEventStore } from "./db/integration-events.ts";
@@ -162,6 +164,9 @@ import { retireProviderWebhookSchemes } from "./automations/retire-provider-webh
 import { makeAutomationStore } from "./db/automations.ts";
 import { makeGithubReviewPoster } from "./reviews/github-review.ts";
 import { DEFAULT_TARGET_HYDRATOR_CONFIG, TargetHydrator } from "./reviews/target-hydrator.ts";
+
+await readSessionRollout();
+await readTitleRollout();
 
 const app = new Hono();
 const warnSpecDocument = (message: string) => log.warn({ message }, "spec document warning");
@@ -715,6 +720,7 @@ await integrationEventSweeper.start();
 setIntegrationEventDispatch((input) => dispatchIntegrationEvent(input));
 const modelRouterRefresher = new ModelRouterCatalogRefresher({
   store: makeModelRouterStore(getDb()),
+  textInventory: makeRouterInventoryStore(getDb()),
 });
 modelRouterRefresher.start();
 const mcpAccountCleanup = startMcpAccountCleanup();

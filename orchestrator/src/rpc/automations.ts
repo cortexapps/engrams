@@ -50,6 +50,7 @@ import { makeConnectorStore } from "../db/connectors.ts";
 import { makeProfileStore, type ProfileStore } from "../db/profiles.ts";
 import { makeModelRouterStore, type ModelRouterStore } from "../db/model-routers.ts";
 import { getModelRouterDefinition, selectRouterProtocol } from "../model-routers/registry.ts";
+import { normalizeSessionSelection } from "../model-routers/session.ts";
 import { harnessCatalog as defaultHarnessCatalog } from "../control-plane/client.ts";
 import { log as rootLog } from "../log.ts";
 import type { HarnessCatalogClient } from "./task-create.ts";
@@ -76,7 +77,9 @@ import {
   entrypointsOf,
   entrypointOf,
   instanceSettingsOf,
+  isValueRef,
   MAIN_ENTRYPOINT_ID,
+  overrideTargets,
   applyBlockOverrides,
   BlockOverrideError,
   DefinitionError,
@@ -132,7 +135,7 @@ export interface AutomationDeps {
   store?: AutomationStore & AutomationDispatchStore;
   profiles?: Pick<ProfileStore, "getActive">;
   harnessCatalog?: HarnessCatalogClient;
-  modelRouters?: ModelRouterStore;
+  modelRouters?: Pick<ModelRouterStore, "getModel">;
   connectors?: CustomConnectorSource;
   orgSecret?: OrgSecretClient;
   integrationEvents?: Pick<
@@ -600,7 +603,7 @@ export function registerAutomations(router: ConnectRouter, deps?: AutomationDeps
   const profiles = () => deps?.profiles ?? makeProfileStore(getDb());
   const harnessCatalog = (): HarnessCatalogClient =>
     deps?.harnessCatalog ?? defaultHarnessCatalog;
-  const modelRouters = (): ModelRouterStore => deps?.modelRouters ?? makeModelRouterStore(getDb());
+  const modelRouters = () => deps?.modelRouters ?? makeModelRouterStore(getDb());
   const connectors = deps?.connectors ?? { list: () => makeConnectorStore(getDb()).list() };
   const integrationEvents = () => deps?.integrationEvents ?? makeIntegrationEventStore(getDb());
   const connections = () => deps?.connections ?? makeIntegrationConnectionStore(getDb());
@@ -685,113 +688,106 @@ export function registerAutomations(router: ConnectRouter, deps?: AutomationDeps
     return { definition, nextFireAt };
   }
 
-  /**
-   * ADR 0063 B2, per create_session block: the profile must be active, and a
-   * model/effort override is only meaningful next to one harness, so the
-   * EFFECTIVE harness is validated against the live catalog and PINNED onto
-   * the block config (an admin switching the profile's harness later cannot
-   * orphan a stored model id). Blocks with no override never read the
-   * catalog.
-   */
+  /** Save a named route and its model together so the pair survives profile edits. */
   async function validateSessionBlocks(definition: AutomationDefinition): Promise<void> {
-    // A templated profile id (`${{ inputs.profile }}`) resolves per run: the
-    // live check only covers a literal one.
+    const dynamic = (value: unknown) =>
+      isValueRef(value) || (typeof value === "string" && value.includes("${{"));
     const literal = (value: unknown): value is string =>
-      typeof value === "string" && !value.includes("${{");
-    const pin = async (where: string, config: Record<string, unknown>): Promise<Record<string, unknown>> => {
-      {
-        {
-          const profileId = typeof config["profileId"] === "string" ? config["profileId"] : "";
-          const profile = literal(profileId) ? await profiles().getActive(profileId) : null;
-          if (!profile && literal(profileId)) {
-            throw new BlockValidationError([
-              blockError(where, "profileId", "unknown_profile", "profileId is not an active profile"),
-            ]);
+      typeof value === "string" && !dynamic(value);
+
+    async function pin(where: string, config: Record<string, unknown>): Promise<void> {
+      function invalid(field: string, code: string, message: string): never {
+        throw new BlockValidationError([blockError(where, field, code, message)]);
+      }
+
+      const { profileId, harness: requestedHarness, model, modelRouter, effort } = config;
+      const profileIsLiteral = literal(profileId);
+      const profile = profileIsLiteral ? await profiles().getActive(profileId) : null;
+      if (typeof profileId !== "string" || (profileIsLiteral && !profile)) {
+        invalid("profileId", "unknown_profile", "profileId is not an active profile");
+      }
+      const hasSelection = model !== undefined || modelRouter !== undefined;
+      if (!hasSelection && requestedHarness === undefined && effort === undefined) return;
+
+      const harness = typeof requestedHarness === "string" ? requestedHarness : profile?.harness;
+      if (harness === undefined) {
+        invalid("harness", "harness_required", "Select a harness to override the model, router or effort on a templated profile.");
+      }
+      if (requestedHarness === undefined && !literal(harness)) {
+        invalid("harness", "invalid_harness", "Select a harness without template expressions.");
+      }
+      const { harnesses } = await harnessCatalog().listHarnesses({});
+      const descriptor = harnesses.find((h) => h.name === harness)?.descriptor;
+      if (!descriptor) {
+        invalid("harness", "unknown_harness", `harness "${harness}" is not in the catalog`);
+      }
+
+      // Only omitted fields can inherit defaults. The engine resolves references and templates.
+      const known =
+        profile !== null && hasSelection &&
+        (requestedHarness === undefined || literal(requestedHarness)) &&
+        (modelRouter === undefined || literal(modelRouter)) &&
+        (model === undefined || literal(model));
+      function selection() {
+        if (!known) {
+          return {
+            routerId: typeof modelRouter === "string" ? modelRouter : undefined,
+            modelId: typeof model === "string" ? model : undefined,
+          };
+        }
+        try {
+          return normalizeSessionSelection(profile, { modelRouter, model });
+        } catch (error) {
+          if (error instanceof ConnectError && error.code === Code.InvalidArgument) {
+            invalid("model", "invalid_model", error.rawMessage);
           }
-          const hasOverride =
-            config["harness"] !== undefined ||
-            config["model"] !== undefined ||
-            config["modelRouter"] !== undefined ||
-            config["effort"] !== undefined;
-          if (hasOverride) {
-            if (typeof config["harness"] !== "string" && profile === null) {
-              // The profile resolves per run, so its harness is unknown
-              // here: the override has nothing to validate against.
-              throw new BlockValidationError([
-                blockError(where, "harness", "harness_required", "set the harness: a model or effort override on a templated profile cannot follow the profile's harness"),
-              ]);
-            }
-            const harness =
-              typeof config["harness"] === "string"
-                ? config["harness"]
-                : profile?.harness ?? "";
-            const { harnesses } = await harnessCatalog().listHarnesses({});
-            const descriptor = harnesses.find((h) => h.name === harness)?.descriptor;
-            if (!descriptor) {
-              throw new BlockValidationError([
-                blockError(where, "harness", "unknown_harness", `harness "${harness}" is not in the catalog`),
-              ]);
-            }
-            const model = typeof config["model"] === "string" ? config["model"] : undefined;
-            const routerId =
-              typeof config["modelRouter"] === "string" && config["modelRouter"] !== ""
-                ? config["modelRouter"]
-                : undefined;
-            const effort = typeof config["effort"] === "string" ? config["effort"] : undefined;
-            if (routerId !== undefined) {
-              const router = getModelRouterDefinition(routerId);
-              if (!router) {
-                throw new BlockValidationError([
-                  blockError(where, "modelRouter", "unknown_router", `model router "${routerId}" is not registered`),
-                ]);
-              }
-              if (!selectRouterProtocol(router, descriptor.routerProtocols ?? [])) {
-                throw new BlockValidationError([
-                  blockError(
-                    where,
-                    "modelRouter",
-                    "unsupported_router",
-                    `harness "${harness}" does not support model router "${router.id}"`,
-                  ),
-                ]);
-              }
-              if (model !== undefined && !(await modelRouters().getModel(router.id, model))) {
-                throw new BlockValidationError([
-                  blockError(where, "model", "unknown_model", `model "${model}" is not in router "${router.id}"`),
-                ]);
-              }
-            } else if (model !== undefined && !(descriptor.models ?? []).some((m) => m.id === model)) {
-              throw new BlockValidationError([
-                blockError(where, "model", "unknown_model", `model "${model}" is not valid for harness "${harness}"`),
-              ]);
-            }
-            if (effort !== undefined && !(descriptor.effort ?? []).some((e) => e.id === effort)) {
-              throw new BlockValidationError([
-                blockError(where, "effort", "unknown_effort", `effort "${effort}" is not valid for harness "${harness}"`),
-              ]);
-            }
-            // Pin the effective harness so "follow the profile" can never
-            // silently mean "keep a foreign model id".
-            return { ...config, harness };
-          }
+          throw error;
         }
       }
-      return config;
-    };
-    const walk = async (blocks: AutomationDefinition["blocks"]): Promise<void> => {
-      for (const block of blocks) {
-        if (block.type === "create_session") block.config = await pin(block.id, block.config);
-        if (block.then) await walk(block.then);
-        if (block.else) await walk(block.else);
-        if (block.body) await walk(block.body);
+      const { routerId, modelId } = selection();
+      if (routerId !== undefined) {
+        const router = getModelRouterDefinition(routerId);
+        if (!router) {
+          invalid("modelRouter", "unknown_router", `model router "${routerId}" is not registered`);
+        }
+        if (!selectRouterProtocol(router, descriptor.routerProtocols ?? [])) {
+          invalid("modelRouter", "unsupported_router", `harness "${harness}" does not support model router "${routerId}"`);
+        }
+        const target = modelId ?? (known ? router.defaultModel : undefined);
+        if (known && !target) invalid("model", "invalid_model", "A routed session requires a model.");
+        if (target !== undefined) {
+          if (known && !literal(target)) {
+            invalid("model", "invalid_model", "Select a model without template expressions.");
+          }
+          const row = await modelRouters().getModel(routerId, target);
+          if (!row || row.routerId !== routerId || row.modelId !== target) {
+            invalid("model", "unknown_model", `model "${target}" is not in router "${routerId}"`);
+          }
+          if (known) {
+            config.modelRouter = routerId;
+            config.model = target;
+          }
+        }
+      } else if (modelId !== undefined && !(descriptor.models ?? []).some((m) => m.id === modelId)) {
+        invalid("model", "unknown_model", `model "${modelId}" is not valid for harness "${harness}"`);
       }
-    };
-    await walk(definition.blocks);
-    for (const entrypoint of definition.entrypoints ?? []) await walk(entrypoint.blocks);
-    if (definition.agent !== undefined) {
-      const { scope, ...config } = definition.agent;
-      definition.agent = { ...(await pin("__agent__", config)), scope } as AutomationDefinition["agent"];
+      if (typeof effort === "string" && !(descriptor.effort ?? []).some((e) => e.id === effort)) {
+        invalid("effort", "unknown_effort", `effort "${effort}" is not valid for harness "${harness}"`);
+      }
+      if (requestedHarness === undefined) config.harness = harness;
     }
+
+    const hooks = new Set(definition.settings.onFinalize?.map((hook) => hook.block));
+    for (const block of overrideTargets(definition)) {
+      if (block.type !== "create_session") continue;
+      // The engine resolves dynamic hook choices together. A prompt template does not affect them.
+      if (hooks.has(block)) {
+        const { profileId, harness, model, modelRouter, effort } = block.config;
+        if ([profileId, harness, model, modelRouter, effort].some(dynamic)) continue;
+      }
+      await pin(block.id, block.config);
+    }
+    if (definition.agent) await pin("__agent__", definition.agent);
   }
 
   async function requireAutomation(id: string): Promise<AutomationRow> {

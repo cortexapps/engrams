@@ -1,26 +1,8 @@
-import {restoreIntegrations} from "../integrations/snapshot.ts";
-/**
- * Task creation — profile→session compilation + the create-a-task primitive
- * (ADR 0053/0055/0056/0057; extracted in ADR 0060 P2.7, unified here).
- *
- * `createTaskWithSession` is the ONE path that turns a profile into a running
- * agent: compile the CreateSession request, reserve its ID, persist the `task`
- * + primary `task_session` authorization snapshot, then boot the upstream
- * session (compensating both stores if the boot fails). Both the TaskService
- * CreateTask RPC (UI chat tasks) and the external-trigger ThreadControlPlane
- * (ADR 0060 Slack threads) call it, so a triggered session runs with the SAME
- * capabilities/network/secrets/skills as a UI task (no new privilege path) and
- * a session is NEVER created outside the task model.
- *
- * `compileSessionCreateInput` is the intricate inner step — image resolution,
- * harness env (user token + CLI dummy env + profile env + git attribution +
- * trigger extras), skills union, and the compiled per-session integration
- * policy.
- */
+/** Compile task sessions and persist their authorization snapshots before boot. */
 
+import { restoreIntegrations, restoreWorkerIntegrations } from "../integrations/snapshot.ts";
 import { planIntegrations, type IntegrationOptions } from "../integrations/launch.ts";
 import type { ExecutionIdentity } from "../auth/execution.ts";
-import { resolveIntegrationHost } from "../integrations/run-op.ts";
 import { ConnectError, Code } from "@connectrpc/connect";
 import { and, eq, isNull } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -28,6 +10,14 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { errorMessage, log as rootLog } from "../log.ts";
 import type { ProfileRow, ProfileStore } from "../db/profiles.ts";
 import { makeUserIdentityStore, type UserIdentityStore } from "../db/users.ts";
+import {
+  checkWorkerSecrets,
+  workerEffort,
+  workerFields,
+  workerSession,
+  type ChildOverrides,
+  type Worker,
+} from "./worker-session.ts";
 import { isServiceAccountEmail } from "./api-key.ts";
 import {
   makeSessionAppStore,
@@ -48,29 +38,31 @@ import {
 import * as schema from "../db/schema.ts";
 import {
   policyHasContent,
-  storedSettingsOf,
   type CustomConnectorSource,
-  type IntegrationSecretJson,
 } from "../connectors/registry.ts";
 import { compileToolManifest } from "../tools/manifest.ts";
 import { tools as productionTools, type ToolRegistry } from "../tools/registry.ts";
 import { systemPromptForTaskType } from "../prompts/base.ts";
 import type { SpecPromptContext } from "../prompts/spec-mode.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
-import {
-  oauthCredential as defaultOAuthCredential,
-  orgSecret as defaultOrgSecret,
-} from "../control-plane/client.ts";
+import { oauthCredential as defaultOAuthCredential } from "../control-plane/client.ts";
 import {
   makeIntegrationConnectionStore,
   type IntegrationConnectionStore,
 } from "../db/integration-connections.ts";
 import { integrationSnapshotHash } from "../integrations/grants.ts";
-import { makeModelRouterStore, type ModelRouterStore } from "../db/model-routers.ts";
+import { FRESH_WORKER_READER_LEVEL, readSessionRollout } from "../db/route-rollout.ts";
+import type { SessionRouteBinding } from "../db/session-routes.ts";
+import type { ModelRouterStore } from "../db/model-routers.ts";
+import type { SecretNameClient } from "../model-routers/registry.ts";
 import {
-  getModelRouterDefinition,
-  selectRouterProtocol,
-} from "../model-routers/registry.ts";
+  applySessionRoute,
+  isRouterEnv,
+  normalizeSessionSelection,
+  resolveSessionRoute,
+  savedRouteUnavailable,
+  type SessionRouteDeps,
+} from "../model-routers/session.ts";
 
 const log = rootLog.child({ component: "task" });
 
@@ -103,7 +95,7 @@ export type Db = NodePgDatabase<typeof schema>;
 /** The control-plane CreateSession request the orchestrator compiles. Mirrors
  *  the `SessionsClient.createSession` request shape (rpc/tasks.ts). */
 export interface SessionCreateInput {
-  integrationEnv?: Record<string,string>;
+  integrationEnv?: Record<string, string>;
   surfacedCapabilities?: string[];
   /** ADR 0109: reserved before boot so the authorization snapshot exists. */
   requestedSessionId?: string;
@@ -127,9 +119,7 @@ export interface SessionCreateInput {
    *  + execs (the proto `CreateSessionRequest.harness`). Resolved from the
    *  per-session override ?? profile ?? deployment default. */
   harness?: string;
-  /** ADR 0063 B2 echo: the resolved model/effort catalog option ids. They only
-   *  ride the task row for display — the coordinator learns them via the
-   *  compiled harness env, never via these fields. */
+  /** The task and its launch policy store the resolved selection. */
   model?: string;
   modelRouter?: string;
   effort?: string;
@@ -181,29 +171,18 @@ export interface HarnessCatalogClient {
   }>;
 }
 
-/** Name-only slice of OrgSecretService. Secret values never cross this seam. */
-export interface OrgSecretNameClient {
-  listSecrets(req: Record<string, never>): Promise<{ secrets: Array<{ name: string }> }>;
-}
-
-export interface SessionCompileDeps {
+export interface SessionCompileDeps extends SessionRouteDeps {
   images: ImagesClient;
-  connectors: CustomConnectorSource;
   harnessCatalog: HarnessCatalogClient;
   /** Tool registry to compile into the harness manifest. Production uses the
    *  process-wide registry; tests may inject a focused registry. */
   toolRegistry?: ToolRegistry;
-  /** Resolve the owner's harness token for `envVar` (e.g. CLAUDE_CODE_OAUTH_TOKEN),
-   *  or null. Called for every human run to inject (and gate on) the selected
-   *  harness's declared user credential. */
+  /** A native human session needs the harness's declared user token. */
   resolveUserToken: (envVar: string) => Promise<string | null>;
   /** Resolve ALL of the owner's saved harness tokens (envVar → value). Called
    *  only when the profile sets includeUserTokens, to additionally carry the
    *  user's OTHER credentials into the sandbox. */
   resolveAllUserTokens: () => Promise<Record<string, string>>;
-  /** Name-only org-secret lookup used to reject unresolved descriptor refs.
-   *  Production uses the control-plane client; tests may inject a fake. */
-  orgSecret?: OrgSecretNameClient;
   /** Resolve whether the human owner has a live provider connection. */
   hasOAuthCredential?: (provider: string) => Promise<boolean>;
   oauthSubject?: { kind: OauthSubjectKind; id: string };
@@ -212,8 +191,6 @@ export interface SessionCompileDeps {
    *  Only `status === "connected"` rows satisfy the gate (a broken credential
    *  must block, not boot an unauthenticated session). */
   listUserConnectorCredentials?: () => Promise<Array<{ provider: string; status: string }>>;
-  connections: IntegrationConnectionStore;
-  modelRouters?: ModelRouterStore;
 }
 
 export interface SessionCompileOpts extends IntegrationOptions {
@@ -229,16 +206,13 @@ export interface SessionCompileOpts extends IntegrationOptions {
   /** ADR 0107: session mode riding the initial prompt (e.g. "plan").
    *  Validated against the selected harness's declared modes. */
   harnessMode?: string;
-  /** ADR 0063 B2: per-session override of the profile's default harness / model /
-   *  effort. Unset = use the profile's default. */
   harness?: string;
+  /** A session can inherit the profile model only on the same route. */
   model?: string;
-  /** Empty or absent selects the harness's direct/native provider. */
+  /** An empty string selects native login. Omit to inherit the profile router. */
   modelRouter?: string;
   effort?: string;
-  /** Extra harness env with the highest configurable precedence — e.g. the
-   *  trigger's ENGRAM_APPEND_SYSTEM_PROMPT (ADR 0060). Native auth names are
-   *  ignored, and the principal-owned human user token is applied afterward. */
+  /** Trigger settings cannot replace native credentials or model router fields. */
   extraHarnessEnv?: Record<string, string>;
   /** The initiating human's identity for git commit attribution (ADR 0031 §7),
    *  stamped as ENGRAM_USER_NAME/ENGRAM_USER_EMAIL — the guest writes them into
@@ -249,6 +223,8 @@ export interface SessionCompileOpts extends IntegrationOptions {
    *  direct human interaction tool (ADR 0113). */
   excludeHumanInteractionTools?: boolean;
   snapshot?: schema.TaskLaunchPolicy;
+  /** The saved selection for an inherited launch. */
+  expectedRoute?: SessionRouteBinding;
 }
 
 /** The deployment's fallback harness when neither the session nor the profile
@@ -271,6 +247,15 @@ export function droppedIntegrationsPrompt(names: readonly string[]): string {
   );
 }
 
+function checkCredentialDestination(name: string): void {
+  if (isRouterEnv(name)) {
+    throw new ConnectError(
+      "A credential uses a reserved model router environment variable.",
+      Code.FailedPrecondition,
+    );
+  }
+}
+
 /**
  * Compile a CreateSession request from an active profile. Throws
  * `FailedPrecondition` if the profile's image is no longer enabled.
@@ -280,14 +265,23 @@ export async function compileSessionCreateInput(
   deps: SessionCompileDeps,
   opts: SessionCompileOpts = {},
 ): Promise<SessionCreateInput> {
-  // The two unconditional control-plane reads are independent — fetch
-  // them together (this fn sits on the ENTER→first-message hot path;
-  // every serial await here is user-visible latency).
-  const [catalog, { harnesses }] = await Promise.all([
-    deps.images.listEnabledImages({}),
-    deps.harnessCatalog.listHarnesses({}),
-  ]);
-  // Resolve image_id → current image_uri (defense in depth behind DisableImage).
+  return (await compileSession({ profile, opts }, deps)).input;
+}
+
+/** Compile from the calling worker. The saved launch excludes the new login grant. */
+export async function compileWorkerChild(
+  worker: Worker,
+  deps: SessionCompileDeps,
+  overrides: ChildOverrides,
+) {
+  const source = workerSession(worker, deps.oauthSubject, overrides);
+  const { input, route, effort } = await compileSession(source, deps);
+  const launch = structuredClone({ ...worker.launch, effort });
+  return { input, route, launch };
+}
+
+async function enabledImageUri(profile: ProfileRow, deps: SessionCompileDeps) {
+  const catalog = await deps.images.listEnabledImages({});
   const image = catalog.images.find((i) => i.id === profile.imageId);
   if (!image) {
     throw new ConnectError(
@@ -295,84 +289,55 @@ export async function compileSessionCreateInput(
       Code.FailedPrecondition,
     );
   }
+  return image.imageUri;
+}
 
-  // ADR 0062/0063/0117: resolve the effective harness/router/model/effort (per-session
-  // override < profile default < deployment/descriptor default).
+type SessionSource =
+  | { profile: ProfileRow; opts: SessionCompileOpts; worker?: never }
+  | ReturnType<typeof workerSession>;
+
+async function compileSession(source: SessionSource, deps: SessionCompileDeps) {
+  const { profile, worker } = source;
+  const opts: SessionCompileOpts = source.opts;
+  // The legacy policy already specifies the broker and host.
+  if (opts.expectedRoute !== undefined && opts.snapshot !== undefined)
+    throw savedRouteUnavailable();
+
+  const [imageUri, { harnesses }] = await Promise.all([
+    worker ? worker.launch.imageUri : enabledImageUri(source.profile, deps),
+    deps.harnessCatalog.listHarnesses({}),
+  ]);
   const selectedHarness = opts.harness ?? profile.harness ?? DEFAULT_HARNESS;
-  const selectedRouterId = opts.modelRouter ?? profile.modelRouter ?? undefined;
   const descriptor = harnesses.find((h) => h.name === selectedHarness)?.descriptor;
   if (!descriptor) {
-    throw new ConnectError(`harness \`${selectedHarness}\` is not in the catalog`, Code.FailedPrecondition);
-  }
-  const router = selectedRouterId ? getModelRouterDefinition(selectedRouterId) : null;
-  if (selectedRouterId && !router) {
-    throw new ConnectError(`model router \`${selectedRouterId}\` is not registered`, Code.InvalidArgument);
-  }
-  const routerHost = router ? await resolveIntegrationHost(router.catalog.provider, {
-    connectors: deps.connectors,
-    settingsFor: async (provider) =>
-      storedSettingsOf((await deps.connections.getDefault(provider))?.config),
-  }) : undefined;
-  const routerProtocol = router ? selectRouterProtocol(router, descriptor.routerProtocols ?? []) : null;
-  if (router && !routerProtocol) {
     throw new ConnectError(
-      `harness \`${selectedHarness}\` has no protocol adapter for model router \`${router.id}\``,
+      `harness \`${selectedHarness}\` is not in the catalog`,
       Code.FailedPrecondition,
     );
   }
-  const modelId =
-    opts.model ??
-    profile.model ??
-    router?.defaultModel ??
-    descriptor.models.find((m) => m.default)?.id ??
-    descriptor.models[0]?.id;
-  let effortId: string | undefined =
-    opts.effort ??
-    profile.effort ??
-    descriptor.effort.find((e) => e.default)?.id ??
-    descriptor.effort[0]?.id;
+  const isHuman = !opts.programmatic;
+  const selection = normalizeSessionSelection(profile, opts);
+  const { binding, route: router } = await resolveSessionRoute(
+    {
+      ...selection,
+      harness: selectedHarness,
+      protocols: descriptor.routerProtocols ?? [],
+      human: isHuman,
+      nativeModels: descriptor.models,
+      expectedRoute: opts.expectedRoute,
+    },
+    deps,
+  );
+  const { modelId } = binding;
   const modelOption = router ? undefined : descriptor.models.find((m) => m.id === modelId);
-  let routedModel;
-  if (router) {
-    if (!modelId) throw new ConnectError("a routed launch requires a model", Code.InvalidArgument);
-    // Independent reads (DB + control plane); the policy checks below
-    // keep their original order over the resolved results.
-    const secretClient: OrgSecretNameClient = deps.orgSecret ?? defaultOrgSecret;
-    const [routed, availableSecrets] = await Promise.all([
-      (deps.modelRouters ?? makeModelRouterStore()).getModel(router.id, modelId),
-      secretClient
-        .listSecrets({})
-        .then((r) => new Set(r.secrets.map((secret) => secret.name))),
-    ]);
-    routedModel = routed;
-    if (!routedModel || !routedModel.available) {
-      throw new ConnectError(`router model \`${modelId}\` is unavailable`, Code.FailedPrecondition);
-    }
-    if (!routedModel.enabled || (isHumanPrincipal(opts) && !routedModel.userEnabled)) {
-      log.warn({ routerId: router.id, modelId, human: isHumanPrincipal(opts) }, "model router policy rejected launch");
-      throw new ConnectError(`router model \`${modelId}\` is not enabled for this principal`, Code.PermissionDenied);
-    }
-    if (!routedModel.supportedParameters.includes("reasoning") && !routedModel.supportedParameters.includes("reasoning_effort")) {
-      effortId = undefined;
-    }
-    if (!availableSecrets.has(router.credentialSecret)) {
-      throw new ConnectError(
-        `${router.label} is not connected — an admin must save the ${router.credentialSecret} key under Settings before routed launches work`,
-        Code.FailedPrecondition,
-      );
-    }
-    log.info(
-      {
-        routerId: router.id,
-        modelId,
-        harness: selectedHarness,
-        principal: isHumanPrincipal(opts) ? "human" : "programmatic",
-      },
-      "model router launch accepted",
-    );
-  } else if (modelId && !modelOption) {
-    throw new ConnectError(`model \`${modelId}\` is not valid for harness \`${selectedHarness}\``, Code.InvalidArgument);
-  }
+  const effortId = worker
+    ? workerEffort(profile.effort, opts.effort, descriptor.effort, router?.supportsEffort ?? true)
+    : router && !router.supportsEffort
+      ? undefined
+      : (opts.effort ??
+        profile.effort ??
+        descriptor.effort.find((e) => e.default)?.id ??
+        descriptor.effort[0]?.id);
   const effortOption = descriptor.effort.find((e) => e.id === effortId);
 
   // ADR 0107: a create-time session mode must be one the harness declares.
@@ -380,7 +345,6 @@ export async function compileSessionCreateInput(
   // a clean error instead of a queued-then-rejected first prompt.
   if (
     opts.harnessMode != null &&
-    descriptor != null &&
     !(descriptor.modes ?? []).some((mode) => mode.id === opts.harnessMode)
   ) {
     throw new ConnectError(
@@ -389,36 +353,30 @@ export async function compileSessionCreateInput(
     );
   }
 
-  // Strict-by-principal credentials (ADR 0063 B4, amended): a human-owned task
-  // carries the owner's per-user token; a service-account-created task carries
-  // the org secret. They are mutually exclusive — never both. The PRINCIPAL
-  // decides, never the task type/surface: a Slack mention email-matched to a
-  // real user is that user (a gate on the task type would boot Slack sessions
-  // credential-less — "Not logged in"), while an
-  // API-key creator is programmatic even for a "chat" task.
-  const isHuman = isHumanPrincipal(opts);
-
-  // General harness env, lowest → highest precedence: other user tokens < CLI
-  // dummy env < profile env_vars < strip native auth names < model env < effort
-  // env < git attribution < trigger extras < human user token. NEVER log values.
   const harness: Record<string, string> = {};
-  // The human credential env-var name is the selected harness's declared
-  // `user_env` (ADR 0063 — no longer the hardcoded CLAUDE_CODE_OAUTH_TOKEN).
-  const userEnv = descriptor?.auth?.userEnv;
-  const userOauth = descriptor?.auth?.userOauth;
-  const orgEnv = descriptor?.auth?.orgEnv;
+  const userEnv = descriptor.auth?.userEnv;
+  const userOauth = descriptor.auth?.userOauth;
+  const orgEnv = descriptor.auth?.orgEnv;
+  const nativeHuman = isHuman && !router;
+  // A native model can set org_env to an empty string to disable the credential.
+  const orgLogin =
+    !isHuman && !router && orgEnv && !Object.hasOwn(modelOption?.env ?? {}, orgEnv)
+      ? orgEnv
+      : undefined;
+  const activeLogin = nativeHuman ? userEnv : orgLogin;
+  if (worker) checkWorkerSecrets(worker, descriptor.auth, activeLogin);
+  const projection = worker
+    ? { integrations: await restoreWorkerIntegrations(worker, deps) }
+    : { profile: source.profile };
   let humanUserToken: string | undefined;
   let oauthCredential: SessionCreateInput["oauthCredential"];
-  if (isHuman && !router) {
-    // The declared user credential is MANDATORY for a human run — a
-    // session without it boots unauthenticated. Always inject it, and BLOCK
-    // the create when the user hasn't set it (surfacing the descriptor's setup
-    // hint) rather than silently booting an un-authed session.
+  if (nativeHuman) {
     if (userEnv) {
+      checkCredentialDestination(userEnv);
       const userToken = await deps.resolveUserToken(userEnv);
       if (!userToken) {
-        const label = descriptor?.label || selectedHarness;
-        const hint = descriptor?.auth?.userEnvHint;
+        const label = descriptor.label || selectedHarness;
+        const hint = descriptor.auth?.userEnvHint;
         throw new ConnectError(
           `${label} needs your ${userEnv} credential, which isn't set.` +
             (hint ? ` ${hint}` : "") +
@@ -431,8 +389,8 @@ export async function compileSessionCreateInput(
     if (userOauth) {
       const connected = await deps.hasOAuthCredential?.(userOauth.provider);
       if (!connected || !deps.oauthSubject) {
-        const label = descriptor?.label || selectedHarness;
-        const hint = descriptor?.auth?.userEnvHint;
+        const label = descriptor.label || selectedHarness;
+        const hint = descriptor.auth?.userEnvHint;
         throw new ConnectError(
           `${label} needs your ${userOauth.provider} connection.` +
             (hint ? ` ${hint}` : "") +
@@ -440,19 +398,23 @@ export async function compileSessionCreateInput(
           Code.FailedPrecondition,
         );
       }
-      oauthCredential = { subject: deps.oauthSubject, provider: userOauth.provider };
+      const { kind, id } = deps.oauthSubject;
+      oauthCredential = { subject: { kind, id }, provider: userOauth.provider };
     }
     // The profile toggle additionally carries the user's OTHER saved tokens
     // (credentials for other harnesses / tools) into the sandbox.
     if (profile.includeUserTokens) {
-      for (const [k, v] of Object.entries(await deps.resolveAllUserTokens())) harness[k] = v;
+      for (const [name, token] of Object.entries(await deps.resolveAllUserTokens())) {
+        if (!worker || !workerFields.has(name)) harness[name] = token;
+      }
     }
   }
-  const integrations = opts.snapshot
-    ? await restoreIntegrations(opts.snapshot, deps)
-    : await planIntegrations(profile, deps, opts);
-  const { integrationEnv, policy, capabilities, surfacedCapabilities, droppedIntegrations } =
-    integrations;
+  const integrations =
+    projection.integrations ??
+    (opts.snapshot
+      ? await restoreIntegrations(opts.snapshot, deps)
+      : await planIntegrations(projection.profile, deps, opts));
+  const { integrationEnv, capabilities, surfacedCapabilities, droppedIntegrations } = integrations;
   Object.assign(harness, integrationEnv);
   const baseToolRegistry = deps.toolRegistry ?? productionTools;
   const manifestRegistry: ToolRegistry = opts.excludeHumanInteractionTools
@@ -467,15 +429,10 @@ export async function compileSessionCreateInput(
           baseToolRegistry.complete(sessionId, toolCallId, result),
       }
     : baseToolRegistry;
-  const toolManifest = compileToolManifest(
-    manifestRegistry,
-    surfacedCapabilities,
-    opts.taskType,
-  );
-  if (toolManifest.length > 0) harness.ENGRAM_TOOLS = JSON.stringify(toolManifest);
-  if (!opts.dropProfileSecretsAndEnv) {
-    for (const [k, v] of Object.entries(profile.envVars)) harness[k] = v;
-  }
+  const toolManifest = compileToolManifest(manifestRegistry, surfacedCapabilities, opts.taskType);
+  const tools = toolManifest.length > 0 ? JSON.stringify(toolManifest) : undefined;
+  if (!worker && tools) harness.ENGRAM_TOOLS = tools;
+  for (const [k, v] of Object.entries(profile.envVars)) harness[k] = v;
   // Native credential names are principal-authoritative, so erase anything
   // carried by user tokens, CLI dummy env, or profile env before descriptor
   // options run. A model may deliberately restore org_env as "" to disable the
@@ -488,24 +445,11 @@ export async function compileSessionCreateInput(
   // carried separately in the integration policy.
   for (const [k, v] of Object.entries(modelOption?.env ?? {})) harness[k] = v;
   for (const [k, v] of Object.entries(effortOption?.env ?? {})) harness[k] = v;
-  if (router && routerProtocol && modelId) {
-    harness.ENGRAM_MODEL_ROUTER_ID = router.id;
-    harness.ENGRAM_MODEL_ROUTER_PROTOCOL = routerProtocol;
-    harness.ENGRAM_MODEL_ROUTER_BASE_URL = `https://${routerHost}${router.protocols[routerProtocol].basePath}`;
-    harness.ENGRAM_MODEL_ROUTER_MODEL = modelId;
-    // The harness prices the turn's tokens with these; Claude Code's own cost
-    // uses Anthropic's list, which is wrong for a routed model.
-    // Only the catalog sets it: a profile env var never prices a session.
-    const pricing = routedModel?.upstream.pricing;
-    if (pricing && typeof pricing === "object") {
-      harness.ENGRAM_MODEL_ROUTER_PRICING = JSON.stringify(pricing);
-    } else {
-      delete harness.ENGRAM_MODEL_ROUTER_PRICING;
-    }
+  // Only a human owner can supply a worker child's git attribution.
+  if (worker) {
+    delete harness.ENGRAM_USER_NAME;
+    delete harness.ENGRAM_USER_EMAIL;
   }
-  // ADR 0031 §7: git commit attribution — the initiating human authors the
-  // in-session commits (the guest turns these into /etc/gitconfig's [user]
-  // block). Orchestrator-authoritative, so it beats profile env_vars.
   if (opts.owner) {
     harness.ENGRAM_USER_NAME = opts.owner.name;
     harness.ENGRAM_USER_EMAIL = opts.owner.email;
@@ -520,63 +464,65 @@ export async function compileSessionCreateInput(
   ]
     .filter(Boolean)
     .join("\n\n");
-  const selectedSkills=[...new Set([...profile.skills,...integrations.bundles])];
+  const selectedSkills = [...new Set([...profile.skills, ...integrations.bundles])];
   if (selectedSkills.includes("browser")) harness.ENGRAM_BROWSER_VIEW_ENABLED = "1";
   else delete harness.ENGRAM_BROWSER_VIEW_ENABLED;
 
-  // The human credential remains the final, principal-authoritative env write,
-  // so no descriptor or trigger can replace it.
-  if (isHuman && !router && userEnv && humanUserToken !== undefined) harness[userEnv] = humanUserToken;
+  // Only the principal can supply the native user credential.
+  if (userEnv && humanUserToken !== undefined) harness[userEnv] = humanUserToken;
+  // A saved environment cannot publish hidden tools or restore human interaction.
+  if (worker) {
+    if (tools) harness.ENGRAM_TOOLS = tools;
+    else delete harness.ENGRAM_TOOLS;
+  }
   delete harness.ENGRAM_MCP_SERVERS;
-  if(integrations.mcpServersJson) harness.ENGRAM_MCP_SERVERS=integrations.mcpServersJson;
+  if ("mcpServers" in integrations) {
+    if (integrations.mcpServers.length)
+      harness.ENGRAM_MCP_SERVERS = JSON.stringify(integrations.mcpServers);
+  } else if (integrations.mcpServersJson) {
+    harness.ENGRAM_MCP_SERVERS = integrations.mcpServersJson;
+  }
+  applySessionRoute(harness, router);
   const harnessEnv = Object.keys(harness).length > 0 ? harness : undefined;
 
-  const routeEgress = routerHost ? [routerHost] : (descriptor.nativeEgress?.allowHosts ?? []);
-  policy.network.allow_hosts = [...new Set([...policy.network.allow_hosts, ...routeEgress])];
-  policy.network.allow_host_patterns = [
-    ...new Set([
-      ...policy.network.allow_host_patterns,
-      ...(router ? [] : (descriptor.nativeEgress?.allowHostPatterns ?? [])),
-    ]),
-  ];
-  if (router) {
-    const secret: IntegrationSecretJson = {
-      secret_ref: router.credentialSecret,
-      env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
-      mode: "broker",
-      allow_hosts: routerHost ? [routerHost] : [],
-      allow_host_patterns: [],
+  // A saved policy can include the parent's broker. Even an empty string is authoritative.
+  let integrationPolicyJson = opts.snapshot?.integrationPolicyJson;
+  if (integrationPolicyJson == null) {
+    // Login and route egress apply only to the live policy.
+    const policy = {
+      ...integrations.policy,
+      network: { ...integrations.policy.network },
+      secrets: [...integrations.policy.secrets],
     };
-    policy.secrets.push(secret);
+    for (const secret of policy.secrets) checkCredentialDestination(secret.env_var);
+    if (router) {
+      policy.secrets.push(router.grant);
+    } else if (orgLogin) {
+      checkCredentialDestination(orgLogin);
+      policy.secrets.push({
+        secret_ref: orgLogin,
+        env_var: orgLogin,
+        mode: "literal",
+        allow_hosts: [],
+        allow_host_patterns: [],
+      });
+    }
+    const routeEgress = router ? [router.host] : (descriptor.nativeEgress?.allowHosts ?? []);
+    policy.network.allow_hosts = [...new Set([...policy.network.allow_hosts, ...routeEgress])];
+    policy.network.allow_host_patterns = [
+      ...new Set([
+        ...policy.network.allow_host_patterns,
+        ...(router ? [] : (descriptor.nativeEgress?.allowHostPatterns ?? [])),
+      ]),
+    ];
+    integrationPolicyJson = policyHasContent(policy) ? JSON.stringify(policy) : undefined;
   }
-  // ADR 0063 B4: a programmatic task (cron / Slack / API) authenticates the
-  // harness with the ORG credential, not a per-user token. The org-secret value
-  // never leaves the coordinator (ADR 0057), so we can't read it here — instead
-  // append a literal secret-inject naming the org secret (named after the env
-  // var by convention; admins create an org secret `ANTHROPIC_API_KEY`). It
-  // ships in integration_policy_json and is resolved host-side by
-  // resolve_policy_secrets. An effective model that explicitly sets org_env to
-  // "" deliberately disables this native inject.
-  const modelDisablesNativeOrgCredential =
-    orgEnv !== undefined &&
-    modelOption !== undefined &&
-    Object.prototype.hasOwnProperty.call(modelOption.env, orgEnv);
-  if (!router && !isHuman && orgEnv && !modelDisablesNativeOrgCredential) {
-    policy.secrets.push({
-      secret_ref: orgEnv,
-      env_var: orgEnv,
-      mode: "literal",
-      allow_hosts: [],
-      allow_host_patterns: [],
-    });
-  }
-  const integrationPolicyJson = opts.snapshot?.integrationPolicyJson ?? (policyHasContent(policy) ? JSON.stringify(policy) : undefined);
 
-  return {
-    imageUri: image.imageUri,
+  const input: SessionCreateInput = {
+    imageUri,
     mode: "agent",
     harness: selectedHarness,
-    ...(router ? { modelRouter: router.id } : {}),
+    ...(router ? { modelRouter: router.routerId } : {}),
     ...(modelId != null ? { model: modelId } : {}),
     ...(effortId != null ? { effort: effortId } : {}),
     ...(opts.prompt != null ? { prompt: opts.prompt } : {}),
@@ -586,15 +532,14 @@ export async function compileSessionCreateInput(
     ...(selectedSkills.length > 0 ? { selectedSkills } : {}),
     ...(capabilities.length > 0 ? { capabilities } : {}),
     ...(integrationPolicyJson != null ? { integrationPolicyJson } : {}),
-    ...(surfacedCapabilities.length!==capabilities.length?{surfacedCapabilities}:{}),
+    ...(surfacedCapabilities.length !== capabilities.length ? { surfacedCapabilities } : {}),
     integrationGrants: integrations.integrationGrants,
     integrationConnections: integrations.integrationConnections,
-    ...(integrations.integrationGrants.length ? {integrationEnv}:{}),
+    ...(integrations.integrationGrants.length
+      ? { integrationEnv: withoutRouterEnv(integrationEnv) }
+      : {}),
   };
-}
-
-function isHumanPrincipal(opts: SessionCompileOpts): boolean {
-  return !opts.programmatic;
+  return { input, route: binding, effort: effortId ?? null };
 }
 
 // ---------------------------------------------------------------------------
@@ -642,7 +587,7 @@ export interface CreateTaskDeps {
   users?: UserIdentityStore;
   connections?: IntegrationConnectionStore;
   modelRouters?: ModelRouterStore;
-  orgSecret?: OrgSecretNameClient;
+  orgSecret?: SecretNameClient;
 }
 
 export interface CreateTaskParams {
@@ -676,8 +621,7 @@ export interface CreateTaskParams {
   specTemplate?: SpecPromptContext;
   /** Type-specific trigger ref recorded on the task row (operator-visible). */
   source?: Record<string, unknown>;
-  /** Extra harness env merged LAST — e.g. the trigger's
-   *  ENGRAM_APPEND_SYSTEM_PROMPT (ADR 0060). */
+  /** Trigger settings for the session compiler. */
   extraHarnessEnv?: Record<string, string>;
 }
 
@@ -693,8 +637,7 @@ export interface CreateSessionForExistingTaskParams {
   prompt?: string;
   /** ADR 0107: session mode for the initial prompt (e.g. "plan"). */
   harnessMode?: string;
-  /** ADR 0063 B2: per-session override of the profile's harness / model / effort
-   *  (an automation's stored selection). Unset = the profile's default. */
+  /** An automation can supply its own session settings. */
   harness?: string;
   model?: string;
   modelRouter?: string;
@@ -704,8 +647,7 @@ export interface CreateSessionForExistingTaskParams {
   networkOverride?: ProfileNetwork;
   dropProfileSecretsAndEnv?: boolean;
   appendSystemPrompt?: string;
-  /** Register the session for terminal/event consumption in the same
-   * transaction as its task_session row. */
+  /** Register the listener after the session starts. */
   registerListener?: boolean;
   /** Optional caller context; the existing task already owns its durable
    *  source metadata, so this path does not insert or update it. */
@@ -727,17 +669,16 @@ export async function registerSessionListener(db: Db, sessionId: string): Promis
   await db.insert(sessionListenerTable).values({ sessionId });
 }
 
-/**
- * Create a session and attach it to an already-persisted task. Review phases
- * use this path because their automation-owned `pr_review` task is created
- * before any worker session exists. Callers opt into listener registration
- * when their workflow needs terminal session state.
- */
-/** The frozen launch snapshot a task's children spawn from (ADR 0115).
- * Built from the COMPILED session input, so it records what the session
- * actually runs with, not the live profile. */
+function withoutRouterEnv(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !isRouterEnv(name)));
+}
+
+/** Child sessions use the frozen launch policy even after profile edits. */
 export function buildLaunchPolicy(
-  profile: ProfileRow,
+  profile: Pick<
+    ProfileRow,
+    "id" | "harness" | "includeUserTokens" | "envVars" | "network" | "secrets" | "repos" | "apps"
+  >,
   sessionInput: SessionCreateInput,
 ): schema.TaskLaunchPolicy {
   return {
@@ -749,10 +690,10 @@ export function buildLaunchPolicy(
     ...(sessionInput.model != null ? { model: sessionInput.model } : {}),
     ...(sessionInput.effort != null ? { effort: sessionInput.effort } : {}),
     includeUserTokens: profile.includeUserTokens,
-    envVars: { ...profile.envVars },
-    ...(sessionInput.surfacedCapabilities ? {surfacedCapabilities:sessionInput.surfacedCapabilities}:{}),
-    ...(sessionInput.integrationEnv ? {integrationEnv:sessionInput.integrationEnv}:{}),
-    ...(sessionInput.harnessEnv?.ENGRAM_MCP_SERVERS ? {mcpServersJson: sessionInput.harnessEnv.ENGRAM_MCP_SERVERS}:{}),
+    envVars: withoutRouterEnv(profile.envVars),
+    ...(sessionInput.surfacedCapabilities ? { surfacedCapabilities: sessionInput.surfacedCapabilities } : {}),
+    ...(sessionInput.integrationEnv ? { integrationEnv: withoutRouterEnv(sessionInput.integrationEnv) } : {}),
+    ...(sessionInput.harnessEnv?.ENGRAM_MCP_SERVERS ? { mcpServersJson: sessionInput.harnessEnv.ENGRAM_MCP_SERVERS } : {}),
     skills: [...(sessionInput.selectedSkills ?? [])],
     capabilities: [...(sessionInput.capabilities ?? [])],
     integrationPolicyJson: sessionInput.integrationPolicyJson ?? "",
@@ -765,14 +706,40 @@ export function buildLaunchPolicy(
   };
 }
 
+/** Apply worker limits before compiling the session and building its launch policy. */
+export function effectiveSessionProfile(
+  profile: ProfileRow,
+  limits: Pick<CreateSessionForExistingTaskParams, "networkOverride" | "dropProfileSecretsAndEnv">,
+): ProfileRow {
+  return {
+    ...profile,
+    network: limits.networkOverride ?? profile.network,
+    ...(limits.dropProfileSecretsAndEnv ? { secrets: [], envVars: {} } : {}),
+  };
+}
+
+/** This reader cannot save a fresh worker route, even when admission is open. */
+async function checkFreshWorkerAdmission(db: Db) {
+  const { minimumReader } = await readSessionRollout(db);
+  if (minimumReader >= FRESH_WORKER_READER_LEVEL) {
+    throw new ConnectError(
+      "You cannot start a new session from a profile.",
+      Code.FailedPrecondition,
+    );
+  }
+}
+
+/** Attach a worker session to an existing task. Listener registration is optional. */
 export async function createSessionForExistingTask(
   deps: CreateSessionForExistingTaskDeps,
   params: CreateSessionForExistingTaskParams,
 ): Promise<{ sessionId: string }> {
-  const profile = await deps.profiles.getActive(params.profileId);
-  if (!profile) {
+  await checkFreshWorkerAdmission(deps.db);
+  const activeProfile = await deps.profiles.getActive(params.profileId);
+  if (!activeProfile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
   }
+  const profile = effectiveSessionProfile(activeProfile, params);
   const integrationPrincipalId = params.ownerUserId ?? params.integrationPrincipalId;
 
   let owner: { name: string; email: string } | undefined;
@@ -845,10 +812,6 @@ export async function createSessionForExistingTask(
       ...(params.capabilityOverride !== undefined
         ? { capabilityOverride: params.capabilityOverride }
         : {}),
-      ...(params.networkOverride !== undefined ? { networkOverride: params.networkOverride } : {}),
-      ...(params.dropProfileSecretsAndEnv !== undefined
-        ? { dropProfileSecretsAndEnv: params.dropProfileSecretsAndEnv }
-        : {}),
       ...(params.appendSystemPrompt
         ? { extraHarnessEnv: { ENGRAM_APPEND_SYSTEM_PROMPT: params.appendSystemPrompt } }
         : {}),
@@ -861,10 +824,8 @@ export async function createSessionForExistingTask(
   const sessionId = deps.newSessionId?.() ?? crypto.randomUUID();
   sessionInput.requestedSessionId = sessionId;
   await deps.db.transaction(async (tx) => {
-    // The task pre-exists here (automation/review paths), so it never got a
-    // launch-policy snapshot at task create. Stamp one from THIS session's
-    // compile if none exists yet — that is what lets an automation-owned
-    // session spawn children (the child inherits the frozen policy).
+    await checkFreshWorkerAdmission(tx);
+    // The first worker sets the task's launch policy for child sessions.
     await tx
       .update(taskTable)
       .set({ launchPolicy: buildLaunchPolicy(profile, sessionInput) })
@@ -936,19 +897,12 @@ export async function createSessionForExistingTask(
   return { sessionId };
 }
 
-/**
- * Create a task and its primary session in one atomic operation. Loads the
- * active profile (NotFound if missing/archived), compiles the CreateSession
- * request, then persists the task and its immutable authorization snapshot
- * before coordinator boot. A failed boot removes both records.
- *
- * This is the SINGLE create path — authorization (who may create) is the
- * caller's concern; this primitive only does the mechanical create + persist.
- */
+/** Commit the task and its primary authorization snapshot together before boot. */
 export async function createTaskWithSession(
   deps: CreateTaskDeps,
   params: CreateTaskParams,
 ): Promise<CreatedTask> {
+  await checkFreshWorkerAdmission(deps.db);
   const profile = await deps.profiles.getActive(params.profileId);
   if (!profile) {
     throw new ConnectError("profile not found or archived", Code.NotFound);
@@ -1046,6 +1000,7 @@ export async function createTaskWithSession(
   // ADR 0109: the broker must see this snapshot before the VM can make its
   // first credentialed request. Listener registration remains post-boot.
   await deps.db.transaction(async (tx) => {
+    await checkFreshWorkerAdmission(tx);
     await tx.insert(taskTable).values({
       id: taskId,
       type: params.type,
@@ -1077,23 +1032,22 @@ export async function createTaskWithSession(
       }),
       integrationPrincipalId: params.ownerUserId,
     });
-    // ADR 0118: reserve every app's hostname HERE — one batched insert inside a
-    // transaction that already runs, before the session exists. That is what
-    // makes the addresses available as env vars below, and it costs no extra
-    // round trip (it replaces three serial ones per port, post-create).
+    // Reserve hostnames before the session starts so its environment can use them.
     if (appSpecs.length > 0) {
       const store = deps.sessionApps ?? makeSessionAppStore(deps.db);
       appRows = await store.createMany(sessionId, params.ownerUserId, appSpecs, tx);
     }
   });
 
-  // ADR 0118: give every process both forms of every app's address, then let
-  // profile.envVars remap them into the names this profile's services read.
-  // `harnessEnv` becomes the coordinator's identity_env → session_env → the
-  // SpawnHarness frame agentd applies to everything it spawns.
+  // Route fields and MCP descriptors are literal even when they contain app references.
   if (appRows.length > 0) {
     const ingress = buildIngressEnv(appRows, deps.previewBaseDomain ?? config.previewBaseDomain);
-    const { ENGRAM_MCP_SERVERS, ...templateEnv } = sessionInput.harnessEnv ?? {};
+    const templateEnv: Record<string, string> = {};
+    const literalEnv: Record<string, string> = {};
+    for (const [name, value] of Object.entries(sessionInput.harnessEnv ?? {})) {
+      const literal = name === "ENGRAM_MCP_SERVERS" || isRouterEnv(name);
+      (literal ? literalEnv : templateEnv)[name] = value;
+    }
     const { env: remapped, unresolved } = interpolateEnv(templateEnv, ingress);
     if (unresolved.length > 0) {
       log.warn(
@@ -1102,12 +1056,8 @@ export async function createTaskWithSession(
       );
     }
     // Ingress vars first so a profile may deliberately override one by name.
-    sessionInput.harnessEnv = { ...ingress, ...remapped };
-    delete sessionInput.harnessEnv.ENGRAM_MCP_SERVERS;
-    if (ENGRAM_MCP_SERVERS) sessionInput.harnessEnv.ENGRAM_MCP_SERVERS = ENGRAM_MCP_SERVERS;
-    // ADR 0118 P3: the coordinator needs the resolved addresses too, so the
-    // host's egress proxy can recognise one of this guest's own hostnames at
-    // SNI-peek time and splice the call back in.
+    sessionInput.harnessEnv = { ...ingress, ...remapped, ...literalEnv };
+    // The proxy uses these addresses to route calls between apps in the same guest.
     sessionInput.apps = appRows.map((r) => ({
       hostname: `${r.hostLabel}.${deps.previewBaseDomain ?? config.previewBaseDomain}`,
       port: r.port,

@@ -1,23 +1,11 @@
 /**
  * TaskService native implementation tests (ADR 0051 Task 19).
  *
- * Injectable deps pattern: registerTasks accepts { getSession, sessions,
- * tokens, db } so no real better-auth / upstream / DB is required for the
- * authz + compensation matrix. DB-gated tests (create → list → get → delete
- * flow with the real drizzle against the dev DB) are skip-gated on
- * ORCHESTRATOR_DATABASE_URL being set and reachable — same gate as db.test.ts.
- *
- * Coverage:
- *   1. Unauthenticated caller → 401 Unauthenticated.
- *   2. Member create → list shows task (own only) → get → delete cascade.
- *   3. Member cannot get / delete another member's task (NotFound anti-enum).
- *   4. Admin list shows all tasks + synthetic unattributed rows.
- *   5. Compensation: upstream create OK + DB insert forced to fail → upstream
- *      DeleteSession is called.
- *   6. createTask: only "chat" type accepted → InvalidArgument otherwise.
+ * The tests use fake authentication and session clients. Database tests
+ * run when ORCHESTRATOR_DATABASE_URL points to a reachable database.
  */
 
-import { expect, test, describe, afterAll, beforeAll } from "bun:test";
+import { expect, test, describe, afterAll, beforeAll, mock } from "bun:test";
 import { ConnectError, Code, createRouterTransport } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-node";
 import { createClient } from "@connectrpc/connect";
@@ -47,6 +35,7 @@ import { TaskService } from "../gen/engram/app/v1/task_pb.ts";
 import type { Session } from "../gen/engram/app/v1/session_pb.ts";
 import { checkDb, getDb } from "../db/client.ts";
 import {
+  sessionRouteRollout,
   task as taskTable,
   taskSession as taskSessionTable,
   profile as profileTable,
@@ -118,7 +107,7 @@ interface FakeSession {
  *
  * created: the sessions that createSession will return (queue, FIFO).
  * existing: map of sessionId → FakeSession for getSession / listSessions.
- * deletedIds: accumulates deleted session ids (for compensation assertions).
+ * deletedIds: session IDs passed to deleteSession.
  */
 function makeFakeSessions(opts: {
   created?: FakeSession[];
@@ -128,7 +117,6 @@ function makeFakeSessions(opts: {
   listShouldThrow?: boolean;
 }): SessionsClient & {
   deletedIds: string[];
-  createCallCount: number;
   createReqs: Array<Parameters<SessionsClient["createSession"]>[0]>;
 } {
   const created = [...(opts.created ?? [])];
@@ -137,14 +125,11 @@ function makeFakeSessions(opts: {
 
   const deletedIds: string[] = [];
   const createReqs: Array<Parameters<SessionsClient["createSession"]>[0]> = [];
-  let createCallCount = 0;
 
   return {
     deletedIds,
     createReqs,
-    createCallCount: 0 as number,
     async createSession(req) {
-      createCallCount++;
       createReqs.push(req);
       if (opts.createShouldThrow) throw new Error("upstream create failed");
       const next = created.shift();
@@ -424,17 +409,12 @@ function makeGetSession(
   };
 }
 
-/**
- * A fake DB whose write transaction is a no-op and whose subsequent read
- * (loadTask's `.select().from(taskTable)...`) returns one minimal task row so
- * createTask runs to completion. Drizzle's chainable builder is stubbed as a
- * thenable: each builder method returns the same object, awaited as an array.
- */
 interface ListDbFixture {
   tasks: Array<typeof taskTable.$inferSelect>;
   sessionRefs: Array<typeof taskSessionTable.$inferSelect>;
 }
 
+/** Serve inactive controls and task fixtures. Writes have no effect. */
 function okDb(taskId = "fake-task", listFixture?: ListDbFixture): Db {
   const taskRow = {
     id: taskId,
@@ -452,6 +432,9 @@ function okDb(taskId = "fake-task", listFixture?: ListDbFixture): Db {
     let selectedTable: unknown;
     let condition: SQL | undefined;
     const resolveFixtureRows = (): unknown[] => {
+      if (selectedTable === sessionRouteRollout) {
+        return [{ singleton: true, active: false, admissionOpen: false, minimumReader: 0 }];
+      }
       if (!listFixture) return selectedTable === taskTable ? [taskRow] : [];
 
       if (selectedTable === taskTable) {
@@ -533,6 +516,7 @@ function okDb(taskId = "fake-task", listFixture?: ListDbFixture): Db {
         }
         return sql`select ${taskSessionTable.taskId} from ${taskSessionTable} where ${condition}`;
       },
+      for: () => chain,
       limit: () => chain,
       then: (resolve: (v: unknown) => unknown) => resolve(resolveFixtureRows()),
     };
@@ -540,10 +524,10 @@ function okDb(taskId = "fake-task", listFixture?: ListDbFixture): Db {
   };
   return {
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
-      const tx = { insert: () => ({ values: async () => undefined }) };
+      const tx = { select: makeSelectChain, insert: () => ({ values: async () => undefined }) };
       return fn(tx);
     },
-    select: () => makeSelectChain(),
+    select: makeSelectChain,
   } as unknown as Db;
 }
 
@@ -589,10 +573,7 @@ async function spawnServer(deps: TaskDeps): Promise<TestServer> {
   const app = new Hono();
   app.notFound((c) => c.json({ error: "not found" }, 404));
 
-  // Default the harness catalog to a hermetic fake so create-path tests don't
-  // fall through to the real control-plane client, and the identity store to
-  // "unknown user" so the ADR 0031 attribution lookup doesn't consume the
-  // fake DB's select counter (a test may override either).
+  // These fakes keep profile compilation independent of the control plane and user tables.
   const fullDeps: TaskDeps = {
     harnessCatalog: fakeHarnessCatalog(),
     users: makeFakeUsers(),
@@ -755,6 +736,8 @@ function listSessionRef(
     integrationConnections: null,
     integrationPrincipalId: null,
     integrationSnapshotHash: null,
+    sessionRoute: null,
+    workerLaunch: null,
     createdAt: new Date(createdAt),
   };
 }
@@ -1085,7 +1068,10 @@ describe("TaskService — ListTasks ADR 0087", () => {
       tasks: [listTaskRow(REVIEW_TASK, ADMIN_ID, "2026-06-01T00:00:00.000Z")],
       sessionRefs: [
         listSessionRef(REVIEW_TASK, "review-finder", "finder", "2026-06-01T00:00:00.000Z"),
-        listSessionRef(REVIEW_TASK, "review-verifier", "verifier", "2026-06-02T00:00:00.000Z"),
+        {
+          ...listSessionRef(REVIEW_TASK, "review-verifier", "verifier", "2026-06-02T00:00:00.000Z"),
+          workerLaunch: { imageUri: "internal-image" },
+        },
       ],
     };
     // The finder is gone; only the verifier is still running.
@@ -1102,6 +1088,8 @@ describe("TaskService — ListTasks ADR 0087", () => {
       const task = resp.tasks.find((t) => t.id === REVIEW_TASK)!;
       expect(task.sessions[0]?.sessionId).toBe("review-verifier");
       expect(task.sessions[0]?.session?.status).toBe("active");
+      expect(task.sessions[0]).not.toHaveProperty("sessionRoute");
+      expect(task.sessions[0]).not.toHaveProperty("workerLaunch");
       // Both refs survive — only the order changed.
       expect(task.sessions.map((ref) => ref.sessionId)).toEqual([
         "review-verifier",
@@ -1294,8 +1282,7 @@ describe("TaskService — type validation", () => {
 // 3. Member anti-enumeration
 // ---------------------------------------------------------------------------
 
-describe("TaskService — member anti-enumeration (in-memory store)", () => {
-  // Use the real drizzle DB if available; otherwise skip.
+describe("TaskService — member anti-enumeration (requires DB)", () => {
   test.skipIf(!dbReachable)(
     "member GetTask on another member's task → NotFound",
     async () => {
@@ -1605,7 +1592,7 @@ describe("TaskService — member CRUD lifecycle (requires DB)", () => {
     }
   });
 
-  test.skipIf(!dbReachable)("DeleteTask → cascades task_session rows", async () => {
+  test.skipIf(!dbReachable)("DeleteTask removes the task from the list and deletes its session rows", async () => {
     await client.deleteTask({ taskId: createdTaskId });
 
     // Verify upstream session was deleted.
@@ -1621,15 +1608,9 @@ describe("TaskService — member CRUD lifecycle (requires DB)", () => {
       : [];
     expect(sessionRefRows).toHaveLength(0);
 
-    // createdTaskId already cleaned up; don't double-delete in afterAll.
-    createdTaskId = "";
-  });
-
-  test.skipIf(!dbReachable)("ListTasks after delete → task no longer visible", async () => {
-    if (!createdTaskId) return; // already verified via DeleteTask test above
     const resp = await client.listTasks({});
-    const found = resp.tasks.find((t) => t.id === createdTaskId);
-    expect(found).toBeUndefined();
+    expect(resp.tasks.some((task) => task.id === createdTaskId)).toBe(false);
+    createdTaskId = "";
   });
 });
 
@@ -1922,10 +1903,8 @@ describe("TaskService — member scoping: orphan sessions excluded from member L
 // 6. Authorization snapshot persistence fails before upstream create
 // ---------------------------------------------------------------------------
 
-const TX_ERROR_MESSAGE = "forced DB failure for compensation test";
-
 describe("TaskService — authorization snapshot persistence", () => {
-  test("DB insert failure prevents upstream session creation", async () => {
+  test("a failed transaction prevents upstream session creation", async () => {
     const fakeSessionId = `comp-sess-${Date.now()}`;
     const fakeSessions = makeFakeSessions({
       created: [
@@ -1941,16 +1920,10 @@ describe("TaskService — authorization snapshot persistence", () => {
       existing: [],
     });
 
-    // Inject a fake DB whose transaction always throws.
-    const fakeDb = {
-      transaction: async (_fn: unknown) => {
-        throw new Error(TX_ERROR_MESSAGE);
-      },
-      // Other methods unused by createTask but present for type compat.
-      select: () => { throw new Error("unreachable"); },
-      insert: () => { throw new Error("unreachable"); },
-      delete: () => { throw new Error("unreachable"); },
-    } as unknown as Db;
+    const fakeDb = okDb();
+    fakeDb.transaction = mock(async () => {
+      throw new Error("forced failure to save the authorization snapshot");
+    });
 
     const srv = await spawnServer({
       getSession: makeGetSession(MEMBER_A),
@@ -1963,31 +1936,11 @@ describe("TaskService — authorization snapshot persistence", () => {
 
     try {
       const client = makeClient(srv.serverUrl);
-      // The request should fail (DB error → rethrown as Internal).
-      let caughtErr: unknown;
-      try {
-        await client.createTask({ type: "chat", profileId: PROFILE_ID });
-        throw new Error("Expected createTask to throw");
-      } catch (err) {
-        caughtErr = err;
-      }
-
-      // The original DB error must surface. Connect serialises non-ConnectErrors
-      // as Code.Internal with the message scrubbed for security, so we assert:
-      //   (a) the error is a ConnectError with Code.Internal, OR
-      //   (b) it's a plain Error whose message contains the original tx message
-      //       (happens when the call is made in-process without HTTP serialisation).
-      expect(caughtErr).toBeDefined();
-      if (caughtErr instanceof ConnectError) {
-        // Connect serialises plain errors as Internal — the code must be Internal,
-        // which proves the original tx error (not some other path) caused the failure.
-        expect(caughtErr.code).toBe(Code.Internal);
-      } else if (caughtErr instanceof Error) {
-        expect(caughtErr.message).toContain(TX_ERROR_MESSAGE);
-      } else {
-        throw new Error(`Unexpected error type: ${String(caughtErr)}`);
-      }
-
+      await expectConnectError(
+        client.createTask({ type: "chat", profileId: PROFILE_ID }),
+        Code.Internal,
+      );
+      expect(fakeDb.transaction).toHaveBeenCalledTimes(1);
       expect(fakeSessions.createReqs).toHaveLength(0);
       expect(fakeSessions.deletedIds).toHaveLength(0);
     } finally {
@@ -2300,7 +2253,6 @@ describe("TaskService — principal-authoritative harness credentials (ADR 0053/
 // ---------------------------------------------------------------------------
 
 describe("TaskService — session status → task status mapping", () => {
-  // These are pure logic tests; no DB or upstream needed.
   const cases: Array<[string, string]> = [
     ["pending", "working"],
     ["queued", "working"],

@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
 import type { IntegrationConnectionSnapshot } from "../../db/schema.ts";
-import { snapshotConnection } from "../../integrations/grants.ts";
+import { snapshotConnection, snapshotConnectionStore } from "../../integrations/grants.ts";
 import { connectionIssuer } from "../../integrations/oidc.ts";
-import { snapshotConnectionStore } from "../coordination.ts";
 
 const BASE = "https://tenant.example";
 

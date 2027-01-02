@@ -2,10 +2,9 @@
 
 import { createHash } from "node:crypto";
 import { Code, ConnectError } from "@connectrpc/connect";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 
-import { config } from "../config.ts";
 import {
   harnessCatalog,
   images,
@@ -13,29 +12,33 @@ import {
   orgSecret,
   sessions,
 } from "../control-plane/client.ts";
+import { sessionStatusToTaskStatus } from "../control-plane/session-status.ts";
 import { getDb } from "../db/client.ts";
 import { makeConnectorStore } from "../db/connectors.ts";
-import type {
-  IntegrationConnectionRow,
-  IntegrationConnectionStore,
-} from "../db/integration-connections.ts";
-import { makeUserSecretStore } from "../db/user-secrets.ts";
-import { makeUserIdentityStore } from "../db/users.ts";
+import { makeIntegrationConnectionStore } from "../db/integration-connections.ts";
 import {
-  automationSession as automationSessionTable,
-  coordinationOperation,
-  sessionListener as sessionListenerTable,
-  task,
-  taskSession,
-  type TaskLaunchPolicy,
-} from "../db/schema.ts";
+  operationKey,
+  recheckSpawn,
+  resolveSpawn,
+  spawnParent,
+  type CommittedSpawn,
+  type OperationKey,
+} from "../db/spawn-session.ts";
+import { makeUserSecretStore } from "../db/user-secrets.ts";
+import { readUserIdentity } from "../db/users.ts";
+import { coordinationOperation, task, taskSession, type TaskLaunchPolicy } from "../db/schema.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
-import { integrationSnapshotHash } from "../integrations/grants.ts";
+import { integrationSnapshotHash, snapshotConnectionStore } from "../integrations/grants.ts";
+import { isServiceAccountEmail } from "../rpc/api-key.ts";
+import type { ImagesClient } from "../rpc/profiles.ts";
 import {
   compileSessionCreateInput,
+  compileWorkerChild,
+  type CreatedTask,
   type SessionCreateInput,
 } from "../rpc/task-create.ts";
-import type { ImagesClient } from "../rpc/profiles.ts";
+import type { ChildOverrides, Worker } from "../rpc/worker-session.ts";
+import { prepareWorkerChild } from "./child-launch.ts";
 import { tools as productionTools, type ToolContext, type ToolRegistry } from "./registry.ts";
 
 const TaskName = z
@@ -98,9 +101,16 @@ interface TaskRow {
   parentTaskId: string | null;
   rootTaskId: string | null;
   canonicalTaskName: string | null;
-  createdByUserId: string | null;
-  launchPolicy: TaskLaunchPolicy | null;
 }
+
+const taskColumns = {
+  id: task.id,
+  type: task.type,
+  status: task.status,
+  parentTaskId: task.parentTaskId,
+  rootTaskId: task.rootTaskId,
+  canonicalTaskName: task.canonicalTaskName,
+};
 
 function requestHash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -108,20 +118,7 @@ function requestHash(value: unknown): string {
 
 async function callerTask(ctx: ToolContext): Promise<TaskRow> {
   if (!ctx.taskId) throw new Error("caller session has no task");
-  const rows = await getDb()
-    .select({
-      id: task.id,
-      type: task.type,
-      status: task.status,
-      parentTaskId: task.parentTaskId,
-      rootTaskId: task.rootTaskId,
-      canonicalTaskName: task.canonicalTaskName,
-      createdByUserId: task.createdByUserId,
-      launchPolicy: task.launchPolicy,
-    })
-    .from(task)
-    .where(eq(task.id, ctx.taskId))
-    .limit(1);
+  const rows = await getDb().select(taskColumns).from(task).where(eq(task.id, ctx.taskId)).limit(1);
   if (!rows[0]) throw new Error("caller task does not exist");
   return rows[0];
 }
@@ -129,16 +126,7 @@ async function callerTask(ctx: ToolContext): Promise<TaskRow> {
 async function descendantForSession(ctx: ToolContext, sessionId: string): Promise<TaskRow> {
   const caller = await callerTask(ctx);
   const rows = await getDb()
-    .select({
-      id: task.id,
-      type: task.type,
-      status: task.status,
-      parentTaskId: task.parentTaskId,
-      rootTaskId: task.rootTaskId,
-      canonicalTaskName: task.canonicalTaskName,
-      createdByUserId: task.createdByUserId,
-      launchPolicy: task.launchPolicy,
-    })
+    .select(taskColumns)
     .from(taskSession)
     .innerJoin(task, eq(taskSession.taskId, task.id))
     .where(eq(taskSession.sessionId, sessionId))
@@ -164,17 +152,7 @@ async function descendants(ctx: ToolContext): Promise<Array<TaskRow & { sessionI
   const rootTaskId = caller.rootTaskId ?? caller.id;
   const prefix = caller.canonicalTaskName == null ? "" : `${caller.canonicalTaskName}/`;
   const rows = await getDb()
-    .select({
-      id: task.id,
-      type: task.type,
-      status: task.status,
-      parentTaskId: task.parentTaskId,
-      rootTaskId: task.rootTaskId,
-      canonicalTaskName: task.canonicalTaskName,
-      createdByUserId: task.createdByUserId,
-      launchPolicy: task.launchPolicy,
-      sessionId: taskSession.sessionId,
-    })
+    .select({ ...taskColumns, sessionId: taskSession.sessionId })
     .from(task)
     .innerJoin(taskSession, eq(taskSession.taskId, task.id))
     .where(and(eq(task.rootTaskId, rootTaskId), ne(task.id, caller.id)));
@@ -183,55 +161,69 @@ async function descendants(ctx: ToolContext): Promise<Array<TaskRow & { sessionI
   );
 }
 
-/** A read-only connection store over the connections a parent launched with. */
-export function snapshotConnectionStore(
-  policy: Pick<TaskLaunchPolicy, "integrationConnections">,
-): IntegrationConnectionStore {
-  const rows: IntegrationConnectionRow[] = policy.integrationConnections.map((connection) => ({
-    ...connection,
-    genericOidcIssuer: connection.genericOidcIssuer ?? false,
-    isDefault: false,
-    enabled: true,
-    testedAt: null,
-    createdAt: new Date(0),
-    updatedAt: new Date(0),
-  }));
-  const byId = new Map(rows.map((row) => [row.id, row]));
-  const unsupported = async (): Promise<never> => {
-    throw new Error("launch snapshot connection store is read-only");
+type SpawnArgs = z.output<typeof SpawnInput>;
+type Parent = Awaited<ReturnType<typeof spawnParent>>;
+
+async function humanIdentity(ownerId: string | null, scope: "active" | "all") {
+  if (!ownerId) return undefined;
+  const identity = await readUserIdentity(getDb(), ownerId, scope);
+  return identity && !isServiceAccountEmail(identity.email) ? identity : undefined;
+}
+
+function childDependencies(ownerId: string | null) {
+  const db = getDb();
+  const common = {
+    harnessCatalog,
+    toolRegistry: productionTools,
+    connectors: { list: () => makeConnectorStore(db).list() },
+    orgSecret,
   };
+  if (!ownerId) {
+    return {
+      ...common,
+      resolveUserToken: async () => null,
+      resolveAllUserTokens: async () => ({}),
+    };
+  }
+  const secrets = makeUserSecretStore(db);
+  const oauthSubject = { kind: OauthSubjectKind.USER, id: ownerId };
   return {
-    list: async () => rows,
-    get: async (id) => byId.get(id) ?? null,
-    getMany: async (ids) => ids.flatMap((id) => byId.get(id) ?? []),
-    getDefault: async (provider) => rows.find((row) => row.provider === provider) ?? null,
-    create: unsupported,
-    update: unsupported,
-    delete: unsupported,
-    markTested: unsupported,
-    setEnabled: unsupported,
-    setConfig: unsupported,
-    ensureDefault: unsupported,
+    ...common,
+    oauthSubject,
+    resolveUserToken: (envVar: string) => secrets.get(ownerId, envVar),
+    resolveAllUserTokens: () => secrets.getAll(ownerId),
+    hasOAuthCredential: async (provider: string) => {
+      const response = await oauthCredential.listCredentials({ subject: oauthSubject });
+      return response.credentials.some((c) => c.provider === provider && c.connected);
+    },
+    listUserConnectorCredentials: async () => {
+      const response = await oauthCredential.listCredentials({
+        subject: { kind: OauthSubjectKind.USER_CONNECTOR, id: ownerId },
+      });
+      return response.credentials.map(({ provider, status }) => ({ provider, status }));
+    },
   };
 }
 
-async function compileChildInput(
-  parent: TaskRow,
-  args: z.output<typeof SpawnInput>,
-  sessionId: string,
-): Promise<SessionCreateInput> {
-  const policy = parent.launchPolicy;
+async function workerDependencies(worker: Worker) {
+  const subject =
+    worker.launch.audience === "human" ? worker.authority.integrationPrincipalId : null;
+  const owner = await humanIdentity(subject, "active");
+  if (worker.launch.audience === "human" && !owner)
+    throw new ConnectError("The worker needs a human account", Code.PermissionDenied);
+  const deps = childDependencies(subject);
+  return { owner, deps: { ...deps, images, connections: makeIntegrationConnectionStore(getDb()) } };
+}
+
+async function compileLegacyInput(
+  policy: TaskLaunchPolicy | null,
+  ownerId: string | null,
+  overrides: ChildOverrides,
+) {
   if (!policy)
     throw new Error("tasks created before launch-policy snapshots cannot spawn children");
-  // An automation-owned parent has no human owner; its children compile the
-  // programmatic (org-credential) path — ADR 0119's invariant that
-  // unattended sessions never carry human credentials extends to spawns.
-  // The frozen policy already stamped org authority for such a parent (no
-  // oauth_user mint sources), so no user seam below would fire anyway.
-  const ownerId = parent.createdByUserId;
-  const db = getDb();
-  const secrets = makeUserSecretStore(db);
-  const identity = ownerId ? await makeUserIdentityStore(db).getIdentity(ownerId) : null;
+  const owner = await humanIdentity(ownerId, "all");
+  const deps = childDependencies(ownerId);
   const syntheticProfile = {
     id: policy.profileId,
     name: "launch snapshot",
@@ -262,54 +254,147 @@ async function compileChildInput(
   };
   const input = await compileSessionCreateInput(
     syntheticProfile,
+    { ...deps, images: imagesClient, connections: snapshotConnectionStore(policy) },
     {
-      images: imagesClient,
-      connectors: { list: () => makeConnectorStore(db).list() },
-      harnessCatalog,
-      toolRegistry: productionTools,
-      resolveUserToken: (envVar) => (ownerId ? secrets.get(ownerId, envVar) : Promise.resolve(null)),
-      resolveAllUserTokens: () => (ownerId ? secrets.getAll(ownerId) : Promise.resolve({})),
-      ...(ownerId
-        ? {
-            oauthSubject: { kind: OauthSubjectKind.USER, id: ownerId },
-            hasOAuthCredential: async (provider: string) => {
-              const response = await oauthCredential.listCredentials({
-                subject: { kind: OauthSubjectKind.USER, id: ownerId },
-              });
-              return response.credentials.some(
-                (credential) => credential.provider === provider && credential.connected,
-              );
-            },
-            listUserConnectorCredentials: async () => {
-              const response = await oauthCredential.listCredentials({
-                subject: { kind: OauthSubjectKind.USER_CONNECTOR, id: ownerId },
-              });
-              return response.credentials.map((credential) => ({
-                provider: credential.provider,
-                status: credential.status,
-              }));
-            },
-          }
-        : {}),
-      orgSecret,
-      connections: snapshotConnectionStore(policy),
-    },
-    {
-      ...(args.harness_override ? { harness: args.harness_override } : {}),
-      ...(args.model_override ? { model: args.model_override } : {}),
-      ...(args.effort_override ? { effort: args.effort_override } : {}),
-      ...(identity ? { owner: identity } : {}),
-      ...(ownerId ? {} : { programmatic: true }),
+      ...overrides,
+      owner,
+      programmatic: !ownerId,
       excludeHumanInteractionTools: true,
-      snapshot:policy,
+      snapshot: policy,
     },
   );
-  return {
-    ...input,
-    requestedSessionId: sessionId,
-    prompt: undefined,
-    harnessMode: undefined,
+  return { input, policy };
+}
+
+async function prepareChild(parent: Parent, args: SpawnArgs, ids: CreatedTask) {
+  const overrides = {
+    harness: args.harness_override,
+    model: args.model_override,
+    effort: args.effort_override,
   };
+  if (parent.worker) {
+    const { owner, deps } = await workerDependencies(parent.worker);
+    return prepareWorkerChild(parent.worker, deps, { ...overrides, owner }, ids);
+  }
+  const { input, policy } = await compileLegacyInput(
+    parent.launchPolicy,
+    parent.createdByUserId,
+    overrides,
+  );
+  return {
+    input: { ...input, requestedSessionId: ids.sessionId },
+    launchPolicy: {
+      ...structuredClone(policy),
+      harness: input.harness ?? policy.harness,
+      ...(input.modelRouter ? { modelRouter: input.modelRouter } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+    },
+    session: {
+      taskId: ids.taskId,
+      sessionId: ids.sessionId,
+      role: "primary",
+      profileId: policy.profileId,
+      capabilities: [...policy.capabilities],
+      integrationGrants: structuredClone(policy.integrationGrants),
+      integrationConnections: structuredClone(policy.integrationConnections),
+      integrationPrincipalId: parent.createdByUserId,
+      integrationSnapshotHash: integrationSnapshotHash(policy),
+    },
+  };
+}
+
+async function liveChild(sessionId: string) {
+  const { session } = await sessions.getSession({ sessionId });
+  if (session?.id !== sessionId || sessionStatusToTaskStatus(session.status) !== "working") {
+    throw new Error("Cannot verify the active child session");
+  }
+}
+
+async function createChild(input: SessionCreateInput, spawn: CommittedSpawn) {
+  const { sessionId } = spawn.ids;
+  let response;
+  try {
+    response = await sessions.createSession(input);
+  } catch (error) {
+    // A lost reply can hide a successful create.
+    if (await recheckSpawn(spawn)) return;
+    await liveChild(sessionId).catch(() => {
+      throw error;
+    });
+    return;
+  }
+  if (
+    response.sessionId !== sessionId ||
+    (response.status && sessionStatusToTaskStatus(response.status) !== "working")
+  )
+    throw new Error("Cannot verify the new child session");
+}
+
+async function resumeChild(spawn: CommittedSpawn) {
+  const { ids, child, reservation } = spawn;
+  try {
+    await liveChild(ids.sessionId);
+    return;
+  } catch (error) {
+    if (!(error instanceof ConnectError && error.code === Code.NotFound)) throw error;
+  }
+  if (await recheckSpawn(spawn)) return;
+  let input: SessionCreateInput;
+  if (child.worker) {
+    const { owner, deps } = await workerDependencies(child.worker);
+    input = (await compileWorkerChild(child.worker, deps, { owner })).input;
+  } else {
+    input = (await compileLegacyInput(child.launchPolicy, reservation.parent.createdByUserId, {}))
+      .input;
+  }
+  if (await recheckSpawn(spawn)) return;
+  await createChild({ ...input, requestedSessionId: ids.sessionId }, spawn);
+}
+
+async function spawnSession(ctx: ToolContext, args: SpawnArgs) {
+  const parent = await spawnParent(ctx);
+  const operation = await reserve(ctx, "spawn_session", args.idempotency_key, args, {
+    taskId: crypto.randomUUID(),
+    sessionId: crypto.randomUUID(),
+    promptId: crypto.randomUUID(),
+  });
+  try {
+    const reservation = { parent, operation, localTaskName: args.task_name };
+    let decision = await resolveSpawn(reservation);
+    if (decision.kind === "prepare") {
+      const prepared = await prepareChild(parent, args, decision.ids);
+      decision = await resolveSpawn(reservation, prepared);
+      if (decision.kind === "created") await createChild(prepared.input, decision);
+    }
+    if (decision.kind === "complete") return decision.result;
+    if (decision.kind === "prepare") throw new Error("Child reservation was not committed");
+    if (decision.kind === "saved") await resumeChild(decision);
+
+    const { sessionId, promptId } = decision.ids;
+    // The coordinator must know the session before the listener probes it.
+    if (await recheckSpawn(decision, "listen")) return decision.result;
+    if (args.file_paths?.length) {
+      await sessions.copyFiles({
+        sourceSessionId: ctx.sessionId,
+        targetSessionId: sessionId,
+        paths: args.file_paths,
+      });
+    }
+    if (await recheckSpawn(decision, "prompt")) return decision.result;
+    await sessions.sendPrompt({ sessionId, text: args.message, promptId });
+    await finish(operation, decision.result);
+    return decision.result;
+  } catch (error) {
+    if (!parent.worker) {
+      await fail(operation, error).catch(() => {});
+      throw error;
+    }
+    // The tool reply and the ledger are both visible outside the launch path.
+    const message = "Child session launch failed";
+    await fail(operation, message).catch(() => {});
+    throw new ConnectError(message, error instanceof ConnectError ? error.code : Code.Internal);
+  }
 }
 
 async function reserve(
@@ -321,30 +406,18 @@ async function reserve(
 ) {
   const db = getDb();
   const hash = requestHash(request);
+  const key = { callerSessionId: ctx.sessionId, operation, idempotencyKey };
   await db
     .insert(coordinationOperation)
     .values({
-      callerSessionId: ctx.sessionId,
-      operation,
-      idempotencyKey,
+      ...key,
       requestHash: hash,
       reservedTaskId: ids.taskId,
       reservedSessionId: ids.sessionId,
       promptId: ids.promptId,
     })
     .onConflictDoNothing();
-  const rows = await db
-    .select()
-    .from(coordinationOperation)
-    .where(
-      and(
-        eq(coordinationOperation.callerSessionId, ctx.sessionId),
-        eq(coordinationOperation.operation, operation),
-        eq(coordinationOperation.idempotencyKey, idempotencyKey),
-      ),
-    )
-    .limit(1);
-  const row = rows[0];
+  const [row] = await db.select().from(coordinationOperation).where(operationKey(key));
   if (!row) throw new Error("coordination operation reservation disappeared");
   if (row.requestHash !== hash) {
     throw new ConnectError(
@@ -355,37 +428,23 @@ async function reserve(
   return row;
 }
 
-async function finish(
-  ctx: ToolContext,
-  operation: string,
-  idempotencyKey: string,
-  result: Record<string, unknown>,
-) {
+async function finish(key: OperationKey, result: Record<string, unknown>) {
   await getDb()
     .update(coordinationOperation)
-    .set({ status: "complete", result, error: null, updatedAt: new Date() })
-    .where(
-      and(
-        eq(coordinationOperation.callerSessionId, ctx.sessionId),
-        eq(coordinationOperation.operation, operation),
-        eq(coordinationOperation.idempotencyKey, idempotencyKey),
-      ),
-    );
+    .set({ status: "complete", result, error: null })
+    .where(operationKey(key));
 }
 
-async function fail(ctx: ToolContext, operation: string, idempotencyKey: string, error: unknown) {
+async function fail(key: OperationKey, error: unknown) {
   await getDb()
     .update(coordinationOperation)
-    .set({
-      status: "failed",
-      error: error instanceof Error ? error.message : String(error),
-      updatedAt: new Date(),
-    })
+    .set({ status: "failed", error: error instanceof Error ? error.message : String(error) })
     .where(
       and(
-        eq(coordinationOperation.callerSessionId, ctx.sessionId),
-        eq(coordinationOperation.operation, operation),
-        eq(coordinationOperation.idempotencyKey, idempotencyKey),
+        operationKey(key),
+        key.operation === "spawn_session"
+          ? ne(coordinationOperation.status, "complete")
+          : undefined,
       ),
     );
 }
@@ -422,16 +481,8 @@ async function readUpdate(sessionId: string, afterCursor?: string, limit = 100) 
       event.kind.includes("failed"),
   );
   let projectedState: "working" | "done" | "failed" | "open" | undefined;
-  switch (sessionResponse?.session?.status) {
-    case "completed":
-      projectedState = "done";
-      break;
-    case "failed":
-    case "dead":
-    case "host_lost":
-      projectedState = "failed";
-      break;
-  }
+  const status = sessionStatusToTaskStatus(sessionResponse?.session?.status ?? "");
+  if (status === "done" || status === "failed") projectedState = status;
   for (const event of relevant) {
     if (event.kind === "run_started") projectedState = "working";
     if (event.kind === "run_interrupted") projectedState = "open";
@@ -487,188 +538,7 @@ export function registerCoordinationTools(registry: ToolRegistry): void {
     output: z.object({ session_id: z.string(), canonical_task_name: z.string() }),
     handling: "handled",
     execution: "sync",
-    handler: async (ctx, args) => {
-      const initialIds = {
-        taskId: crypto.randomUUID(),
-        sessionId: crypto.randomUUID(),
-        promptId: crypto.randomUUID(),
-      };
-      const operation = await reserve(ctx, "spawn_session", args.idempotency_key, args, initialIds);
-      if (operation.status === "complete" && operation.result) {
-        return {
-          session_id: String(operation.result.session_id),
-          canonical_task_name: String(operation.result.canonical_task_name),
-        };
-      }
-      try {
-        const taskId = operation.reservedTaskId!;
-        const sessionId = operation.reservedSessionId!;
-        const promptId = operation.promptId!;
-        const parent = await callerTask(ctx);
-        const canonicalName = parent.canonicalTaskName
-          ? `${parent.canonicalTaskName}/${args.task_name}`
-          : args.task_name;
-        if (canonicalName.split("/").length > config.subSessionMaxDepth) {
-          throw new Error(`sub-session depth exceeds ${config.subSessionMaxDepth}`);
-        }
-        const rootTaskId = parent.rootTaskId ?? parent.id;
-        const input = await compileChildInput(parent, args, sessionId);
-        const policy = parent.launchPolicy!;
-        const childPolicy: TaskLaunchPolicy = {
-          ...structuredClone(policy),
-          harness: input.harness ?? policy.harness,
-          ...(input.modelRouter ? { modelRouter: input.modelRouter } : {}),
-          ...(input.model ? { model: input.model } : {}),
-          ...(input.effort ? { effort: input.effort } : {}),
-        };
-        await getDb().transaction(async (tx) => {
-          // Serialize reservations within one tree. This closes the race where
-          // concurrent, differently named spawns both observe seven children
-          // and create the ninth descendant.
-          await tx.execute(
-            sql`select ${task.id} from ${task} where ${task.id} = ${rootTaskId} for update`,
-          );
-          const liveDescendants = await tx
-            .select({ id: task.id })
-            .from(task)
-            .where(
-              and(
-                eq(task.rootTaskId, rootTaskId),
-                ne(task.id, rootTaskId),
-                ne(task.id, taskId),
-                ne(task.status, "cancelled"),
-              ),
-            );
-          if (liveDescendants.length >= config.subSessionMaxDescendants) {
-            throw new Error(
-              `task tree already has ${config.subSessionMaxDescendants} live descendants`,
-            );
-          }
-          const inserted = await tx
-            .insert(task)
-            .values({
-              id: taskId,
-              type: "subsession",
-              title: args.task_name,
-              status: "open",
-              createdByUserId: parent.createdByUserId,
-              source: {},
-              harness: input.harness ?? null,
-              modelRouter: input.modelRouter ?? null,
-              model: input.model ?? null,
-              effort: input.effort ?? null,
-              parentTaskId: parent.id,
-              rootTaskId,
-              localTaskName: args.task_name,
-              canonicalTaskName: canonicalName,
-              spawningSessionId: ctx.sessionId,
-              launchPolicy: childPolicy,
-            })
-            .onConflictDoNothing()
-            .returning({ id: task.id });
-          if (inserted.length === 0) {
-            const existing = await tx
-              .select({ id: task.id })
-              .from(task)
-              .where(
-                and(eq(task.rootTaskId, rootTaskId), eq(task.canonicalTaskName, canonicalName)),
-              )
-              .limit(1);
-            if (existing[0]?.id !== taskId) {
-              throw new ConnectError(
-                `canonical task name ${canonicalName} was already used in this tree`,
-                Code.AlreadyExists,
-              );
-            }
-          }
-          await tx
-            .insert(taskSession)
-            .values({
-              taskId,
-              sessionId,
-              role: "primary",
-              profileId: policy.profileId,
-              capabilities: [...policy.capabilities],
-              integrationGrants: structuredClone(policy.integrationGrants),
-              integrationConnections: structuredClone(policy.integrationConnections),
-              integrationPrincipalId: parent.createdByUserId,
-              integrationSnapshotHash: integrationSnapshotHash({
-                profileId: policy.profileId,
-                integrationGrants: policy.integrationGrants,
-                integrationConnections: policy.integrationConnections,
-              }),
-            })
-            .onConflictDoNothing();
-          // ADR 0120: the automation binding FOLLOWS spawned children. When
-          // the spawning session is automation-owned, the child binds to the
-          // SAME run — so it lives in the same workstream: the pr-link
-          // consumer writes its PRs as workstream handles, adoption can
-          // deliver review feedback to it, and session_status can probe it.
-          // Without this row a spawned child is invisible to the automation
-          // model (the Tenant Inspector ENG-408 gap: tenant-inspector#300
-          // bound no handle and adoption classified the author "foreign").
-          // keep: true — the child's lifecycle belongs to its own task, not
-          // to whichever run's finalize fires next.
-          const spawnerBinding = await tx
-            .select({ runId: automationSessionTable.runId })
-            .from(automationSessionTable)
-            .where(eq(automationSessionTable.sessionId, ctx.sessionId))
-            .limit(1);
-          if (spawnerBinding[0] !== undefined) {
-            await tx
-              .insert(automationSessionTable)
-              .values({
-                sessionId,
-                runId: spawnerBinding[0].runId,
-                blockId: "spawn_session",
-                // A child is never the workstream's kept session: events for
-                // the workstream reach the agent that spawned it.
-                role: "child",
-                keep: true,
-              })
-              .onConflictDoNothing();
-          }
-        });
-        try {
-          await sessions.createSession(input);
-        } catch (error) {
-          try {
-            await sessions.getSession({ sessionId });
-          } catch {
-            throw error;
-          }
-        }
-        // Make the child discoverable by the listener scanner. Without this
-        // row NO consumer ever observes a spawned session — its opened PRs
-        // never reach the pr_ref ledger, so review feedback cannot route
-        // back to it (the Tenant Inspector ENG-408 gap). Enrollment happens
-        // AFTER the coordinator session exists, matching every other
-        // creating path: an early row lets the scanner probe a session the
-        // coordinator does not know yet, and that NotFound marks the
-        // listener permanently terminal (review finding on this PR). A
-        // crash inside this window leaves the session unenrolled — the same
-        // narrow exposure the sibling paths accept.
-        await getDb()
-          .insert(sessionListenerTable)
-          .values({ sessionId })
-          .onConflictDoNothing();
-        if ((args.file_paths?.length ?? 0) > 0) {
-          await sessions.copyFiles({
-            sourceSessionId: ctx.sessionId,
-            targetSessionId: sessionId,
-            paths: args.file_paths!,
-          });
-        }
-        await getDb().update(task).set({ status: "working" }).where(eq(task.id, taskId));
-        await sessions.sendPrompt({ sessionId, text: args.message, promptId });
-        const result = { session_id: sessionId, canonical_task_name: canonicalName };
-        await finish(ctx, "spawn_session", args.idempotency_key, result);
-        return result;
-      } catch (error) {
-        await fail(ctx, "spawn_session", args.idempotency_key, error).catch(() => {});
-        throw error;
-      }
-    },
+    handler: spawnSession,
   });
 
   registry.register({
@@ -706,10 +576,10 @@ export function registerCoordinationTools(registry: ToolRegistry): void {
         });
         await getDb().update(task).set({ status: "working" }).where(eq(task.id, target.id));
         const result = { session_id: args.session_id, accepted: true };
-        await finish(ctx, "send_session_message", args.idempotency_key, result);
+        await finish(operation, result);
         return result;
       } catch (error) {
-        await fail(ctx, "send_session_message", args.idempotency_key, error).catch(() => {});
+        await fail(operation, error).catch(() => {});
         throw error;
       }
     },

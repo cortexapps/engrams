@@ -1,13 +1,4 @@
-/**
- * The generic off-the-shelf-SDK seam (Mode B).
- *
- * An integration that ships a real SDK (e.g. @slack/web-api) registers a tiny
- * adapter mapping a resolved credential onto that SDK's constructor. Callers ask
- * for a ready client by provider; this resolves the credential coordinator-side
- * (./run-op.ts) and hands it to the adapter, caching the instance until the
- * credential nears expiry. Adding a new client later = one `registerIntegrationClient`
- * line (see ../integrations/slack.ts for the first one, in PR2).
- */
+/** Build an SDK client from a coordinator credential and cache it by provider. */
 
 import { resolveIntegrationCredential, resolveIntegrationHost, type RunOpDeps } from "./run-op.ts";
 import type { ResolvedCredential } from "../gen/engram/app/v1/integration_op_pb.ts";
@@ -39,11 +30,31 @@ export type IntegrationClientAdapter<T = unknown> = (cred: ResolvedCredential, h
 const adapters = new Map<string, IntegrationClientAdapter>();
 
 /** Register a provider's SDK adapter (idempotent; last registration wins). */
-export function registerIntegrationClient<T>(provider: string, adapter: IntegrationClientAdapter<T>): void {
-  adapters.set(provider, adapter as IntegrationClientAdapter);
+export function registerIntegrationClient<T>(
+  provider: string,
+  adapter: IntegrationClientAdapter<T>,
+): void {
+  adapters.set(provider, adapter);
+}
+
+interface ConnectionSnapshot {
+  isCurrent(): Promise<boolean>;
+}
+
+interface ClientGuard {
+  expectedConfigurationRevision?: string;
+  configurationRevision(host: string): string;
+  metadataSource: object;
+  checkReadiness(): Promise<ConnectionSnapshot | null>;
 }
 
 interface CachedClient {
+  checked?: {
+    revision: string;
+    metadataSource: object;
+    credentialSource: RunOpDeps["integrationOp"];
+    connection: ConnectionSnapshot;
+  };
   client: unknown;
   host: string;
   /** epoch ms after which the cached client must be re-resolved. */
@@ -51,32 +62,70 @@ interface CachedClient {
 }
 const cache = new Map<string, CachedClient>();
 
-/** Static (no-expiry) credentials are re-resolved on this cadence so a rotation
- * is picked up without a process restart. */
+/** Maximum cache time for credentials with no expiry. */
 const STATIC_TTL_MS = 5 * 60_000;
 /** Refresh a minted/expiring credential this far ahead of its stated expiry. */
 const EXPIRY_SKEW_MS = 30_000;
 
-/**
- * A ready, authenticated SDK client for `provider`, cached until its credential
- * nears expiry. Throws if no adapter is registered for the provider.
- */
-export async function getIntegrationClient<T>(provider: string, deps?: RunOpDeps): Promise<T> {
+/** A guarded client is valid only for the host and connection checked at acquisition. */
+export async function getIntegrationClient<T>(
+  provider: string,
+  deps?: RunOpDeps,
+  guard?: ClientGuard,
+): Promise<T> {
   const now = Date.now();
   const adapter = adapters.get(provider);
   if (!adapter) throw new Error(`no integration client registered for "${provider}"`);
 
-  // Read the host before a cache hit so a region change applies on every replica.
   const host = await resolveIntegrationHost(provider, deps);
   const hit = cache.get(provider);
-  if (hit && hit.host === host && hit.expiresAt > now) return hit.client as T;
+  const fresh = hit && hit.host === host && hit.expiresAt > now;
+
+  async function isCurrent(connection: ConnectionSnapshot): Promise<boolean> {
+    const current = await connection.isCurrent();
+    if ((await resolveIntegrationHost(provider, deps)) !== host) {
+      throw new Error("The integration host changed.");
+    }
+    return current;
+  }
+
+  let checked: CachedClient["checked"];
+  if (guard) {
+    const { expectedConfigurationRevision, metadataSource } = guard;
+    const revision = guard.configurationRevision(host);
+    if (expectedConfigurationRevision !== undefined && revision !== expectedConfigurationRevision) {
+      throw new Error("The integration configuration changed.");
+    }
+    // A snapshot checks the metadata source that created it.
+    const credentialSource = deps?.integrationOp;
+    if (
+      fresh &&
+      hit.checked?.revision === revision &&
+      hit.checked.metadataSource === metadataSource &&
+      hit.checked.credentialSource === credentialSource
+    ) {
+      const current = await isCurrent(hit.checked.connection);
+      // The entry can expire or be invalidated while the checks run.
+      if (current && cache.get(provider) === hit && hit.expiresAt > Date.now()) {
+        return hit.client as T;
+      }
+    }
+    const connection = await guard.checkReadiness();
+    if (!connection) throw new Error("The integration is not connected.");
+    checked = { revision, metadataSource, credentialSource, connection };
+  } else if (fresh && !hit.checked) {
+    return hit.client as T;
+  }
 
   const cred = await resolveIntegrationCredential(provider, deps);
+  if (checked && !(await isCurrent(checked.connection))) {
+    throw new Error("The integration connection changed.");
+  }
   const client = adapter(cred, host);
   const expiresAt = cred.expiresAt
     ? Date.parse(cred.expiresAt) - EXPIRY_SKEW_MS
     : now + STATIC_TTL_MS;
-  cache.set(provider, { client, host, expiresAt });
+  cache.set(provider, { client, host, expiresAt, checked });
   return client as T;
 }
 
