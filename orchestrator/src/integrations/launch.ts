@@ -15,7 +15,6 @@ import type { ProfileRow } from "../db/profiles.ts";
 import type { IntegrationConnectionRow } from "../db/integration-connections.ts";
 import type { CustomConnectorSource } from "../connectors/registry.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
-import type { ProfileNetwork } from "../db/schema.ts";
 import type { ExecutionIdentity } from "../auth/execution.ts";
 import { log, errorMessage } from "../log.ts";
 import {
@@ -24,7 +23,6 @@ import {
   extensionGrants,
   resolveIntegrationGrants,
   snapshotConnection,
-  withConnectionMemo,
   type ResolvedIntegrationGrant,
 } from "./grants.ts";
 import type { CliIntegrationPlan } from "../connectors/harness.ts";
@@ -38,8 +36,6 @@ export interface LaunchSources {
 export interface IntegrationOptions {
   extraCapabilities?: readonly string[];
   capabilityOverride?: readonly string[];
-  networkOverride?: ProfileNetwork;
-  dropProfileSecretsAndEnv?: boolean;
   /** Service accounts use organization credentials. Human API keys retain the
    * owner's harness credentials but cannot borrow interactive MCP consent. */
   programmatic?: boolean;
@@ -48,11 +44,9 @@ export interface IntegrationOptions {
 
 async function resolveLaunchGrants(
   profile: Pick<ProfileRow, "integrationGrants">,
-  deps: LaunchSources,
+  connections: IntegrationConnectionStore,
   opts: IntegrationOptions,
 ) {
-  // Override lookup and profile resolution share one connection snapshot.
-  const connections = withConnectionMemo(deps.connections);
   const overrideGrants = await defaultConnectionGrants(
     opts.capabilityOverride ?? opts.extraCapabilities ?? [],
     connections,
@@ -93,7 +87,7 @@ export async function assessIntegrations(
 ) {
   const isHuman = !opts.programmatic;
   const registry = await loadRegistry(deps.connectors);
-  const resolvedEffectiveGrants = await resolveLaunchGrants(profile, deps, opts);
+  const resolvedEffectiveGrants = await resolveLaunchGrants(profile, deps.connections, opts);
   const plan = selectConnections(resolvedEffectiveGrants, registry);
   const unavailable = new Map<string, IntegrationBlocker>();
   for (const { connection } of resolvedEffectiveGrants) {
@@ -170,11 +164,12 @@ export async function assessIntegrations(
   );
   const projection = projectSession(active, {
     bindings: accounts,
-    network: opts.networkOverride ?? profile.network,
-    secrets: opts.dropProfileSecretsAndEnv ? [] : profile.secrets,
+    network: profile.network,
+    secrets: profile.secrets,
     ...(isHuman && deps.oauthSubject ? { userSubjectId: deps.oauthSubject.id } : {}),
   });
   return {
+    execution: execution?.kind ?? ("unattended" as const),
     projection: { ...projection, bindings: accounts },
     plan,
     unavailable,
@@ -193,6 +188,7 @@ export async function planIntegrations(
   opts: IntegrationOptions,
 ) {
   const {
+    execution,
     projection,
     unavailable,
     registry,
@@ -215,10 +211,10 @@ export async function planIntegrations(
     capabilities,
     surfacedCapabilities,
     droppedIntegrations,
-    mcpServersJson: mcpPlan.servers.length ? JSON.stringify(mcpPlan.servers) : undefined,
+    execution,
+    mcpServers: mcpPlan.servers,
 
-    // The snapshot records the authority the session ACTUALLY holds — a
-    // dropped user-scoped integration leaves no grant behind.
+    // A dropped integration leaves no grant in the snapshot.
     integrationGrants: activeResolvedGrants.map(({ grant }) => grant),
     integrationConnections: [
       ...new Map(

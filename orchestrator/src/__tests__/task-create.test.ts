@@ -1,32 +1,27 @@
-/**
- * Task creation (ADR 0060 P2.7) — the shared create path.
- *
- * `compileSessionCreateInput` turns a profile into a CreateSession request;
- * `createTaskWithSession` is the ONE create path (UI CreateTask RPC + the
- * external-trigger ThreadControlPlane both call it): compile → create session →
- * persist task + primary task_session, compensating the orphan session on a DB
- * failure. Pure given injected deps — unit-tested with fakes for images /
- * connectors / the user-token resolver / the upstream session client / the DB.
- */
+/** Task creation saves the authorization snapshot before it starts the session. */
 
-import { expect, test, describe } from "bun:test";
+import { expect, test, describe, mock, spyOn } from "bun:test";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { getTableName } from "drizzle-orm";
 import { z } from "zod";
 import {
   compileSessionCreateInput,
+  compileWorkerChild,
   buildLaunchPolicy,
+  effectiveSessionProfile,
   droppedIntegrationsPrompt,
   createSessionForExistingTask,
   createTaskWithSession,
   truncatePrompt,
   type SessionCompileDeps,
+  type SessionCreateInput,
   type CreateTaskDeps,
   type TaskSessionsClient,
   type HarnessCatalogClient,
   type Db,
 } from "../rpc/task-create.ts";
 import type { ProfileRow, ProfileStore } from "../db/profiles.ts";
+import { sessionRouteRollout, type TaskLaunchPolicy } from "../db/schema.ts";
 import type {
   SessionAppStore,
   SessionAppSpec,
@@ -39,8 +34,17 @@ import { BASE_SYSTEM_PROMPT } from "../prompts/base.ts";
 import { SPEC_MODE_SYSTEM_PROMPT, type SpecPromptContext } from "../prompts/spec-mode.ts";
 import { OauthSubjectKind } from "../gen/engram/app/v1/oauth_pb.ts";
 import type { IntegrationConnectionStore } from "../db/integration-connections.ts";
+import {
+  decodeWorkerLaunch,
+  workerLaunchDigest,
+  type WorkerLaunch,
+} from "../integrations/worker-launch.ts";
+import { catalogWorker } from "../tools/__tests__/catalog-worker.ts";
 import { capabilityGrant } from "../integrations/grants.ts";
 import entraGraph from "../connectors/examples/entra-graph.json" with { type: "json" };
+import type { SessionRouteBinding } from "../db/session-routes.ts";
+import { resolveSessionRoute } from "../model-routers/session.ts";
+import * as registry from "../model-routers/registry.ts";
 import type { ModelRouterStore, RouterModelRow } from "../db/model-routers.ts";
 
 function defaultGrant(capability: string) {
@@ -114,6 +118,16 @@ const providerHarnessCatalog = (): HarnessCatalogClient => ({
               env: { ANTHROPIC_MODEL: "claude-opus-4-8" },
             },
           ],
+          effort: [{ id: "high", default: true, env: { MAX_THINKING_TOKENS: "32000" } }],
+        },
+      },
+      {
+        name: "codex",
+        descriptor: {
+          auth: { userOauth: { provider: "openai-codex", delivery: 1 }, orgEnv: "CODEX_API_KEY" },
+          routerProtocols: ["openai_responses"],
+          nativeEgress: { allowHosts: ["api.openai.com"], allowHostPatterns: ["*.openai.com"] },
+          models: [],
           effort: [],
         },
       },
@@ -583,6 +597,86 @@ describe("compileSessionCreateInput: federated connectors", () => {
   });
 });
 
+describe("session router authorization", () => {
+  const router = registry.getModelRouterDefinition("openrouter")!;
+  const routed = profile({ modelRouter: "openrouter", model: "z-ai/glm-5.2" });
+  const inconsistent = {
+    code: Code.FailedPrecondition,
+    rawMessage: "model router returned an inconsistent session configuration",
+  };
+
+  function compile(modelRouters = fakeModelRouters()) {
+    return compileSessionCreateInput(routed, {
+      ...deps(null),
+      harnessCatalog: providerHarnessCatalog(),
+      orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+      modelRouters,
+    });
+  }
+
+  test.each([
+    { profileModel: null, override: undefined, expected: "deepseek/deepseek-v4-pro-0813" },
+    { profileModel: "profile/model", override: undefined, expected: "profile/model" },
+    { profileModel: "profile/model", override: "selected/model", expected: "selected/model" },
+  ])("selects the request, profile or router model in order (%#)", async ({ profileModel, override, expected }) => {
+    const input = await compileSessionCreateInput(
+      profile({ modelRouter: "openrouter", model: profileModel }),
+      {
+        ...deps(null),
+        harnessCatalog: providerHarnessCatalog(),
+        orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+        modelRouters: fakeModelRouters(routedModel({ modelId: expected, supportedParameters: ["reasoning_effort"] })),
+      },
+      { model: override },
+    );
+    expect(input.model).toBe(expected);
+    expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_MODEL).toBe(expected);
+    expect(input.effort).toBe("high");
+    expect(input.harnessEnv?.MAX_THINKING_TOKENS).toBe("32000");
+  });
+
+  test("a listed key cannot bypass the router readiness check", async () => {
+    const check = router.checkReadiness.bind(router);
+    const readiness = spyOn(router, "checkReadiness");
+    try {
+      readiness.mockImplementation(() => check({ listSecrets: async () => ({ secrets: [] }) }));
+      await expect(compile()).rejects.toMatchObject({ code: Code.FailedPrecondition });
+      expect(readiness).toHaveBeenCalledTimes(1);
+    } finally {
+      readiness.mockRestore();
+    }
+  });
+
+  test("a failed readiness lookup keeps the original RPC code", async () => {
+    const readiness = spyOn(router, "checkReadiness");
+    try {
+      readiness.mockRejectedValue(new ConnectError("lookup failed", Code.Unavailable));
+      await expect(compile()).rejects.toMatchObject({ code: Code.Unavailable });
+    } finally {
+      readiness.mockRestore();
+    }
+  });
+
+  test.each([{ modelId: "other/model" }, { routerId: "other" }])(
+    "rejects a catalog row for another target (%#)",
+    async (over) => {
+      const store = fakeModelRouters();
+      store.getModel = async () => routedModel(over);
+      await expect(compile(store)).rejects.toMatchObject(inconsistent);
+    },
+  );
+
+  test("rejects a definition for a different router before launch", async () => {
+    const get = spyOn(registry, "getModelRouterDefinition");
+    try {
+      get.mockReturnValue({ ...router, id: "other" });
+      await expect(compile()).rejects.toMatchObject(inconsistent);
+    } finally {
+      get.mockRestore();
+    }
+  });
+});
+
 describe("compileSessionCreateInput", () => {
   test("resolves the profile image → imageUri, mode agent", async () => {
     const inp = await compileSessionCreateInput(profile(), deps());
@@ -705,10 +799,7 @@ describe("compileSessionCreateInput", () => {
     expect((policy.secrets ?? []).some((s) => s.env_var === ORG_ENV)).toBe(false);
   });
 
-  test("a task from a SERVICE-ACCOUNT principal rides org_env (the CI smoke regression)", async () => {
-    // A `ci-<repo>` API key has no per-user harness token — the programmatic
-    // flag must pick the org-credential path or the harness boots
-    // credential-less ("not logged in", session 47723225).
+  test("a service account uses the native organization credential", async () => {
     const inp = await compileSessionCreateInput(
       profile({
         includeUserTokens: true,
@@ -735,24 +826,7 @@ describe("compileSessionCreateInput", () => {
   test("binds a human Codex OAuth connection without putting OAuth bytes in harnessEnv", async () => {
     const codexDeps: SessionCompileDeps = {
       ...deps(null),
-      harnessCatalog: {
-        listHarnesses: async () => ({
-          harnesses: [
-            {
-              name: "codex",
-              descriptor: {
-                label: "Codex",
-                auth: {
-                  userOauth: { provider: "openai-codex", delivery: 1 },
-                  orgEnv: "CODEX_API_KEY",
-                },
-                models: [],
-                effort: [],
-              },
-            },
-          ],
-        }),
-      },
+      harnessCatalog: providerHarnessCatalog(),
       hasOAuthCredential: async (provider) => provider === "openai-codex",
       oauthSubject: {
         kind: OauthSubjectKind.USER,
@@ -765,30 +839,15 @@ describe("compileSessionCreateInput", () => {
       provider: "openai-codex",
     });
     expect(input.harnessEnv?.OPENAI_API_KEY).toBeUndefined();
+    expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_ID).toBeUndefined();
+    expect(JSON.parse(input.integrationPolicyJson!).network.allow_hosts).toEqual(["api.openai.com"]);
     expect(JSON.stringify(input.harnessEnv)).not.toContain("openai-codex");
   });
 
   test("blocks disconnected human Codex but keeps the service-account API-key path", async () => {
     const codexDeps: SessionCompileDeps = {
       ...deps(null),
-      harnessCatalog: {
-        listHarnesses: async () => ({
-          harnesses: [
-            {
-              name: "codex",
-              descriptor: {
-                label: "Codex",
-                auth: {
-                  userOauth: { provider: "openai-codex", delivery: 1 },
-                  orgEnv: "CODEX_API_KEY",
-                },
-                models: [],
-                effort: [],
-              },
-            },
-          ],
-        }),
-      },
+      harnessCatalog: providerHarnessCatalog(),
       hasOAuthCredential: async () => false,
       oauthSubject: {
         kind: OauthSubjectKind.USER,
@@ -882,89 +941,53 @@ describe("compileSessionCreateInput", () => {
     expect(unpriced.harnessEnv?.ENGRAM_MODEL_ROUTER_PRICING).toBeUndefined();
   });
 
-  test("routed models replace native auth and native egress for human and programmatic principals", async () => {
-    const providerDeps: SessionCompileDeps = {
-      ...deps(),
-      harnessCatalog: providerHarnessCatalog(),
-      orgSecret: {
-        listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }),
-      },
-      modelRouters: fakeModelRouters(),
-    };
-
-    for (const programmatic of [false, true]) {
-      const inp = await compileSessionCreateInput(
-        profile({ modelRouter: "openrouter", model: "z-ai/glm-5.2" }),
-        providerDeps,
-        programmatic ? { programmatic: true } : {},
-      );
-      expect(inp.harnessEnv).toMatchObject({
-        ENGRAM_MODEL_ROUTER_ID: "openrouter",
-        ENGRAM_MODEL_ROUTER_PROTOCOL: "anthropic_messages",
-        ENGRAM_MODEL_ROUTER_BASE_URL: "https://openrouter.ai/api",
-        ENGRAM_MODEL_ROUTER_MODEL: "z-ai/glm-5.2",
-      });
-      expect(inp.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY).toBeUndefined();
-      const policy = JSON.parse(inp.integrationPolicyJson!) as {
-        network: { allow_hosts: string[] };
-        secrets: Array<{
-          secret_ref: string;
-          env_var: string;
-          mode: string;
-          allow_hosts: string[];
-          allow_host_patterns: string[];
-        }>;
-      };
-      expect(policy.secrets).toEqual([
-        {
-          secret_ref: "openrouter.api_key",
-          env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
-          mode: "broker",
-          allow_hosts: ["openrouter.ai"],
-          allow_host_patterns: [],
-        },
-      ]);
-      expect(policy.secrets.some((secret) => secret.env_var === ORG_ENV)).toBe(false);
-      expect(inp.harnessEnv?.[USER_ENV]).toBeUndefined();
-      expect(policy.network.allow_hosts).toContain("openrouter.ai");
-      expect(policy.network.allow_hosts).not.toContain("api.anthropic.com");
-    }
-  });
-
-  test("the connection region controls both harness protocols and broker egress", async () => {
+  test.each([
+    { harness: "claude", protocol: "anthropic_messages", path: "/api" },
+    { harness: "codex", protocol: "openai_responses", path: "/api/v1" },
+  ])("routed launches replace native login and egress for both principals in every region (%#)", async ({
+    harness, protocol, path,
+  }) => {
     for (const host of ["openrouter.ai", "us.openrouter.ai", "eu.openrouter.ai"]) {
-      for (const protocol of ["anthropic_messages", "openai_responses"]) {
-        const connections = fakeConnections();
-        const row = (await connections.getDefault("openrouter"))!;
-        connections.getDefault = async () => ({
-          ...row,
-          config: { settings: { api_host: host } },
-        });
-        const inp = await compileSessionCreateInput(
-          profile({ modelRouter: "openrouter", model: "z-ai/glm-5.2" }),
+      const connections = fakeConnections();
+      const row = (await connections.getDefault("openrouter"))!;
+      connections.getDefault = async () => ({ ...row, config: { settings: { api_host: host } } });
+      for (const programmatic of [false, true]) {
+        const input = await compileSessionCreateInput(
+          profile({ harness, modelRouter: "openrouter", model: "z-ai/glm-5.2" }),
           {
             ...deps(),
             connections,
-            harnessCatalog: {
-              listHarnesses: async () => ({
-                harnesses: [{
-                  name: "claude",
-                  descriptor: { models: [], effort: [], routerProtocols: [protocol] },
-                }],
-              }),
-            },
+            harnessCatalog: providerHarnessCatalog(),
+            hasOAuthCredential: async () => true,
+            oauthSubject: { kind: OauthSubjectKind.USER, id: "user-1" },
             orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
             modelRouters: fakeModelRouters(),
           },
+          { programmatic },
         );
-        const path = protocol === "anthropic_messages" ? "/api" : "/api/v1";
-        expect(inp.harnessEnv?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe(`https://${host}${path}`);
-        const policy = JSON.parse(inp.integrationPolicyJson!);
-        expect(policy.network.allow_hosts).toContain(host);
-        expect(policy.secrets[0].allow_hosts).toEqual([host]);
-        if (host !== "openrouter.ai") {
-          expect(policy.network.allow_hosts).not.toContain("openrouter.ai");
-        }
+        expect(input.harness).toBe(harness);
+        expect(input.modelRouter).toBe("openrouter");
+        expect(input.harnessEnv).toMatchObject({
+          ENGRAM_MODEL_ROUTER_ID: "openrouter",
+          ENGRAM_MODEL_ROUTER_MODEL: "z-ai/glm-5.2",
+          ENGRAM_MODEL_ROUTER_BASE_URL: `https://${host}${path}`,
+          ENGRAM_MODEL_ROUTER_PROTOCOL: protocol,
+        });
+        expect(input.oauthCredential).toBeUndefined();
+        expect(input.harnessEnv?.[USER_ENV]).toBeUndefined();
+        expect(input.harnessEnv?.[ORG_ENV]).toBeUndefined();
+        expect(input.harnessEnv?.CODEX_API_KEY).toBeUndefined();
+        expect(input.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY).toBeUndefined();
+        const policy = JSON.parse(input.integrationPolicyJson!);
+        expect(policy.network.allow_hosts).toEqual([host]);
+        expect(policy.network.allow_host_patterns).toEqual([]);
+        expect(policy.secrets).toEqual([{
+          secret_ref: "openrouter.api_key",
+          env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
+          mode: "broker",
+          allow_hosts: [host],
+          allow_host_patterns: [],
+        }]);
       }
     }
   });
@@ -986,7 +1009,9 @@ describe("compileSessionCreateInput", () => {
       expect(error).toBeInstanceOf(ConnectError);
       if (!(error instanceof ConnectError)) throw error;
       expect(error.code).toBe(Code.FailedPrecondition);
-      expect(error.message).toContain("openrouter.api_key");
+      expect(error.message).not.toContain("openrouter.api_key");
+      expect(error.message).toContain("OpenRouter");
+      expect(error.message).toContain("admin");
     }
   });
 
@@ -1470,38 +1495,40 @@ describe("compileSessionCreateInput", () => {
       handler: async () => ({ ok: true }),
     });
 
+    const current = profile({
+      integrationGrants: [defaultGrant("github:pulls:write")],
+      network: {
+        default: "allow",
+        allowHosts: ["profile.example.com"],
+        allowHostPatterns: ["*.profile.example.com"],
+      },
+      secrets: [
+        {
+          ref: "PROFILE_PAT",
+          envVar: "PROFILE_PAT",
+          mode: "literal",
+          allowHosts: ["github.com"],
+          allowHostPatterns: [],
+        },
+      ],
+      envVars: {
+        PROFILE_ONLY: "must-drop",
+        ANTHROPIC_MODEL: "stale-profile-model",
+      },
+    });
     const inp = await compileSessionCreateInput(
-      profile({
-        integrationGrants: [defaultGrant("github:pulls:write")],
-        network: {
-          default: "allow",
-          allowHosts: ["profile.example.com"],
-          allowHostPatterns: ["*.profile.example.com"],
-        },
-        secrets: [
-          {
-            ref: "PROFILE_PAT",
-            envVar: "PROFILE_PAT",
-            mode: "literal",
-            allowHosts: ["github.com"],
-            allowHostPatterns: [],
-          },
-        ],
-        envVars: {
-          PROFILE_ONLY: "must-drop",
-          ANTHROPIC_MODEL: "stale-profile-model",
-        },
-      }),
-      { ...deps(), toolRegistry },
-      {
-        capabilityOverride: [reviewCapability, cloneCapability],
-        extraCapabilities: ["github:issues:write"],
+      effectiveSessionProfile(current, {
         networkOverride: {
           default: "deny",
           allowHosts: ["github.com", "codeload.github.com", "api.github.com"],
           allowHostPatterns: [],
         },
         dropProfileSecretsAndEnv: true,
+      }),
+      { ...deps(), toolRegistry },
+      {
+        capabilityOverride: [reviewCapability, cloneCapability],
+        extraCapabilities: ["github:issues:write"],
         extraHarnessEnv: { TRIGGER_ONLY: "kept" },
       },
     );
@@ -1582,8 +1609,8 @@ function fakeSessionApps(order: string[] = []): SessionAppStore & {
 
 function fakeSessions(
   order: string[] = [],
-): TaskSessionsClient & { createReqs: unknown[]; deletedIds: string[] } {
-  const createReqs: unknown[] = [];
+): TaskSessionsClient & { createReqs: SessionCreateInput[]; deletedIds: string[] } {
+  const createReqs: SessionCreateInput[] = [];
   const deletedIds: string[] = [];
   return {
     createReqs,
@@ -1600,20 +1627,32 @@ function fakeSessions(
   };
 }
 
-/** A fake DB that records each `.values()` payload in insert order and each
- * deleted table name, or throws from the transaction / a selected insert / the
- * deletes to exercise compensation paths. */
+type TaskUpdate = { launchPolicy?: TaskLaunchPolicy };
+
+/** Record inserts, task updates and deletes. Inject failures to test compensation. */
 function recordingDb(
   records: Record<string, unknown>[],
   throwOnTx = false,
   failInsertAt?: number,
-  opts: { deletes?: string[]; failOnDelete?: boolean; updates?: Record<string, unknown>[] } = {},
+  opts: { deletes?: string[]; failOnDelete?: boolean; updates?: TaskUpdate[] } = {},
 ): Db {
   let insertCount = 0;
+  const select = () => ({
+    from: (table: unknown) => {
+      expect(table).toBe(sessionRouteRollout);
+      return {
+        for: async () => [
+          { singleton: true, active: false, admissionOpen: false, minimumReader: 0 },
+        ],
+      };
+    },
+  });
   return {
+    select,
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
       if (throwOnTx) throw new Error("db boom");
       const tx = {
+        select,
         insert: () => ({
           values: async (v: Record<string, unknown>) => {
             insertCount += 1;
@@ -1622,7 +1661,7 @@ function recordingDb(
           },
         }),
         update: () => ({
-          set: (v: Record<string, unknown>) => ({
+          set: (v: TaskUpdate) => ({
             where: async () => {
               opts.updates?.push(v);
             },
@@ -1687,6 +1726,1015 @@ const createDeps = (
   ...(opts.previewBaseDomain ? { previewBaseDomain: opts.previewBaseDomain } : {}),
 });
 
+describe("session route fields", () => {
+  const reserved = {
+    ENGRAM_MODEL_ROUTER_ID: "fixture",
+    ENGRAM_MODEL_ROUTER_PROTOCOL: "fixture",
+    ENGRAM_MODEL_ROUTER_MODEL: "fixture",
+    ENGRAM_MODEL_ROUTER_BASE_URL: "fixture",
+    ENGRAM_MODEL_ROUTER_PRICING: "fixture",
+    ENGRAM_MODEL_ROUTER_API_KEY: "fixture",
+  };
+  const chat = { type: "chat", ownerUserId: "u", profileId: "p1" } as const;
+  const conflict = {
+    code: Code.FailedPrecondition,
+    rawMessage: "A credential uses a reserved model router environment variable.",
+  };
+
+  function routerDeps(model = routedModel({ modelId: "a/model" })) {
+    const connections = fakeConnections();
+    const get = connections.get;
+    connections.get = async (id) => id === "default-openrouter"
+      ? { ...(await get(id))!, config: { settings: { api_host: "eu.openrouter.ai" } } }
+      : get(id);
+    return {
+      connections,
+      modelRouters: fakeModelRouters(model),
+      harnessCatalog: providerHarnessCatalog(),
+      orgSecret: { listSecrets: async () => ({ secrets: [{ name: "openrouter.api_key" }] }) },
+    };
+  }
+
+  const restrictedNetwork: ProfileRow["network"] = {
+    default: "deny",
+    allowHosts: ["worker.example.test"],
+    allowHostPatterns: [],
+  };
+  test.each([
+    { networkOverride: restrictedNetwork },
+    { dropProfileSecretsAndEnv: true },
+    { networkOverride: restrictedNetwork, dropProfileSecretsAndEnv: true },
+    { dropProfileSecretsAndEnv: false },
+    {},
+  ])("worker limits are independent and do not change the shared profile (%#)", async (limits) => {
+    const original = profile({
+      envVars: { PROFILE_ONLY: "example" },
+      network: { default: "allow", allowHosts: ["example.test"], allowHostPatterns: ["*.example.test"] },
+      secrets: [{ ref: "other", envVar: "OTHER", mode: "literal", allowHosts: [], allowHostPatterns: [] }],
+    });
+    const before = structuredClone(original);
+    const sessions = fakeSessions();
+    const updates: TaskUpdate[] = [];
+    const model = routedModel();
+    const route = { modelRouter: model.routerId, model: model.modelId };
+    await createSessionForExistingTask({
+      ...createDeps(sessions, recordingDb([], false, undefined, { updates })),
+      ...routerDeps(model),
+      profiles: { getActive: async () => original },
+    }, {
+      taskId: "task-existing",
+      profileId: original.id,
+      role: "finder",
+      appendSystemPrompt: "Worker instructions",
+      ...route,
+      ...limits,
+    });
+
+    expect(original).toEqual(before);
+    const request = sessions.createReqs[0]!;
+    const network = limits.networkOverride ?? before.network;
+    const drop = limits.dropProfileSecretsAndEnv;
+    expect(request).toMatchObject(route);
+    expect(request.harnessEnv?.PROFILE_ONLY).toBe(drop ? undefined : "example");
+    expect(request.harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toContain("Worker instructions");
+    const policy = JSON.parse(request.integrationPolicyJson!);
+    expect(policy.network).toEqual({
+      default: network.default,
+      allow_hosts: [...network.allowHosts, "eu.openrouter.ai"],
+      allow_host_patterns: network.allowHostPatterns,
+    });
+    expect(policy.secrets).toEqual([
+      ...(drop ? [] : [{ secret_ref: "other", env_var: "OTHER", mode: "literal", allow_hosts: [], allow_host_patterns: [] }]),
+      { secret_ref: "openrouter.api_key", env_var: "ENGRAM_MODEL_ROUTER_API_KEY", mode: "broker", allow_hosts: ["eu.openrouter.ai"], allow_host_patterns: [] },
+    ]);
+    const saved = updates[0]?.launchPolicy;
+    expect(saved).toMatchObject(route);
+    expect(saved?.envVars).toEqual(drop ? {} : { PROFILE_ONLY: "example" });
+    expect(saved?.network).toEqual(network);
+    expect(saved?.secrets).toEqual(drop ? [] : before.secrets);
+    expect(saved?.integrationPolicyJson).toBe(request.integrationPolicyJson ?? "");
+  });
+
+  test.each([
+    ["openrouter", "a/first", undefined, "opus", "openrouter", "opus"],
+    ["openrouter", "a/first", "openrouter", undefined, "openrouter", "a/first"],
+    [null, null, "openrouter", undefined, "openrouter", "deepseek/deepseek-v4-pro-0813"],
+    [null, "opus", "openrouter", "opus", "openrouter", "opus"],
+    ["openrouter", "a/first", "", undefined, undefined, "opus"],
+    ["openrouter", "a/first", "", "opus", undefined, "opus"],
+  ])("selects the model and login on the same route (%#)", async (
+    profileRouter, profileModel, modelRouter, model, expectedRouter, expectedModel,
+  ) => {
+    for (const programmatic of [false, true]) {
+      const input = await compileSessionCreateInput(
+        profile({ modelRouter: profileRouter, model: profileModel }),
+        { ...deps(), ...routerDeps(routedModel({ modelId: expectedModel })) },
+        { modelRouter, model, programmatic },
+      );
+      expect(input.modelRouter).toBe(expectedRouter);
+      expect(input.model).toBe(expectedModel);
+      const policy = JSON.parse(input.integrationPolicyJson!);
+      if (expectedRouter) {
+        expect(input.harnessEnv).toMatchObject({
+          ENGRAM_MODEL_ROUTER_ID: expectedRouter,
+          ENGRAM_MODEL_ROUTER_MODEL: expectedModel,
+          ENGRAM_MODEL_ROUTER_PROTOCOL: "anthropic_messages",
+        });
+        expect(input.harnessEnv?.ANTHROPIC_MODEL).toBeUndefined();
+        expect(input.harnessEnv?.[USER_ENV]).toBeUndefined();
+        expect(policy.secrets).toMatchObject([{ mode: "broker", env_var: "ENGRAM_MODEL_ROUTER_API_KEY" }]);
+      } else {
+        expect(input.harnessEnv?.ANTHROPIC_MODEL).toBe("claude-opus-4-8");
+        for (const name of Object.keys(reserved)) expect(input.harnessEnv?.[name]).toBeUndefined();
+        expect(input.harnessEnv?.[USER_ENV]).toBe(programmatic ? undefined : "tok");
+        expect(policy.secrets).toMatchObject(programmatic ? [{ mode: "literal", env_var: ORG_ENV }] : []);
+      }
+    }
+  });
+
+  test("direct login can omit the model if the harness has no models", async () => {
+    const input = await compileSessionCreateInput(
+      profile({ harness: "codex", modelRouter: "openrouter", model: "a/first" }),
+      { ...deps(), ...routerDeps() },
+      { programmatic: true, modelRouter: "" },
+    );
+    expect(input.modelRouter).toBeUndefined();
+    expect(input.model).toBeUndefined();
+  });
+
+  describe.each(["new", "existing"])("model selection for %s tasks", (task) => {
+    function setup(profileOver: Partial<ProfileRow>, row = routedModel({ modelId: "opus" })) {
+      const records: Record<string, unknown>[] = [];
+      const sessions = fakeSessions();
+      const db = recordingDb(records, false, undefined, { updates: records });
+      const config = { ...createDeps(sessions, db, { profileOver }), ...routerDeps(row) };
+      const getModel = mock(config.modelRouters.getModel);
+      const listSecrets = mock(config.orgSecret.listSecrets);
+      config.modelRouters.getModel = getModel;
+      config.orgSecret.listSecrets = listSecrets;
+      const create = (overrides: { modelRouter?: string; model?: string }) => task === "new"
+        ? createTaskWithSession(config, { ...chat, ...overrides })
+        : createSessionForExistingTask(config, { taskId: "t1", role: "primary", profileId: "p1", ...overrides });
+      async function expectRejected(overrides: Parameters<typeof create>[0], error: { code: Code; rawMessage?: string }) {
+        await expect(create(overrides)).rejects.toMatchObject(error);
+        expect(records).toHaveLength(0);
+        expect(sessions.createReqs).toHaveLength(0);
+      }
+      return { create, expectRejected, sessions, getModel, listSecrets };
+    }
+
+    test.each([null, "unregistered"])("requires a model when changing to a named router (%#)", async (modelRouter) => {
+      const { expectRejected, getModel, listSecrets } = setup({ modelRouter, model: "opus" });
+      await expectRejected({ modelRouter: "openrouter" }, {
+        code: Code.InvalidArgument,
+        rawMessage: "Select a model when you change the model router.",
+      });
+      expect(getModel).not.toHaveBeenCalled();
+      expect(listSecrets).not.toHaveBeenCalled();
+    });
+
+    test("an explicit pair only authorizes the requested route", async () => {
+      const { create, sessions, getModel } = setup({ modelRouter: "unregistered", model: "opus" });
+      await create({ modelRouter: "openrouter", model: "opus" });
+      expect(getModel.mock.calls).toEqual([["openrouter", "opus"]]);
+      expect(sessions.createReqs[0]).toMatchObject({ modelRouter: "openrouter", model: "opus" });
+    });
+
+    test.each([
+      { model: "" }, { model: " opus" },
+      { modelRouter: "openrouter", model: "opus " },
+    ])("rejects empty or padded models before authorization (%#)", async (overrides) => {
+      const { expectRejected, getModel } = setup({ model: "opus" });
+      await expectRejected(overrides, { code: Code.InvalidArgument });
+      expect(getModel).not.toHaveBeenCalled();
+    });
+
+    test("a router without a default requires a model", async () => {
+      const router = registry.getModelRouterDefinition("openrouter")!;
+      const get = spyOn(registry, "getModelRouterDefinition");
+      try {
+        get.mockReturnValue({ ...router, defaultModel: "" });
+        const { expectRejected, getModel } = setup({ model: null });
+        await expectRejected({ modelRouter: "openrouter" }, { code: Code.InvalidArgument });
+        expect(getModel).not.toHaveBeenCalled();
+      } finally {
+        get.mockRestore();
+      }
+    });
+
+    test.each([
+      [{ enabled: false }, Code.PermissionDenied],
+      [{ available: false }, Code.FailedPrecondition],
+    ])("checks the replacement model before launch (%#)", async (over, code) => {
+      const { expectRejected } = setup(
+        { modelRouter: "openrouter", model: "a/first" },
+        routedModel({ modelId: "opus", ...over }),
+      );
+      await expectRejected({ model: "opus" }, { code });
+    });
+  });
+
+  test("a native launch clears profile and integration fields from the request and snapshot", async () => {
+    const current = profile({
+      envVars: { ...reserved, KEEP: "yes" },
+      integrationGrants: [defaultGrant("acme:issues:read")],
+    });
+    const connector = {
+      provider: "acme", protocol: "http", hosts: ["api.acme.test"],
+      credential: { source: "none" },
+      operations: [{ grants: ["issues:read"], match: { method: "GET", path: "/issues" } }],
+      cli: { bins: ["acme"], doc: "CLI usage", dummyEnv: { ...reserved, CLI_KEEP: "yes" } },
+    };
+    const sessions = fakeSessions();
+    const records: Record<string, unknown>[] = [];
+    await createTaskWithSession({
+      ...createDeps(sessions, recordingDb(records), { profileOver: current }),
+      connectors: { list: async () => [{ provider: "acme", config: connector }] },
+    }, chat);
+    const native = sessions.createReqs[0]!;
+    const snapshot = records[0]!.launchPolicy as ReturnType<typeof buildLaunchPolicy>;
+    for (const name of Object.keys(reserved)) {
+      expect(native.harnessEnv?.[name] === undefined).toBe(true);
+      expect(native.integrationEnv?.[name] === undefined).toBe(true);
+      expect(snapshot.integrationEnv?.[name] === undefined).toBe(true);
+    }
+    expect(native.harnessEnv?.CLI_KEEP).toBe("yes");
+    expect(snapshot.integrationEnv?.CLI_KEEP).toBe("yes");
+    expect(snapshot.integrationEnv).not.toBe(native.integrationEnv);
+    const saved = { ...snapshot, integrationEnv: { ...reserved, CLI_KEEP: "yes" } };
+    const child = await compileSessionCreateInput(current, deps(), { snapshot: saved });
+    expect(child.harnessEnv?.ENGRAM_MODEL_ROUTER_PROTOCOL).toBeUndefined();
+    expect(child.integrationPolicyJson).toBe(snapshot.integrationPolicyJson);
+    expect(saved.integrationEnv).toEqual({ ...reserved, CLI_KEEP: "yes" });
+    expect(snapshot.envVars).toEqual({ KEEP: "yes" });
+    expect(current.envVars).toEqual({ ...reserved, KEEP: "yes" });
+    expect(connector.cli.dummyEnv).toEqual({ ...reserved, CLI_KEEP: "yes" });
+  });
+
+  test("native login keeps ordinary tokens and removes fields from tokens, options and triggers", async () => {
+    const catalog = await fakeHarnessCatalog().listHarnesses({});
+    const descriptor = catalog.harnesses[0]!.descriptor!;
+    descriptor.models[0]!.env.ENGRAM_MODEL_ROUTER_MODEL = "fixture";
+    descriptor.effort[0]!.env.ENGRAM_MODEL_ROUTER_PROTOCOL = "fixture";
+    const native = await compileSessionCreateInput(profile({ includeUserTokens: true }), {
+      ...deps(undefined, undefined, { ENGRAM_MODEL_ROUTER_API_KEY: "fixture", OTHER: "kept" }),
+      harnessCatalog: { listHarnesses: async () => catalog },
+    }, { extraHarnessEnv: { ENGRAM_MODEL_ROUTER_ID: "fixture" } });
+    expect(native.harnessEnv?.OTHER).toBe("kept");
+    expect(native.harnessEnv?.MAX_THINKING_TOKENS).toBe("32000");
+    for (const name of Object.keys(reserved)) expect(native.harnessEnv?.[name] === undefined).toBe(true);
+  });
+
+  test.each([true, false])("rejects only active native credential destinations (%#)", async (programmatic) => {
+    const catalog = await fakeHarnessCatalog().listHarnesses({});
+    const descriptor = catalog.harnesses[0]!.descriptor!;
+    const sources = { ...deps(), harnessCatalog: { listHarnesses: async () => catalog } };
+    const name = "ENGRAM_MODEL_ROUTER_MODEL";
+    descriptor.auth = { userEnv: name, orgEnv: name };
+    await expect(compileSessionCreateInput(profile(), sources, { programmatic })).rejects.toMatchObject(conflict);
+    descriptor.auth = programmatic ? { userEnv: name, orgEnv: ORG_ENV } : { userEnv: USER_ENV, orgEnv: name };
+    const native = await compileSessionCreateInput(profile(), sources, { programmatic });
+    expect(native.harnessEnv?.[name]).toBeUndefined();
+  });
+
+  test("a restricted launch ignores a conflicting secret that a native profile would deliver", async () => {
+    const current = profile({
+      secrets: [{ ref: "other", envVar: "ENGRAM_MODEL_ROUTER_ID", mode: "literal", allowHosts: [], allowHostPatterns: [] }],
+    });
+    await expect(compileSessionCreateInput(current, deps())).rejects.toMatchObject(conflict);
+    const restricted = await compileSessionCreateInput(
+      effectiveSessionProfile(current, { dropProfileSecretsAndEnv: true }),
+      deps(),
+    );
+    expect(restricted.integrationPolicyJson).toBeUndefined();
+  });
+
+  test("a routed launch ignores saved tokens and trigger fields and keeps independent grants", async () => {
+    const sessions = fakeSessions();
+    const current = profile({
+      harness: "codex", modelRouter: "openrouter", model: "a/model", includeUserTokens: true,
+      integrationGrants: [defaultGrant("openrouter:chat:write")],
+      network: { default: "deny", allowHosts: ["example.test"], allowHostPatterns: ["*.example.test"] },
+      secrets: [
+        { ref: "other", envVar: "OTHER", mode: "literal", allowHosts: [], allowHostPatterns: [] },
+        { ref: "openrouter.api_key", envVar: "CHAT", mode: "broker", allowHosts: ["eu.openrouter.ai"], allowHostPatterns: [] },
+      ],
+    });
+    await createTaskWithSession({
+      ...createDeps(sessions, recordingDb([]), { profileOver: current }),
+      ...routerDeps(),
+      secrets: { get: async () => null, getAll: async () => reserved },
+    }, { ...chat, extraHarnessEnv: reserved });
+    const sent = sessions.createReqs[0]!;
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_BASE_URL).toBe("https://eu.openrouter.ai/api/v1");
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_ID).toBe("openrouter");
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_MODEL).toBe("a/model");
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_PROTOCOL).toBe("openai_responses");
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_PRICING).toBeUndefined();
+    expect(sent.harnessEnv?.ENGRAM_MODEL_ROUTER_API_KEY === undefined).toBe(true);
+    expect(sent.integrationGrants).toEqual(current.integrationGrants);
+    const policy = JSON.parse(sent.integrationPolicyJson!);
+    expect(policy.network.allow_hosts).toEqual(["example.test", "eu.openrouter.ai"]);
+    expect(policy.network.allow_host_patterns).toEqual(["*.example.test"]);
+    expect(policy.injects).toContainEqual(expect.objectContaining({ secret_ref: "openrouter.api_key" }));
+    expect(policy.secrets).toEqual([
+      { secret_ref: "other", env_var: "OTHER", mode: "literal", allow_hosts: [], allow_host_patterns: [] },
+      { secret_ref: "openrouter.api_key", env_var: "CHAT", mode: "broker", allow_hosts: ["eu.openrouter.ai"], allow_host_patterns: [] },
+      { secret_ref: "openrouter.api_key", env_var: "ENGRAM_MODEL_ROUTER_API_KEY", mode: "broker", allow_hosts: ["eu.openrouter.ai"], allow_host_patterns: [] },
+    ]);
+    const snapshot = buildLaunchPolicy(current, sent);
+    snapshot.integrationPolicyJson = JSON.stringify(policy, null, 2);
+    current.secrets.push({
+      ref: "other", envVar: "ENGRAM_MODEL_ROUTER_API_KEY", mode: "literal", allowHosts: [], allowHostPatterns: [],
+    });
+    const child = await compileSessionCreateInput(current, { ...deps(), ...routerDeps() }, { snapshot });
+    expect(child.integrationPolicyJson).toBe(snapshot.integrationPolicyJson);
+  });
+
+  test("a human child with no saved policy or native egress gets no organization access", async () => {
+    const current = profile();
+    const snapshot = buildLaunchPolicy(current, await compileSessionCreateInput(current, deps()));
+    Reflect.deleteProperty(snapshot, "integrationPolicyJson");
+    const child = await compileSessionCreateInput(current, deps(), { snapshot });
+    expect(child.integrationPolicyJson).toBeUndefined();
+    expect(child.harnessEnv?.[ORG_ENV] === undefined).toBe(true);
+    expect(child.harnessEnv?.[USER_ENV] !== undefined).toBe(true);
+  });
+
+  test("a child rebuilds an absent policy but preserves an explicit empty policy", async () => {
+    const current = profile();
+    const options = { programmatic: true };
+    const parent = await compileSessionCreateInput(current, deps(), options);
+    const snapshot = buildLaunchPolicy(current, parent);
+    snapshot.integrationPolicyJson = "";
+    const empty = await compileSessionCreateInput(current, deps(), { ...options, snapshot });
+    expect(empty.integrationPolicyJson).toBe("");
+    Reflect.deleteProperty(snapshot, "integrationPolicyJson");
+    const legacy = await compileSessionCreateInput(current, deps(), { ...options, snapshot });
+    expect(legacy.integrationPolicyJson).toBe(JSON.stringify({
+      network: { default: "deny", allow_hosts: [], allow_host_patterns: [] },
+      injects: [],
+      observes: [],
+      secrets: [{ secret_ref: ORG_ENV, env_var: ORG_ENV, mode: "literal", allow_hosts: [], allow_host_patterns: [] }],
+    }));
+  });
+
+  test("app addresses expand in ordinary settings and leave the route and MCP JSON intact", async () => {
+    const sessions = fakeSessions();
+    const modelId = "a/${WEB_INGRESS_HOST}";
+    const pricing = { prompt: "0.01", completion: "${WEB_INGRESS_URL}" };
+    const connector = {
+      provider: "acme", protocol: "http", hosts: ["api.acme.test"],
+      credential: { source: "none" },
+      operations: [{ grants: ["issues:read"], match: { mcpTool: "read_${WEB_INGRESS_HOST}" } }],
+      mcp: { transport: "http", endpoint: "/mcp" },
+    };
+    await createTaskWithSession({
+      ...createDeps(sessions, recordingDb([]), {
+        profileOver: {
+          modelRouter: "openrouter", model: modelId,
+          integrationGrants: [defaultGrant("acme:issues:read")],
+          apps: [{ name: "web", port: 3000 }],
+          envVars: { CORS_ALLOWED_ORIGINS: "${WEB_INGRESS_URL}", ENGRAM_MODEL_ROUTER_INGRESS_URL: "${WEB_INGRESS_URL}" },
+        },
+        sessionApps: fakeSessionApps(),
+        previewBaseDomain: "preview.example.com",
+      }),
+      ...routerDeps(routedModel({ modelId, upstream: { pricing } })),
+      connectors: { list: async () => [{ provider: "acme", config: connector }] },
+    }, { ...chat, extraHarnessEnv: { ENGRAM_MODEL_ROUTER_PRICING: "override" } });
+    const env = sessions.createReqs[0]!.harnessEnv!;
+    expect(env.ENGRAM_MODEL_ROUTER_MODEL).toBe(modelId);
+    expect(env.ENGRAM_MODEL_ROUTER_PROTOCOL).toBe("anthropic_messages");
+    expect(env.ENGRAM_MODEL_ROUTER_PRICING).toBe(JSON.stringify(pricing));
+    expect(env.ENGRAM_MCP_SERVERS).toContain("read_${WEB_INGRESS_HOST}");
+    expect(env.WEB_INGRESS_URL).toBe("https://web-tidy-swift-otters.preview.example.com");
+    expect(env.CORS_ALLOWED_ORIGINS).toBe(env.WEB_INGRESS_URL);
+    expect(env.ENGRAM_MODEL_ROUTER_INGRESS_URL).toBe(env.WEB_INGRESS_URL);
+  });
+
+  test.each(["literal", "broker"] as const)("rejects %s secrets with a reserved destination before create", async (mode) => {
+    for (const envVar of Object.keys(reserved)) {
+      const sessions = fakeSessions();
+      const launch = createTaskWithSession({
+        ...createDeps(sessions, recordingDb([]), {
+          profileOver: {
+            modelRouter: "openrouter", model: "a/model",
+            secrets: [{ ref: "openrouter.api_key", envVar, mode, allowHosts: ["eu.openrouter.ai"], allowHostPatterns: [] }],
+          },
+        }),
+        ...routerDeps(),
+      }, chat);
+      await expect(launch).rejects.toMatchObject(conflict);
+      expect(sessions.createReqs).toHaveLength(0);
+    }
+  });
+
+  describe("session route bindings", () => {
+    const router = registry.getModelRouterDefinition("openrouter")!;
+    const native = {
+      version: 1, operation: "session", kind: "native", harness: "claude",
+      policyRevision: "session:v1:human", modelId: "opus",
+    } satisfies SessionRouteBinding;
+    const routed = {
+      version: 1, operation: "session", kind: "routed", harness: "codex",
+      policyRevision: "session:v1:programmatic", routerId: "openrouter", modelId: "a/Mixed:2",
+      protocol: "openai_responses", apiOperation: "responses", adapterVersion: "1",
+      configurationRevision: "openrouter:v1:eu.openrouter.ai",
+    } satisfies SessionRouteBinding;
+    const current = profile({ harness: "codex", modelRouter: "openrouter", model: "a/Mixed:2" });
+    const mismatch = {
+      code: Code.FailedPrecondition,
+      rawMessage: "The saved session route is no longer available.",
+    };
+
+    function sources(over: Partial<RouterModelRow> = {}) {
+      return { ...deps(), ...routerDeps(routedModel({ modelId: "a/Mixed:2", ...over })) };
+    }
+
+    async function catalogDescriptors(config: SessionCompileDeps) {
+      const catalog = await config.harnessCatalog.listHarnesses({});
+      config.harnessCatalog.listHarnesses = async () => catalog;
+      return catalog.harnesses.map((entry) => entry.descriptor!);
+    }
+
+    describe("compileWorkerChild", () => {
+      const subject = { kind: OauthSubjectKind.USER, id: "member" };
+      const broker = {
+        secret_ref: "openrouter.api_key",
+        env_var: "ENGRAM_MODEL_ROUTER_API_KEY",
+        mode: "broker",
+        allow_hosts: ["eu.openrouter.ai"],
+        allow_host_patterns: [],
+      };
+
+      const owner = { name: "Member", email: "member@example.test" };
+      const orgNative = { ...native, policyRevision: routed.policyRevision };
+      const humanRouted = { ...routed, policyRevision: native.policyRevision };
+      const messages = {
+        ...routed, harness: "claude", protocol: "anthropic_messages", apiOperation: "messages",
+      } satisfies SessionRouteBinding;
+      const workerFields = [
+        "ENGRAM_USER_NAME", "ENGRAM_USER_EMAIL", "ENGRAM_TOOLS", "ENGRAM_MCP_SERVERS",
+        "ENGRAM_APPEND_SYSTEM_PROMPT", "ENGRAM_BROWSER_VIEW_ENABLED",
+      ];
+
+      function literal(env_var: string, secret_ref = env_var) {
+        return { secret_ref, env_var, mode: "literal" as const, allow_hosts: [], allow_host_patterns: [] };
+      }
+
+      function freeze(value: unknown) {
+        if (value && typeof value === "object") {
+          Object.freeze(value);
+          Object.values(value).forEach(freeze);
+        }
+      }
+
+      async function worker(
+        route: SessionRouteBinding = native,
+        { principal = subject.id, effort = null, envVars = {}, secrets = [] }: {
+          principal?: string | null;
+          effort?: string | null;
+          envVars?: Record<string, string>;
+          secrets?: WorkerLaunch["policy"]["secrets"];
+        } = {},
+      ) {
+        const { authority, launch } = catalogWorker(
+          { taskId: "task", sessionId: "worker", profileId: "limited", integrationPrincipalId: principal },
+          {
+            id: "default-catalog", provider: "catalog", alias: "catalog", displayName: "Catalog",
+            config: { saved: true }, mcpPowers: ["read"],
+          },
+          routed.modelId,
+          ["read", "write"],
+        );
+        authority.route = route;
+        launch.audience = route.policyRevision === native.policyRevision ? "human" : "programmatic";
+        launch.imageUri = "image:saved";
+        launch.effort = effort;
+        launch.envVars = envVars;
+        launch.skills = ["browser"];
+        launch.integrationEnv = { CATALOG: "saved" };
+        launch.surfacedCapabilities = ["catalog:read"];
+        launch.mcpServers = [{
+          name: "catalog", transport: "stdio", command: "catalog", args: [], env: {},
+          allowedTools: ["read"], writeTools: [],
+        }];
+        launch.policy.secrets = secrets;
+        const decoded = await decodeWorkerLaunch(authority, {
+          ...launch,
+          digest: workerLaunchDigest(authority, launch),
+        });
+        freeze(decoded);
+        return decoded;
+      }
+
+      function childDeps(over: Partial<RouterModelRow> = {}) {
+        const toolRegistry = createToolRegistry();
+        for (const name of ["ask_user_question", "exit_plan_mode", "read", "write"]) {
+          toolRegistry.register({
+            name,
+            description: name,
+            input: z.object({}),
+            output: z.object({}),
+            handling: "handled",
+            execution: "sync",
+            handler: async () => ({}),
+            capability: ["read", "write"].includes(name) ? `catalog:${name}` : undefined,
+          });
+        }
+        return {
+          ...sources(over),
+          toolRegistry,
+          oauthSubject: subject,
+          resolveUserToken: mock(async () => "current"),
+          resolveAllUserTokens: mock(async () => ({ EXTRA: "current" })),
+          hasOAuthCredential: mock(async () => true),
+          listUserConnectorCredentials: mock(async () => []),
+        };
+      }
+
+      function expectNoLogin(config: ReturnType<typeof childDeps>) {
+        expect(config.resolveUserToken).not.toHaveBeenCalled();
+        expect(config.resolveAllUserTokens).not.toHaveBeenCalled();
+        expect(config.hasOAuthCredential).not.toHaveBeenCalled();
+        expect(config.listUserConnectorCredentials).not.toHaveBeenCalled();
+      }
+
+      test("the native child uses the caller's limits and the current owner's credentials", async () => {
+        const saved = await worker(native, {
+          envVars: { MODE: "build", ENGRAM_TOOLS: '[{"name":"write"}]' },
+        });
+        const config = childDeps();
+        const images = spyOn(config.images, "listEnabledImages");
+        const tokens = Object.fromEntries(workerFields.map((name) => [name, "other-token"]));
+        config.resolveAllUserTokens.mockResolvedValue({ ...tokens, EXTRA: "current" });
+        const { input, route, launch } = await compileWorkerChild(saved, config, { owner });
+        expect(images).not.toHaveBeenCalled();
+        expect(route).toEqual(native);
+        expect(launch).toEqual(saved.launch);
+        const { harnessEnv, integrationPolicyJson, ...request } = input;
+        expect(request).toStrictEqual({
+          imageUri: "image:saved", harness: "claude", model: "opus", mode: "agent",
+          selectedSkills: ["browser"], capabilities: ["catalog:read", "catalog:write"],
+          surfacedCapabilities: ["catalog:read"], integrationEnv: { CATALOG: "saved" },
+          integrationGrants: saved.authority.integrationGrants,
+          integrationConnections: saved.authority.integrationConnections,
+        });
+        expect(harnessEnv).toMatchObject({
+          MODE: "build", CATALOG: "saved", [USER_ENV]: "current", EXTRA: "current",
+          ENGRAM_USER_EMAIL: owner.email, ENGRAM_USER_NAME: owner.name,
+          ENGRAM_BROWSER_VIEW_ENABLED: "1", ANTHROPIC_MODEL: "claude-opus-4-8",
+          ENGRAM_APPEND_SYSTEM_PROMPT: BASE_SYSTEM_PROMPT,
+        });
+        expect(JSON.stringify(harnessEnv)).not.toContain("other-token");
+        expect(harnessEnv).not.toHaveProperty("MAX_THINKING_TOKENS");
+        expect(JSON.parse(harnessEnv!.ENGRAM_TOOLS)).toEqual([expect.objectContaining({ name: "read" })]);
+        expect(JSON.parse(harnessEnv!.ENGRAM_MCP_SERVERS)).toEqual(saved.launch.mcpServers);
+        expect(JSON.parse(integrationPolicyJson!)).toMatchObject({
+          secrets: [], network: { allow_hosts: ["worker.example.test", "api.anthropic.com"] },
+        });
+
+        config.toolRegistry = createToolRegistry();
+        const high = await compileWorkerChild(saved, config, { effort: "high" });
+        expect(high.launch.effort).toBe("high");
+        expect(high.input.harnessEnv?.MAX_THINKING_TOKENS).toBe("32000");
+        expect(high.input.harnessEnv).not.toHaveProperty("ENGRAM_TOOLS");
+        expect(high.input.harnessEnv).not.toHaveProperty("ENGRAM_USER_EMAIL");
+        expect(saved.launch.effort).toBeNull();
+      });
+
+      test.each(["member", null])(
+        "a programmatic worker uses only organization login (%#)",
+        async (principal) => {
+          const saved = await worker(orgNative, {
+            principal,
+            envVars: { ENGRAM_USER_NAME: "Old", ENGRAM_USER_EMAIL: "old@example.test" },
+          });
+          const config = childDeps();
+          const { input, launch } = await compileWorkerChild(saved, config, { owner });
+          for (const key of ["ENGRAM_USER_NAME", "ENGRAM_USER_EMAIL", USER_ENV, "EXTRA"])
+            expect(input.harnessEnv).not.toHaveProperty(key);
+          expect(launch.policy.secrets).toEqual([]);
+          expect(JSON.parse(input.integrationPolicyJson!).secrets).toEqual([literal(ORG_ENV)]);
+          expectNoLogin(config);
+        },
+      );
+
+      test("a saved secret cannot replace a login or a worker field", async () => {
+        const config = childDeps();
+        for (const name of [USER_ENV, ORG_ENV, ...workerFields]) {
+          const saved = await worker(native, { secrets: [literal(name, "other")] });
+          await expect(compileWorkerChild(saved, config, {})).rejects.toMatchObject(mismatch);
+        }
+        expectNoLogin(config);
+      });
+
+      test.each(["human", "programmatic"] as const)(
+        "an active %s login cannot target a worker field",
+        async (audience) => {
+          const saved = await worker(audience === "human" ? native : orgNative);
+          const config = childDeps();
+          const [claude] = await catalogDescriptors(config);
+          const auth = claude!.auth!;
+          for (const name of workerFields) {
+            if (audience === "human") auth.userEnv = name;
+            else auth.orgEnv = name;
+            await expect(compileWorkerChild(saved, config, {})).rejects.toMatchObject(mismatch);
+          }
+          expectNoLogin(config);
+        },
+      );
+
+      test("a disabled or unused login does not block a worker", async () => {
+        const config = childDeps();
+        const [descriptor] = await catalogDescriptors(config);
+        descriptor.auth = { userEnv: "ENGRAM_USER_EMAIL", orgEnv: "ENGRAM_TOOLS" };
+        descriptor.models[0]!.env.ENGRAM_TOOLS = "";
+        const saved = await worker(orgNative);
+        const child = await compileWorkerChild(saved, config, {});
+        expect(JSON.parse(child.input.integrationPolicyJson!).secrets).toEqual([]);
+        expect(JSON.parse(child.input.harnessEnv!.ENGRAM_TOOLS)).toEqual([
+          expect.objectContaining({ name: "read" }),
+        ]);
+
+        const remote = await worker(humanRouted);
+        const other = await compileWorkerChild(remote, config, { harness: "claude" });
+        expect(JSON.parse(other.input.integrationPolicyJson!).secrets).toEqual([broker]);
+        expectNoLogin(config);
+
+        descriptor.auth.userEnv = "ENGRAM_CUSTOM_TOKEN";
+        const human = await compileWorkerChild(await worker(), config, {});
+        expect(human.input.harnessEnv?.ENGRAM_CUSTOM_TOKEN).toBe("current");
+      });
+
+      test("a second worker keeps the same routed model across compatible harnesses", async () => {
+        const saved = await worker(routed, { principal: null });
+        const config = childDeps({ userEnabled: false });
+        const first = await compileWorkerChild(saved, config, { harness: "claude", effort: "high" });
+        expect(first.route).toEqual(messages);
+        expect(first.input.harnessEnv).toMatchObject({
+          ENGRAM_MODEL_ROUTER_PROTOCOL: "anthropic_messages",
+          MAX_THINKING_TOKENS: "32000",
+          ENGRAM_MODEL_ROUTER_BASE_URL: "https://eu.openrouter.ai/api",
+        });
+        expect(first.launch.policy.secrets).toEqual([]);
+        first.launch.mcpServers.length = 0;
+        first.launch.policy.network.allow_hosts.push("other.example.test");
+        first.input.integrationConnections![0].config.saved = false;
+        const second = await compileWorkerChild(saved, config, {});
+        expect(second.route).toEqual(routed);
+        expect(second.launch).toEqual(saved.launch);
+        expect(second.input.integrationConnections![0].config.saved).toBe(true);
+        expect(second.input.harnessEnv).toMatchObject({
+          ENGRAM_MODEL_ROUTER_MODEL: "a/Mixed:2",
+          ENGRAM_MODEL_ROUTER_PROTOCOL: "openai_responses",
+          ENGRAM_MODEL_ROUTER_BASE_URL: "https://eu.openrouter.ai/api/v1",
+        });
+        expect(second.input).not.toHaveProperty("oauthCredential");
+        expect(second.input).not.toHaveProperty("effort");
+        for (const child of [first, second]) {
+          expect(JSON.parse(child.input.integrationPolicyJson!)).toMatchObject({
+            secrets: [broker],
+            network: { allow_hosts: ["worker.example.test", "eu.openrouter.ai"] },
+          });
+        }
+        expectNoLogin(config);
+      });
+
+      test("a fresh override rechecks current policy", async () => {
+        const saved = await worker(humanRouted);
+        const config = childDeps({ modelId: "opus" });
+        const compile = () => compileWorkerChild(saved, config, { model: "opus" });
+        const child = await compile();
+        expect(child.route).toEqual({ ...saved.authority.route, modelId: "opus" });
+        expect(child.input).toMatchObject({ modelRouter: "openrouter", model: "opus" });
+        expect(child.input.harnessEnv?.ENGRAM_MODEL_ROUTER_MODEL).toBe("opus");
+        expect(config.hasOAuthCredential).not.toHaveBeenCalled();
+        for (const [row, code] of [
+          [routedModel({ modelId: "opus", userEnabled: false }), Code.PermissionDenied],
+          [null, Code.FailedPrecondition],
+        ] as const) {
+          config.modelRouters.getModel = async () => row;
+          await expect(compile()).rejects.toMatchObject({ code });
+        }
+        expect(config.hasOAuthCredential).not.toHaveBeenCalled();
+      });
+
+      test("a saved selection checks the current key and refuses a changed host", async () => {
+        const saved = await worker(routed);
+        const config = childDeps();
+        const initial = await compileWorkerChild(saved, config, {});
+        config.orgSecret.listSecrets = async () => ({ secrets: [] });
+        await expect(compileWorkerChild(saved, config, {})).rejects.toMatchObject({
+          code: Code.FailedPrecondition,
+        });
+        config.orgSecret.listSecrets = async () => ({
+          secrets: [{ name: "openrouter.api_key", updatedAt: "new" }],
+        });
+        expect(await compileWorkerChild(saved, config, {})).toEqual(initial);
+        config.connections = fakeConnections();
+        await expect(
+          compileWorkerChild(saved, config, { model: routed.modelId }),
+        ).rejects.toMatchObject(mismatch);
+        const fresh = await compileWorkerChild(saved, config, { harness: "claude" });
+        expect(fresh.route).toEqual({
+          ...messages,
+          configurationRevision: "openrouter:v1:openrouter.ai",
+        });
+        expect(JSON.parse(fresh.input.integrationPolicyJson!)).toMatchObject({
+          secrets: [{ ...broker, allow_hosts: ["openrouter.ai"] }],
+          network: { allow_hosts: ["worker.example.test", "openrouter.ai"] },
+        });
+        const other = await worker(messages);
+        await expect(compileWorkerChild(other, config, { effort: "high" })).rejects.toMatchObject(
+          mismatch,
+        );
+      });
+
+      test("an incompatible harness or effort cannot fall back to a default", async () => {
+        const saved = await worker(routed);
+        const config = childDeps({ supportedParameters: ["tools"] });
+        await expect(
+          compileWorkerChild(saved, config, { harness: "claude", effort: "high" }),
+        ).rejects.toMatchObject({ code: Code.InvalidArgument });
+        config.harnessCatalog = fakeHarnessCatalog();
+        await expect(
+          compileWorkerChild(saved, config, { harness: "claude" }),
+        ).rejects.toMatchObject({ code: Code.FailedPrecondition });
+        const removed = await worker(native, { effort: "low" });
+        await expect(compileWorkerChild(removed, config, {})).rejects.toMatchObject(mismatch);
+        expect(config.resolveUserToken).not.toHaveBeenCalled();
+      });
+
+      test("a different native harness requires an explicit model even for a shared alias", async () => {
+        const saved = await worker();
+        const config = childDeps();
+        const [, codex] = await catalogDescriptors(config);
+        codex!.models.push({ id: "opus", default: true, env: {} });
+        await expect(compileWorkerChild(saved, config, { harness: "codex" })).rejects.toMatchObject(
+          mismatch,
+        );
+        expectNoLogin(config);
+
+        const child = await compileWorkerChild(saved, config, { harness: "codex", model: "opus" });
+        expect(child.route).toEqual({ ...native, harness: "codex" });
+        expect(child.input.oauthCredential).toEqual({ subject, provider: "openai-codex" });
+        expect(JSON.parse(child.input.integrationPolicyJson!).network.allow_hosts).toEqual([
+          "worker.example.test",
+          "api.openai.com",
+        ]);
+        expect(config.resolveUserToken).not.toHaveBeenCalled();
+      });
+
+      test("a null native model stays null even on a harness change", async () => {
+        const saved = await worker({ ...native, harness: "codex", modelId: null });
+        const config = childDeps();
+        const child = await compileWorkerChild(saved, config, {});
+        expect(child.input).not.toHaveProperty("model");
+        expect(child.input.oauthCredential).toEqual({ subject, provider: "openai-codex" });
+        expect(child.input.oauthCredential!.subject).not.toBe(config.oauthSubject);
+        await expect(
+          compileWorkerChild(saved, config, { harness: "claude" }),
+        ).rejects.toMatchObject(mismatch);
+        const changed = await worker({ ...native, modelId: null });
+        await expect(compileWorkerChild(changed, config, {})).rejects.toMatchObject(mismatch);
+        expect(config.resolveUserToken).not.toHaveBeenCalled();
+      });
+
+      test("a different subject or a mixed launch fails before credential lookup", async () => {
+        const saved = await worker();
+        const config = childDeps();
+        const list = spyOn(config.orgSecret, "listSecrets");
+        const unavailable = "Saved worker integrations are unavailable";
+        for (const [launch, oauthSubject] of [
+          [saved, undefined],
+          [saved, { ...subject, id: "other" }],
+          [saved, { ...subject, kind: OauthSubjectKind.USER_CONNECTOR }],
+          [await worker(humanRouted), undefined],
+        ] as const) {
+          await expect(compileWorkerChild(launch, { ...config, oauthSubject }, {})).rejects.toThrow(unavailable);
+        }
+        const snapshot = buildLaunchPolicy(current, { imageUri: "image:legacy", mode: "agent" });
+        for (const extra of [{ snapshot }, { modelRouter: "openrouter" }, { prompt: "start" }]) {
+          await expect(
+            compileWorkerChild(saved, config, { model: "opus", ...extra }),
+          ).rejects.toMatchObject(mismatch);
+        }
+        config.connections.getMany = async () => [];
+        await expect(compileWorkerChild(saved, config, {})).rejects.toThrow(unavailable);
+        expect(list).not.toHaveBeenCalled();
+        expectNoLogin(config);
+      });
+
+      test("legacy snapshots keep the complete broker grant or the explicit empty string", async () => {
+        const config = sources();
+        const snapshot = buildLaunchPolicy(current, { imageUri: "image:legacy", mode: "agent" });
+        const grant = JSON.stringify({
+          network: { default: "deny", allow_hosts: broker.allow_hosts, allow_host_patterns: [] },
+          secrets: [broker], injects: [], observes: [],
+        });
+        for (const policy of ["", grant]) {
+          snapshot.integrationPolicyJson = policy;
+          const child = await compileSessionCreateInput(current, config, { programmatic: true, snapshot });
+          expect(child.integrationPolicyJson).toBe(policy);
+        }
+      });
+    });
+
+    test("native selection uses the named model, default, first model or no model", async () => {
+      const models = [{ id: "sonnet", default: false }, { id: "opus", default: true }];
+      const request = { harness: "claude", protocols: [], human: true, nativeModels: models };
+      const first = { binding: { ...native, modelId: "sonnet" }, route: null };
+      expect(await resolveSessionRoute(request, deps())).toStrictEqual({ binding: native, route: null });
+      expect(await resolveSessionRoute({ ...request, modelId: "sonnet" }, deps())).toStrictEqual(first);
+      expect(await resolveSessionRoute({ ...request, nativeModels: models.slice(0, 1) }, deps()))
+        .toStrictEqual(first);
+      expect(await resolveSessionRoute({ ...request, harness: "codex", nativeModels: [] }, deps()))
+        .toStrictEqual({ binding: { ...native, harness: "codex", modelId: null }, route: null });
+    });
+
+    test("the binding identifies the authorized host and protocol for each harness", async () => {
+      const request = {
+        routerId: "openrouter", modelId: "a/Mixed:2", nativeModels: [], human: false,
+      };
+      const codex = await resolveSessionRoute({
+        ...request, harness: "codex", protocols: ["openai_responses"],
+      }, sources());
+      expect(codex.binding).toStrictEqual(routed);
+      const claude = await resolveSessionRoute({
+        ...request, harness: "claude", protocols: ["openai_responses", "anthropic_messages"], human: true,
+      }, sources());
+      expect(claude.binding).toStrictEqual({
+        ...routed, harness: "claude", protocol: "anthropic_messages", apiOperation: "messages",
+        policyRevision: "session:v1:human",
+      });
+    });
+
+    test("a rotated key keeps the route and each launch checks the current settings once", async () => {
+      const config = sources({ userEnabled: false });
+      const host = spyOn(config.connections, "getDefault");
+      const model = spyOn(config.modelRouters, "getModel");
+      const list = spyOn(config.orgSecret, "listSecrets");
+      const token = spyOn(config, "resolveUserToken");
+      const options = { programmatic: true };
+      const fresh = await compileSessionCreateInput(current, config, options);
+      const rotated = { name: "openrouter.api_key", updatedAt: "2026-02-01T00:00:00Z" };
+      list.mockResolvedValue({ secrets: [rotated] });
+      const rechecked = await compileSessionCreateInput(current, config, { ...options, expectedRoute: routed });
+      expect(rechecked).toStrictEqual(fresh);
+      expect(rechecked).not.toHaveProperty("expectedRoute");
+      expect(rechecked).not.toHaveProperty("binding");
+      expect(host.mock.calls).toEqual([["openrouter"], ["openrouter"]]);
+      expect(model.mock.calls).toEqual([["openrouter", "a/Mixed:2"], ["openrouter", "a/Mixed:2"]]);
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(token).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      { configurationRevision: "openrouter:v1:openrouter.ai" },
+      { protocol: "anthropic_messages" },
+      { apiOperation: "messages" },
+      { adapterVersion: "2" },
+      { policyRevision: "session:v2:programmatic" },
+      { policyRevision: "session:v1:human" },
+      { harness: "claude" },
+      { routerId: "other" },
+      { modelId: "a/mixed:2" },
+    ] as const)("rejects a changed route before launch (%#)", async (change) => {
+      await expect(compileSessionCreateInput(current, sources(), {
+        programmatic: true, expectedRoute: { ...routed, ...change },
+      })).rejects.toMatchObject(mismatch);
+    });
+
+    test("an added protocol cannot redirect a saved selection", async () => {
+      const config = sources();
+      const [, descriptor] = await catalogDescriptors(config);
+      descriptor.routerProtocols = ["openai_responses", "anthropic_messages"];
+      const options = { expectedRoute: routed, programmatic: true };
+      await expect(compileSessionCreateInput(current, config, options)).rejects.toMatchObject(mismatch);
+      descriptor.routerProtocols = [];
+      await expect(compileSessionCreateInput(current, config, options)).rejects.toMatchObject({
+        code: Code.FailedPrecondition, rawMessage: expect.stringContaining("no protocol adapter"),
+      });
+    });
+
+    test("a binding requires valid catalog identifiers", async () => {
+      const request = { harness: "codex", protocols: ["openai_responses"], human: true };
+      await expect(resolveSessionRoute({
+        ...request, nativeModels: [{ id: " padded", default: true }],
+      }, deps())).rejects.toMatchObject({ code: Code.InvalidArgument });
+      const revision = spyOn(router.catalog, "configurationRevision");
+      try {
+        revision.mockReturnValue("padded ");
+        await expect(compileSessionCreateInput(current, sources())).rejects.toMatchObject({
+          code: Code.FailedPrecondition,
+        });
+      } finally {
+        revision.mockRestore();
+      }
+    });
+
+    test("a saved native route with no model keeps the request model and router unset", async () => {
+      const config = deps();
+      const [descriptor] = await catalogDescriptors(config);
+      descriptor.models = [];
+      const result = await compileSessionCreateInput(profile(), config, {
+        expectedRoute: { ...native, modelId: null },
+      });
+      expect(Object.hasOwn(result, "model")).toBe(false);
+      expect(result.modelRouter).toBeUndefined();
+    });
+
+    test("a native default must still match before the compiler reads a token", async () => {
+      const config = deps();
+      const token = spyOn(config, "resolveUserToken");
+      for (const modelId of [null, "sonnet"]) {
+        await expect(compileSessionCreateInput(profile(), config, {
+          expectedRoute: { ...native, modelId },
+        })).rejects.toMatchObject(mismatch);
+      }
+      await expect(compileSessionCreateInput(profile(), config, {
+        expectedRoute: native, model: "unknown",
+      })).rejects.toMatchObject({ code: Code.InvalidArgument });
+      expect(token).not.toHaveBeenCalled();
+      const result = await compileSessionCreateInput(profile(), config, { expectedRoute: native });
+      expect(result.model).toBe("opus");
+      expect(result.harnessEnv?.[USER_ENV]).toBe("tok");
+      expect(token).toHaveBeenCalledTimes(1);
+    });
+
+    test("the same model name cannot switch providers", async () => {
+      const config = sources({ modelId: "opus" });
+      const alias = profile({ model: "opus", modelRouter: "openrouter" });
+      const expectedRoute = {
+        ...routed, harness: "claude", modelId: "opus", policyRevision: "session:v1:human",
+        protocol: "anthropic_messages", apiOperation: "messages",
+      } satisfies SessionRouteBinding;
+      await expect(compileSessionCreateInput(alias, config, { expectedRoute: native }))
+        .rejects.toMatchObject(mismatch);
+      await expect(compileSessionCreateInput(profile(), config, { expectedRoute }))
+        .rejects.toMatchObject(mismatch);
+    });
+
+    test("rejects a saved route with a legacy launch policy before any lookup", async () => {
+      const config = sources();
+      const input = await compileSessionCreateInput(current, config, { programmatic: true });
+      const snapshot = buildLaunchPolicy(current, input);
+      const images = spyOn(config.images, "listEnabledImages");
+      const harnesses = spyOn(config.harnessCatalog, "listHarnesses");
+      await expect(compileSessionCreateInput(current, config, {
+        programmatic: true, expectedRoute: routed, snapshot,
+      })).rejects.toMatchObject(mismatch);
+      expect(images).not.toHaveBeenCalled();
+      expect(harnesses).not.toHaveBeenCalled();
+    });
+
+    test("a saved route cannot bypass live authorization or hide a lookup error", async () => {
+      const options = { expectedRoute: routed, programmatic: true };
+      await expect(compileSessionCreateInput(current, sources({ enabled: false }), options))
+        .rejects.toMatchObject({ code: Code.PermissionDenied });
+      await expect(compileSessionCreateInput(current, sources({ userEnabled: false }), {
+        expectedRoute: { ...routed, policyRevision: "session:v1:human" },
+      })).rejects.toMatchObject({ code: Code.PermissionDenied });
+      await expect(compileSessionCreateInput(current, sources({ available: false }), options))
+        .rejects.toMatchObject({ code: Code.FailedPrecondition, rawMessage: expect.stringContaining("unavailable") });
+      const config = sources();
+      config.orgSecret.listSecrets = async () => ({ secrets: [] });
+      await expect(compileSessionCreateInput(current, config, options))
+        .rejects.toMatchObject({ code: Code.FailedPrecondition, rawMessage: expect.stringContaining("not connected") });
+      const failure = new ConnectError("lookup failed", Code.Unavailable);
+      config.orgSecret.listSecrets = async () => { throw failure; };
+      await expect(compileSessionCreateInput(current, config, options)).rejects.toBe(failure);
+    });
+
+    test("a newly registered router needs permission before host, model or key lookup", async () => {
+      const config = sources({ routerId: "fixture" });
+      const host = spyOn(config.connections, "getDefault");
+      const model = spyOn(config.modelRouters, "getModel");
+      const list = spyOn(config.orgSecret, "listSecrets");
+      const fixture = { ...current, modelRouter: "fixture" };
+      await expect(compileSessionCreateInput(fixture, config)).rejects.toMatchObject({
+        code: Code.InvalidArgument, rawMessage: expect.stringContaining("not registered"),
+      });
+      const get = spyOn(registry, "getModelRouterDefinition");
+      try {
+        get.mockReturnValue({ ...router, id: "fixture" });
+        for (const expectedRoute of [undefined, { ...routed, routerId: "fixture" }]) {
+          await expect(compileSessionCreateInput(fixture, config, {
+            programmatic: true, expectedRoute,
+          })).rejects.toMatchObject({ code: Code.PermissionDenied });
+        }
+        expect(host).not.toHaveBeenCalled();
+        expect(model).not.toHaveBeenCalled();
+        expect(list).not.toHaveBeenCalled();
+      } finally {
+        get.mockRestore();
+      }
+    });
+  });
+});
+
 describe("createTaskWithSession", () => {
   for (const type of ["chat", "spec", "automation_draft"]) {
     test(`rejects a human ${type} launch before any session or task write`, async () => {
@@ -1710,7 +2758,7 @@ describe("createTaskWithSession", () => {
     expect(sessions.createReqs).toHaveLength(1);
   });
 
-  test("writes the per-session listener row in the task transaction", async () => {
+  test("writes the listener row for the primary session", async () => {
     const records: Record<string, unknown>[] = [];
     await createTaskWithSession(createDeps(fakeSessions(), recordingDb(records)), {
       type: "chat",
@@ -1735,10 +2783,9 @@ describe("createTaskWithSession", () => {
 
     expect(out.sessionId).toBe("sess-1");
     expect(typeof out.taskId).toBe("string");
-    expect(
-      (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv
-        ?.ENGRAM_APPEND_SYSTEM_PROMPT,
-    ).toBe(`be concise\n\n${BASE_SYSTEM_PROMPT}`);
+    expect(sessions.createReqs[0]!.harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toBe(
+      `be concise\n\n${BASE_SYSTEM_PROMPT}`,
+    );
     // records[0] = task, records[1] = primary task_session.
     expect(records[0]).toMatchObject({
       type: "slack_thread",
@@ -1781,7 +2828,7 @@ describe("createTaskWithSession", () => {
       deferInitialPrompt: true,
     });
     expect(records[0]!.title).toBe("Review the uploaded design");
-    const request = sessions.createReqs[0] as { prompt?: string; harnessMode?: string };
+    const request = sessions.createReqs[0]!;
     expect(request.prompt).toBeUndefined();
     expect(request.harnessMode).toBeUndefined();
   });
@@ -1825,7 +2872,7 @@ describe("createTaskWithSession", () => {
     expect(sessions.deletedIds).toEqual([]);
   });
 
-  test("compensates when listener registration fails inside the task transaction", async () => {
+  test("compensates when listener registration fails after boot", async () => {
     const sessions = fakeSessions();
     await expect(
       createTaskWithSession(createDeps(sessions, recordingDb([], false, 3)), {
@@ -1938,7 +2985,7 @@ describe("createTaskWithSession", () => {
       { type: "chat", ownerUserId: "u", profileId: "p1" },
     );
 
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(env).toMatchObject({
       WEB_INGRESS_HOST: "web-tidy-swift-otters.preview.example.com",
       WEB_INGRESS_URL: "https://web-tidy-swift-otters.preview.example.com",
@@ -1970,7 +3017,7 @@ describe("createTaskWithSession", () => {
       { type: "chat", ownerUserId: "u", profileId: "p1" },
     );
 
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(env?.CORS_ALLOWED_ORIGINS).toBe("https://web-tidy-swift-otters.preview.example.com");
     expect(env?.API_BASE_URL).toBe("https://api-tidy-swift-otters.preview.example.com");
     // An unknown reference is left verbatim, never blanked.
@@ -2004,7 +3051,7 @@ describe("createTaskWithSession", () => {
       { type: "chat", ownerUserId: "u", profileId: "p1" },
     );
     expect(apps.calls).toHaveLength(0);
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(Object.keys(env ?? {}).some((k) => k.endsWith("_INGRESS_URL"))).toBe(false);
   });
 
@@ -2021,9 +3068,7 @@ describe("createTaskWithSession", () => {
       }),
       { type: "chat", ownerUserId: "user-1", profileId: "p1" },
     );
-    expect(
-      (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv,
-    ).toMatchObject({
+    expect(sessions.createReqs[0]!.harnessEnv).toMatchObject({
       ENGRAM_USER_NAME: "Ada",
       ENGRAM_USER_EMAIL: "ada@example.com",
     });
@@ -2037,7 +3082,7 @@ describe("createTaskWithSession", () => {
       }),
       { type: "chat", ownerUserId: "svc-1", profileId: "p1" },
     );
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(env?.ENGRAM_USER_EMAIL).toBeUndefined();
     expect(env?.ENGRAM_USER_NAME).toBeUndefined();
   });
@@ -2053,7 +3098,7 @@ describe("createTaskWithSession", () => {
       { type: "chat", ownerUserId: "user-1", profileId: "p1" },
     );
     expect(out.sessionId).toBe("sess-1");
-    const env = (sessions.createReqs[0] as { harnessEnv?: Record<string, string> }).harnessEnv;
+    const env = sessions.createReqs[0]!.harnessEnv;
     expect(env?.ENGRAM_USER_EMAIL).toBeUndefined();
   });
 
@@ -2074,7 +3119,7 @@ describe("createSessionForExistingTask", () => {
   test("stamps a launch-policy snapshot on the pre-existing task (spawn precondition)", async () => {
     const sessions = fakeSessions();
     const records: Record<string, unknown>[] = [];
-    const updates: Record<string, unknown>[] = [];
+    const updates: TaskUpdate[] = [];
     await createSessionForExistingTask(
       createDeps(sessions, recordingDb(records, false, undefined, { updates })),
       {
@@ -2084,12 +3129,7 @@ describe("createSessionForExistingTask", () => {
         integrationPrincipalId: "automation:nightly",
       },
     );
-    // The task pre-exists (never went through createTaskWithSession), so the
-    // session compile stamps the frozen launch policy — this is what lets an
-    // automation-owned session spawn children.
-    const policy = updates[0]?.["launchPolicy"] as
-      | { version: number; profileId: string; imageUri: string }
-      | undefined;
+    const policy = updates[0]?.launchPolicy;
     expect(policy).toBeDefined();
     expect(policy).toMatchObject({ version: 1, profileId: "p1" });
   });
@@ -2150,11 +3190,7 @@ describe("createSessionForExistingTask", () => {
         integrationSnapshotHash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
       },
     ]);
-    const request = sessions.createReqs[0] as {
-      prompt?: string;
-      capabilities?: string[];
-      harnessEnv?: Record<string, string>;
-    };
+    const request = sessions.createReqs[0]!;
     expect(request.prompt).toBeUndefined();
     expect(request.capabilities).toEqual(["github:contents:read@openai/engrams"]);
     expect(request.harnessEnv?.ENGRAM_APPEND_SYSTEM_PROMPT).toBe(
@@ -2162,7 +3198,7 @@ describe("createSessionForExistingTask", () => {
     );
   });
 
-  test("registers the listener in the same transaction when requested", async () => {
+  test("registers the listener when requested", async () => {
     const records: Record<string, unknown>[] = [];
 
     await createSessionForExistingTask(createDeps(fakeSessions(), recordingDb(records)), {
@@ -2190,8 +3226,9 @@ describe("createSessionForExistingTask", () => {
   test("threads policy clamps into the existing-task session compiler", async () => {
     const sessions = fakeSessions();
     const records: Record<string, unknown>[] = [];
+    const updates: TaskUpdate[] = [];
     await createSessionForExistingTask(
-      createDeps(sessions, recordingDb(records), {
+      createDeps(sessions, recordingDb(records, false, undefined, { updates }), {
         profileOver: {
           integrationGrants: [defaultGrant("github:pulls:write")],
           envVars: { PROFILE_PAT: "must-drop" },
@@ -2225,11 +3262,7 @@ describe("createSessionForExistingTask", () => {
       },
     );
 
-    const request = sessions.createReqs[0] as {
-      capabilities?: string[];
-      harnessEnv?: Record<string, string>;
-      integrationPolicyJson?: string;
-    };
+    const request = sessions.createReqs[0]!;
     expect(request.capabilities).toEqual([
       "engram:pr_review",
       "github:contents:read@openai/engrams",
@@ -2253,6 +3286,22 @@ describe("createSessionForExistingTask", () => {
         resourceConstraints: ["openai/engrams"],
       },
     ]);
+    const saved = updates[0]?.launchPolicy;
+    expect(saved?.envVars).toEqual({});
+    expect(saved?.integrationEnv).toEqual(request.integrationEnv);
+    expect(saved?.secrets).toEqual([]);
+    expect(saved?.network).toEqual({
+      default: "deny",
+      allowHosts: ["github.com", "codeload.github.com", "api.github.com"],
+      allowHostPatterns: [],
+    });
+    expect(saved).toMatchObject({
+      version: 1,
+      capabilities: request.capabilities,
+      integrationGrants: request.integrationGrants,
+      integrationConnections: request.integrationConnections,
+      integrationPolicyJson: request.integrationPolicyJson,
+    });
   });
 
   test("an automation's harness/model/effort override beats the profile default", async () => {
@@ -2269,10 +3318,7 @@ describe("createSessionForExistingTask", () => {
       },
     );
 
-    const request = sessions.createReqs[0] as {
-      harness?: string;
-      harnessEnv?: Record<string, string>;
-    };
+    const request = sessions.createReqs[0]!;
     expect(request.harness).toBe("claude");
     expect(request.harnessEnv?.ANTHROPIC_MODEL).toBe("claude-sonnet-4-6");
     expect(request.harnessEnv?.MAX_THINKING_TOKENS).toBe("32000");

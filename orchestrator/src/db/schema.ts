@@ -16,6 +16,7 @@
  */
 
 import { relations, sql } from "drizzle-orm";
+import type { InventoryTarget } from "./router-inventory.ts";
 import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import type {
   GapFindingKind,
@@ -154,7 +155,7 @@ export const taskSession = pgTable(
       .notNull()
       .references(() => task.id, { onDelete: "cascade" }),
     sessionId: text("session_id").notNull(), // control-plane session id
-    role: text("role"), // nullable until multi-session types exist
+    role: text("role"),
     // ADR 0053: which profile started this session. Real intra-DB FK (§2).
     // Nullable for pre-feature / out-of-band sessions. Profiles are only ever
     // soft-deleted, so the target always exists; ON DELETE is moot.
@@ -182,6 +183,8 @@ export const taskSession = pgTable(
     // `engrams_profile_snapshot` OIDC claim, so Google-side audit logs join
     // back to THIS row. Null means a pre-hash row.
     integrationSnapshotHash: text("integration_snapshot_hash"),
+    sessionRoute: jsonb("session_route"),
+    workerLaunch: jsonb("worker_launch"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -226,6 +229,25 @@ export const pendingToolCall = pgTable(
 // ---------------------------------------------------------------------------
 // Recursive session coordination (ADR 0113)
 // ---------------------------------------------------------------------------
+
+/** Closing admission keeps the reader requirement for saved workers. */
+export const sessionRouteRollout = pgTable(
+  "session_route_rollout",
+  {
+    singleton: boolean("singleton").primaryKey(),
+    active: boolean("active").notNull(),
+    admissionOpen: boolean("admission_open").notNull(),
+    minimumReader: integer("minimum_reader").notNull(),
+  },
+  (t) => [
+    check("session_route_rollout_singleton", sql`${t.singleton}`),
+    check("session_route_rollout_admission", sql`${t.active} OR NOT ${t.admissionOpen}`),
+    check(
+      "session_route_rollout_reader",
+      sql`(${t.active} AND ${t.minimumReader} >= 1) OR (NOT ${t.active} AND ${t.minimumReader} = 0)`,
+    ),
+  ],
+);
 
 export const coordinationOperation = pgTable(
   "coordination_operation",
@@ -1032,9 +1054,6 @@ export const reviewEvent = pgTable(
   (t) => [index("review_event_review_idx").on(t.reviewId, t.createdAt)],
 );
 
-/** Per-repository PR-review enrollment. The text fields are constrained by
- * ReviewService to triggerMode: auto|manual and autofix: auto|manual|off. */
-
 // ---------------------------------------------------------------------------
 // Stream-fed session listeners (ingest v2)
 // ---------------------------------------------------------------------------
@@ -1068,6 +1087,40 @@ export const consumerCursor = pgTable(
   (t) => [primaryKey({ columns: [t.sessionId, t.consumer] })],
 );
 
+/** Open admission permits a saved skip when title generation is disabled. */
+export const titleRouteRollout = pgTable(
+  "title_route_rollout",
+  {
+    singleton: boolean("singleton").primaryKey(),
+    active: boolean("active").notNull(),
+    admissionOpen: boolean("admission_open").notNull(),
+    minimumReader: integer("minimum_reader").notNull(),
+    enabled: boolean("enabled").notNull(),
+  },
+  (t) => [
+    check("title_route_rollout_singleton", sql`${t.singleton}`),
+    check(
+      "title_route_rollout_state",
+      sql`(${t.active} AND ${t.minimumReader} >= 1) OR
+          (NOT ${t.active} AND NOT ${t.admissionOpen} AND ${t.minimumReader} = 0 AND ${t.enabled})`,
+    ),
+  ],
+);
+
+/** Title choices follow source events independently of cursor progress. */
+export const titleEventRoute = pgTable(
+  "title_event_route",
+  {
+    sessionId: text("session_id").notNull(),
+    eventIdx: bigint("event_idx", { mode: "bigint" }).notNull(),
+    choice: jsonb("choice").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.sessionId, t.eventIdx] }),
+    check("title_event_route_index", sql`${t.eventIdx} >= 0`),
+    check("title_event_route_choice", sql`jsonb_typeof(${t.choice}) = 'object'`),
+  ],
+);
 
 // ---------------------------------------------------------------------------
 // DBOS orphan sweep (ADR 0104)
@@ -1085,7 +1138,6 @@ export const dbosVersionHeartbeats = pgTable(
   (t) => [primaryKey({ columns: [t.applicationVersion, t.podName] })],
 );
 
-/** Durable per-workflow sweep history and operator-control flags. */
 // ---------------------------------------------------------------------------
 // Org settings: one row per setting key, the value a JSON document the
 // owning module validates (db/org-settings.ts). Policies an admin chooses
@@ -1099,6 +1151,7 @@ export const orgSetting = pgTable("org_setting", {
   updatedByUserId: text("updated_by_user_id"),
 });
 
+/** Durable per-workflow sweep history and operator-control flags. */
 export const dbosSweepLedger = pgTable("dbos_sweep_ledger", {
   workflowUuid: text("workflow_uuid").primaryKey(),
   workflowName: text("workflow_name").notNull(),
@@ -1345,6 +1398,88 @@ export const routerSyncState = pgTable("router_sync_state", {
   lastError: text("last_error"),
 });
 
+export const routerInventory = pgTable(
+  "router_inventory",
+  {
+    routerId: text("router_id").notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+    operation: text("operation").notNull(),
+    targets: jsonb("targets").$type<InventoryTarget[]>(),
+    lastSuccessfulSyncAt: timestamp("last_successful_sync_at", { withTimezone: true }),
+    lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }).notNull(),
+    lastError: text("last_error"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.routerId, t.configurationRevision, t.operation] }),
+    check("router_inventory_router", sql`${t.routerId} ~ '[^[:space:]]'`),
+    check("router_inventory_revision", sql`${t.configurationRevision} ~ '[^[:space:]]'`),
+    check("router_inventory_operation", sql`${t.operation} ~ '[^[:space:]]'`),
+    check("router_inventory_array", sql`jsonb_typeof(${t.targets}) = 'array'`),
+    check("router_inventory_success", sql`(${t.targets} IS NULL) = (${t.lastSuccessfulSyncAt} IS NULL)`),
+  ],
+);
+
+const backgroundGrantPurposes = ["title", "decision", "slack_routing"] as const;
+const backgroundGrantStates = ["granted", "revoked"] as const;
+// Match String.trim() independently of the database locale.
+const identifierPadding = sql`U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'`;
+
+export const backgroundModelGrant = pgTable(
+  "background_model_grant",
+  {
+    purpose: text("purpose", { enum: backgroundGrantPurposes }).notNull(),
+    routerId: text("router_id").notNull(),
+    modelId: text("model_id").notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+    state: text("state", { enum: backgroundGrantStates }).notNull(),
+    revision: integer("revision").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.purpose, t.routerId, t.modelId, t.configurationRevision] }),
+    check("background_model_grant_purpose", sql`${t.purpose} IN ${backgroundGrantPurposes}`),
+    check("background_model_grant_state", sql`${t.state} IN ${backgroundGrantStates}`),
+    check("background_model_grant_revision", sql`${t.revision} > 0`),
+    check(
+      "background_model_grant_router",
+      sql`${t.routerId} <> '' AND ${t.routerId} = btrim(${t.routerId}, ${identifierPadding})`,
+    ),
+    check(
+      "background_model_grant_model",
+      sql`${t.modelId} <> '' AND ${t.modelId} = btrim(${t.modelId}, ${identifierPadding})`,
+    ),
+    check(
+      "background_model_grant_configuration",
+      sql`${t.configurationRevision} <> '' AND ${t.configurationRevision} = btrim(${t.configurationRevision}, ${identifierPadding})`,
+    ),
+  ],
+);
+
+export const legacyTitleBinding = pgTable(
+  "legacy_title_binding",
+  {
+    singleton: boolean("singleton").primaryKey(),
+    purpose: text("purpose").notNull(),
+    routerId: text("router_id").notNull(),
+    modelId: text("model_id").notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+  },
+  (t) => [
+    check("legacy_title_binding_singleton", sql`${t.singleton}`),
+    check("legacy_title_binding_purpose", sql`${t.purpose} = 'title'`),
+    check("legacy_title_binding_router", sql`${t.routerId} = 'openrouter'`),
+    check("legacy_title_binding_model", sql`${t.modelId} = 'deepseek/deepseek-v4-flash'`),
+    foreignKey({
+      columns: [t.purpose, t.routerId, t.modelId, t.configurationRevision],
+      foreignColumns: [
+        backgroundModelGrant.purpose,
+        backgroundModelGrant.routerId,
+        backgroundModelGrant.modelId,
+        backgroundModelGrant.configurationRevision,
+      ],
+    }).onDelete("restrict"),
+  ],
+);
+
 /** Custom webhook registrations verify with the generic scheme only. The
  * provider schemes (github_hmac_sha256, slack_v0) retired with ADR 0119 D5:
  * provider events arrive on the integration ingress routes, verified by the
@@ -1468,6 +1603,75 @@ export const automationVersion = pgTable(
   (t) => [primaryKey({ columns: [t.automationId, t.version] })],
 );
 
+export const legacyDecisionCapture = pgTable(
+  "legacy_decision_capture",
+  {
+    singleton: boolean("singleton").primaryKey(),
+    closed: boolean("closed").notNull(),
+    configurationRevision: text("configuration_revision"),
+  },
+  (t) => [
+    check("legacy_decision_capture_singleton", sql`${t.singleton}`),
+    check(
+      "legacy_decision_capture_closed",
+      sql`NOT ${t.closed} OR ${t.configurationRevision} IS NOT NULL`,
+    ),
+    check(
+      "legacy_decision_capture_configuration",
+      sql`${t.configurationRevision} <> '' AND ${t.configurationRevision} = btrim(${t.configurationRevision}, ${identifierPadding})`,
+    ),
+  ],
+);
+
+export const legacyDecisionGrant = pgTable(
+  "legacy_decision_grant",
+  {
+    automationId: text("automation_id").notNull(),
+    version: integer("version").notNull(),
+    definitionHash: text("definition_hash").notNull(),
+    blockId: text("block_id").notNull(),
+    purpose: text("purpose", { enum: ["decision", "slack_routing"] }).notNull(),
+    routerId: text("router_id", { enum: ["openrouter"] }).notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+    selectionKind: text("selection_kind", {
+      enum: ["omitted", "literal", "template", "reference"],
+    }).notNull(),
+    modelId: text("model_id"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.automationId, t.version, t.definitionHash, t.blockId] }),
+    foreignKey({
+      columns: [t.automationId, t.version],
+      foreignColumns: [automationVersion.automationId, automationVersion.version],
+    }).onDelete("cascade"),
+    check("legacy_decision_grant_version", sql`${t.version} > 0`),
+    check("legacy_decision_grant_hash", sql`${t.definitionHash} ~ '^sha256:[0-9a-f]{64}$'`),
+    check("legacy_decision_grant_purpose", sql`${t.purpose} IN ('decision', 'slack_routing')`),
+    check("legacy_decision_grant_router", sql`${t.routerId} = 'openrouter'`),
+    check(
+      "legacy_decision_grant_selection",
+      sql`(${t.selectionKind} IN ('omitted', 'literal') AND ${t.modelId} IS NOT NULL) OR
+          (${t.selectionKind} IN ('template', 'reference') AND ${t.modelId} IS NULL)`,
+    ),
+    check(
+      "legacy_decision_grant_automation",
+      sql`${t.automationId} <> '' AND ${t.automationId} = btrim(${t.automationId}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_block",
+      sql`${t.blockId} <> '' AND ${t.blockId} = btrim(${t.blockId}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_configuration",
+      sql`${t.configurationRevision} <> '' AND ${t.configurationRevision} = btrim(${t.configurationRevision}, ${identifierPadding})`,
+    ),
+    check(
+      "legacy_decision_grant_model",
+      sql`${t.modelId} <> '' AND ${t.modelId} = btrim(${t.modelId}, ${identifierPadding})`,
+    ),
+  ],
+);
+
 export const automationRun = pgTable(
   "automation_run",
   {
@@ -1533,6 +1737,22 @@ export const automationRun = pgTable(
     index("automation_run_automation_created_idx").on(t.automationId, t.createdAt),
     index("automation_run_lease_idx").on(t.leaseExpiresAt),
     index("automation_run_concurrency_idx").on(t.automationId, t.concurrencyKey, t.status),
+  ],
+);
+
+/** All attempts at a frame in one run share its decision route. */
+export const decisionStepRoute = pgTable(
+  "decision_step_route",
+  {
+    runId: text("run_id")
+      .notNull()
+      .references(() => automationRun.id, { onDelete: "cascade" }),
+    framePath: text("frame_path").notNull(),
+    choice: jsonb("choice").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.runId, t.framePath] }),
+    check("decision_step_route_choice", sql`jsonb_typeof(${t.choice}) = 'object'`),
   ],
 );
 

@@ -259,6 +259,7 @@ function CreateSessionInspector(props: BlockInspectorProps) {
         <SessionHarnessControls
           harnesses={harnesses.data}
           profileHarness={profile?.harness || undefined}
+          profileModelRouter={profile?.modelRouter || undefined}
           profileModel={profile?.model || undefined}
           value={override}
           onChange={setOverride}
