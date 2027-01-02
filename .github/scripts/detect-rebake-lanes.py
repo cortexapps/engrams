@@ -251,7 +251,7 @@ E2E_PATHS = [
 ]
 
 
-# ── PR test-lane gating (ci.yml + ci-macos-vz.yml) ─────────────────────
+# ── PR test-lane gating (ci.yml) ───────────────────────────────────────
 # These gate the CI *test* lanes (not the bake lanes above) so a change only
 # runs the lanes it can affect. Protos live in the engram-protocol crate, so a
 # proto change is already in every Rust binary's closure (→ cc, host_binaries,
@@ -273,18 +273,20 @@ WEB_PATHS = ["web/", "orchestrator/packages/spec-document/"]
 # from the public app protos, so those gate the lane too. site-deploy.yml
 # publishes it on push to main.
 SITE_PATHS = ["site/", "crates/engram-protocol/proto/engram/app/"]
-# The Google credential denylist (ADR 0109) is one checked-in table shared by
-# the Rust egress proxy and the orchestrator's endpoint validator. It lives with
-# the proxy, so a cargo-closure change already runs the Rust lanes — this entry
-# makes the same edit run the orchestrator lane, which imports it.
-# The Dockerfile and `.bun-version` ARE the orchestrator's runtime: the Bun
-# version it ships on. They were absent here, so a change to either skipped
-# this lane entirely — which is half of how prod came to run a Bun the tests
-# never saw (the other half was the Dockerfile floating on `oven/bun:1`).
-ORCH_PATHS = ["orchestrator/",
-              "docker/orchestrator.Dockerfile",
-              ".bun-version",
-              "crates/engram-egress-proxy/policy/google-credential-denylist.json"]
+# The orchestrator imports the same credential denylist as the egress proxy.
+ORCH_RUNTIME_PATHS = [
+    "orchestrator/",
+    "docker/orchestrator.Dockerfile",
+    ".bun-version",
+    "crates/engram-egress-proxy/policy/google-credential-denylist.json",
+]
+# The mixed-version test runs both settings panels without the e2e stack.
+ORCH_PATHS = ORCH_RUNTIME_PATHS + [
+    "web/src/components/settings/ModelRoutersPanel.tsx",
+    "web/src/components/settings/ModelRoutersPanel.rollout.test.tsx",
+    "web/src/hooks/useModelRouters.ts",
+    "web/src/hooks/useOrgSecrets.ts",
+]
 # A lockfile/manifest/toolchain bump recompiles the whole workspace.
 RUST_COMMON = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml"]
 
@@ -503,7 +505,7 @@ def main():
         or any_path(changed, E2E_PATHS)
         or any_path(changed, HARNESS_PATHS)
     )
-    e2e_orchestrator = e2e_core or any_path(changed, ORCH_PATHS)
+    e2e_orchestrator = e2e_core or any_path(changed, ORCH_RUNTIME_PATHS)
     e2e = e2e_core or e2e_orchestrator
 
     # Keep #403 quarantined in the core suite. A 2026-07-17 un-quarantine run
@@ -570,8 +572,6 @@ def main():
     # tripping FC on a bundle-payload edit was a needless ~KVM lane. The
     # e2e-STACK lane still gates on `e2e`, so bundle staging is validated there.
     test_fc = ci_self or bool(cc & e2e_closure) or fc_fork or any_path(changed, FC_POOL_PATHS)
-    # web / orchestrator: their own sources or the protos they codegen from.
-    # (The `engrams` CLI is a workspace crate: test_rust covers it.)
     test_web = ci_self or proto or any_path(changed, WEB_PATHS)
     test_orchestrator = ci_self or proto or any_path(changed, ORCH_PATHS)
     # buf only lints/breaking-checks/codegen-drifts the protos.
@@ -691,7 +691,7 @@ def main():
             f.write(f"e2e={b(e2e)}\n")
             f.write(f"e2e_matrix={json.dumps({'include': e2e_matrix})}\n")
             f.write(f"e2e_full_matrix={json.dumps({'include': e2e_full_matrix})}\n")
-            # PR test lanes (ci.yml + ci-macos-vz.yml gate on these).
+            # PR test lanes in ci.yml.
             f.write(f"test_rust={b(test_rust)}\n")
             f.write(f"test_cross={b(test_cross)}\n")
             f.write(f"test_fc={b(test_fc)}\n")

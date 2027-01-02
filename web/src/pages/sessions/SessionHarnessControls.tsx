@@ -22,9 +22,7 @@ import {
 import { cn } from "@/lib/utils";
 import type { HarnessOption, HarnessSummary } from "../../gen/engram/app/v1/harness_pb";
 
-/** The per-session harness/router/model/effort override (ADR 0063 B2, ADR 0117). `null` on a
- *  field = inherit the profile's default (and, failing that, the descriptor
- *  default — resolved server-side). The composer sends only the non-null ones. */
+/** The composer sends only non-null overrides. A profile model applies only on its route. */
 export interface HarnessOverride {
   harness: string | null;
   model: string | null;
@@ -71,7 +69,7 @@ export function SearchableOptionMenu({
   selected: string | null;
   onSelect: (id: string | null) => void;
   disabled?: boolean;
-  inheritLabel?: string;
+  inheritLabel?: string | null;
   testId?: string;
   label?: string;
 }) {
@@ -97,10 +95,12 @@ export function SearchableOptionMenu({
           <CommandList>
             <CommandEmpty>No models found.</CommandEmpty>
             <CommandGroup>
-              <CommandItem value={inheritLabel} onSelect={() => onSelect(null)}>
-                {inheritLabel}
-                {selected == null && <CheckIcon className="ml-auto size-3.5" />}
-              </CommandItem>
+              {inheritLabel != null && (
+                <CommandItem value={inheritLabel} onSelect={() => onSelect(null)}>
+                  {inheritLabel}
+                  {selected == null && <CheckIcon className="ml-auto size-3.5" />}
+                </CommandItem>
+              )}
               {options.map((option) => (
                 <CommandItem
                   key={option.id}
@@ -188,28 +188,12 @@ function OptionMenu({
 const optionLabel = (options: HarnessOption[], id: string | null): string | undefined =>
   options.find((o) => o.id === id)?.label || (id ?? undefined);
 
-/** The descriptor's own default — the LAST resort for a chip label. A profile
- *  that pins a model outranks it, so check `profileModel` first or the chip
- *  advertises a model the launch will not use. */
 const defaultLabel = (options: HarnessOption[]): string | undefined => {
-  const fallback = options.find((o) => o.default);
+  const fallback = options.find((o) => o.default) ?? options[0];
   return fallback ? fallback.label || fallback.id : undefined;
 };
 
-/**
- * Compact harness / model / effort pickers for the launch composer. A profile
- * carries defaults; here a session overrides them (e.g. Claude Code for planning,
- * a smaller model for execution — ADR 0063 §B2). The model + effort options are
- * enums on the *effective* harness's descriptor, so changing the harness clears a
- * now-stale model/effort. The harness picker only appears when more than one
- * harness is registered (nothing to choose otherwise).
- *
- * These are CAPABILITY selectors, so they read as quiet text ("Codex · Opus ·
- * High") rather than four filled pills — the shape Codex and the Claude desktop
- * app converged on. Each trigger shows the value the launch will actually use,
- * not the word "Default", so the row states the truth at a glance. Mode is not
- * here: it is a behavior switch and keeps its own lit chip (`ModeChip`).
- */
+/** The launch controls show the effective selection for the session. */
 export function SessionHarnessControls({
   harnesses,
   profileHarness,
@@ -239,8 +223,8 @@ export function SessionHarnessControls({
       router.credentialConfigured &&
       descriptor?.routerProtocols?.some((protocol) => router.protocols.includes(protocol)),
   );
-  const effectiveRouter =
-    value.modelRouter === null ? profileModelRouter : value.modelRouter || undefined;
+  const effectiveRouter = (value.modelRouter ?? profileModelRouter) || undefined;
+  const sameRoute = effectiveRouter === (profileModelRouter || undefined);
   const effectiveRouterDefinition = routers.find((router) => router.id === effectiveRouter);
   const routerModelsQuery = useRouterModels(
     effectiveRouter ?? "",
@@ -252,9 +236,13 @@ export function SessionHarnessControls({
   const showHarness = (harnesses?.length ?? 0) > 1;
   const models = effectiveRouter ? [] : (descriptor?.models ?? []);
   const effort = descriptor?.effort ?? [];
-  const effectiveRoutedModelId =
-    value.model ?? profileModel ?? effectiveRouterDefinition?.defaultModel;
-  const selectedRoutedModel = routerModels.find((model) => model.id === effectiveRoutedModelId);
+  const requiresModel = !!effectiveRouter && !sameRoute && profileModel != null;
+  const routeDefaultLabel = effectiveRouter ? "Router default" : "Harness default";
+  const modelId =
+    value.model ??
+    (sameRoute ? profileModel : undefined) ??
+    (requiresModel ? undefined : effectiveRouterDefinition?.defaultModel);
+  const selectedRoutedModel = routerModels.find((model) => model.id === modelId);
   const showEffort = !effectiveRouter || selectedRoutedModel?.supportsReasoning !== false;
   if (!showHarness && models.length === 0 && routerModels.length === 0 && effort.length === 0)
     return null;
@@ -276,13 +264,13 @@ export function SessionHarnessControls({
           }))}
           selected={value.harness}
           disabled={disabled}
-          // Harness changed → model/effort enums belong to it; clear the old ones.
           onSelect={(id) => {
             const next = harnesses?.find((h) => h.name === (id ?? profileHarness))?.descriptor;
-            const router = routers.find((item) => item.id === effectiveRouter);
             const compatible = Boolean(
-              router &&
-              next?.routerProtocols?.some((protocol) => router.protocols.includes(protocol)),
+              effectiveRouterDefinition &&
+              next?.routerProtocols?.some((protocol) =>
+                effectiveRouterDefinition.protocols.includes(protocol),
+              ),
             );
             onChange({
               harness: id,
@@ -297,11 +285,7 @@ export function SessionHarnessControls({
       <OptionMenu
         heading="Route"
         testId="session-router-select"
-        current={
-          effectiveRouter
-            ? (routers.find((router) => router.id === effectiveRouter)?.label ?? effectiveRouter)
-            : "Direct"
-        }
+        current={effectiveRouter ? (effectiveRouterDefinition?.label ?? effectiveRouter) : "Direct"}
         inheritLabel="Profile route"
         options={[
           { id: "", label: "Direct" },
@@ -315,14 +299,10 @@ export function SessionHarnessControls({
         <SearchableOptionMenu
           current={
             effectiveRouter
-              ? (routerModels.find((m) => m.id === effectiveRoutedModelId)?.name ??
-                effectiveRoutedModelId ??
-                "Model")
-              : (optionLabel(models, value.model) ??
-                optionLabel(models, profileModel ?? null) ??
-                defaultLabel(models) ??
-                "Model")
+              ? (selectedRoutedModel?.name ?? modelId ?? "Select a model")
+              : (optionLabel(models, modelId ?? null) ?? defaultLabel(models) ?? "Model")
           }
+          inheritLabel={requiresModel ? null : sameRoute ? "Profile default" : routeDefaultLabel}
           options={
             effectiveRouter
               ? routerModels.map((model) => ({ id: model.id, label: model.name, detail: model.id }))

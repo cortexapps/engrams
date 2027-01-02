@@ -16,6 +16,7 @@
  */
 
 import { relations, sql } from "drizzle-orm";
+import type { InventoryTarget } from "./router-inventory.ts";
 import type { FederatedSpec } from "../integrations/federated-exchange.ts";
 import type {
   GapFindingKind,
@@ -1344,6 +1345,27 @@ export const routerSyncState = pgTable("router_sync_state", {
   lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
   lastError: text("last_error"),
 });
+
+export const routerInventory = pgTable(
+  "router_inventory",
+  {
+    routerId: text("router_id").notNull(),
+    configurationRevision: text("configuration_revision").notNull(),
+    operation: text("operation").notNull(),
+    targets: jsonb("targets").$type<InventoryTarget[]>(),
+    lastSuccessfulSyncAt: timestamp("last_successful_sync_at", { withTimezone: true }),
+    lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }).notNull(),
+    lastError: text("last_error"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.routerId, t.configurationRevision, t.operation] }),
+    check("router_inventory_router", sql`${t.routerId} ~ '[^[:space:]]'`),
+    check("router_inventory_revision", sql`${t.configurationRevision} ~ '[^[:space:]]'`),
+    check("router_inventory_operation", sql`${t.operation} ~ '[^[:space:]]'`),
+    check("router_inventory_array", sql`jsonb_typeof(${t.targets}) = 'array'`),
+    check("router_inventory_success", sql`(${t.targets} IS NULL) = (${t.lastSuccessfulSyncAt} IS NULL)`),
+  ],
+);
 
 /** Custom webhook registrations verify with the generic scheme only. The
  * provider schemes (github_hmac_sha256, slack_v0) retired with ADR 0119 D5:

@@ -40,6 +40,34 @@ test("the default and regional settings control connector injection and catalog 
   }
 });
 
+test("a pinned request cannot change the configured host", async () => {
+  const settings: Record<string, string> = {};
+  const hosts: (string | undefined)[] = [];
+  const deps: RunOpDeps = {
+    connectors: { list: async () => [] },
+    settingsFor: async () => settings,
+    integrationOp: {
+      runIntegrationOp: async (req) => {
+        hosts.push(req.host);
+        expect(req).not.toHaveProperty("expectedHost");
+        return create(RunIntegrationOpResponseSchema);
+      },
+      resolveIntegrationCredential: async () => { throw new Error("unused"); },
+    },
+  };
+  const request = { method: "GET", path: "/api/v1/models/user" };
+  for (const host of ["openrouter.ai", "us.openrouter.ai", "eu.openrouter.ai"]) {
+    if (host !== "openrouter.ai") settings.api_host = host;
+    await runIntegrationOp("openrouter", { ...request, expectedHost: host }, deps);
+    expect(hosts.splice(0)).toEqual([host]);
+  }
+  const staleRequest = { ...request, expectedHost: "us.openrouter.ai" };
+  await expect(runIntegrationOp("openrouter", staleRequest, deps)).rejects.toThrow("host changed");
+  expect(hosts).toHaveLength(0);
+  await runIntegrationOp("openrouter", request, deps);
+  expect(hosts).toEqual(["eu.openrouter.ai"]);
+});
+
 test("SDK and Decisions requests follow a region change while the credential is cached", async () => {
   let host: string | undefined;
   const urls: string[] = [];

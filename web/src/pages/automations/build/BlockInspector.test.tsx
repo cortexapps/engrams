@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { create } from "@bufbuild/protobuf";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen } from "@testing-library/react";
 
+import { ModelRouterSchema, type ModelRouter } from "@/gen/engram/app/v1/model_router_pb";
 import { renderWithProviders } from "@/test-utils";
 import type { BlockDef } from "@/lib/automation-blocks";
 
@@ -14,8 +16,12 @@ vi.mock("@/hooks/useProfiles", () => ({
 vi.mock("@/hooks/useHarnessCatalog", () => ({
   useHarnessCatalog: () => ({ data: [] }),
 }));
+let routers: ModelRouter[] = [];
+afterEach(() => {
+  routers = [];
+});
 vi.mock("@/hooks/useModelRouters", () => ({
-  useModelRouters: () => ({ data: { routers: [] } }),
+  useModelRouters: () => ({ data: { routers } }),
   useRouterModels: () => ({ data: { models: [] } }),
 }));
 vi.mock("@/hooks/useAutomationEditor", () => ({
@@ -194,23 +200,52 @@ describe("BlockInspector — decide", () => {
     },
   };
 
-  it("shows a variable-fed choice question and edits its instructions", async () => {
-    const { onChange } = mount(decide, false);
-    const card = await screen.findByTestId("question-profile");
-    expect(card.querySelector("input[placeholder='steps.candidates.options']")).toHaveProperty(
-      "value",
-      "steps.candidates.options",
-    );
-    fireEvent.change(card.querySelector("textarea")!, { target: { value: "Who handles it?" } });
-    const next = onChange.mock.calls.at(-1)![0] as BlockDef;
-    expect(next.config["questions"]).toEqual({
-      profile: {
-        type: "choice",
-        instructions: "Who handles it?",
-        options: { $ref: "steps.candidates.options" },
-      },
-    });
+  it("shows no warning when another router offers decisions", async () => {
+    routers = [
+      create(ModelRouterSchema, {
+        id: "other",
+        credentialConfigured: true,
+        capabilities: { operations: ["decide"] },
+      }),
+    ];
+    mount(decide, false);
+    await screen.findByTestId("question-profile");
+    expect(screen.queryByText(/No connected router supports Decide/)).toBeNull();
+    expect(screen.queryByRole("link", { name: "Model router settings" })).toBeNull();
   });
+
+  it.each(["example/model", "${{ event.model }}", { $ref: "steps.pick.model" }])(
+    "keeps model %j when editing a choice question without decisions",
+    async (model) => {
+      routers = [
+        create(ModelRouterSchema, {
+          id: "openrouter",
+          credentialConfigured: true,
+          capabilities: {},
+        }),
+      ];
+      const { onChange } = mount({ ...decide, config: { ...decide.config, model } }, false);
+      expect(await screen.findByText(/No connected router supports Decide/)).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Model router settings" }).getAttribute("href")).toBe(
+        "/settings/model-routers",
+      );
+      const card = await screen.findByTestId("question-profile");
+      expect(card.querySelector("input[placeholder='steps.candidates.options']")).toHaveProperty(
+        "value",
+        "steps.candidates.options",
+      );
+      fireEvent.change(card.querySelector("textarea")!, { target: { value: "Who handles it?" } });
+      const next = onChange.mock.calls.at(-1)![0] as BlockDef;
+      expect(next.config["model"]).toEqual(model);
+      expect(next.config["questions"]).toEqual({
+        profile: {
+          type: "choice",
+          instructions: "Who handles it?",
+          options: { $ref: "steps.candidates.options" },
+        },
+      });
+    },
+  );
 
   it("adds a yes / no question under the next free id", async () => {
     const { onChange } = mount(decide, false);
